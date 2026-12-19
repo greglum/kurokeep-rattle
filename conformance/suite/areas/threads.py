@@ -28,8 +28,15 @@ class Threads(Case):
 
         return self.world.once("thread model", build)
 
-    def thread(self, title="Conformance", **fields):
-        return self.status(self.me.call("POST", BASE, {"title": title, **fields}), 201).json
+    def thread(self, title="Conformance", person=None, **fields):
+        """A new thread, deleted after the case: the target caps them per person and app."""
+        person = person or self.me
+        made = self.status(person.call("POST", BASE, {"title": title, **fields}), 201).json
+        self.addCleanup(self.erase, person, made["id"])
+        return made
+
+    def erase(self, person, thread_id):
+        self.status(person.call("DELETE", f"{BASE}/{thread_id}"), 200, 404)
 
     def read(self, thread_id):
         return self.status(self.me.call("GET", f"{BASE}/{thread_id}"), 200).json
@@ -133,13 +140,11 @@ class Threads(Case):
 
     @case("THREAD-010", "with conversation storage off every thread call is 403, and works again when it is on", E2E)
     def test_010_storage_off(self):
-        me, app = self.me, self.config.app_id
-        self.world.admin("PATCH", f"/apps/{app}", {"store_threads": False})
-        try:
-            self.admin_error(me.call("GET", BASE), 403, "forbidden")
-            self.admin_error(me.call("POST", BASE, {"title": "No"}), 403, "forbidden")
-        finally:
-            self.world.admin("PATCH", f"/apps/{app}", {"store_threads": True})
+        me = self.me
+        app = self.storage_off()
+        self.admin_error(me.call("GET", BASE), 403, "forbidden")
+        self.admin_error(me.call("POST", BASE, {"title": "No"}), 403, "forbidden")
+        self.world.keep_conversations(app, True)
         self.status(me.call("GET", BASE), 200)
 
     @case("THREAD-011", "threads need a session, and a mutation needs the CSRF token", "crates/access/src/session.rs")
@@ -148,3 +153,71 @@ class Threads(Case):
         self.admin_error(r, 401, "unauthenticated")
         r = self.me.call("POST", BASE, {"title": "No"}, {"x-csrf-token": None})
         self.admin_error(r, 403, "csrf_failed")
+
+    def emptied(self):
+        """The second person's app session with no threads, now and after the case."""
+        person = self.world.app_session("other_user")
+        self.status(person.call("DELETE", BASE), 200)
+        self.addCleanup(lambda: self.status(person.call("DELETE", BASE), 200))
+        return person
+
+    def storage_off(self):
+        app = self.world.site_app()
+        self.addCleanup(self.world.keep_conversations, app, True)
+        self.world.keep_conversations(app, False)
+        return app
+
+    @case("THREAD-012", "a person can keep 100 threads in one app; the next is 409 until one is deleted", THREADS)
+    def test_012_thread_cap(self):
+        person = self.emptied()
+        ids = [self.status(person.call("POST", BASE, {"title": f"Thread {n}"}), 201).json["id"] for n in range(100)]
+        self.admin_error(person.call("POST", BASE, {"title": "One more"}), 409, "conflict")
+        self.thread("Another person is not affected")
+        self.status(person.call("DELETE", f"{BASE}/{ids[0]}"), 200)
+        self.status(person.call("POST", BASE, {"title": "One more"}), 201)
+
+    @case("THREAD-013", "a thread holds 200 messages; the next turn is 409 and reaches no vendor", STORE)
+    def test_013_message_cap(self):
+        tid = self.thread("Full")["id"]
+        first = self.done(self.turn(tid, "start"))["assistant_message_id"]
+        for _ in range(99):
+            # Every turn answers the first one, so the history sent to the vendor stays short.
+            self.assertIs(self.done(self.turn(tid, "more", parent_id=first))["persisted"], True)
+        before = len(self.world.dispatches(self.model[1]))
+        self.admin_error(self.turn(tid, "too many", parent_id=first), 409, "conflict")
+        self.assertEqual(len(self.read(tid)["messages"]), 200)
+        self.assertEqual(len(self.world.dispatches(self.model[1])), before)
+        self.done(self.turn(self.thread("Room")["id"], "still fine"))
+
+    @case("THREAD-014", "a system prompt may have 16,000 characters, or the model input limit when that is lower", THREADS)
+    def test_014_system_prompt_cap(self):
+        cap = min(self.config.input_chars, 16_000)
+        self.assertEqual(len(self.thread(system_prompt="x" * cap)["system_prompt"]), cap)
+        r = self.me.call("POST", BASE, {"title": "Long", "system_prompt": "x" * (cap + 1)})
+        self.admin_error(r, 422, "validation_failed", "/system_prompt")
+
+    @case("THREAD-015", "a turn that was running when storage was switched off is not stored, even if it is on again", STORE)
+    def test_015_generation(self):
+        slow, vendor = self.world.resource("thread-slow", model="fault-slow")
+        self.world.allow(self.world.site_app(), slow)
+        tid = self.thread("Opted out")["id"]
+
+        def off_and_on():
+            self.world.keep_conversations(self.storage_off(), True)
+
+        r = self.in_flight(vendor, lambda: self.turn(tid, "hello there", resource=slow), off_and_on)
+        self.assertIs(self.done(r)["persisted"], False)
+        self.assertEqual(self.read(tid)["messages"], [])
+        self.assertIs(self.done(self.turn(tid, "hello again", resource=slow))["persisted"], True)
+
+    @case("THREAD-016", "with storage off a person can still delete one thread or all of them", THREADS)
+    def test_016_erase_when_off(self):
+        person = self.emptied()
+        ids = [self.thread(f"Erase {n}", person)["id"] for n in range(3)]
+        self.storage_off()
+        self.admin_error(person.call("GET", f"{BASE}/{ids[0]}"), 403, "forbidden")
+        gone = self.status(person.call("DELETE", f"{BASE}/{ids[0]}"), 200).json
+        self.assertEqual(gone, {"deleted": True, "id": ids[0]})
+        self.assertEqual(self.status(person.call("DELETE", BASE), 200).json, {"deleted": 2})
+        self.world.keep_conversations(self.config.app_id, True)
+        self.assertEqual(self.status(person.call("GET", BASE), 200).json["items"], [])

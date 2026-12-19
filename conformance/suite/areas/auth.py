@@ -2,10 +2,9 @@
 
 import urllib.parse
 
-from .. import wire
 from ..base import Case
 from ..registry import case
-from ..session import Session, cookies_from, sign_in, start_login, visit_issuer
+from ..session import Session, cookie_parts, cookies_from, sign_in, start_login, visit_issuer
 from ..world import ADMIN
 
 KEYS = "crates/access/src/api_key_auth.rs"
@@ -114,23 +113,36 @@ class SignIn(Case):
             r = start_login(self.config, self.config.mgmt, "/auth/login", return_to=target)
             self.admin_error(r, 422, "validation_failed")
 
-    @case("AUTH-022", "a callback with an unknown state signs nobody in", LOGIN)
-    def test_022_bad_state(self):
-        r = wire.send(self.config.address, "GET", f"{self.config.mgmt}/auth/callback?code=x&state=y")
-        self.status(r, 401)
-        self.assertEqual(cookies_from(r, {}), {})
-
-    @case("AUTH-023", "a callback works once, and only in the browser that started sign-in", LOGIN)
-    def test_023_callback_once(self):
+    def begin(self):
+        """Start a sign-in. Returns (the issuer's URL, the browser with its binding cookie)."""
         begun = self.status(start_login(self.config, self.config.mgmt, "/auth/login"), 302, 303)
         jar = cookies_from(begun, {})
         self.assertTrue(jar, "sign-in set no browser binding cookie")
-        back = visit_issuer(begun.header("location"), self.config.other_user, self.config.timeout)
-        browser = Session(self.config, self.config.mgmt, jar)
-        path = back.removeprefix(self.config.mgmt)
+        return begun.header("location"), Session(self.config, self.config.mgmt, jar)
+
+    def callback(self, location):
+        """Sign in at the issuer and return the path of the callback it sends the browser to."""
+        back = visit_issuer(location, self.config.other_user, self.config.timeout)
+        return back.removeprefix(self.config.mgmt)
+
+    def signs_nobody_in(self, response):
+        self.status(response, 401)
+        self.assertEqual(cookies_from(response, {}), {}, "a refused callback set a cookie")
+
+    @case("AUTH-022", "a callback with an unknown state signs nobody in, even with a valid binding cookie", LOGIN)
+    def test_022_bad_state(self):
+        _, browser = self.begin()
+        self.signs_nobody_in(browser.call("GET", "/auth/callback?code=x&state=y"))
+
+    @case("AUTH-023", "a callback works once, and only in the browser that started sign-in", LOGIN)
+    def test_023_callback_once(self):
+        location, browser = self.begin()
+        path = self.callback(location)
+        _, another = self.begin()  # its binding cookie is real, but belongs to another sign-in
+        for stranger in (Session(self.config, self.config.mgmt, {}), another):
+            self.signs_nobody_in(stranger.call("GET", path))
         self.status(browser.call("GET", path), 302, 303)
-        again = self.status(browser.call("GET", path), 401)
-        self.assertEqual(cookies_from(again, {}), {})
+        self.signs_nobody_in(browser.call("GET", path))
 
     @case("AUTH-024", "/api/v1/me names the principal, operator right and CSRF token, and is not cached", "crates/access/src/principals.rs")
     def test_024_me(self):
@@ -174,17 +186,53 @@ class SignIn(Case):
         self.assertTrue(self.status(s.call("POST", "/auth/logout"), 200).json["redirect"])
         self.admin_error(s.call("GET", "/api/v1/me"), 401, "unauthenticated")
 
-    @case("AUTH-030", "the session cookie is HttpOnly, host-wide and SameSite", SESSION)
+    @case("AUTH-030", "the session cookie is HttpOnly, host-only, for every path, SameSite=Lax, and expires", SESSION)
     def test_030_cookie_flags(self):
-        begun = self.status(start_login(self.config, self.config.mgmt, "/auth/login"), 302, 303)
-        lines = begun.all("set-cookie")
-        self.assertTrue(lines, "sign-in set no cookie")
-        for line in lines:
-            flags = [f.strip().lower() for f in line.split(";")[1:]]
-            self.assertIn("httponly", flags)
-            self.assertIn("path=/", flags)
-            self.assertTrue(any(f.startswith("samesite=") for f in flags), line)
-            self.assertFalse(any(f.startswith("domain=") for f in flags), line)
+        location, browser = self.begin()
+        done = self.status(browser.call("GET", self.callback(location)), 302, 303)
+        # The same response clears the binding cookie. The session cookie is the one that signs in.
+        signed_in = []
+        for line in done.all("set-cookie"):
+            name, value, _ = cookie_parts(line)
+            if value and Session(self.config, self.config.mgmt, {name: value}).call("GET", "/api/v1/me").status == 200:
+                signed_in.append(line)
+        self.assertEqual(len(signed_in), 1, "the callback must set exactly one session cookie")
+        _, _, flags = cookie_parts(signed_in[0])
+        self.assertIn("httponly", flags)
+        self.assertEqual((flags.get("path"), flags.get("samesite")), ("/", "lax"))
+        self.assertNotIn("domain", flags)
+        self.assertGreater(int(flags.get("max-age", 0)), 0)
+
+    @case("AUTH-031", "a session works only on the origin it was made for: console and app cookies do not cross", SESSION)
+    def test_031_origin_bound(self):
+        console, app = self.world.operator, self.world.app_session("user")
+        for session, home, path, other, other_path in (
+            (console, self.config.mgmt, "/api/v1/me", self.config.app, "/_mw/api/v1/app"),
+            (app, self.config.app, "/_mw/api/v1/app", self.config.mgmt, "/api/v1/me"),
+        ):
+            self.status(Session(self.config, home, dict(session.cookies)).call("GET", path), 200)
+            crossed = Session(self.config, other, dict(session.cookies)).call("GET", other_path)
+            self.admin_error(crossed, 401, "unauthenticated")
+
+    @case("AUTH-032", "disabling a person ends their console and app sessions; enabling does not revive them", "crates/access/src/principal_disable.rs")
+    def test_032_disabled_person(self):
+        w = self.world
+        console, app = w.other_user, w.app_session("other_user")
+        calls = ((console, "/api/v1/me"), (app, "/_mw/api/v1/app"))
+        for session, path in calls:
+            self.status(session.call("GET", path), 200)
+        person = f"/principals/{console.principal_id}"
+        # Cleanups run last first: enable the person, then let later cases sign in again.
+        self.addCleanup(w.forget, "second user session", "app session of other_user")
+        self.addCleanup(w.admin, "POST", f"{person}/enable")
+        self.assertGreaterEqual(w.admin("POST", f"{person}/disable").json["sessions_ended"], 2)
+        for session, path in calls:
+            self.admin_error(session.call("GET", path), 401, "unauthenticated")
+        self.assertIsNone(w.admin("POST", f"{person}/enable").json["disabled_at"])
+        for session, path in calls:
+            self.admin_error(session.call("GET", path), 401, "unauthenticated")
+        again = sign_in(self.config, self.config.mgmt, self.config.other_user)
+        self.status(again.call("GET", "/api/v1/me"), 200)
 
 
 class OperatorTokens(Case):

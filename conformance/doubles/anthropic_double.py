@@ -3,7 +3,7 @@
 import json
 
 from . import content
-from .base import DoubleHandler, stable_id
+from .base import DoubleHandler, stable_id, usage_asked
 
 VERSION = "2023-06-01"
 ERROR_TYPES = {
@@ -24,6 +24,13 @@ def input_tokens(body):
         if isinstance(said, list):
             total += sum(content.count_tokens(content.text_of(p.get("content"))) for p in said if isinstance(p, dict))
     return total
+
+
+def cache_usage(body):
+    """Cache counts, which this protocol reports beside `input_tokens`. Left out unless asked for."""
+    names = {"read": "cache_read_input_tokens", "write": "cache_creation_input_tokens"}
+    asked = usage_asked(body)
+    return {field: asked[kind] for kind, field in names.items() if kind in asked}
 
 
 def reply(body):
@@ -87,7 +94,7 @@ class AnthropicHandler(DoubleHandler):
             return
         block, reason, matched, spent = reply(body)
         head = {"id": stable_id("msg_", body), "type": "message", "role": "assistant", "model": body["model"]}
-        usage = {"input_tokens": input_tokens(body), "output_tokens": spent}
+        usage = {"input_tokens": input_tokens(body), **cache_usage(body), "output_tokens": spent}
         if body.get("stream"):
             return self.stream_message(head, block, reason, matched, usage, fault)
         value = {**head, "content": [block], "stop_reason": reason, "stop_sequence": matched}
@@ -108,7 +115,7 @@ class AnthropicHandler(DoubleHandler):
             return self.end_sse()
         message = {**head, "content": [], "stop_reason": None, "stop_sequence": None}
         if with_usage:
-            message["usage"] = {"input_tokens": usage["input_tokens"], "output_tokens": 1}
+            message["usage"] = {**usage, "output_tokens": 1}
         send("message_start", message=message)
         if block["type"] == "tool_use":
             send("content_block_start", index=0, content_block={**block, "input": {}})

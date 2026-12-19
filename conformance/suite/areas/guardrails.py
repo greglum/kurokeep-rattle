@@ -222,3 +222,47 @@ class Guardrails(Case):
         self.assertEqual(self.status(self.admin("DELETE", f"/guardrails/{pid}"), 200).json, {"deleted": True, "id": pid})
         self.status(self.chat(rig, SSN), 200)
         self.admin_error(self.admin("DELETE", f"/guardrails/{pid}"), 404, "not_found")
+
+    @case("GUARD-021", "a rewrite by one policy is scanned again by the next, so a number it creates is caught", ENGINE)
+    def test_021_rescan(self):
+        # The first policy looks for a number, finds none, and then its own pattern builds one.
+        joins = [*pii("ssn"), *pattern("#", replacement="-")]
+        rig = self.guarded("rescan", joins)
+        hidden = SSN.replace("-", "#")
+        self.assertEqual(self.evaluate(rig, hidden)["text"], SSN)
+        self.policy(rig, "rescan-next", pii("ssn"), priority=20)
+        self.assertEqual(self.evaluate(rig, hidden)["text"], "[REDACTED:SSN]")
+        self.status(self.chat(rig, f"number {hidden}"), 200)
+        self.assertEqual(self.sent(rig), "number [REDACTED:SSN]")
+
+    @case("GUARD-022", "text that redaction grows past 2 MiB is blocked, not passed on or cut", ENGINE)
+    def test_022_expansion(self):
+        rig = self.guarded("grow", pattern("a", replacement="b" * 128))
+        fits = self.evaluate(rig, "a" * 1000)
+        self.assertEqual((fits["blocked"], fits["text"]), (False, "b" * 128_000))
+        grown = self.evaluate(rig, "a" * 20_000)
+        self.assertEqual((grown["blocked"], grown["text"]), (True, ""))
+        self.blocked(self.chat(rig, "a" * 20_000))
+        self.dispatched(rig, 0)
+        self.status(self.chat(rig, "aa"), 200)
+        self.assertEqual(self.sent(rig), "b" * 256)
+
+    @case("GUARD-023", "a phrase split over two system messages of a responses call is refused; audit only records it", "crates/resources/src/guardrails/runtime.rs")
+    def test_023_split_system(self):
+        def items(*system):
+            turns = [("system", text) for text in system] + [("user", "hello there")]
+            return [{"type": "message", "role": role, "content": text} for role, text in turns]
+
+        phrase = pattern(r"secret\s+codeword")
+        rig = self.guarded("split", phrase)
+        for alone in ("the secret", "codeword heron"):
+            self.status(self.responses(rig, items(alone)), 200)
+        self.status(self.responses(rig, items("the secret codeword heron")), 200)
+        self.assertEqual(self.dispatched(rig, 3)[-1]["body"]["messages"][0]["content"], "the [REDACTED] heron")
+        self.blocked(self.responses(rig, items("the secret", "codeword heron")))
+        self.dispatched(rig, 3)
+        audited = self.world.rig("guard-split-audit")
+        pid = self.policy(audited, "split-audit", phrase, action="audit")
+        self.status(self.responses(audited, items("the secret", "codeword heron")), 200)
+        hits = self.status(self.admin("GET", f"/guardrails/hits?policy_id={pid}"), 200).json["items"]
+        self.assertEqual([h["action"] for h in hits], ["audit"])

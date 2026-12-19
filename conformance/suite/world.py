@@ -57,6 +57,11 @@ class World:
             raise SetupFailed(f"{name}: {failure}")
         return value
 
+    def forget(self, *names):
+        """Drop fixtures a case has ended on the target, so the next use builds them again."""
+        for name in names:
+            self._made.pop(name, None)
+
     def id(self, label):
         """An id of at most 40 characters that is unique to this run and label."""
         name = f"cf-{label}-{self.run}"
@@ -147,6 +152,9 @@ class World:
         if user:
             self.grant(type="user_app", principal_id=self.user.principal_id, app_id=app)
         return app
+
+    def keep_conversations(self, app, on):
+        self.admin("PATCH", f"/apps/{app}", {"store_threads": on})
 
     def connection(self, kind):
         """Shared connections to the doubles. No case may disable or change them."""

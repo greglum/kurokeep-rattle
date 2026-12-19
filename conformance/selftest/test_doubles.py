@@ -93,6 +93,17 @@ class Doubled(unittest.TestCase):
         self.assertEqual(json.loads(self.call("GET", "/_double/requests")[2]), {"items": []})
         self.assertEqual(self.call("GET", "/_double/healthz")[0], 200)
 
+    def check_head(self, path, status):
+        """HEAD answers like GET but sends no body, so the next request on the connection works."""
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=10)
+        self.addCleanup(conn.close)
+        for method in ("HEAD", "GET"):
+            conn.request(method, path)
+            r = conn.getresponse()
+            body = r.read()
+            self.assertEqual((r.status, bool(body)), (status, method == "GET"), method)
+            self.assertGreater(int(r.getheader("content-length")), 0)
+
 
 class OpenAIDouble(Doubled):
     handler = OpenAIHandler
@@ -103,6 +114,10 @@ class OpenAIDouble(Doubled):
         status, _, raw, _ = self.call("GET", "/v1/models")
         self.assertEqual((status, [m["id"] for m in json.loads(raw)["data"]]), (200, ["echo", "embed"]))
 
+    def test_head(self):
+        self.check_head("/v1", 404)
+        self.check_head("/v1/models", 200)
+
     def test_chat_json(self):
         status, _, raw, _ = self.same_twice(self.CHAT, self.BODY)
         v = json.loads(raw)
@@ -111,6 +126,15 @@ class OpenAIDouble(Doubled):
         self.assertEqual(v["choices"][0]["finish_reason"], "stop")
         u = v["usage"]
         self.assertEqual((u["prompt_tokens"], u["completion_tokens"], u["total_tokens"]), (2, 3, 5))
+
+    def test_usage_details(self):
+        body = {**self.BODY, "model": "usage-read-3-usage-reason-90", "stream_options": {"include_usage": True}}
+        whole = json.loads(self.same_twice(self.CHAT, body)[2])["usage"]
+        streamed = json.loads(events(self.call("POST", self.CHAT, {**body, "stream": True})[2])[-2][1])["usage"]
+        self.assertEqual(whole, streamed)
+        self.assertEqual((whole["prompt_tokens"], whole["completion_tokens"]), (2, 3))
+        self.assertEqual(whole["prompt_tokens_details"], {"cached_tokens": 3})
+        self.assertEqual(whole["completion_tokens_details"], {"reasoning_tokens": 90})
 
     def test_chat_caps_and_stops(self):
         v = json.loads(self.call("POST", self.CHAT, {**self.BODY, "max_tokens": 2})[2])
@@ -125,6 +149,7 @@ class OpenAIDouble(Doubled):
         got = [d for _, d in events(raw)]
         self.assertEqual(got[-1], "[DONE]")
         chunks = [json.loads(d) for d in got[:-1]]
+        self.assertEqual(chunks[0]["choices"][0]["delta"], {"role": "assistant", "content": ""})
         text = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks if c["choices"])
         self.assertEqual(text, "Echo: hello there")
         self.assertEqual((chunks[-1]["choices"], chunks[-1]["usage"]["total_tokens"]), ([], 5))
@@ -147,6 +172,7 @@ class OpenAIDouble(Doubled):
         v = json.loads(self.call("POST", self.CHAT, answered)[2])
         self.assertEqual(v["choices"][0]["message"]["content"], "Tool said: rain")
         chunks = [json.loads(d) for _, d in events(self.call("POST", self.CHAT, {**body, "stream": True})[2])[:-1]]
+        self.assertEqual(chunks[0]["choices"][0]["delta"], {"role": "assistant", "content": None})
         parts = [t for c in chunks for t in c["choices"][0]["delta"].get("tool_calls", [])]
         self.assertEqual(parts[0]["function"]["name"], "first")
         self.assertEqual(json.loads("".join(p["function"]["arguments"] for p in parts)), {"city": "sample", "days": 7})
@@ -217,6 +243,9 @@ class AnthropicDouble(Doubled):
         self.assertEqual(v["content"], [{"type": "text", "text": "Echo: hello there"}])
         self.assertEqual(v["usage"], {"input_tokens": 2, "output_tokens": 3})
 
+    def test_head(self):
+        self.check_head("/v1", 404)
+
     def test_caps_and_stops(self):
         v = json.loads(self.call("POST", self.PATH, {**self.BODY, "max_tokens": 1}, self.VERSION)[2])
         self.assertEqual((v["content"][0]["text"], v["stop_reason"]), ("Echo:", "max_tokens"))
@@ -231,6 +260,14 @@ class AnthropicDouble(Doubled):
         self.assertEqual([n for n, _ in got][-3:], ["content_block_stop", "message_delta", "message_stop"])
         text = "".join(json.loads(d)["delta"]["text"] for n, d in got if n == "content_block_delta")
         self.assertEqual(text, "Echo: hello there")
+
+    def test_usage_details(self):
+        body = {**self.BODY, "model": "usage-read-3-usage-write-4"}
+        cached = {"input_tokens": 2, "cache_read_input_tokens": 3, "cache_creation_input_tokens": 4}
+        whole = json.loads(self.same_twice(self.PATH, body, self.VERSION)[2])["usage"]
+        self.assertEqual(whole, {**cached, "output_tokens": 3})
+        first = json.loads(events(self.call("POST", self.PATH, {**body, "stream": True}, self.VERSION)[2])[0][1])
+        self.assertEqual(first["message"]["usage"], {**cached, "output_tokens": 1})
 
     def test_tool_use(self):
         body = {**self.BODY, "tools": [{"name": "weather", "input_schema": TOOL_SCHEMA}]}

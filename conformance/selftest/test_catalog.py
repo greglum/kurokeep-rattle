@@ -51,7 +51,7 @@ class Documents(unittest.TestCase):
 
     def test_files_stay_small(self):
         for path in [*ROOT.rglob("*.py"), *ROOT.glob("*.md"), ROOT / "run.sh"]:
-            self.assertLess(len(path.read_text().splitlines()), 600, path.name)
+            self.assertLess(len(path.read_text().splitlines()), 500, path.name)
 
 
 class Runner(unittest.TestCase):

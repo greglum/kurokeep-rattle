@@ -7,7 +7,7 @@ Source paths are relative to the root of the existing Kurokeep repository.
 **Provisional** cases carry an expectation that source did not settle. The note says why. Confirm
 them against a running Kurokeep before treating a failure as a defect of the target.
 
-321 cases, 9 provisional.
+351 cases, 9 provisional.
 
 ## GW-CHAT: OpenAI chat completions
 
@@ -46,7 +46,7 @@ them against a running Kurokeep before treating a failure as a defect of the tar
 
 - `GW-RESP-001` JSON response has the responses object shape, the vendor's text and status completed. Source: `crates/server/tests/it/openai_responses/mod.rs`.
 - `GW-RESP-002` usage reports input, output and total tokens with both detail objects. Source: `crates/server/tests/it/openai_responses/mod.rs`.
-- `GW-RESP-003` SSE runs from response.created to response.completed with rising sequence numbers. Source: `crates/resources/src/responses_gateway/stream.rs`.
+- `GW-RESP-003` SSE runs from response.created to response.completed with named events and rising sequence numbers. Source: `crates/resources/src/responses_gateway/stream.rs`.
 - `GW-RESP-004` streamed text deltas join into the text of the completed response. Source: `crates/resources/src/responses_gateway/stream.rs`.
 - `GW-RESP-005` a function tool call comes back as a function_call item with JSON arguments. Source: `crates/server/tests/it/openai_responses/mod.rs`.
 - `GW-RESP-006` streamed function call arguments join into the arguments of the done event. Source: `crates/resources/src/responses_gateway/stream.rs`.
@@ -66,6 +66,9 @@ them against a running Kurokeep before treating a failure as a defect of the tar
 - `GW-RESP-020` a deleted response answers 404 to reads and to a second delete. Source: `crates/resources/src/responses_gateway/store.rs`.
 - `GW-RESP-021` stored text is redacted: a social security number is not read back. Source: `crates/resources/src/responses_gateway/store.rs`.
 - `GW-RESP-022` a vendor that hangs up mid-stream ends the stream with response.failed. Source: `crates/resources/src/responses_gateway/stream.rs`.
+- `GW-RESP-023` switching storage off ends every stored response for good: on again, the id is 404 to reads and chains. Source: `crates/resources/src/responses_gateway/store.rs`.
+- `GW-RESP-024` a call that was running when storage was switched off fails to store, even if it is on again. Source: `crates/resources/src/responses_gateway/store.rs`.
+- `GW-RESP-025` with storage off a stored response cannot be read but can still be deleted. Source: `crates/resources/src/responses_gateway/mod.rs`.
 
 ## GW-EMB: Embeddings
 
@@ -133,7 +136,7 @@ them against a running Kurokeep before treating a failure as a defect of the tar
 - `AUTH-012` a gateway key is not an admin credential. Source: `crates/access/src/operator_bearer.rs`.
 - `AUTH-020` sign-in redirects to the issuer with state, nonce and an S256 challenge. Source: `crates/access/src/login.rs`.
 - `AUTH-021` return_to must stay on this origin: absolute and scheme-relative targets are refused. Source: `crates/access/src/login.rs`.
-- `AUTH-022` a callback with an unknown state signs nobody in. Source: `crates/access/src/login.rs`.
+- `AUTH-022` a callback with an unknown state signs nobody in, even with a valid binding cookie. Source: `crates/access/src/login.rs`.
 - `AUTH-023` a callback works once, and only in the browser that started sign-in. Source: `crates/access/src/login.rs`.
 - `AUTH-024` /api/v1/me names the principal, operator right and CSRF token, and is not cached. Source: `crates/access/src/principals.rs`.
 - `AUTH-025` admin and session routes are 401 without a session. Source: `crates/access/src/session.rs`.
@@ -141,7 +144,9 @@ them against a running Kurokeep before treating a failure as a defect of the tar
 - `AUTH-027` a cookie mutation without the CSRF token, or with a wrong one, is 403 csrf_failed. Source: `crates/access/src/session.rs`.
 - `AUTH-028` a cookie mutation from another Origin, or with none, is 403 csrf_failed. Source: `crates/access/src/session.rs`.
 - `AUTH-029` logout ends the session on the server, not only in the browser. Source: `crates/access/src/login.rs`.
-- `AUTH-030` the session cookie is HttpOnly, host-wide and SameSite. Source: `crates/access/src/session.rs`.
+- `AUTH-030` the session cookie is HttpOnly, host-only, for every path, SameSite=Lax, and expires. Source: `crates/access/src/session.rs`.
+- `AUTH-031` a session works only on the origin it was made for: console and app cookies do not cross. Source: `crates/access/src/session.rs`.
+- `AUTH-032` disabling a person ends their console and app sessions; enabling does not revive them. Source: `crates/access/src/principal_disable.rs`.
 - `AUTH-040` an admin.read operator token reads admin data without cookies and names itself in /me. Source: `crates/access/src/operator_bearer.rs`.
 - `AUTH-041` an operator token cannot create keys, apps or grants. Source: `crates/access/src/operator_bearer.rs`.
 - `AUTH-042` metrics need the metrics.scrape scope. Source: `crates/access/src/operator_bearer.rs`.
@@ -161,7 +166,8 @@ them against a running Kurokeep before treating a failure as a defect of the tar
 - `GRANT-008` a grant on a resource that does not exist is 404. Source: `crates/access/src/admin_grants.rs`.
 - `GRANT-009` grants are listed by type. Source: `crates/access/src/admin_grants.rs`.
 - `GRANT-010` app and resource access through a group works and ends with the membership. Source: `crates/access/src/admin_groups.rs`.
-- `GRANT-011` a grant for one operation does not allow another. Source: `crates/kernel/src/authz.rs`.
+- `GRANT-011` a grant for one operation is created but does not allow another. Source: `crates/kernel/src/authz.rs`.
+- `GRANT-012` mcp.call cannot be granted on a model resource, to an app, a person or a group. Source: `crates/access/src/grant_spec.rs`.
 
 ## LIMIT: Rate limits
 
@@ -212,6 +218,12 @@ them against a running Kurokeep before treating a failure as a defect of the tar
 - `LEDGER-020` unresolved operations are listed for the operator. Source: `crates/resources/src/admin_ledger.rs`.
 - `LEDGER-021` parallel calls cannot pass the ceiling together: only what fits is dispatched. Source: `crates/resources/tests/it/paid_limits.rs`.
 - `LEDGER-022` the app's max_concurrent refuses a second open call with 429 overloaded. Source: `crates/resources/tests/it/paid_limits.rs`.
+- `LEDGER-023` a hold is priced at the highest input rate and the highest output rate. Source: `crates/resources/src/accounting/pricing.rs`.
+- `LEDGER-024` an unresolved hold keeps the highest rates, and the app's held cost is that price. Source: `crates/resources/src/accounting/pricing.rs`.
+- `LEDGER-025` cache reads, cache writes and reasoning settle at their own rates. Source: `crates/resources/src/accounting/pricing.rs`.
+- `LEDGER-026` a vendor that reports more cached or reasoning tokens than it billed is clamped to the totals. Source: `crates/resources/src/accounting/pricing.rs`.
+- `LEDGER-027` a price is rounded up once for the whole call, not once per kind of token. Source: `crates/resources/src/accounting/pricing.rs`.
+- `LEDGER-028` a kind of token without its own rate settles at the plain input or output rate. Source: `crates/resources/src/accounting/pricing.rs`.
 
 ## ROUTE: Routing and failover
 
@@ -261,6 +273,9 @@ them against a running Kurokeep before treating a failure as a defect of the tar
 - `GUARD-018` evaluate is a dry run: it reports the result and stores no hit. Source: `crates/resources/src/guardrails/admin.rs`.
 - `GUARD-019` reaching the hit limit locks the caller out, benign text included, until the lock is cleared. Source: `crates/resources/src/guardrails/hits.rs`.
 - `GUARD-020` a disabled policy does nothing; a deleted one is gone and a second delete is 404. Source: `crates/resources/src/guardrails/admin.rs`.
+- `GUARD-021` a rewrite by one policy is scanned again by the next, so a number it creates is caught. Source: `crates/resources/src/guardrails/engine/evaluate.rs`.
+- `GUARD-022` text that redaction grows past 2 MiB is blocked, not passed on or cut. Source: `crates/resources/src/guardrails/engine/evaluate.rs`.
+- `GUARD-023` a phrase split over two system messages of a responses call is refused; audit only records it. Source: `crates/resources/src/guardrails/runtime.rs`.
 
 ## PROMPT: Prompts
 
@@ -277,6 +292,7 @@ them against a running Kurokeep before treating a failure as a defect of the tar
 - `PROMPT-011` the app API lists the app's prompts and renders them. Source: `crates/resources/src/prompts/runtime.rs`.
 - `PROMPT-012` a disabled prompt cannot be used; a deleted one is 404. Source: `crates/resources/src/prompts/admin.rs`.
 - `PROMPT-013` messages in the call follow the prompt's own. Source: `crates/resources/src/openai_gateway/parse.rs`.
+- `PROMPT-014` the system and user templates share one size limit when rendered. Source: `crates/resources/src/prompts/template.rs`.
 
 ## THREAD: Threads
 
@@ -291,6 +307,11 @@ them against a running Kurokeep before treating a failure as a defect of the tar
 - `THREAD-009` a deleted thread is 404 to a read and to a second delete. Source: `crates/resources/src/threads/mod.rs`.
 - `THREAD-010` with conversation storage off every thread call is 403, and works again when it is on. Source: `crates/server/tests/it/conversation_threads/mod.rs`.
 - `THREAD-011` threads need a session, and a mutation needs the CSRF token. Source: `crates/access/src/session.rs`.
+- `THREAD-012` a person can keep 100 threads in one app; the next is 409 until one is deleted. Source: `crates/resources/src/threads/mod.rs`.
+- `THREAD-013` a thread holds 200 messages; the next turn is 409 and reaches no vendor. Source: `crates/resources/src/threads/store.rs`.
+- `THREAD-014` a system prompt may have 16,000 characters, or the model input limit when that is lower. Source: `crates/resources/src/threads/mod.rs`.
+- `THREAD-015` a turn that was running when storage was switched off is not stored, even if it is on again. Source: `crates/resources/src/threads/store.rs`.
+- `THREAD-016` with storage off a person can still delete one thread or all of them. Source: `crates/resources/src/threads/mod.rs`.
 
 ## MCP: MCP
 
@@ -322,7 +343,7 @@ them against a running Kurokeep before treating a failure as a defect of the tar
 - `ADMIN-003` revoking is idempotent; a revoked key leaves the default list but not the full one. Source: `crates/access/src/api_keys.rs`.
 - `ADMIN-004` a key needs a scope, a known scope, and an app that exists. Source: `crates/access/src/api_keys.rs`.
 - `ADMIN-005` an app id is unique and well formed; changing an unknown app is 404. Source: `crates/access/src/admin_apps.rs`.
-- `ADMIN-006` a connection to a private address needs allow_private_network. Source: `crates/resources/src/admin_connections.rs`.
+- `ADMIN-006` a connection to a private address needs allow_private_network, and the metadata address is refused even with it. Source: `crates/resources/src/admin_connections.rs`.
 - `ADMIN-007` a connection test reports ok for a live vendor and not ok, still 200, for a dead one. Source: `crates/resources/src/connection/probe.rs`.
 - `ADMIN-008` a duplicate resource id is 409 and an unknown config field is 422. Source: `crates/resources/src/admin_resources.rs`.
 - `ADMIN-009` a resource on an unknown connection, or without a price where one is needed, is 422. Source: `crates/resources/src/connection/mod.rs`.
@@ -337,6 +358,8 @@ them against a running Kurokeep before treating a failure as a defect of the tar
 - `ADMIN-018` a refused change is audited as refused. Source: `crates/resources/src/admin_resources.rs`.
 - `ADMIN-019` audit pages do not overlap, and bad filters are 422. Source: `crates/access/src/admin_audit.rs`.
 - `ADMIN-020` the audit export is CSV with a header row; more than 90 days is 422. Source: `crates/access/src/admin_audit.rs`.
+- `ADMIN-021` link-local, metadata, multicast, reserved and tunnelled addresses are refused even when private networks are allowed. Source: `crates/egress/src/lib.rs`.
+- `ADMIN-022` a connection URL needs https to send a credential or to leave the private network, and carries no userinfo, query or fragment. Source: `crates/egress/src/lib.rs`.
 
 ## REL: Release hosting
 
@@ -359,6 +382,12 @@ them against a running Kurokeep before treating a failure as a defect of the tar
 - `REL-017` with spa_fallback an extensionless path serves the entry; a missing asset is still 404. Source: `crates/releases/src/routing.rs`.
 - `REL-018` a listed stable path is served at the root, and a repeat request with its ETag is 304 without a body. Source: `crates/releases/src/files.rs`.
 - `REL-019` a protected app sends documents to sign-in, answers 401 to other requests, and serves people with access. Source: `crates/releases/src/app_origin.rs`.
+- `REL-020` a protected app refuses subresource requests from another site or a sibling, even with a session. Source: `crates/releases/src/app_origin.rs`.
+- `REL-021` an operator gets a 60 second preview link on a host derived from its token; others get none. Source: `crates/releases/src/preview.rs`.
+- `REL-022` a link opened in a tab works once and gives a 30 minute cookie that shows the staged release. Source: `crates/releases/src/preview.rs`.
+- `REL-023` a link opened in a frame gives a partitioned cookie that works in a frame and not in a tab. Source: `crates/releases/src/preview.rs`.
+- `REL-024` a preview link and its cookie work only on their own host, and only from a browser navigation. Source: `crates/releases/src/preview.rs`.
+- `REL-025` a preview host serves no platform route, and retiring the release ends its previews. Source: `crates/releases/src/preview.rs`.
 
 ## HTTP: HTTP hygiene
 
@@ -383,3 +412,4 @@ them against a running Kurokeep before treating a failure as a defect of the tar
 - `HTTP-019` every response has its own x-mw-request-id, and an error body repeats it. Source: `crates/kernel/src/context.rs`.
 - `HTTP-020` management responses set nosniff, deny framing, a content security policy and no referrer. Source: `crates/server/src/management_headers.rs`.
 - `HTTP-021` admin errors are not cached. Source: `crates/kernel/src/error.rs`.
+- `HTTP-022` responses carry a traceparent: a valid inbound trace id is kept, anything else starts a new trace. Source: `crates/kernel/src/trace_context.rs`.

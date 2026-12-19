@@ -5,10 +5,12 @@ import hashlib
 import io
 import json
 import tarfile
+import urllib.parse
 
 from .. import wire
 from ..base import Case
 from ..registry import case
+from ..session import cookie_parts
 
 ADMIN = "crates/releases/src/admin.rs"
 UPLOAD = "crates/releases/src/upload.rs"
@@ -18,7 +20,13 @@ ARCHIVE = "crates/releases/src/archive.rs"
 SERVE = "crates/releases/src/app_origin.rs"
 ROUTING = "crates/releases/src/routing.rs"
 FILES = "crates/releases/src/files.rs"
+PREVIEW = "crates/releases/src/preview.rs"
 E2E = "scripts/e2e/checks_releases.py"
+
+# Fetch Metadata a browser sends: (site, mode, destination).
+NEW_TAB = ("none", "navigate", "document")
+FRAME = ("cross-site", "navigate", "iframe")
+OWN_SCRIPT = ("same-origin", "no-cors", "script")
 
 
 def archive(app, release, content, changes=None, extra=()):
@@ -54,7 +62,7 @@ def site(label):
     }
 
 
-class Releases(Case):
+class Hosting(Case):
     def release(self, label):
         return f"rel-{label}-{self.world.run}"
 
@@ -88,6 +96,8 @@ class Releases(Case):
         self.addCleanup(self.world.admin, "PATCH", f"/apps/{app}", {"asset_visibility": "protected"})
         return app
 
+
+class Releases(Hosting):
     @case("REL-001", "a valid archive is stored as validated and is not live", UPLOAD)
     def test_001_stage(self):
         app, rel = self.world.app("rel-stage", user=False), self.release("stage")
@@ -265,3 +275,130 @@ class Releases(Case):
         self.status(self.open_site(f"/_r/{rel}/app.js", {"accept": "*/*"}), 401)
         inside = self.status(self.world.app_session("user").call("GET", "/"), 200)
         self.assertEqual(inside.header("x-mw-release"), f"{app}@{rel}")
+
+    @case("REL-020", "a protected app refuses subresource requests from another site or a sibling, even with a session", SERVE)
+    def test_020_fetch_site(self):
+        app = self.world.site_app()
+        rel = self.stage(app, "fetchsite")
+        self.go_live(app, rel)
+        me, script = self.world.app_session("user"), f"/_r/{rel}/app.js"
+        for site, mode, path, status in (
+            ("same-origin", "no-cors", script, 200),
+            ("same-site", "no-cors", script, 403),
+            ("cross-site", "no-cors", script, 403),
+            ("cross-site", "cors", script, 403),
+            ("same-site", "navigate", "/", 200),
+            (None, None, script, 200),
+        ):
+            r = me.call("GET", path, headers={"sec-fetch-site": site, "sec-fetch-mode": mode})
+            self.assertEqual(r.status, status, f"{site} {mode} {path}: {r}")
+            self.assertEqual(b"fetchsite" in r.body, status == 200, f"{site} {mode} {path}")
+
+
+class Previews(Hosting):
+    """Operator previews: a one-time link to a host of its own, then a cookie for that host."""
+
+    def staged(self, label):
+        app = self.world.app(f"prev-{label}", user=False)
+        return app, self.stage(app, label)
+
+    def link(self, app, rel):
+        return self.status(self.admin("POST", "/previews", {"app": app, "release": rel}), 201).json["url"]
+
+    def visit(self, url, fetch=NEW_TAB, cookie=None):
+        """One browser request. `fetch` is its Fetch Metadata, or None to send none."""
+        headers = dict(zip(("sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest"), fetch or (), strict=False))
+        if cookie:
+            headers["cookie"] = cookie
+        return wire.send(self.config.address, "GET", url, headers, timeout=self.config.timeout)
+
+    def enter(self, url, fetch=NEW_TAB):
+        """Open a link. Returns (the preview's origin, cookie pair, cookie name, cookie attributes)."""
+        r = self.status(self.visit(url, fetch), 302)
+        self.assertEqual(r.header("location"), "/")
+        self.assertEqual(len(r.all("set-cookie")), 1, str(r))
+        name, value, flags = cookie_parts(r.all("set-cookie")[0])
+        self.assertRegex(value, r"^[0-9a-f]{64}$")
+        return url.split("/_preview/")[0], f"{name}={value}", name, flags
+
+    @case("REL-021", "an operator gets a 60 second preview link on a host derived from its token; others get none", PREVIEW)
+    def test_021_preview_link(self):
+        app, rel = self.staged("link")
+        body = {"app": app, "release": rel}
+        made = self.status(self.admin("POST", "/previews", body), 201).json
+        self.assertEqual(made["expires_in"], 60)
+        token = made["url"].rpartition("/")[2]
+        self.assertRegex(token, r"^[0-9a-f]{64}$")
+        hashed = hashlib.sha256(token.encode()).hexdigest()
+        label = hashlib.sha256(f"preview-label:{hashed}".encode()).hexdigest()[:32]
+        base = urllib.parse.urlsplit(self.config.preview)
+        self.assertEqual(made["url"], f"{base.scheme}://pv-{label}.{base.netloc}/_preview/{token}")
+        self.admin_error(self.world.user.call("POST", "/api/v1/admin/previews", body), 403, "forbidden")
+        self.admin_error(self.gateway("POST", "/api/v1/admin/previews", None, body), 401, "unauthenticated")
+        absent = {"app": app, "release": "never-uploaded"}
+        self.admin_error(self.admin("POST", "/previews", absent), 404, "not_found")
+
+    @case("REL-022", "a link opened in a tab works once and gives a 30 minute cookie that shows the staged release", PREVIEW)
+    def test_022_preview_tab(self):
+        app, rel = self.staged("tab")
+        url = self.link(app, rel)
+        origin, cookie, name, flags = self.enter(url)
+        self.assertTrue(name.endswith("mw_preview"), name)
+        self.assertIn("httponly", flags)
+        self.assertEqual((flags["path"], flags["max-age"], flags["samesite"]), ("/", "1800", "lax"))
+        self.assertNotIn("domain", flags)
+        self.assertNotIn("partitioned", flags)
+        self.status(self.visit(url), 403)
+        page = self.status(self.visit(f"{origin}/", cookie=cookie), 200)
+        self.assertEqual((page.body, page.header("x-mw-release")), (site("tab")["index.html"], f"{app}@{rel}"))
+        self.assertEqual(page.header("cache-control"), "no-store")
+        self.assertIn(f"frame-ancestors {self.config.mgmt}", page.header("content-security-policy"))
+        self.status(self.visit(f"{origin}/"), 403)
+        self.assertIsNone(self.head(app)["active_release"])
+
+    @case("REL-023", "a link opened in a frame gives a partitioned cookie that works in a frame and not in a tab", PREVIEW)
+    def test_023_preview_frame(self):
+        app, rel = self.staged("frame")
+        origin, cookie, name, flags = self.enter(self.link(app, rel), FRAME)
+        self.assertTrue(name.endswith("mw_preview_frame"), name)
+        self.assertEqual((flags["path"], flags["max-age"], flags["samesite"]), ("/", "1800", "none"))
+        self.assertTrue({"httponly", "secure", "partitioned"} <= set(flags), flags)
+        self.assertNotIn("domain", flags)
+        self.assertEqual(self.status(self.visit(f"{origin}/", FRAME, cookie), 200).body, site("frame")["index.html"])
+        self.status(self.visit(f"{origin}/", NEW_TAB, cookie), 403)
+        tab_origin, tab_cookie, _, _ = self.enter(self.link(app, rel))
+        self.status(self.visit(f"{tab_origin}/", FRAME, tab_cookie), 403)
+
+    @case("REL-024", "a preview link and its cookie work only on their own host, and only from a browser navigation", PREVIEW)
+    def test_024_preview_isolation(self):
+        app, rel = self.staged("isolate")
+        one, two = self.link(app, rel), self.link(app, rel)
+        path = urllib.parse.urlsplit(one).path
+        other = two.split("/_preview/")[0]
+        for wrong in (f"{other}{path}", f"{self.config.preview}{path}"):
+            self.status(self.visit(wrong), 403)
+        self.status(self.visit(one, None), 403)
+        self.status(self.visit(one, OWN_SCRIPT), 403)
+        origin, cookie, _, _ = self.enter(one)  # the refusals above did not use the link up
+        self.enter(two)
+        self.status(self.visit(f"{origin}/", cookie=cookie), 200)
+        for wrong in (other, self.config.preview):
+            self.status(self.visit(f"{wrong}/", cookie=cookie), 403)
+        script = f"{origin}/_r/{rel}/app.js"
+        self.assertEqual(self.status(self.visit(script, OWN_SCRIPT, cookie), 200).body, site("isolate")["app.js"])
+        for sender in ("same-site", "cross-site"):
+            self.status(self.visit(script, (sender, "no-cors", "script"), cookie), 403)
+
+    @case("REL-025", "a preview host serves no platform route, and retiring the release ends its previews", PREVIEW)
+    def test_025_preview_end(self):
+        app, rel = self.staged("end")
+        origin, cookie, _, _ = self.enter(self.link(app, rel))
+        unused = self.link(app, rel)
+        self.status(self.visit(f"{origin}/", cookie=cookie), 200)
+        self.status(self.visit(f"{origin}/_mw/api/v1/app", cookie=cookie), 404)
+        self.world.admin("POST", f"/apps/{app}/releases/{rel}/retire")
+        self.status(self.visit(f"{origin}/", cookie=cookie), 403)
+        self.admin_error(self.admin("POST", "/previews", {"app": app, "release": rel}), 404, "not_found")
+        # A link made before still opens, but the cookie it gives shows nothing.
+        late, late_cookie, _, _ = self.enter(unused)
+        self.status(self.visit(f"{late}/", cookie=late_cookie), 403)

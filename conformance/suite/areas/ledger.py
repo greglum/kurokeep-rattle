@@ -13,7 +13,18 @@ ADMIN = "crates/resources/src/admin_ledger.rs"
 KEYS = "crates/resources/src/accounting/mod.rs"
 FAILURES = "crates/resources/tests/it/paid_failures.rs"
 LIMITS = "crates/resources/tests/it/paid_limits.rs"
+PRICING = "crates/resources/src/accounting/pricing.rs"
 HOUR = 3600
+
+
+def rates(**micros_per_token):
+    """Pricing fields from prices in micros per token."""
+    return {f"{name}_micros_per_mtok": round(price * 1_000_000) for name, price in micros_per_token.items()}
+
+
+def rounded_up(*classes):
+    """Price (tokens, micros per token) pairs together, rounded up once at the end."""
+    return (sum(tokens * round(price * 1_000_000) for tokens, price in classes) + 999_999) // 1_000_000
 
 
 class Ledger(Case):
@@ -187,6 +198,15 @@ class Ledger(Case):
         body = {"to": "released_no_charge", "reason": "try"}
         self.admin_error(self.admin("POST", f"/operations/{rid}/reconcile", body), 409, "conflict")
         self.ledger(rid, "settled")
+        failed = self.world.rig("led-rec-again", model="fault-500")
+        self.unresolved(failed, 502)
+        path = f"/operations/{self.only_request(failed)}/reconcile"
+        self.status(self.admin("POST", path, body), 200)
+        billed = {"to": "settled", "reason": "again", "input_tokens": 2, "output_tokens": 3}
+        for second in (body, billed):
+            self.admin_error(self.admin("POST", path, second), 409, "conflict")
+        self.ledger(self.only_request(failed), "released_no_charge")
+        self.assertEqual(self.world.usage(failed.app)["settled_tokens"], 0)
 
     @case("LEDGER-019", "reconcile needs a reason, both token counts to settle, and none to release", ADMIN)
     def test_019_reconcile_rules(self):
@@ -230,3 +250,58 @@ class Ledger(Case):
             self.status(first.result(), 200)
         self.openai_error(second, 429, kind="rate_limit_error", code="overloaded")
         self.dispatched(rig, 1)
+
+    def spent(self, label, call="chat", **resource):
+        """The settled ledger row of one call with four input words and five output words."""
+        rig = self.world.rig(label, **resource)
+        r = self.status(getattr(self, call)(rig, "one two three four"), 200)
+        return self.ledger(self.request_id(r), "settled")
+
+    @case("LEDGER-023", "a hold is priced at the highest input rate and the highest output rate", PRICING)
+    def test_023_hold_rates(self):
+        for label, price, top_in, top_out in (
+            ("led-hold-write", rates(input=1, output=2, cache_read=0.5, cache_write=5, reasoning=7), 5, 7),
+            ("led-hold-read", rates(input=1, output=9, cache_read=3, cache_write=2, reasoning=4), 3, 9),
+            ("led-hold-plain", rates(input=6, output=8, cache_read=3, cache_write=2, reasoning=4), 6, 8),
+        ):
+            row = self.spent(label, pricing=price)
+            self.assertEqual(row["est_cost_micros"], rounded_up((row["est_tokens"] - 50, top_in), (50, top_out)), label)
+            self.assertEqual(row["cost_micros"], rounded_up((4, price["input_micros_per_mtok"] / 1e6), (5, price["output_micros_per_mtok"] / 1e6)), label)
+
+    @case("LEDGER-024", "an unresolved hold keeps the highest rates, and the app's held cost is that price", PRICING)
+    def test_024_unresolved_rates(self):
+        price = rates(input=1, output=2, cache_read=0.5, cache_write=5, reasoning=7)
+        rig = self.world.rig("led-hold-500", model="fault-500", pricing=price)
+        row = self.unresolved(rig, 502)
+        want = rounded_up((row["est_tokens"] - 50, 5), (50, 7))
+        self.assertEqual(row["est_cost_micros"], want)
+        self.assertEqual(self.world.usage(rig.app)["held_cost_micros"], want)
+
+    @case("LEDGER-025", "cache reads, cache writes and reasoning settle at their own rates", PRICING)
+    def test_025_subset_rates(self):
+        price = rates(input=1, output=2, cache_read=0.1, cache_write=1.5, reasoning=3)
+        row = self.spent("led-sub-openai", model="usage-read-3-usage-reason-2", pricing=price)
+        self.assertEqual((row["input_tokens"], row["output_tokens"]), (4, 5))
+        self.assertEqual(row["cost_micros"], rounded_up((1, 1), (3, 0.1), (3, 2), (2, 3)))
+        # This protocol reports cached tokens beside the input tokens, not inside them.
+        row = self.spent("led-sub-anth", "messages", connection="anthropic", model="usage-read-3-usage-write-2", pricing=price)
+        self.assertEqual((row["input_tokens"], row["output_tokens"]), (9, 5))
+        self.assertEqual(row["cost_micros"], rounded_up((4, 1), (3, 0.1), (2, 1.5), (5, 2)))
+
+    @case("LEDGER-026", "a vendor that reports more cached or reasoning tokens than it billed is clamped to the totals", PRICING)
+    def test_026_clamped(self):
+        price = rates(input=1, output=2, cache_read=0.1, cache_write=1.5, reasoning=3)
+        row = self.spent("led-clamp", model="usage-read-900-usage-reason-900", pricing=price)
+        self.assertEqual((row["input_tokens"], row["output_tokens"]), (4, 5))
+        self.assertEqual(row["cost_micros"], rounded_up((4, 0.1), (5, 3)))
+
+    @case("LEDGER-027", "a price is rounded up once for the whole call, not once per kind of token", PRICING)
+    def test_027_round_once(self):
+        price = rates(input=0.3, output=0.2, cache_read=0.1, reasoning=0.4)
+        row = self.spent("led-round", model="usage-read-1-usage-reason-1", pricing=price)
+        self.assertEqual(row["cost_micros"], 3)  # 0.9 + 0.1 + 0.8 + 0.4 = 2.2; rounding each gives 4
+
+    @case("LEDGER-028", "a kind of token without its own rate settles at the plain input or output rate", PRICING)
+    def test_028_fallback_rates(self):
+        row = self.spent("led-fallback", model="usage-read-3-usage-reason-2")
+        self.assertEqual(row["cost_micros"], cost_of(4, 5))

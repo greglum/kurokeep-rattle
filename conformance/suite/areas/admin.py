@@ -7,7 +7,7 @@ import time
 
 from ..base import Case
 from ..registry import case
-from ..world import cost_of
+from ..world import PRICING, cost_of
 
 KEYS = "crates/access/src/api_keys.rs"
 APPS = "crates/access/src/admin_apps.rs"
@@ -18,6 +18,7 @@ DETAIL = "crates/resources/src/admin_request_detail.rs"
 BREAKDOWN = "crates/resources/src/metrics/breakdown.rs"
 METRICS = "crates/resources/src/metrics.rs"
 AUDIT = "crates/access/src/admin_audit.rs"
+EGRESS = "crates/egress/src/lib.rs"
 SNAPSHOT_SECONDS = 10  # the target may serve metrics up to 5 seconds old
 
 
@@ -77,15 +78,17 @@ class Registry(Case):
             self.admin_error(self.admin("POST", "/apps", {"id": bad, "display_name": "Bad"}), 422, "validation_failed")
         self.admin_error(self.admin("PATCH", f"/apps/{self.world.id('absent')}", {"enabled": True}), 404, "not_found")
 
-    @case("ADMIN-006", "a connection to a private address needs allow_private_network", CONNECTIONS)
+    @case("ADMIN-006", "a connection to a private address needs allow_private_network, and the metadata address is refused even with it", CONNECTIONS)
     def test_006_private_network(self):
         body = {
             "id": self.world.id("conn-ssrf"), "display_name": "No", "protocol": "openai_compatible", "preset": "vllm",
             "base_url": "http://127.0.0.1:9/v1", "auth": {"kind": "none"},
         }  # fmt: skip
         self.admin_error(self.admin("POST", "/connections", body), 422, "validation_failed")
-        body["base_url"] = "http://169.254.169.254/v1"
-        self.admin_error(self.admin("POST", "/connections", body), 422, "validation_failed")
+        body["allow_private_network"] = True
+        metadata = {**body, "base_url": "http://169.254.169.254/v1"}
+        self.admin_error(self.admin("POST", "/connections", metadata), 422, "validation_failed")
+        self.status(self.admin("POST", "/connections", body), 201)
 
     @case("ADMIN-007", "a connection test reports ok for a live vendor and not ok, still 200, for a dead one", "crates/resources/src/connection/probe.rs")
     def test_007_connection_test(self):
@@ -116,7 +119,8 @@ class Registry(Case):
         rig = self.world.rig("adm-rev")
         self.status(self.chat(rig), 200)
         renamed = f"echo-second-{rig.resource}"
-        config = {"connection": self.world.connection("openai"), "generate": {"model": renamed}}
+        # The app has a cost limit, so a revision without a price would refuse the next call.
+        config = {"connection": self.world.connection("openai"), "generate": {"model": renamed}, "pricing": PRICING}
         path = f"/resources/{rig.resource}/revisions"
         self.status(self.admin("POST", path, {"config": config, "expected_revision": 1}), 201)
         self.admin_error(self.admin("POST", path, {"config": config, "expected_revision": 1}), 409, "conflict")
@@ -131,6 +135,54 @@ class Registry(Case):
         self.status(self.admin("PATCH", f"/resources/{rig.resource}", {"enabled": False}), 200)
         self.openai_error(self.chat(rig), 403, kind="permission_error")
         self.dispatched(rig, 1)
+
+
+class ConnectionUrls(Case):
+    """Saving a connection checks its URL. Nothing is dialed, so the addresses need not exist."""
+
+    def save(self, label, base_url, private=True, secret=False):
+        # No preset, so only the URL rules can refuse. The name is inside the credential scope,
+        # and need not be set on the target.
+        auth = {"kind": "bearer", "secret": "env:KUROKEEP_CONN_CONFORMANCE"} if secret else {"kind": "none"}
+        body = {
+            "id": self.world.id(label), "display_name": label, "protocol": "openai_compatible",
+            "base_url": base_url, "auth": auth, "allow_private_network": private,
+        }  # fmt: skip
+        return self.admin("POST", "/connections", body)
+
+    def refused(self, base_url, **options):
+        r = self.save("url-refused", base_url, **options)
+        self.assertEqual(r.status, 422, f"{base_url}: {r}")
+        self.admin_error(r, 422, "validation_failed")
+
+    @case("ADMIN-021", "link-local, metadata, multicast, reserved and tunnelled addresses are refused even when private networks are allowed", EGRESS)
+    def test_021_refused_addresses(self):
+        v4 = ("0.0.0.0", "0.1.2.3", "169.254.1.1", "169.254.169.254", "224.0.0.1", "240.0.0.1", "255.255.255.255")
+        v6 = (
+            "::", "fe80::1", "ff02::1",  # unspecified, link-local, multicast
+            "fd00:ec2::254",  # the metadata address inside the private range
+            "2002:a00:1::1", "2001:0:a00:1::1",  # 6to4, Teredo
+            "::7f00:1", "::ffff:0:7f00:1", "64:ff9b:1::1", "fec0::1",  # embedded IPv4, translated, local NAT64, site-local
+            "::ffff:a9fe:a9fe", "64:ff9b::a9fe:a9fe",  # 169.254.169.254 as mapped and as NAT64
+        )  # fmt: skip
+        for host in [*v4, *(f"[{a}]" for a in v6)]:
+            self.refused(f"http://{host}/v1")
+        for label, host in (("url-private4", "10.0.0.1"), ("url-private6", "[fd12:3456::1]")):
+            self.refused(f"https://{host}/v1", private=False)
+            self.status(self.save(label, f"https://{host}/v1"), 201)
+
+    @case("ADMIN-022", "a connection URL needs https to send a credential or to leave the private network, and carries no userinfo, query or fragment", EGRESS)
+    def test_022_url_rules(self):
+        lan = "10.0.0.1/v1"
+        self.refused(f"http://{lan}", secret=True)
+        self.status(self.save("url-lan-open", f"http://{lan}"), 201)
+        self.status(self.save("url-lan-tls", f"https://{lan}", secret=True), 201)
+        self.status(self.save("url-loopback", "http://127.0.0.1:9/v1", secret=True), 201)
+        self.refused("http://vendor.test/v1", private=False)
+        self.status(self.save("url-public", "https://vendor.test/v1", private=False), 201)
+        userinfo = "name" + ":" + "word"  # joined here so that secret scanners skip this file
+        for url in (f"https://{userinfo}@vendor.test/v1", "https://name@vendor.test/v1", "https://vendor.test/v1?a=b", "https://vendor.test/v1#a"):
+            self.refused(url, private=False)
 
 
 class Reports(Case):

@@ -146,3 +146,18 @@ class Prompts(Case):
         sent = [m["content"] for m in self.dispatched(rig, 1)[0]["body"]["messages"]]
         self.assertEqual((sent[0], sent[-1]), ("Role helper", "and one more"))
         self.assertIn("Ask about x", sent)
+
+    @case("PROMPT-014", "the system and user templates share one size limit when rendered", TEMPLATE)
+    def test_014_shared_cap(self):
+        big = [{"name": "big", "required": True}]
+        both = self.prompt("cap-both", system_template="{{ big }}", user_template="{{ big }}", variables=big)
+        alone = self.prompt("cap-alone", system_template="", user_template="{{ big }}", variables=big)
+        half = self.config.input_chars // 2
+
+        def render(pid, size):
+            return self.admin("POST", f"/prompts/{pid}/render", {"variables": {"big": "x" * size}})
+
+        self.assertEqual(len(self.status(render(alone, half + 1), 200).json["user"]), half + 1)
+        v = self.status(render(both, half), 200).json
+        self.assertEqual((len(v["system"]), len(v["user"])), (half, half))
+        self.admin_error(render(both, half + 1), 422, "validation_failed")

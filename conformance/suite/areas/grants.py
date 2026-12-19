@@ -103,11 +103,27 @@ class Grants(Case):
         self.openai_error(self.chat(rig), 403, kind="permission_error")
         self.dispatched(rig, 1)
 
-    @case("GRANT-011", "a grant for one operation does not allow another", AUTHZ)
+    @case("GRANT-011", "a grant for one operation is created but does not allow another", AUTHZ)
     def test_011_operation(self):
         rig, _ = self.rig_without("grant-op", "app_resource")
-        # The resource only generates, so an embed grant is the nearest wrong one.
+        # A grant is checked against the resource's kind only, so an embed grant on a model is accepted.
         body = {"type": "app_resource", "app_id": rig.app, "resource_id": rig.resource, "operation": "model.embed"}
-        self.status(self.admin("POST", "/grants", body), 201, 422)
+        self.status(self.admin("POST", "/grants", body), 201)
         self.openai_error(self.chat(rig), 403, kind="permission_error")
         self.dispatched(rig, 0)
+
+    @case("GRANT-012", "mcp.call cannot be granted on a model resource, to an app, a person or a group", SPEC)
+    def test_012_mcp_call(self):
+        w = self.world
+        app, group = w.app("grant-mcp", user=False), w.id("grant-mcp-team")
+        rid, _ = w.resource("grant-mcp-r")
+        w.admin("POST", "/groups", {"id": group, "display_name": "Team"})
+        for body in (
+            {"type": "app_resource", "app_id": app},
+            {"type": "user_resource", "principal_id": w.user.principal_id},
+            {"type": "group_resource", "group_id": group},
+        ):
+            body["resource_id"] = rid
+            refused = self.admin("POST", "/grants", {**body, "operation": "mcp.call"})
+            self.admin_error(refused, 422, "validation_failed")
+            self.status(self.admin("POST", "/grants", {**body, "operation": "model.generate"}), 201)

@@ -17,6 +17,7 @@ FAULT_HEADER = "x-double-fault"
 CREATED = 1_700_000_000
 MAX_BODY = 8 << 20
 MAX_RECORDS = 5000
+_USAGE_IN_MODEL = re.compile(r"usage-(read|write|reason)-(\d+)")
 _FAULT_IN_MODEL = re.compile(r"fault-(\d{3}|slow|disconnect|malformed|nousage)")
 
 
@@ -69,6 +70,14 @@ class DoubleServer(ThreadingHTTPServer):
         self.server_close()
 
 
+def usage_asked(body):
+    """Token details the model name asks for: `usage-read-3-usage-reason-2` gives read 3, reason 2.
+
+    They may exceed the totals on purpose, because a vendor can report nonsense.
+    """
+    return {kind: int(n) for kind, n in _USAGE_IN_MODEL.findall(str(body.get("model") or ""))}
+
+
 def stable_id(prefix, body):
     raw = json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
     return prefix + hashlib.sha256(raw).hexdigest()[:24]
@@ -89,6 +98,10 @@ class DoubleHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self._route(self.GET)
 
+    def do_HEAD(self):
+        """The GET answer without its body. A connection probe sends HEAD to the base URL."""
+        self._route(self.GET)
+
     def do_POST(self):
         self._route(self.POST)
 
@@ -107,7 +120,7 @@ class DoubleHandler(BaseHTTPRequestHandler):
 
     def _route(self, table):
         path = self._path()
-        if self.command == "GET" and path == "/_double/healthz":
+        if self.command in ("GET", "HEAD") and path == "/_double/healthz":
             return self.send_json(200, {"ok": True})
         if self.command == "GET" and path == "/_double/requests":
             return self.send_json(200, {"items": self.server.recorder.find(self.query().get("model"))})
@@ -194,7 +207,8 @@ class DoubleHandler(BaseHTTPRequestHandler):
         for k, v in (headers or {}).items():
             self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(data)
+        if self.command != "HEAD":
+            self.wfile.write(data)
 
     def send_broken_json(self, value, fault):
         """`malformed`: a whole response that is not JSON. `disconnect`: a body cut half way."""

@@ -56,10 +56,25 @@ target may read the issuer's metadata at startup. Then set on the target:
 | Cookies | allowed over plain HTTP (`dev_insecure_cookies` in Kurokeep) |
 | `limits.login_starts_burst` | 50 or more. The default of 5 is too low: the suite signs in about five times, and the sign-in cases add more |
 | `limits.request_body_bytes` | 1 MiB, or set `KEEP_BODY_LIMIT` to match |
+| `limits.model_max_input_chars` | 32,000, or set `KEEP_INPUT_CHARS` to match. At least 20,000, which GUARD-022 sends |
 
 Use a target made for testing. The suite creates apps, keys, connections, resources, policies and
 releases, and does not remove them. Their ids start with `cf-` and end with the run id, so runs
 do not collide. It also sets the policy, budget and active release of app `fixture`.
+
+**One run at a time.** Run ids keep most cases apart, but these change state that every run on the
+same target shares. Two runs at once, or a parallel runner, would make them fail each other:
+
+| Cases | Shared state they change |
+| --- | --- |
+| THREAD-010, THREAD-015, THREAD-016 | Switch conversation storage of app `fixture` off and on |
+| THREAD-012, THREAD-016 | Delete every thread of `KEEP_OTHER_USER_SUBJECT` in app `fixture` |
+| REL-013 to REL-020 | Change the active release of app `fixture`. REL-013 to REL-018 also make it public for a while |
+| AUTH-032 | Disables `KEEP_OTHER_USER_SUBJECT`, which ends all of that person's sessions, then enables it |
+
+Each of them puts the setting back when it ends. A run that is killed may not: the next run sets
+the policy of `fixture` again, but a person left disabled must be enabled by an operator.
+Thread cases delete the threads they make, because a person can keep only 100 in one app.
 
 **Operator credential.** The suite signs in as an OIDC subject (`KEEP_OPERATOR_SUBJECT`) and uses
 the session. An operator token is not enough: Kurokeep does not let one create keys or grants.
@@ -73,6 +88,7 @@ the session. An operator token is not enough: Kurokeep does not let one create k
 | `KEEP_APP_ID` | `fixture` | App bound to the app origin |
 | `KEEP_OPERATOR_SUBJECT`, `KEEP_USER_SUBJECT`, `KEEP_OTHER_USER_SUBJECT` | `operator-1`, `user-1`, `user-2` | OIDC subjects |
 | `KEEP_BODY_LIMIT` | `1048576` | The target's request body limit in bytes |
+| `KEEP_INPUT_CHARS` | `32000` | The target's limit on model input characters |
 | `KEEP_DEAD_URL` | `http://127.0.0.1:9` | An address the target may dial where nothing listens |
 | `KEEP_RUN_ID` | random | Suffix of every id the run creates |
 | `KEEP_TIMEOUT` | `30` | Seconds to wait for one response |
@@ -114,24 +130,24 @@ runs and counts it like any other, and the scorecard marks it.
 | Area | Covers | Cases | Provisional |
 | --- | --- | ---: | ---: |
 | `GW-CHAT` | OpenAI chat completions | 30 | 0 |
-| `GW-RESP` | OpenAI responses | 22 | 0 |
+| `GW-RESP` | OpenAI responses | 25 | 0 |
 | `GW-EMB` | Embeddings | 12 | 0 |
 | `GW-MODELS` | Models list | 7 | 0 |
 | `GW-ANTH` | Anthropic messages | 22 | 0 |
-| `AUTH` | Key auth, scopes and sign-in | 29 | 0 |
-| `GRANT` | Grants | 11 | 0 |
+| `AUTH` | Key auth, scopes and sign-in | 31 | 0 |
+| `GRANT` | Grants | 12 | 0 |
 | `LIMIT` | Rate limits | 9 | 0 |
 | `SPEND` | Monthly spend ceilings | 10 | 0 |
-| `LEDGER` | Ledger holds and settlement | 22 | 0 |
+| `LEDGER` | Ledger holds and settlement | 28 | 0 |
 | `ROUTE` | Routing and failover | 23 | 0 |
-| `GUARD` | Guardrails | 20 | 0 |
-| `PROMPT` | Prompts | 13 | 0 |
-| `THREAD` | Threads | 11 | 0 |
+| `GUARD` | Guardrails | 23 | 0 |
+| `PROMPT` | Prompts | 14 | 0 |
+| `THREAD` | Threads | 16 | 0 |
 | `MCP` | MCP | 20 | 0 |
-| `ADMIN` | Admin API | 20 | 0 |
-| `REL` | Release hosting | 19 | 0 |
-| `HTTP` | HTTP hygiene | 21 | 9 |
-| **All** | | **321** | **9** |
+| `ADMIN` | Admin API | 22 | 0 |
+| `REL` | Release hosting | 25 | 0 |
+| `HTTP` | HTTP hygiene | 22 | 9 |
+| **All** | | **351** | **9** |
 <!-- /areas -->
 
 To add a case, write a method with `@case(id, asserts, source)` in `suite/areas/`, then run
@@ -160,12 +176,28 @@ Pick a fault with the model name (`fault-500` anywhere in it) or the header `x-d
 | `malformed` | Answers 200 with broken JSON |
 | `nousage` | Leaves the usage out |
 
+The model name can also ask for token details in the usage. Case code uses them to check prices:
+
+| In the model name | OpenAI-compatible double | Anthropic double |
+| --- | --- | --- |
+| `usage-read-3` | `prompt_tokens_details.cached_tokens` is 3 | Adds `cache_read_input_tokens: 3` |
+| `usage-write-2` | No such field in this protocol | Adds `cache_creation_input_tokens: 2` |
+| `usage-reason-2` | `completion_tokens_details.reasoning_tokens` is 2 | No such field in this protocol |
+
+The totals do not change, so a number above the total is a vendor report that makes no sense.
+
+Every double answers `HEAD` like `GET` without the body, because Kurokeep's connection test sends
+`HEAD` to the base URL.
+
 Each vendor double records what reached it at `GET /_double/requests?model=<name>`. Cases use
 this to show that a refused call never left the gateway and that a retry was not sent twice.
 
 ## Not covered
 
-- Key expiry, disabled principals and session expiry: the API gives no way to move the clock.
+- Key, session and preview link expiry: the API gives no way to move the clock.
+- A session of one app used on another app's origin: the suite needs only one app origin.
+- Which of cache reads and cache writes is cut first when both exceed the input. Neither vendor
+  protocol here can report that: one has no cache writes, the other adds both to the total.
 - The half-open state of the circuit breaker, which needs a 30 second wait.
 - SQL, vector and search resources, which need databases. Images, rerank and MCP upstreams.
 - Crash recovery and behavior across a restart: the suite only speaks HTTP.

@@ -5,7 +5,7 @@ import json
 import struct
 
 from . import content
-from .base import CREATED, DoubleHandler, stable_id
+from .base import CREATED, DoubleHandler, stable_id, usage_asked
 
 MODELS = ("echo", "embed")
 
@@ -38,12 +38,13 @@ def chat_reply(body):
         finish = "length" if cut_by == "length" else "stop"
         spent = content.count_tokens(text)
     prompt = sum(content.count_tokens(content.text_of(m.get("content"))) for m in messages)
+    asked = usage_asked(body)
     usage = {
         "prompt_tokens": prompt,
         "completion_tokens": spent,
         "total_tokens": prompt + spent,
-        "prompt_tokens_details": {"cached_tokens": 0},
-        "completion_tokens_details": {"reasoning_tokens": 0},
+        "prompt_tokens_details": {"cached_tokens": asked.get("read", 0)},
+        "completion_tokens_details": {"reasoning_tokens": asked.get("reason", 0)},
     }
     return text, call, finish, usage
 
@@ -116,7 +117,7 @@ class OpenAIHandler(DoubleHandler):
         if fault == "malformed":
             self.sse('{"id": "broken", "choices": [')
             return self.end_sse()
-        chunk({"role": "assistant", "content": ""})
+        chunk({"role": "assistant", "content": None if call else ""})
         if call:
             name, arguments = call["function"]["name"], call["function"]["arguments"]
             first = {"index": 0, "id": call["id"], "type": "function", "function": {"name": name, "arguments": ""}}

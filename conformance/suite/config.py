@@ -22,6 +22,7 @@ class Config:
     anthropic_seen_by_suite: str
     dead_url: str  # an address the target can dial where nothing listens
     body_limit: int
+    input_chars: int
     run_id: str
     timeout: float
 
@@ -50,6 +51,7 @@ def load(env=None):
         anthropic_seen_by_suite=anthropic,
         dead_url=get("KEEP_DEAD_URL", "http://127.0.0.1:9").rstrip("/"),
         body_limit=int(get("KEEP_BODY_LIMIT", str(1 << 20))),
+        input_chars=int(get("KEEP_INPUT_CHARS", "32000")),
         run_id=get("KEEP_RUN_ID", secrets.token_hex(4)),
         timeout=float(get("KEEP_TIMEOUT", "30")),
     )

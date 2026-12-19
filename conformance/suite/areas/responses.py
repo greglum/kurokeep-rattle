@@ -66,7 +66,7 @@ class Responses(Case):
         self.assertEqual(u["input_tokens_details"]["cached_tokens"], 0)
         self.assertEqual(u["output_tokens_details"]["reasoning_tokens"], 0)
 
-    @case("GW-RESP-003", "SSE runs from response.created to response.completed with rising sequence numbers", STREAM)
+    @case("GW-RESP-003", "SSE runs from response.created to response.completed with named events and rising sequence numbers", STREAM)
     def test_003_sse_order(self):
         r = self.responses(self.rig, stream=True)
         got = self.events(r)
@@ -77,7 +77,8 @@ class Responses(Case):
             self.assertIn(kind, kinds)
         numbers = [e["sequence_number"] for e in got]
         self.assertEqual(numbers, sorted(set(numbers)))
-        self.assertTrue(all(e.name == e.json["type"] for e in r.events if e.name))
+        named = [(e.name, e.json["type"]) for e in r.events if e.data != "[DONE]"]
+        self.assertEqual([name for name, _ in named], [kind for _, kind in named], "event: lines")
 
     @case("GW-RESP-004", "streamed text deltas join into the text of the completed response", STREAM)
     def test_004_sse_text(self):
@@ -222,3 +223,47 @@ class Responses(Case):
         self.assertEqual(got[-1]["type"], "response.failed")
         self.assertEqual(got[-1]["response"]["status"], "failed")
         self.assertNotIn("response.completed", [e["type"] for e in got])
+
+    @case("GW-RESP-023", "switching storage off ends every stored response for good: on again, the id is 404 to reads and chains", STORE)
+    def test_023_generation(self):
+        rig = self.world.rig("resp-gen", app_fields={"store_threads": True})
+        made = self.status(self.responses(rig, store=True), 200).json["id"]
+        self.status(self.get(rig, made), 200)
+        self.world.keep_conversations(rig.app, False)
+        self.openai_error(self.get(rig, made), 403, kind="permission_error")
+        self.openai_error(self.responses(rig, previous_response_id=made), 403, kind="permission_error")
+        self.world.keep_conversations(rig.app, True)
+        self.openai_error(self.get(rig, made), 404)
+        self.openai_error(self.responses(rig, previous_response_id=made), 404)
+        self.dispatched(rig, 1)
+        fresh = self.status(self.responses(rig, store=True), 200).json["id"]
+        self.status(self.get(rig, fresh), 200)
+
+    @case("GW-RESP-024", "a call that was running when storage was switched off fails to store, even if it is on again", STORE)
+    def test_024_generation_in_flight(self):
+        rig = self.world.rig("resp-gen-open", model="fault-slow", app_fields={"store_threads": True})
+
+        def off_and_on():
+            for on in (False, True):
+                self.world.keep_conversations(rig.app, on)
+
+        def call():
+            return self.responses(rig, store=True, stream=True)
+
+        got = self.events(self.in_flight(rig, call, off_and_on))
+        self.assertEqual(got[-1]["type"], "response.failed")
+        self.openai_error(self.get(rig, got[0]["response"]["id"]), 404)
+        got = self.events(call())
+        self.assertEqual(got[-1]["type"], "response.completed")
+        self.status(self.get(rig, got[0]["response"]["id"]), 200)
+
+    @case("GW-RESP-025", "with storage off a stored response cannot be read but can still be deleted", GATEWAY)
+    def test_025_erase_when_off(self):
+        rig = self.world.rig("resp-erase", app_fields={"store_threads": True})
+        made = self.status(self.responses(rig, store=True), 200).json["id"]
+        self.world.keep_conversations(rig.app, False)
+        self.openai_error(self.get(rig, made), 403, kind="permission_error")
+        path = f"/v1/responses/{made}"
+        gone = self.status(self.gateway("DELETE", path, rig), 200).json
+        self.assertEqual(gone, {"id": made, "object": "response", "deleted": True})
+        self.openai_error(self.gateway("DELETE", path, rig), 404)

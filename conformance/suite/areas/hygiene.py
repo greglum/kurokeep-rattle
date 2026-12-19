@@ -207,3 +207,24 @@ class Requests(Case):
         r = self.gateway("GET", f"{ADMIN}/apps")
         self.admin_error(r, 401, "unauthenticated")
         self.assertEqual(r.header("cache-control"), "no-store")
+
+    @case("HTTP-022", "responses carry a traceparent: a valid inbound trace id is kept, anything else starts a new trace", "crates/kernel/src/trace_context.rs")
+    def test_022_traceparent(self):
+        def trace(path="/healthz", sent=None):
+            r = self.gateway("GET", path, headers={"traceparent": sent} if sent else None)
+            self.assertRegex(r.header("x-mw-request-id") or "", r"^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+            lines = r.all("traceparent")
+            self.assertEqual(len(lines), 1, str(r))
+            self.assertRegex(lines[0], r"^00-[0-9a-f]{32}-[0-9a-f]{16}-0[01]$")
+            return lines[0].split("-")[1:3]
+
+        for path in ("/healthz", f"{ADMIN}/apps", "/v1/models", "/no/such/page"):
+            self.assertNotEqual(trace(path)[0], trace(path)[0], path)
+        theirs, span = "4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7"
+        for flags in ("00", "01", "ff"):  # only the sampled bit may come back
+            kept, new_span = trace(sent=f"00-{theirs}-{span}-{flags}")
+            self.assertEqual(kept, theirs)
+            self.assertNotEqual(new_span, span)
+        good = f"00-{theirs}-{span}-01"
+        for bad in (good.upper(), f"00-{'0' * 32}-{span}-01", f"00-{theirs}-{'0' * 16}-01", "nonsense", [good, good]):
+            self.assertNotIn(trace(sent=bad)[0], (theirs, "0" * 32), str(bad))

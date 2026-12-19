@@ -3,6 +3,7 @@
 import secrets
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 from . import wire
 from . import world as worlds
@@ -130,6 +131,20 @@ class Case(unittest.TestCase):
             if time.monotonic() > until:
                 self.fail(f"request {request_id} did not reach {want_state}: {attempts}")
             time.sleep(0.1)
+
+    def in_flight(self, rig_or_model, call, act):
+        """Run `act` while `call` waits at a slow vendor double. Returns the response of `call`."""
+        before = len(self.world.dispatches(rig_or_model))
+        with ThreadPoolExecutor(1) as pool:
+            waiting = pool.submit(call)
+            until = time.monotonic() + 10
+            while len(self.world.dispatches(rig_or_model)) == before:
+                if waiting.done() or time.monotonic() > until:
+                    self.fail(f"the call never waited at the vendor: {waiting.result()}")
+                time.sleep(0.05)
+            act()
+            self.assertFalse(waiting.done(), "the call ended before the change was made")
+            return waiting.result()
 
     def dispatched(self, rig, count):
         """Exactly `count` requests for this rig reached the vendor double."""

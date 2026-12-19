@@ -20,6 +20,13 @@ def cookies_from(response, jar):
     return jar
 
 
+def cookie_parts(line):
+    """(name, value, {lower-case attribute: lower-case value}) of one Set-Cookie line."""
+    pair, *rest = line.split(";")
+    name, _, value = pair.partition("=")
+    return name.strip(), value.strip(), dict(a.strip().lower().partition("=")[::2] for a in rest)
+
+
 class Session:
     """A signed-in browser on one origin."""
 
