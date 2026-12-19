@@ -1,0 +1,120 @@
+# Published Test Vectors
+
+Published test vectors for the cryptography, TLS 1.3, encoding, PostgreSQL wire (SCRAM-SHA-256), HTTP/1.1, and JSON crates. Every vector was extracted directly from its primary published source (RFC text at `rfc-editor.org`, NIST CSRC publications and CAVP archives, `C2SP/wycheproof`, or `nst/JSONTestSuite`).
+
+## Schema
+
+### Standard files (`vectors/<area>/<name>.json`)
+
+Every non-Wycheproof file uses one uniform JSON schema:
+
+```json
+{
+  "source": "<document and section>",
+  "url": "<primary source URL>",
+  "retrieved": "YYYY-MM-DD",
+  "license": "<redistribution license>",
+  "cases": [
+    {
+      "id": "<unique case identifier>",
+      "<input_field>": "<lowercase hex string>",
+      "expect": "<expected lowercase hex string, boolean/object, or accept/reject>"
+    }
+  ]
+}
+```
+
+Rules enforced by `vectors/verify.py`:
+
+- Byte inputs are lowercase even-length hex strings (`^[0-9a-f]*$`). Integer parameters (such as iteration counts, key sizes, or salt lengths) and algorithm identifiers are JSON integers or strings.
+- Each JSON file is kept under 2 MB.
+- Every vector file is recorded in `MANIFEST.sha256`.
+
+### Project Wycheproof files (`vectors/wycheproof/*.json`)
+
+Files under `vectors/wycheproof/` are copied unmodified from `testvectors_v1/` of `https://github.com/C2SP/wycheproof`:
+
+- Upstream commit: `cb2308fa39a7451e03405ef4796d62dc9924d82d` (2026-12-14)
+- Retrieved: `2026-12-19`
+- License: `Apache-2.0` (see `vectors/wycheproof/LICENSE` and `vectors/wycheproof/PROVENANCE.md`)
+
+## Verification
+
+Run the independent verification script from the repository root:
+
+```sh
+python3 vectors/verify.py             # recompute and verify every file
+python3 vectors/verify.py --manifest  # check SHA-256 of every vector file
+```
+
+`verify.py` is the CLI entry point for argument parsing, dispatch, and the summary report. The checkers live in `vectors/verifiers/`:
+
+- `common.py`: shared hex, schema, hash/HKDF, virtualenv, and `MANIFEST.sha256` helpers
+- `hashes.py`: SHA-2, HMAC, HKDF, PBKDF2, Base64, and SCRAM-SHA-256
+- `aead.py`: ChaCha20, Poly1305, ChaCha20-Poly1305, AES block, and AES-GCM
+- `curves.py`: X25519, P-256 ECDH, P-256 ECDSA, and Ed25519
+- `rsa.py`: RSA PKCS#1 v1.5 and RSASSA-PSS
+- `tls13.py`: RFC 8448 TLS 1.3 key schedule and record decryption traces
+- `shapes.py`: schema and hex-input validation for protocol shape lists
+- `wycheproof.py`: Project Wycheproof test vector suites
+
+The harness uses `hashlib`, `hmac`, and `base64` from the Python standard library where sufficient, and automatically uses the `cryptography` package inside an isolated virtualenv under `$TMPDIR` (`$TMPDIR/kurokeep-rattle-vectors-venv`) otherwise. Nothing is installed globally.
+
+Protocol shape lists (`http1/chunked.json`, `http1/smuggling.json`, `json/rfc8259.json`, `json/jsontestsuite.json`) define accept/reject parser rules rather than recomputable cryptographic outputs. They are schema-checked and explicitly listed as `not machine-verified` in both this table and `verify.py` output.
+
+## Corpus Table
+
+Total: 50 JSON files, 6,648 cases (6,300 machine-verified, 348 not machine-verified).
+
+| File | Source | License | Cases | Verification |
+| --- | --- | --- | ---: | --- |
+| `aead/chacha20-poly1305.json` | RFC 8439 Section 2.8.2 and Appendix A.5 (AEAD_CHACHA20_POLY1305) | BSD-2-Clause (IETF TLP / BCP 78) | 2 | machine-verified |
+| `aead/chacha20.json` | RFC 8439 Sections 2.3.2, 2.4.2, and Appendix A.2 (ChaCha20) | BSD-2-Clause (IETF TLP / BCP 78) | 5 | machine-verified |
+| `aead/poly1305.json` | RFC 8439 Section 2.5.2 and Appendix A.3 (Poly1305) | BSD-2-Clause (IETF TLP / BCP 78) | 12 | machine-verified |
+| `aes/aes-gcm.json` | NIST SP 800-38D Example Values (`AES_GCM.pdf`) and NIST CAVP GCM (`gcmDecrypt128.rsp`, `gcmDecrypt256.rsp`) | Public Domain (17 U.S.C. 105) | 112 | machine-verified |
+| `aes/aes128-block.json` | FIPS 197 Appendix B, NIST SP 800-38A (`AES_ECB.pdf`), and NIST CAVP `KAT_AES` (`ECBGFSbox128.rsp`, `ECBKeySbox128.rsp`) | Public Domain (17 U.S.C. 105) | 33 | machine-verified |
+| `aes/aes256-block.json` | FIPS 197 / NIST SP 800-38A (`AES_ECB.pdf`) and NIST CAVP `KAT_AES` (`ECBGFSbox256.rsp`, `ECBKeySbox256.rsp`) | Public Domain (17 U.S.C. 105) | 25 | machine-verified |
+| `dh/x25519.json` | RFC 7748 Sections 5.2 and 6.1 (X25519 vectors, iterated 1 and 1,000 rounds, DH exchange) | BSD-2-Clause (IETF TLP / BCP 78) | 8 | machine-verified |
+| `ec/p256-ecdh.json` | NIST SP 800-56A Section 5.7.1.2 / NIST CAVP ECC CDH (`KAS_ECC_CDH_PrimitiveTest.txt`, `[P-256]`) | Public Domain (17 U.S.C. 105) | 25 | machine-verified |
+| `ec/p256-ecdsa-verify.json` | FIPS 186-4 / NIST CAVP ECDSA (`SigVer.rsp`, P-256 with SHA-256/384/512) | Public Domain (17 U.S.C. 105) | 45 | machine-verified |
+| `encoding/base64.json` | RFC 4648 Section 10 (Base64 Test Vectors) | BSD-2-Clause (IETF TLP / BCP 78) | 7 | machine-verified |
+| `hash/sha256.json` | FIPS 180-4 / NIST Example Values (`SHA256.pdf`, `SHA2_Additional.pdf`) and NIST CAVP `SHA256ShortMsg.rsp` | Public Domain (17 U.S.C. 105) | 76 | machine-verified |
+| `hash/sha384.json` | FIPS 180-4 / NIST Example Values (`SHA384.pdf`, `SHA2_Additional.pdf`) and NIST CAVP `SHA384ShortMsg.rsp` | Public Domain (17 U.S.C. 105) | 139 | machine-verified |
+| `hash/sha512.json` | FIPS 180-4 / NIST Example Values (`SHA512.pdf`, `SHA2_Additional.pdf`) and NIST CAVP `SHA512ShortMsg.rsp` | Public Domain (17 U.S.C. 105) | 139 | machine-verified |
+| `hmac/hmac-sha256.json` | RFC 4231 Section 4 (Test Cases 1-7, HMAC-SHA-256) | BSD-2-Clause (IETF TLP / BCP 78) | 7 | machine-verified |
+| `hmac/hmac-sha384.json` | RFC 4231 Section 4 (Test Cases 1-7, HMAC-SHA-384) | BSD-2-Clause (IETF TLP / BCP 78) | 7 | machine-verified |
+| `hmac/hmac-sha512.json` | RFC 4231 Section 4 (Test Cases 1-7, HMAC-SHA-512) | BSD-2-Clause (IETF TLP / BCP 78) | 7 | machine-verified |
+| `http1/chunked.json` | RFC 9112 Section 7.1 (HTTP/1.1 Chunked Transfer Coding grammar and decoding rules) | BSD-2-Clause (IETF TLP / BCP 78) | 16 | not machine-verified |
+| `http1/smuggling.json` | RFC 9112 Sections 2.2, 5.1, 5.2, 6.1, 6.3, and 11.2 (HTTP/1.1 Message Framing and Request Smuggling Rules) | BSD-2-Clause (IETF TLP / BCP 78) | 21 | not machine-verified |
+| `json/jsontestsuite.json` | JSONTestSuite `test_parsing` (`y_*` accept and `n_*` reject cases, commit `1ef36fa0`) | MIT (`json/LICENSE-JSONTestSuite`) | 283 | not machine-verified |
+| `json/rfc8259.json` | RFC 8259 Sections 2-8 and 13 (JSON examples and grammar edge cases) | BSD-2-Clause (IETF TLP / BCP 78) | 28 | not machine-verified |
+| `kdf/hkdf.json` | RFC 5869 Appendix A (Test Cases 1-7) | BSD-2-Clause (IETF TLP / BCP 78) | 7 | machine-verified |
+| `kdf/pbkdf2-hmac-sha256.json` | RFC 7914 Section 11 (Test Vectors for PBKDF2 with HMAC-SHA-256) | BSD-2-Clause (IETF TLP / BCP 78) | 2 | machine-verified |
+| `pgwire/scram-sha256.json` | RFC 7677 Section 3 (SCRAM-SHA-256 Authentication Exchange Example) | BSD-2-Clause (IETF TLP / BCP 78) | 1 | machine-verified |
+| `rsa/rsa-pkcs1v15-verify.json` | FIPS 186-3 / NIST CAVP RSA PKCS#1 v1.5 (`SigVer15_186-3.rsp`, 2048/3072-bit, SHA-256/384/512) | Public Domain (17 U.S.C. 105) | 108 | machine-verified |
+| `rsa/rsa-pss-verify.json` | FIPS 186-3 / NIST CAVP RSASSA-PSS (`SigVerPSS_186-3.rsp`, 2048/3072-bit, SHA-256/384/512) | Public Domain (17 U.S.C. 105) | 108 | machine-verified |
+| `sig/ed25519.json` | RFC 8032 Section 7.1 (Test Vectors for Ed25519) | BSD-2-Clause (IETF TLP / BCP 78) | 5 | machine-verified |
+| `tls13/rfc8448.json` | RFC 8448 Sections 3-7 (all 5 TLS 1.3 traces with every intermediate secret as its own field) | BSD-2-Clause (IETF TLP / BCP 78) | 5 | machine-verified |
+| `wycheproof/aes_gcm_test.json` | C2SP/wycheproof (`testvectors_v1/aes_gcm_test.json`, commit `cb2308fa`) | Apache-2.0 | 316 | machine-verified |
+| `wycheproof/chacha20_poly1305_test.json` | C2SP/wycheproof (`testvectors_v1/chacha20_poly1305_test.json`, commit `cb2308fa`) | Apache-2.0 | 325 | machine-verified |
+| `wycheproof/ecdh_secp256r1_ecpoint_test.json` | C2SP/wycheproof (`testvectors_v1/ecdh_secp256r1_ecpoint_test.json`, commit `cb2308fa`) | Apache-2.0 | 355 | machine-verified |
+| `wycheproof/ecdh_secp256r1_test.json` | C2SP/wycheproof (`testvectors_v1/ecdh_secp256r1_test.json`, commit `cb2308fa`) | Apache-2.0 | 612 | machine-verified |
+| `wycheproof/ecdsa_secp256r1_sha256_p1363_test.json` | C2SP/wycheproof (`testvectors_v1/ecdsa_secp256r1_sha256_p1363_test.json`, commit `cb2308fa`) | Apache-2.0 | 262 | machine-verified |
+| `wycheproof/ecdsa_secp256r1_sha256_test.json` | C2SP/wycheproof (`testvectors_v1/ecdsa_secp256r1_sha256_test.json`, commit `cb2308fa`) | Apache-2.0 | 484 | machine-verified |
+| `wycheproof/ed25519_test.json` | C2SP/wycheproof (`testvectors_v1/ed25519_test.json`, commit `cb2308fa`) | Apache-2.0 | 210 | machine-verified |
+| `wycheproof/hkdf_sha256_test.json` | C2SP/wycheproof (`testvectors_v1/hkdf_sha256_test.json`, commit `cb2308fa`) | Apache-2.0 | 86 | machine-verified |
+| `wycheproof/hkdf_sha384_test.json` | C2SP/wycheproof (`testvectors_v1/hkdf_sha384_test.json`, commit `cb2308fa`) | Apache-2.0 | 83 | machine-verified |
+| `wycheproof/hkdf_sha512_test.json` | C2SP/wycheproof (`testvectors_v1/hkdf_sha512_test.json`, commit `cb2308fa`) | Apache-2.0 | 83 | machine-verified |
+| `wycheproof/hmac_sha256_test.json` | C2SP/wycheproof (`testvectors_v1/hmac_sha256_test.json`, commit `cb2308fa`) | Apache-2.0 | 174 | machine-verified |
+| `wycheproof/hmac_sha384_test.json` | C2SP/wycheproof (`testvectors_v1/hmac_sha384_test.json`, commit `cb2308fa`) | Apache-2.0 | 174 | machine-verified |
+| `wycheproof/hmac_sha512_test.json` | C2SP/wycheproof (`testvectors_v1/hmac_sha512_test.json`, commit `cb2308fa`) | Apache-2.0 | 174 | machine-verified |
+| `wycheproof/pbkdf2_hmacsha256_test.json` | C2SP/wycheproof (`testvectors_v1/pbkdf2_hmacsha256_test.json`, commit `cb2308fa`) | Apache-2.0 | 60 | machine-verified |
+| `wycheproof/rsa_pss_2048_sha256_mgf1_32_test.json` | C2SP/wycheproof (`testvectors_v1/rsa_pss_2048_sha256_mgf1_32_test.json`, commit `cb2308fa`) | Apache-2.0 | 108 | machine-verified |
+| `wycheproof/rsa_pss_2048_sha384_mgf1_48_test.json` | C2SP/wycheproof (`testvectors_v1/rsa_pss_2048_sha384_mgf1_48_test.json`, commit `cb2308fa`) | Apache-2.0 | 141 | machine-verified |
+| `wycheproof/rsa_pss_3072_sha256_mgf1_32_test.json` | C2SP/wycheproof (`testvectors_v1/rsa_pss_3072_sha256_mgf1_32_test.json`, commit `cb2308fa`) | Apache-2.0 | 108 | machine-verified |
+| `wycheproof/rsa_pss_4096_sha256_mgf1_32_test.json` | C2SP/wycheproof (`testvectors_v1/rsa_pss_4096_sha256_mgf1_32_test.json`, commit `cb2308fa`) | Apache-2.0 | 108 | machine-verified |
+| `wycheproof/rsa_signature_2048_sha256_test.json` | C2SP/wycheproof (`testvectors_v1/rsa_signature_2048_sha256_test.json`, commit `cb2308fa`) | Apache-2.0 | 259 | machine-verified |
+| `wycheproof/rsa_signature_2048_sha384_test.json` | C2SP/wycheproof (`testvectors_v1/rsa_signature_2048_sha384_test.json`, commit `cb2308fa`) | Apache-2.0 | 258 | machine-verified |
+| `wycheproof/rsa_signature_3072_sha256_test.json` | C2SP/wycheproof (`testvectors_v1/rsa_signature_3072_sha256_test.json`, commit `cb2308fa`) | Apache-2.0 | 259 | machine-verified |
+| `wycheproof/rsa_signature_4096_sha256_test.json` | C2SP/wycheproof (`testvectors_v1/rsa_signature_4096_sha256_test.json`, commit `cb2308fa`) | Apache-2.0 | 258 | machine-verified |
+| `wycheproof/x25519_test.json` | C2SP/wycheproof (`testvectors_v1/x25519_test.json`, commit `cb2308fa`) | Apache-2.0 | 518 | machine-verified |
