@@ -43,3 +43,13 @@ not define its own query or scripting language.
 ## D6. Vocabulary (2026-12-18)
 
 The project uses Kurokeep's vocabulary. See [GLOSSARY.md](GLOSSARY.md).
+
+## D7. What the proofs do not cover (2026-12-19)
+
+- **Timing.** Rattle cannot prove that code runs in constant time. Cryptographic code is
+  written without secret-dependent branches or table lookups, and that property is checked
+  by review and tests, not by proof.
+- **Resource exhaustion.** A verified program can still abort when it runs out of stack or heap.
+- **Whole-program deadlock.** See the concurrency section of [ARCHITECTURE.md](ARCHITECTURE.md).
+- **Floats.** JSON numbers are kept as their decimal text and converted to integers on
+  demand. No `f64` appears in contracts.

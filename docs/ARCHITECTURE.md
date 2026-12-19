@@ -55,8 +55,13 @@ L9 bin       `kurokeep` binary: serve, migrate, check-config, pack, backup, ...
 
 ## Concurrency
 
-Thread per connection with a bounded pool, blocking sockets and leveled mutexes, so lock
-order is proved and deadlock is ruled out. No async runtime in the first release.
+Thread per connection with a bounded pool and blocking sockets. No async runtime in the
+first release.
+
+Shared state sits behind leveled mutexes, and the functions that take them are total: they
+prove lock order, release every guard and do no IO while holding one. Rattle proves a whole
+program free of deadlock only when its `main` is total, which a server that reads sockets
+cannot be. So the claim here is narrower: no deadlock can arise inside the locked sections.
 
 ## What is trusted
 
