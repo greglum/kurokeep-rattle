@@ -36,12 +36,14 @@ Use these words in code, docs, API paths and commit messages. Do not invent syno
 | `tool` | Callable functions | MCP upstreams, HTTP functions |
 | `guard` | Content checks | Built-in scanners, external moderation services |
 
+`blob` and `guard` are new in this rebuild. Kurokeep `v0.5` has no such kinds; its guardrails are built in.
+
 ## How access is decided
 
 | Term | Meaning |
 | --- | --- |
 | Grant | A rule that lets a principal or group use a resource through an app |
-| Scope | An operation a key may perform (for example `model:generate`, `sql:query`) |
+| Scope | An operation a key may perform (for example `model.generate`, `sql.query`) |
 | Authorize | The single decision that checks app access, the grant and the key scope. It fails closed |
 | Limit | A ceiling on requests per minute, tokens per minute or spend per month |
 
