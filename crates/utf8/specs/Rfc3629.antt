@@ -1,0 +1,110 @@
+-- Unicode scalar values and UTF-8 encoding/decoding (RFC 3629).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Unicode scalar value (RFC 3629): U+0000..=U+D7FF or U+E000..=U+10FFFF.
+abbrev pub is_scalar : ℕ → Bool
+is_scalar c = ltb c 0xD800 || (leb 0xE000 c && leb c 0x10FFFF)
+
+-- Continuation byte encoding the low 6 bits of n: 10xxxxxx.
+abbrev pub cont_byte : ℕ → ℕ
+cont_byte n = 0x80 + n % 0x40
+
+-- Shortest UTF-8 encoding of a Unicode scalar value (RFC 3629, section 3).
+abbrev pub encode_scalar : ℕ → List ℕ
+encode_scalar c =
+  cond (ltb c 0x80) [ c ]
+    (cond (ltb c 0x800) [ 0xC0 + c / 0x40, cont_byte c ]
+      (cond (ltb c 0x10000) [ 0xE0 + c / 0x1000, cont_byte (c / 0x40), cont_byte c ]
+        [ 0xF0 + c / 0x40000, cont_byte (c / 0x1000), cont_byte (c / 0x40), cont_byte c ]))
+
+-- Concatenation of the UTF-8 encodings of a list of scalars.
+abbrev pub encode_all : List ℕ → List ℕ
+encode_all [] = []
+encode_all (c ∷ rest) = encode_scalar c ++ encode_all rest
+
+-- True when every element of the list is a Unicode scalar value.
+abbrev pub are_scalars : List ℕ → Bool
+are_scalars [] = true
+are_scalars (c ∷ rest) = is_scalar c && are_scalars rest
+
+-- Byte predicates from the RFC 3629 section 4 grammar.
+abbrev pub is_cont : ℕ → Bool
+is_cont b = leb 0x80 b && leb b 0xBF
+
+abbrev pub second_low : ℕ → ℕ
+second_low b0 = cond (eqb b0 0xE0) 0xA0 (cond (eqb b0 0xF0) 0x90 0x80)
+
+abbrev pub second_high : ℕ → ℕ
+second_high b0 = cond (eqb b0 0xED) 0x9F (cond (eqb b0 0xF4) 0x8F 0xBF)
+
+abbrev pub is_valid_second : ℕ → ℕ → Bool
+is_valid_second b0 b1 = leb (second_low b0) b1 && leb b1 (second_high b0)
+
+abbrev pub is_valid_2 : ℕ → ℕ → Bool
+is_valid_2 b0 b1 = leb 0xC2 b0 && leb b0 0xDF && is_cont b1
+
+abbrev pub is_valid_3 : ℕ → ℕ → ℕ → Bool
+is_valid_3 b0 b1 b2 = leb 0xE0 b0 && leb b0 0xEF && is_valid_second b0 b1 && is_cont b2
+
+abbrev pub is_valid_4 : ℕ → ℕ → ℕ → ℕ → Bool
+is_valid_4 b0 b1 b2 b3 =
+  leb 0xF0 b0 && leb b0 0xF4 && is_valid_second b0 b1 && is_cont b2 && is_cont b3
+
+abbrev pub value_2 : ℕ → ℕ → ℕ
+value_2 b0 b1 = (b0 - 0xC0) * 0x40 + (b1 - 0x80)
+
+abbrev pub value_3 : ℕ → ℕ → ℕ → ℕ
+value_3 b0 b1 b2 = (b0 - 0xE0) * 0x1000 + (b1 - 0x80) * 0x40 + (b2 - 0x80)
+
+abbrev pub value_4 : ℕ → ℕ → ℕ → ℕ → ℕ
+value_4 b0 b1 b2 b3 =
+  (b0 - 0xF0) * 0x40000 + (b1 - 0x80) * 0x1000 + (b2 - 0x80) * 0x40 + (b3 - 0x80)
+
+-- Decode the single UTF-8 scalar at the front of a byte list, with its byte length.
+abbrev pub decode_prefix : List ℕ → Option (ℕ × ℕ)
+decode_prefix [] = None
+decode_prefix [ b0 ] =
+  cond (ltb b0 0x80) (Some (b0, 1)) None
+decode_prefix [ b0, b1 ] =
+  cond (ltb b0 0x80) (Some (b0, 1))
+    (cond (is_valid_2 b0 b1) (Some (value_2 b0 b1, 2)) None)
+decode_prefix [ b0, b1, b2 ] =
+  cond (ltb b0 0x80) (Some (b0, 1))
+    (cond (is_valid_2 b0 b1) (Some (value_2 b0 b1, 2))
+      (cond (is_valid_3 b0 b1 b2) (Some (value_3 b0 b1 b2, 3)) None))
+decode_prefix (b0 ∷ b1 ∷ b2 ∷ b3 ∷ _) =
+  cond (ltb b0 0x80) (Some (b0, 1))
+    (cond (is_valid_2 b0 b1) (Some (value_2 b0 b1, 2))
+      (cond (is_valid_3 b0 b1 b2) (Some (value_3 b0 b1 b2, 3))
+        (cond (is_valid_4 b0 b1 b2 b3) (Some (value_4 b0 b1 b2 b3, 4)) None)))
+
+abbrev pub prepend_scalar : ℕ → Option (List ℕ) → Option (List ℕ)
+prepend_scalar _ None = None
+prepend_scalar c (Some cs) = Some (c ∷ cs)
+
+abbrev pub decode_all_fuel : ℕ → List ℕ → Option (List ℕ)
+decode_all_fuel zero [] = Some []
+decode_all_fuel zero (_ ∷ _) = None
+decode_all_fuel (suc _) [] = Some []
+decode_all_fuel (suc fuel) (b0 ∷ rest) =
+  elim (decode_prefix (b0 ∷ rest)) [
+    None ↦ None
+  | Some pair ↦ prepend_scalar pair.0 (decode_all_fuel fuel (drop pair.1 (b0 ∷ rest)))
+  ]
+
+-- Decode an entire byte sequence into Unicode scalar values, or None if invalid.
+abbrev pub decode_all : List ℕ → Option (List ℕ)
+decode_all bytes = decode_all_fuel (length bytes) bytes
