@@ -1,0 +1,199 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Stream ⦃this_target : ThisTarget⦄ where
+
+-- Section 6.2: a message fed in pieces, and the digest.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use take_at, take_written
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.sha256.crate.contracts use INITIAL-value as INITIAL, ZEROS-value as ZEROS
+from Rattle.sha256.crate.needs use
+    absorb-loop-i-preserved-goal, absorb-returns-clause-holds-goal, impl-Sha256-finish-returns-goal,
+    digest-returns-goal, impl-Sha256-new-returns-goal
+from Rattle.sha256.specs use
+    Holds, block, blocks as spec_blocks, compress as spec_compress, fed, hashed, initial as spec_initial,
+    pad as spec_pad, pending, sha256 as spec_sha256
+from RattleLanguage.Target use address_space
+from native.List use
+    drop-append_of_le, drop_of_length-le, get_elem?, get_or, length-append, length-drop, length-set,
+    length-take_of_le, lengths, replicate, set, take-append_of_le, take-replicate, take_of_length-le
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub blocks-zero : (padded : List ℕ) → spec_blocks 0 padded ≡ spec_initial
+unfolding spec_blocks
+blocks-zero padded = refl
+
+pub blocks-suc : (n : ℕ) (padded : List ℕ)
+    → spec_blocks (suc n) padded ≡ spec_compress (spec_blocks n padded) (block padded n)
+unfolding spec_blocks
+blocks-suc n padded = refl
+
+-- The initial hash value in the code is the one in the specification.
+pub initial-value {𝓁} : INITIAL {𝓁} ≡ spec_initial
+unfolding spec_initial
+initial-value = refl
+
+-- More bytes after a message leave the hash value of its whole blocks.
+pub blocks-prefix : (n : ℕ) (message more : List ℕ) → 64 * n ≤ length message
+    → spec_blocks n (message ++ more) ≡ spec_blocks n message
+blocks-prefix zero message more fits = blocks-zero (message ++ more) ∙ sym (blocks-zero message)
+blocks-prefix (suc n) message more fits =
+    let before : 64 * n ≤ length message = omega in
+    let whole : 64 ≤ length (drop (64 * n) message) = omega (length-drop (64 * n) message) in
+    let cut : drop (64 * n) (message ++ more) ≡ drop (64 * n) message ++ more =
+        drop-append_of_le (64 * n) message more before in
+    let same : take 64 (drop (64 * n) message ++ more) ≡ take 64 (drop (64 * n) message) =
+        take-append_of_le 64 (drop (64 * n) message) more whole in
+    grind only (cut, same, blocks-suc n (message ++ more), blocks-suc n message,
+        blocks-prefix n message more before)
+
+-- One more byte that leaves the block unfinished.
+pub one_waits : (message : List ℕ) (byte : ℕ) → length message % 64 < 63
+    → Holds (message ++ [ byte ]) (hashed message) (pending message ++ [ byte ])
+one_waits message byte room =
+    let n = length message / 64 in
+    let longer : length (message ++ [ byte ]) ≡ length message + 1 = length-append message [ byte ] in
+    let count : length (message ++ [ byte ]) / 64 ≡ n = omega (longer, room) in
+    let fits : 64 * n ≤ length message = omega in
+    let hash : spec_blocks n (message ++ [ byte ]) ≡ spec_blocks n message =
+        blocks-prefix n message [ byte ] fits in
+    let rest : drop (64 * n) (message ++ [ byte ]) ≡ drop (64 * n) message ++ [ byte ] =
+        drop-append_of_le (64 * n) message [ byte ] fits in
+    (grind only (count, hash), grind only (count, rest))
+
+-- One more byte that finishes a block.
+pub one_fills : (message : List ℕ) (byte : ℕ) → length message % 64 ≡ 63
+    → Holds (message ++ [ byte ]) (spec_compress (hashed message) (pending message ++ [ byte ])) []
+one_fills message byte last =
+    let n = length message / 64 in
+    let block = drop (64 * n) message ++ [ byte ] in
+    let longer : length (message ++ [ byte ]) ≡ length message + 1 = length-append message [ byte ] in
+    let count : length (message ++ [ byte ]) / 64 ≡ suc n = omega (longer, last) in
+    let fits : 64 * n ≤ length message = omega in
+    let hash : spec_blocks n (message ++ [ byte ]) ≡ spec_blocks n message =
+        blocks-prefix n message [ byte ] fits in
+    let rest : drop (64 * n) (message ++ [ byte ]) ≡ block =
+        drop-append_of_le (64 * n) message [ byte ] fits in
+    let short : length block ≤ 64 =
+        omega (length-append (drop (64 * n) message) [ byte ], length-drop (64 * n) message, last) in
+    let whole : take 64 block ≡ block = take_of_length-le block short in
+    let all : length (message ++ [ byte ]) ≤ 64 * suc n = omega (longer, last) in
+    let none : drop (64 * suc n) (message ++ [ byte ]) ≡ [] = drop_of_length-le (message ++ [ byte ]) all in
+    (grind only (count, hash, rest, whole, blocks-suc n (message ++ [ byte ])), grind only (count, none))
+
+pub absorb-loop-i-preserved {𝓁} : absorb-loop-i-preserved-goal {𝓁}
+absorb-loop-i-preserved known =
+    let i = known.loop-i.i in
+    let bytes = known.args.bytes.now in
+    let byte = known.element-bytes.value in
+    let buffer = known.loop-i.buffer in
+    let filled = known.loop-i.filled in
+    let stored = set buffer filled byte in
+    let next : (i + 1) % address_space known.target ≡ suc i =
+        grind only (known.wide_words.address_space, known.loop-i-test.is, known.len.range) in
+    let more : take (suc i) bytes ≡ take i bytes ++ [ byte ] = take_at bytes i known.element-bytes.is in
+    let room : filled < 64 = known.loop-i.invariant.0 in
+    let inside : filled < length buffer = omega (known.ranges-loop-i.buffer-length, room) in
+    let written : take (suc filled) stored ≡ take filled buffer ++ [ byte ] =
+        take_written buffer filled byte inside in
+    let up : filled + 1 ≡ suc filled = omega in
+    elim known.if-filled-eq64.branch [
+      | inl way ↦
+        (omega way.filled-is, λ m held.
+            let message = m ++ take i bytes in
+            let now : Holds message known.loop-i.state (take filled buffer) = known.loop-i.invariant.1 m held in
+            let size : filled ≡ length message % 64 =
+                omega (ap length now.1, length-take_of_le filled buffer (omega inside),
+                    length-drop (64 * (length message / 64)) message) in
+            let joined : m ++ take (suc i) bytes ≡ message ++ [ byte ] =
+                grind only (more, append_assoc m (take i bytes) [ byte ]) in
+            let step : Holds (message ++ [ byte ])
+                (spec_compress (hashed message) (pending message ++ [ byte ])) [] =
+                one_fills message byte (omega (size, way.if-filled-eq64.is)) in
+            let short : length stored ≤ suc filled =
+                omega (length-set buffer filled byte, known.ranges-loop-i.buffer-length, way.if-filled-eq64.is) in
+            let full : take (suc filled) stored ≡ stored = take_of_length-le stored short in
+            (grind only (next, joined, full, written, now.0, now.1, step.0, way.state-is,
+                way.compress.ensures.value),
+             grind (next, joined, step.1, way.filled-is, lengths)))
+      | inr way ↦
+        (omega (way.filled-is, way.if-filled-eq64.is, room), λ m held.
+            let message = m ++ take i bytes in
+            let now : Holds message known.loop-i.state (take filled buffer) = known.loop-i.invariant.1 m held in
+            let size : filled ≡ length message % 64 =
+                omega (ap length now.1, length-take_of_le filled buffer (omega inside),
+                    length-drop (64 * (length message / 64)) message) in
+            let joined : m ++ take (suc i) bytes ≡ message ++ [ byte ] =
+                grind only (more, append_assoc m (take i bytes) [ byte ]) in
+            let step : Holds (message ++ [ byte ]) (hashed message) (pending message ++ [ byte ]) =
+                one_waits message byte (omega (size, room, way.if-filled-eq64.is)) in
+            (grind only (next, joined, now.0, step.0, way.state-is),
+             grind only (next, joined, up, written, now.1, step.1, way.filled-is)))
+    ]
+
+pub absorb-returns-clause-holds {𝓁} : absorb-returns-clause-holds-goal {𝓁}
+absorb-returns-clause-holds known m held =
+    let i = known.loop-i.i in
+    let bytes = known.args.bytes.now in
+    let enough : length bytes ≤ i = omega (known.loop-i-test.is, known.len.ensures.value) in
+    let all : take i bytes ≡ bytes = take_of_length-le bytes enough in
+    let now = known.loop-i.invariant.1 m held in
+    (grind only (all, now.0, known.end-state), grind only (all, now.1, known.end-filled, known.end-buffer))
+
+pub impl-Sha256-new-returns {𝓁} : impl-Sha256-new-returns-goal {𝓁}
+impl-Sha256-new-returns known = grind (initial-value {𝓁}, blocks-zero [], lengths)
+
+-- The length's bytes don't change if the count of bytes was kept modulo 2 ^ 64.
+pub length_bytes : (n : ℕ) → big_endian 8 (n % 2 ^ 64 * 8 % 2 ^ 64) ≡ big_endian 8 (8 * n)
+length_bytes n = grind
+
+-- The zero bytes in the code are zero bytes.
+pub zeros-value {𝓁} : ZEROS {𝓁} ≡ replicate 64 0
+unfolding replicate
+zeros-value = refl
+
+pub impl-Sha256-finish-returns {𝓁} : impl-Sha256-finish-returns-goal {𝓁}
+unfolding spec_sha256
+impl-Sha256-finish-returns known m same =
+    let state = known.fields_of-self.state in
+    let buffer = known.fields_of-self.buffer in
+    let filled = known.fields_of-self.filled in
+    let total = known.fields_of-self.total in
+    let mine : List ℕ × List ℕ × ℕ = (state, take filled buffer, total) in
+    let model : mine ≡ fed m = sym known.fields_of-self.is ∙ same in
+    let hash : state ≡ hashed m = ap (λ v. v.0) model in
+    let wait : take filled buffer ≡ pending m = ap (λ v. v.1) model in
+    let count : total ≡ length m % 2 ^ 64 = ap (λ v. v.2) model in
+    let room : filled < 64 = known.invariant_of-self.fits in
+    let inside : filled ≤ length buffer = omega (known.ranges-fields_of-self.self-buffer-length, room) in
+    let size : filled ≡ length m % 64 =
+        omega (ap length wait, length-take_of_le filled buffer inside,
+            length-drop (64 * (length m / 64)) m) in
+    let z = known.zeros.result in
+    let zeros = known.index.result.now in
+    let bits = known.to_be_bytes-bits.result in
+    let cut : zeros ≡ take z (ZEROS {𝓁}) = known.index.ensures.value in
+    let few : min z 64 ≡ z = omega known.zeros.is in
+    let blank : zeros ≡ replicate ((119 - length m % 64) % 64) 0 =
+        grind only (cut, few, size, known.zeros.is, zeros-value {𝓁}, take-replicate {A = ℕ} z 64 0) in
+    let long : bits ≡ big_endian 8 (8 * length m) =
+        grind only (count, known.to_be_bytes-bits.ensures.value, known.wrapping_mul.ensures.value,
+            length_bytes (length m)) in
+    let one = known.absorb.ensures.holds m (hash, wait) in
+    let two = known.absorb-2.ensures.holds (m ++ [ 0x80 ]) one in
+    let three = known.absorb-3.ensures.holds (m ++ [ 0x80 ] ++ zeros) two in
+    let padded : m ++ [ 0x80 ] ++ zeros ++ bits ≡ spec_pad m = grind only (blank, long) in
+    grind only (padded, three.0, known.output.ensures.value)
+
+pub digest-returns {𝓁} : digest-returns-goal {𝓁}
+digest-returns known =
+    let message = known.args.message.now in
+    let empty = known.new-hasher.ensures.value in
+    let whole = known.update.ensures.value [] empty in
+    known.finish.ensures.value message whole

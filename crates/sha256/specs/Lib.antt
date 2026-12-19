@@ -1,0 +1,182 @@
+-- SHA-256 as FIPS 180-4 defines it, over mathematical values.
+--
+-- A byte is a natural number below 256, and a word is a natural number below 2 ^ 32.
+-- A message, a block and a digest are lists of bytes. The hash value and the working
+-- variables are lists of eight words. Section numbers are those of FIPS 180-4.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from Rattle.core.specs.Numbers.Bits use big_endian
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Section 3.2: operations on words
+
+-- Addition modulo 2 ^ 32.
+abbrev pub add32 : ℕ → ℕ → ℕ
+add32 x y = (x + y) % 2 ^ 32
+
+-- The bitwise complement of a word.
+abbrev pub not32 : ℕ → ℕ
+not32 x = 2 ^ 32 - 1 - x
+
+-- SHR n x, the right shift: x >> n.
+abbrev pub shr : ℕ → ℕ → ℕ
+shr n x = x / 2 ^ n
+
+-- ROTR n x, the right rotation: (x >> n) ∨ (x << 32 - n), for 0 < n < 32.
+unfoldable pub rotr : ℕ → ℕ → ℕ
+rotr n x = bit_or (x / 2 ^ n) (x * 2 ^ (32 - n) % 2 ^ 32)
+
+-- ---- Section 4.1.2: the six functions
+
+-- Ch(x, y, z) = (x ∧ y) ⊕ (¬x ∧ z)
+unfoldable pub ch : ℕ → ℕ → ℕ → ℕ
+ch x y z = bit_xor (bit_and x y) (bit_and (not32 x) z)
+
+-- Maj(x, y, z) = (x ∧ y) ⊕ (x ∧ z) ⊕ (y ∧ z)
+unfoldable pub maj : ℕ → ℕ → ℕ → ℕ
+maj x y z = bit_xor (bit_xor (bit_and x y) (bit_and x z)) (bit_and y z)
+
+-- Σ0(x) = ROTR 2 x ⊕ ROTR 13 x ⊕ ROTR 22 x
+unfoldable pub big_sigma0 : ℕ → ℕ
+big_sigma0 x = bit_xor (bit_xor (rotr 2 x) (rotr 13 x)) (rotr 22 x)
+
+-- Σ1(x) = ROTR 6 x ⊕ ROTR 11 x ⊕ ROTR 25 x
+unfoldable pub big_sigma1 : ℕ → ℕ
+big_sigma1 x = bit_xor (bit_xor (rotr 6 x) (rotr 11 x)) (rotr 25 x)
+
+-- σ0(x) = ROTR 7 x ⊕ ROTR 18 x ⊕ SHR 3 x
+unfoldable pub small_sigma0 : ℕ → ℕ
+small_sigma0 x = bit_xor (bit_xor (rotr 7 x) (rotr 18 x)) (shr 3 x)
+
+-- σ1(x) = ROTR 17 x ⊕ ROTR 19 x ⊕ SHR 10 x
+unfoldable pub small_sigma1 : ℕ → ℕ
+small_sigma1 x = bit_xor (bit_xor (rotr 17 x) (rotr 19 x)) (shr 10 x)
+
+-- ---- Section 4.2.2: the constants K, from K 0 to K 63
+
+unfoldable pub k : List ℕ
+k = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+]
+
+-- ---- Section 5.3.3: the initial hash value H(0)
+
+unfoldable pub initial : List ℕ
+initial = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+]
+
+-- ---- Section 5.1.1: padding
+
+-- The message, then the byte 0x80 (the bit 1 and seven bits 0), then the fewest bytes 0 that
+-- leave the length at 56 modulo 64, then the message's length in bits as 8 bytes, the highest first.
+-- The result is a whole number of 64-byte blocks. The standard asks for a length below 2 ^ 64 bits.
+abbrev pub pad : List ℕ → List ℕ
+pad message =
+    message ++ [ 0x80 ] ++ replicate ((119 - length message % 64) % 64) 0 ++ big_endian 8 (8 * length message)
+
+-- ---- Section 5.2.1: parsing a block into 16 words M 0 to M 15, each of 4 bytes, the highest first
+
+abbrev pub block_word : List ℕ → ℕ → ℕ
+block_word block t =
+    get_or block (4 * t) 0 * 2 ^ 24 + get_or block (4 * t + 1) 0 * 2 ^ 16 + get_or block (4 * t + 2) 0 * 2 ^ 8
+        + get_or block (4 * t + 3) 0
+
+-- Block number `i` of a padded message, counting from 0.
+abbrev pub block : List ℕ → ℕ → List ℕ
+block padded i = take 64 (drop (64 * i) padded)
+
+-- ---- Section 6.2.2: hashing one block
+
+-- Step 1. The message schedule's first `t` words, W 0 to W (t - 1):
+-- W t = M t for t below 16, and σ1(W (t - 2)) + W (t - 7) + σ0(W (t - 15)) + W (t - 16) after.
+unfoldable pub schedule : ℕ → List ℕ → List ℕ
+schedule zero _ = []
+schedule (suc t) block =
+    let w = schedule t block in
+    w ++ [ cond (ltb t 16) (block_word block t)
+        (add32 (add32 (add32 (small_sigma1 (get_or w (t - 2) 0)) (get_or w (t - 7) 0))
+            (small_sigma0 (get_or w (t - 15) 0))) (get_or w (t - 16) 0)) ]
+
+-- Step 3, once. The working variables (a, b, c, d, e, f, g, h) after a round with K t and W t.
+unfoldable pub round : List ℕ → ℕ → ℕ → List ℕ
+round v kt wt =
+    let a = get_or v 0 0 in
+    let b = get_or v 1 0 in
+    let c = get_or v 2 0 in
+    let d = get_or v 3 0 in
+    let e = get_or v 4 0 in
+    let f = get_or v 5 0 in
+    let g = get_or v 6 0 in
+    let h = get_or v 7 0 in
+    let t1 = add32 (add32 (add32 (add32 h (big_sigma1 e)) (ch e f g)) kt) wt in
+    let t2 = add32 (big_sigma0 a) (maj a b c) in
+    [ add32 t1 t2, a, b, c, add32 d t1, e, f, g ]
+
+-- Steps 2 and 3. The working variables after `t` rounds, starting from the hash value.
+unfoldable pub rounds : ℕ → List ℕ → List ℕ → List ℕ
+rounds zero _ hash = hash
+rounds (suc t) w hash = round (rounds t w hash) (get_or k t 0) (get_or w t 0)
+
+-- Step 4. The next hash value H(i), from H(i - 1) and block M(i).
+unfoldable pub compress : List ℕ → List ℕ → List ℕ
+compress hash block =
+    let v = rounds 64 (schedule 64 block) hash in
+    [ add32 (get_or hash 0 0) (get_or v 0 0), add32 (get_or hash 1 0) (get_or v 1 0),
+      add32 (get_or hash 2 0) (get_or v 2 0), add32 (get_or hash 3 0) (get_or v 3 0),
+      add32 (get_or hash 4 0) (get_or v 4 0), add32 (get_or hash 5 0) (get_or v 5 0),
+      add32 (get_or hash 6 0) (get_or v 6 0), add32 (get_or hash 7 0) (get_or v 7 0) ]
+
+-- The hash value H(n), after the first `n` blocks of a padded message.
+unfoldable pub blocks : ℕ → List ℕ → List ℕ
+blocks zero _ = initial
+blocks (suc n) padded = compress (blocks n padded) (block padded n)
+
+-- The bytes of a list of words, 4 for each, the highest first.
+abbrev pub word_bytes : List ℕ → List ℕ
+word_bytes [] = []
+word_bytes (word ∷ rest) = big_endian 4 word ++ word_bytes rest
+
+-- ---- Section 6.2: the digest of a message, 32 bytes
+
+unfoldable pub sha256 : List ℕ → List ℕ
+sha256 message =
+    let padded = pad message in
+    word_bytes (blocks (length padded / 64) padded)
+
+-- ---- A message fed in pieces
+
+-- The hash value after the whole blocks of what was fed so far.
+abbrev pub hashed : List ℕ → List ℕ
+hashed message = blocks (length message / 64) message
+
+-- The bytes fed after those blocks, fewer than 64.
+abbrev pub pending : List ℕ → List ℕ
+pending message = drop (64 * (length message / 64)) message
+
+-- A hash value and waiting bytes that stand for everything fed so far.
+abbrev pub Holds : (message hash waiting : List ℕ) → Type 0
+Holds message hash waiting = (hash ≡ hashed message) × (waiting ≡ pending message)
+
+-- What a hasher holds once it has been fed `message`: the hash value, the waiting bytes,
+-- and the count of bytes fed, modulo 2 ^ 64.
+abbrev pub fed : List ℕ → List ℕ × List ℕ × ℕ
+fed message = (hashed message, pending message, length message % 2 ^ 64)
