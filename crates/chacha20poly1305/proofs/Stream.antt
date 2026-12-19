@@ -1,0 +1,107 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Stream ⦃this_target : ThisTarget⦄ where
+
+-- ChaCha20: encryption in place (RFC 8439, section 2.4).
+
+from Rattle.chacha20poly1305.crate.needs use
+    chacha20-chacha20_xor-loop-i-preserved-goal, chacha20-chacha20_xor-returns-goal
+from Rattle.chacha20poly1305.crate.proofs.Bytes use at_middle, read, set_middle
+from Rattle.chacha20poly1305.specs.Chacha20 use block, encrypt, key_stream, xor_stream
+from Rattle.chacha20poly1305.specs.Lemmas.Streams use length-xor_stream
+from RattleLanguage.Target use address_space
+from native.Nat use zero-add
+from native.List use length-take_of_le, take_of_length-le, drop_of_length-le
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next, written_next
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian, rotate_left
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append, lengths, replicate, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+xor_stream-snoc : (stream : ℕ → ℕ) (k : ℕ) (xs : List ℕ) (x : ℕ)
+    → xor_stream stream k (xs ++ [ x ]) ≡ xor_stream stream k xs ++ [ bit_xor x (stream (k + length xs)) ]
+xor_stream-snoc stream k [] x =
+    let here : k ≡ k + 0 = omega in ap (λ n. [ bit_xor x (stream n) ]) here
+xor_stream-snoc stream k (y ∷ xs) x =
+    let here : suc k + length xs ≡ k + suc (length xs) = omega in
+    ap (λ rest. bit_xor y (stream k) ∷ rest)
+      (xor_stream-snoc stream (suc k) xs x
+        ∙ ap (λ n. xor_stream stream (suc k) xs ++ [ bit_xor x (stream n) ]) here)
+
+-- One more byte is encrypted.
+one_more : (stream : ℕ → ℕ) (text out : List ℕ) (i v s : ℕ)
+    → i < length text
+    → out ≡ xor_stream stream 0 (take i text) ++ drop i text
+    → get_elem? out i ≡ Some v
+    → stream i ≡ s
+    → set out i (bit_xor v s) ≡ xor_stream stream 0 (take (i + 1) text) ++ drop (i + 1) text
+one_more stream text out i v s below so_far at_data at_stream =
+    let (y, at_text) = has_some text i below in
+    let done = xor_stream stream 0 (take i text) in
+    let rest = drop (i + 1) text in
+    let size : length (take i text) ≡ i = length-take_of_le i text omega in
+    let place : length done ≡ i = length-xor_stream stream 0 (take i text) ∙ size in
+    let split : out ≡ done ++ y ∷ rest = so_far ∙ ap (λ l. done ++ l) (drop_next text i at_text) in
+    let found : get_elem? out i ≡ Some y =
+        ap (λ l. get_elem? l i) split ∙ sym (ap (get_elem? (done ++ y ∷ rest)) place) ∙ at_middle done y rest in
+    let same : v ≡ y = grind_qf only (at_data, found) in
+    ap (λ l. set l i (bit_xor v s)) split
+      ∙ sym (ap (λ n. set (done ++ y ∷ rest) n (bit_xor v s)) place)
+      ∙ set_middle done y (bit_xor v s) rest
+      ∙ ap (λ b. done ++ b ∷ rest) (ap (λ a. bit_xor a s) same ∙ ap (bit_xor y) (sym at_stream))
+      ∙ sym (append_assoc done [ bit_xor y (stream i) ] rest)
+      ∙ sym (ap (λ l. l ++ rest)
+          (ap (xor_stream stream 0) (take_next text i at_text)
+            ∙ xor_stream-snoc stream 0 (take i text) y
+            ∙ ap (λ n. done ++ [ bit_xor y (stream n) ]) (zero-add (length (take i text)) ∙ size)))
+
+key_stream_is : (key : List ℕ) (counter : ℕ) (nonce : List ℕ) (i : ℕ)
+    → key_stream key counter nonce i ≡ get_or (block key (counter + i / 64) nonce) (i % 64) 0
+unfolding key_stream
+key_stream_is key counter nonce i = refl
+
+pub chacha20-chacha20_xor-loop-i-preserved {𝓁} : chacha20-chacha20_xor-loop-i-preserved-goal {𝓁}
+chacha20-chacha20_xor-loop-i-preserved known =
+    let i = known.loop-i.i in
+    let key = known.args.key.now in
+    let counter = known.args.counter in
+    let nonce = known.args.nonce.now in
+    let text = known.args.data.old in
+    let now_stream : known.if-i-eq0.stream ≡ block key (counter + i / 64) nonce =
+        elim known.if-i-eq0.branch [
+          inl way ↦ way.stream-is ∙ way.chacha20_block-stream.ensures.value
+          | inr way ↦ way.stream-is ∙ known.loop-i.invariant.1 way.if-i-eq0.is
+        ] in
+    let below : i < length text = grind_qf only (known.loop-i-test.is, known.len.ensures.value) in
+    let next : (i + 1) % address_space known.target ≡ i + 1 =
+        grind only (known.wide_words.address_space, below, known.ranges.data-length) in
+    let byte : key_stream key counter nonce i ≡ known.element-stream.value =
+        key_stream_is key counter nonce i
+          ∙ sym (ap (λ l. get_or l (i % 64) 0) now_stream)
+          ∙ read known.if-i-eq0.stream (i % 64) _ known.element-stream.is in
+    let out = one_more (key_stream key counter nonce) text known.loop-i.data i _ _ below known.loop-i.invariant.0
+        known.element-data.is byte in
+    (out ∙ sym (ap (λ n. xor_stream (key_stream key counter nonce) 0 (take n text) ++ drop n text) next),
+      λ inside.
+        let within : (i + 1) % 64 ≢ 0 = subst (λ n. n % 64 ≢ 0) next inside in
+        let same : i / 64 ≡ (i + 1) / 64 = omega only within in
+        now_stream ∙ ap (λ n. block key (counter + n) nonce) (same ∙ sym (ap (λ n. n / 64) next)))
+
+pub chacha20-chacha20_xor-returns {𝓁} : chacha20-chacha20_xor-returns-goal {𝓁}
+unfolding encrypt
+chacha20-chacha20_xor-returns known =
+    let text = known.args.data.old in
+    let i = known.loop-i.i in
+    let stream = key_stream known.args.key.now known.args.counter known.args.nonce.now in
+    let past : length text ≤ i = grind_qf only (known.loop-i-test.is, known.len.ensures.value) in
+    known.end-data ∙ known.loop-i.invariant.0
+      ∙ ap (λ l. xor_stream stream 0 l ++ drop i text) (take_of_length-le text past)
+      ∙ ap (λ l. xor_stream stream 0 text ++ l) (drop_of_length-le text past)
+      ∙ append-nil (xor_stream stream 0 text)

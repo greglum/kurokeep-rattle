@@ -1,0 +1,94 @@
+//! The AEAD of RFC 8439, section 2.8.
+//!
+//! The only branch that depends on a secret is the one on the answer of the whole comparison of
+//! tags, which the caller sees anyway.
+
+use crate::chacha20::{chacha20_block, chacha20_xor};
+use crate::poly1305::poly1305;
+
+/// Section 2.6: the key for Poly1305.
+#[total]
+fn one_time_key(key: &[u8; 32], nonce: &[u8; 12]) -> [u8; 32]
+    ensures { result ≡ specs.one_time_key key.now nonce.now }
+{
+    let block = chacha20_block(key, 0, nonce);
+    *block[0..32].as_array().unwrap()
+}
+
+#[total]
+fn append(out: &mut Vec<u8>, bytes: &[u8])
+    ensures { out.new ≡ out.old ++ bytes.now }
+{
+    for &byte in bytes {
+        out.push(byte);
+    }
+}
+
+/// Appends the zeros that bring `count` bytes to a multiple of 16.
+#[total]
+fn pad(out: &mut Vec<u8>, count: usize)
+    ensures { out.new ≡ out.old ++ specs.padding count }
+{
+    let zeros = (16 - count % 16) % 16;
+    for i in 0..zeros {
+        out.push(0);
+    }
+}
+
+/// What the tag is computed from.
+#[total]
+fn mac_data(aad: &[u8], ciphertext: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.mac_data aad.now ciphertext.now }
+{
+    let mut out = Vec::new();
+    append(&mut out, aad);
+    pad(&mut out, aad.len());
+    append(&mut out, ciphertext);
+    pad(&mut out, ciphertext.len());
+    append(&mut out, &(aad.len() as u64).to_le_bytes());
+    append(&mut out, &(ciphertext.len() as u64).to_le_bytes());
+    out
+}
+
+#[total]
+fn tag(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> [u8; 16]
+    ensures { result ≡ specs.tag key.now nonce.now aad.now ciphertext.now }
+{
+    poly1305(&one_time_key(key, nonce), &mac_data(aad, ciphertext))
+}
+
+/// Encrypts `plaintext` and authenticates it with `aad`. The result is the ciphertext and then
+/// its tag of 16 bytes. A key and a nonce must never be used together twice.
+#[total]
+pub fn seal(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Vec<u8>
+    requires { length plaintext.now ≤ 64 * (2 ^ 32 - 1) }
+    ensures { result ≡ specs.seal key.now nonce.now aad.now plaintext.now }
+{
+    let mut out = Vec::new();
+    append(&mut out, plaintext);
+    chacha20_xor(key, 1, nonce, &mut out);
+    let tag = tag(key, nonce, aad, &out);
+    append(&mut out, &tag);
+    out
+}
+
+/// Checks the tag at the end of `sealed`, and only then decrypts what is before it.
+#[total]
+pub fn open(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], sealed: &[u8]) -> Option<Vec<u8>>
+    requires { length sealed.now ≤ 64 * (2 ^ 32 - 1) + 16 }
+    ensures { result ≡ specs.unseal key.now nonce.now aad.now sealed.now }
+{
+    if sealed.len() < 16 {
+        return None;
+    }
+    let size = sealed.len() - 16;
+    let ciphertext = &sealed[0..size];
+    let received = &sealed[size..sealed.len()];
+    if !hex::equal_fixed(received, &tag(key, nonce, aad, ciphertext)) {
+        return None;
+    }
+    let mut out = Vec::new();
+    append(&mut out, ciphertext);
+    chacha20_xor(key, 1, nonce, &mut out);
+    Some(out)
+}

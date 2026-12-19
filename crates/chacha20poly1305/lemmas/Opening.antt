@@ -1,0 +1,141 @@
+-- What `unseal` makes of what `seal` made, and of anything else.
+
+from Rattle.chacha20poly1305.specs.Aead use mac_data, one_time_key, same_bytes, seal, tag, unseal
+from Rattle.chacha20poly1305.specs.Chacha20 use encrypt, key_stream
+from Rattle.chacha20poly1305.specs.Poly1305 use accumulator, clamped_r, key_s, poly1305
+from Rattle.chacha20poly1305.specs.Lemmas.Streams use xor_stream-twice
+from native.List use drop_left, take-append-drop, take_left
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next, written_next
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian, rotate_left
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append, lengths, replicate, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- `same_bytes` says `true` of equal lists, and of no others.
+pub same_bytes-itself : (xs : List ℕ) → same_bytes xs xs ≡ true
+same_bytes-itself [] = refl
+same_bytes-itself (x ∷ xs) = grind only (same_bytes-itself xs)
+
+pub same_bytes-equal : (xs ys : List ℕ) → same_bytes xs ys ≡ true → xs ≡ ys
+same_bytes-equal [] [] _ = refl
+same_bytes-equal [] (_ ∷ _) same = absurd cc
+same_bytes-equal (_ ∷ _) [] same = absurd cc
+same_bytes-equal (x ∷ xs) (y ∷ ys) same =
+    let first : x ≡ y = grind only same in
+    let others : same_bytes xs ys ≡ true = grind only same in
+    ap (λ a. a ∷ xs) first ∙ ap (λ l. y ∷ l) (same_bytes-equal xs ys others)
+
+pub length-little_endian : (k n : ℕ) → length (little_endian k n) ≡ k
+length-little_endian zero _ = refl
+length-little_endian (suc k) n = ap suc (length-little_endian k (n / 256))
+
+-- A tag has 16 bytes.
+pub length-poly1305 : (key message : List ℕ) → length (poly1305 key message) ≡ 16
+unfolding poly1305
+length-poly1305 key message =
+    length-little_endian 16 (accumulator (clamped_r key) message ((length message + 15) / 16) + key_s key)
+
+pub length-tag : (key nonce aad ciphertext : List ℕ) → length (tag key nonce aad ciphertext) ≡ 16
+unfolding tag
+length-tag key nonce aad ciphertext =
+    length-poly1305 (one_time_key key nonce) (mac_data aad ciphertext)
+
+-- Encrypting twice gives the text back.
+pub encrypt-twice : (key : List ℕ) (counter : ℕ) (nonce text : List ℕ)
+    → encrypt key counter nonce (encrypt key counter nonce text) ≡ text
+unfolding encrypt
+encrypt-twice key counter nonce text = xor_stream-twice (key_stream key counter nonce) 0 text
+
+seal_is : (key nonce aad plaintext : List ℕ)
+    → seal key nonce aad plaintext
+      ≡ encrypt key 1 nonce plaintext ++ tag key nonce aad (encrypt key 1 nonce plaintext)
+unfolding seal
+seal_is key nonce aad plaintext = refl
+
+-- What `unseal` gives for a ciphertext and the 16 bytes after it.
+pub unseal-parts : (key nonce aad ciphertext received : List ℕ) → length received ≡ 16
+    → unseal key nonce aad (ciphertext ++ received)
+      ≡ cond (same_bytes received (tag key nonce aad ciphertext)) (Some (encrypt key 1 nonce ciphertext)) None
+unfolding unseal
+unseal-parts key nonce aad ciphertext received size =
+    let sealed = ciphertext ++ received in
+    let total : length sealed ≡ length ciphertext + 16 = length-append ciphertext received ∙ ap (λ n. length ciphertext + n) size in
+    let place : length sealed - 16 ≡ length ciphertext = omega only total in
+    let front : take (length sealed - 16) sealed ≡ ciphertext =
+        ap (λ n. take n sealed) place ∙ take_left ciphertext received in
+    let back : drop (length sealed - 16) sealed ≡ received =
+        ap (λ n. drop n sealed) place ∙ drop_left ciphertext received in
+    let long : leb 16 (length sealed) ≡ true = grind only total in
+    ap (λ c. cond (leb 16 (length sealed) && same_bytes (drop (length sealed - 16) sealed) (tag key nonce aad c))
+          (Some (encrypt key 1 nonce c)) None) front
+      ∙ ap (λ r. cond (leb 16 (length sealed) && same_bytes r (tag key nonce aad ciphertext))
+          (Some (encrypt key 1 nonce ciphertext)) None) back
+      ∙ ap (λ b. cond (b && same_bytes received (tag key nonce aad ciphertext))
+          (Some (encrypt key 1 nonce ciphertext)) None) long
+
+-- Opening what was sealed gives the plaintext back.
+pub unseal-seal : (key nonce aad plaintext : List ℕ)
+    → unseal key nonce aad (seal key nonce aad plaintext) ≡ Some plaintext
+unseal-seal key nonce aad plaintext =
+    let ciphertext = encrypt key 1 nonce plaintext in
+    let made = tag key nonce aad ciphertext in
+    ap (unseal key nonce aad) (seal_is key nonce aad plaintext)
+      ∙ unseal-parts key nonce aad ciphertext made (length-tag key nonce aad ciphertext)
+      ∙ ap (λ b. cond b (Some (encrypt key 1 nonce ciphertext)) None) (same_bytes-itself made)
+      ∙ ap Some (encrypt-twice key 1 nonce plaintext)
+
+-- If the tag that came isn't the one of the ciphertext, then nothing is opened.
+pub unseal-refuses : (key nonce aad ciphertext received : List ℕ) → length received ≡ 16
+    → received ≢ tag key nonce aad ciphertext
+    → unseal key nonce aad (ciphertext ++ received) ≡ None
+unseal-refuses key nonce aad ciphertext received size differs =
+    unseal-parts key nonce aad ciphertext received size
+      ∙ decided (same_bytes received (tag key nonce aad ciphertext)) refl
+  where
+    decided : (b : Bool) → same_bytes received (tag key nonce aad ciphertext) ≡ b
+        → cond b (Some (encrypt key 1 nonce ciphertext)) None ≡ None
+    decided true is = absurd (differs (same_bytes-equal received (tag key nonce aad ciphertext) is))
+    decided false _ = refl
+
+-- Fewer than 16 bytes are refused.
+pub unseal-short : (key nonce aad sealed : List ℕ) → length sealed < 16 → unseal key nonce aad sealed ≡ None
+unfolding unseal
+unseal-short key nonce aad sealed short =
+    let no : leb 16 (length sealed) ≡ false = grind only short in
+    ap (λ b. cond (b && same_bytes (drop (length sealed - 16) sealed) (tag key nonce aad (take (length sealed - 16) sealed)))
+      (Some (encrypt key 1 nonce (take (length sealed - 16) sealed))) None) no
+
+-- Whatever opens is exactly what `seal` makes of the result: no other text opens to it.
+pub unseal-sealed : (key nonce aad sealed plaintext : List ℕ)
+    → unseal key nonce aad sealed ≡ Some plaintext
+    → sealed ≡ seal key nonce aad plaintext
+unfolding unseal
+unseal-sealed key nonce aad sealed plaintext opened =
+    let ciphertext = take (length sealed - 16) sealed in
+    let received = drop (length sealed - 16) sealed in
+    let test = leb 16 (length sealed) && same_bytes received (tag key nonce aad ciphertext) in
+    let (passed, text) = opens test (encrypt key 1 nonce ciphertext) opened in
+    let equal : same_bytes received (tag key nonce aad ciphertext) ≡ true =
+        second (leb 16 (length sealed)) _ passed in
+    let tags : received ≡ tag key nonce aad ciphertext = same_bytes-equal received _ equal in
+    let back : ciphertext ≡ encrypt key 1 nonce plaintext =
+        sym (encrypt-twice key 1 nonce ciphertext) ∙ ap (encrypt key 1 nonce) text in
+    sym (take-append-drop (length sealed - 16) sealed)
+      ∙ ap (λ r. ciphertext ++ r) tags
+      ∙ ap (λ c. c ++ tag key nonce aad c) back
+      ∙ sym (seal_is key nonce aad plaintext)
+  where
+    opens : (b : Bool) (found : List ℕ) → cond b (Some found) None ≡ Some plaintext → (b ≡ true) × (found ≡ plaintext)
+    opens true found is = (refl, cc only is)
+    opens false found is = absurd (cc only is)
+    second : (a b : Bool) → (a && b) ≡ true → b ≡ true
+    second true b is = is
+    second false b is = absurd (cc only is)

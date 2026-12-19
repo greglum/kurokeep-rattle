@@ -1,0 +1,114 @@
+-- ChaCha20 as RFC 8439 defines it (sections 2.1 to 2.4), over mathematical values.
+--
+-- A byte is a natural number below 256, and a word is a natural number below 2 ^ 32.
+-- The state is a list of 16 words. Keys, nonces, blocks and texts are lists of bytes.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next, written_next
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian, rotate_left
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append, lengths, replicate, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Section 2.1: the quarter round
+
+-- Addition modulo 2 ^ 32.
+abbrev pub add32 : ℕ → ℕ → ℕ
+add32 x y = (x + y) % 2 ^ 32
+
+-- x <<< n, the rotation of a word by `n` bits to the left: the bits that leave at the top
+-- come back at the bottom.
+abbrev pub rotl : (n x : ℕ) → ℕ
+rotl n x = (x * 2 ^ n + x / 2 ^ (32 - n)) % 2 ^ 32
+
+-- a += b; d ^= a; d <<<= 16;  c += d; b ^= c; b <<<= 12;
+-- a += b; d ^= a; d <<<= 8;   c += d; b ^= c; b <<<= 7;
+-- The result is (a, b, c, d).
+unfoldable pub quarter : (a b c d : ℕ) → ℕ × ℕ × ℕ × ℕ
+quarter a b c d =
+    let a1 = add32 a b in
+    let d1 = rotl 16 (bit_xor d a1) in
+    let c1 = add32 c d1 in
+    let b1 = rotl 12 (bit_xor b c1) in
+    let a2 = add32 a1 b1 in
+    let d2 = rotl 8 (bit_xor d1 a2) in
+    let c2 = add32 c1 d2 in
+    let b2 = rotl 7 (bit_xor b1 c2) in
+    (a2, b2, c2, d2)
+
+-- ---- Section 2.2: a quarter round on the words x, y, z and w of the state
+
+unfoldable pub quarter_round : (x y z w : ℕ) → List ℕ → List ℕ
+quarter_round x y z w state =
+    let q = quarter (get_or state x 0) (get_or state y 0) (get_or state z 0) (get_or state w 0) in
+    set (set (set (set state x q.0) y q.1) z q.2) w q.3
+
+-- ---- Section 2.3: the block function
+
+-- Two rounds: one on the columns, then one on the diagonals.
+unfoldable pub inner_block : List ℕ → List ℕ
+inner_block s0 =
+    let s1 = quarter_round 0 4 8 12 s0 in
+    let s2 = quarter_round 1 5 9 13 s1 in
+    let s3 = quarter_round 2 6 10 14 s2 in
+    let s4 = quarter_round 3 7 11 15 s3 in
+    let s5 = quarter_round 0 5 10 15 s4 in
+    let s6 = quarter_round 1 6 11 12 s5 in
+    let s7 = quarter_round 2 7 8 13 s6 in
+    quarter_round 3 4 9 14 s7
+
+unfoldable pub inner_blocks : ℕ → List ℕ → List ℕ
+inner_blocks zero state = state
+inner_blocks (suc n) state = inner_block (inner_blocks n state)
+
+-- Word number `i` of a list of bytes, the lowest byte first.
+abbrev pub word : List ℕ → ℕ → ℕ
+word bytes i =
+    get_or bytes (4 * i) 0 + get_or bytes (4 * i + 1) 0 * 2 ^ 8 + get_or bytes (4 * i + 2) 0 * 2 ^ 16
+        + get_or bytes (4 * i + 3) 0 * 2 ^ 24
+
+-- Four constants, eight words of key, the block counter and three words of nonce.
+unfoldable pub initial_state : (key : List ℕ) (counter : ℕ) (nonce : List ℕ) → List ℕ
+initial_state key counter nonce = [
+    0x61707865, 0x3320646e, 0x79622d32, 0x6b206574,
+    word key 0, word key 1, word key 2, word key 3,
+    word key 4, word key 5, word key 6, word key 7,
+    counter, word nonce 0, word nonce 1, word nonce 2
+]
+
+abbrev pub add_words : List ℕ → List ℕ → List ℕ
+add_words [] _ = []
+add_words (_ ∷ _) [] = []
+add_words (x ∷ xs) (y ∷ ys) = add32 x y ∷ add_words xs ys
+
+-- The bytes of a list of words, 4 for each, the lowest first.
+abbrev pub serialize : List ℕ → List ℕ
+serialize [] = []
+serialize (w ∷ rest) = little_endian 4 w ++ serialize rest
+
+-- 20 rounds, which are 10 pairs, and then the initial state is added. The result has 64 bytes.
+unfoldable pub block : (key : List ℕ) (counter : ℕ) (nonce : List ℕ) → List ℕ
+block key counter nonce =
+    let state = initial_state key counter nonce in
+    serialize (add_words (inner_blocks 10 state) state)
+
+-- ---- Section 2.4: encryption
+
+-- Byte `i` of the key stream: the blocks for `counter`, `counter + 1` and so on, one after another.
+unfoldable pub key_stream : (key : List ℕ) (counter : ℕ) (nonce : List ℕ) (i : ℕ) → ℕ
+key_stream key counter nonce i = get_or (block key (counter + i / 64) nonce) (i % 64) 0
+
+-- Each byte of a text, xored with the byte of the stream at its place. The first one is at `i`.
+abbrev pub xor_stream : (stream : ℕ → ℕ) (i : ℕ) (text : List ℕ) → List ℕ
+xor_stream _ _ [] = []
+xor_stream stream i (x ∷ rest) = bit_xor x (stream i) ∷ xor_stream stream (suc i) rest
+
+unfoldable pub encrypt : (key : List ℕ) (counter : ℕ) (nonce : List ℕ) (text : List ℕ) → List ℕ
+encrypt key counter nonce text = xor_stream (key_stream key counter nonce) 0 text

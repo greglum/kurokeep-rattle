@@ -1,0 +1,131 @@
+//! ChaCha20: RFC 8439, sections 2.1 to 2.4.
+//!
+//! Nothing here branches on a byte of the key, the nonce or the text, or uses one as an index.
+
+/// Section 2.1: the quarter round on four words.
+#[total]
+fn quarter(a: u32, b: u32, c: u32, d: u32) -> (u32, u32, u32, u32)
+    ensures { result ≡ specs.quarter a b c d }
+{
+    let a1 = a.wrapping_add(b);
+    let d1 = (d ^ a1).rotate_left(16);
+    let c1 = c.wrapping_add(d1);
+    let b1 = (b ^ c1).rotate_left(12);
+    let a2 = a1.wrapping_add(b1);
+    let d2 = (d1 ^ a2).rotate_left(8);
+    let c2 = c1.wrapping_add(d2);
+    let b2 = (b1 ^ c2).rotate_left(7);
+    (a2, b2, c2, d2)
+}
+
+/// Section 2.2: a quarter round on four words of the state.
+#[total]
+fn quarter_round(state: &mut [u32; 16], x: usize, y: usize, z: usize, w: usize)
+    requires { x < 16 × y < 16 × z < 16 × w < 16 }
+    ensures { state.new ≡ specs.quarter_round x y z w state.old }
+{
+    let (a, b, c, d) = quarter(state[x], state[y], state[z], state[w]);
+    state[x] = a;
+    state[y] = b;
+    state[z] = c;
+    state[w] = d;
+}
+
+/// Section 2.3: two rounds, one on the columns and one on the diagonals.
+#[total]
+fn inner_block(state: &mut [u32; 16])
+    ensures { state.new ≡ specs.inner_block state.old }
+{
+    quarter_round(state, 0, 4, 8, 12);
+    quarter_round(state, 1, 5, 9, 13);
+    quarter_round(state, 2, 6, 10, 14);
+    quarter_round(state, 3, 7, 11, 15);
+    quarter_round(state, 0, 5, 10, 15);
+    quarter_round(state, 1, 6, 11, 12);
+    quarter_round(state, 2, 7, 8, 13);
+    quarter_round(state, 3, 4, 9, 14);
+}
+
+/// Word number `i` of a key.
+#[total]
+fn key_word(key: &[u8; 32], i: usize) -> u32
+    requires { i < 8 }
+    ensures { result ≡ specs.word key.now i }
+{
+    u32::from_le_bytes([key[4 * i], key[4 * i + 1], key[4 * i + 2], key[4 * i + 3]])
+}
+
+/// Word number `i` of a nonce.
+#[total]
+fn nonce_word(nonce: &[u8; 12], i: usize) -> u32
+    requires { i < 3 }
+    ensures { result ≡ specs.word nonce.now i }
+{
+    u32::from_le_bytes([nonce[4 * i], nonce[4 * i + 1], nonce[4 * i + 2], nonce[4 * i + 3]])
+}
+
+/// Section 2.3: the state before the rounds.
+#[total]
+fn initial_state(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u32; 16]
+    ensures { result ≡ specs.initial_state key.now counter nonce.now }
+{
+    [
+        0x61707865, 0x3320646e, 0x79622d32, 0x6b206574,
+        key_word(key, 0), key_word(key, 1), key_word(key, 2), key_word(key, 3),
+        key_word(key, 4), key_word(key, 5), key_word(key, 6), key_word(key, 7),
+        counter, nonce_word(nonce, 0), nonce_word(nonce, 1), nonce_word(nonce, 2),
+    ]
+}
+
+/// Section 2.3: 20 rounds.
+#[total]
+fn rounds(state: &[u32; 16]) -> [u32; 16]
+    ensures { result ≡ specs.inner_blocks 10 state.now }
+{
+    let mut working = *state;
+    for n in 0..10usize {
+        inner_block(&mut working);
+    }
+    working
+}
+
+/// Section 2.3: the sum of two states as bytes.
+#[total]
+fn output(working: &[u32; 16], state: &[u32; 16]) -> [u8; 64]
+    ensures { result ≡ specs.serialize (specs.add_words working.now state.now) }
+{
+    let mut bytes = [0; 64];
+    for i in 0..16 {
+        let four = working[i].wrapping_add(state[i]).to_le_bytes();
+        bytes[4 * i] = four[0];
+        bytes[4 * i + 1] = four[1];
+        bytes[4 * i + 2] = four[2];
+        bytes[4 * i + 3] = four[3];
+    }
+    bytes
+}
+
+/// Section 2.3: one block of the key stream.
+#[total]
+pub fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64]
+    ensures { result ≡ specs.block key.now counter nonce.now }
+{
+    let state = initial_state(key, counter, nonce);
+    output(&rounds(&state), &state)
+}
+
+/// Section 2.4: encrypts or decrypts `data` in place. The first block has the number `counter`,
+/// and the last one's has to fit in 32 bits.
+#[total]
+pub fn chacha20_xor(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8])
+    requires { length data.old ≤ 64 * (2 ^ 32 - counter) }
+    ensures { data.new ≡ specs.encrypt key.now counter nonce.now data.old }
+{
+    let mut stream = [0; 64];
+    for i in 0..data.len() {
+        if i % 64 == 0 {
+            stream = chacha20_block(key, counter + (i / 64) as u32, nonce);
+        }
+        data[i] ^= stream[i % 64];
+    }
+}

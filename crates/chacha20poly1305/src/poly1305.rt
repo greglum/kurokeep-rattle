@@ -1,0 +1,96 @@
+//! Poly1305: RFC 8439, section 2.5.
+//!
+//! A number below 2 ^ 131 is held as three limbs, `l.0 + l.1 * 2 ^ 64 + l.2 * 2 ^ 128`.
+//! Nothing here branches on a byte of the key or the message, or uses one as an index.
+
+/// Eight bytes as a number, the lowest first.
+#[total]
+fn load64(bytes: &[u8], at: usize) -> u64
+    requires { at + 8 ≤ length bytes.now }
+    ensures { result ≡ specs.of_little_endian (take 8 (drop at bytes.now)) }
+{
+    u64::from_le_bytes(*bytes[at..at + 8].as_array().unwrap())
+}
+
+/// The block of up to 16 bytes that begins at `start`, with one more byte 0x01, as limbs.
+#[total]
+fn load_block(message: &[u8], start: usize) -> (u64, u64, u64)
+    requires { start ≤ length message.now }
+    ensures small { result.2 ≤ 1 }
+    ensures value {
+        result.0 + result.1 * 2 ^ 64 + result.2 * 2 ^ 128
+            ≡ specs.of_little_endian (take 16 (drop start message.now) ++ [ 1 ])
+    }
+{
+    let rest = message.len() - start;
+    let count = if rest < 16 { rest } else { 16 };
+    let mut bytes = [0; 17];
+    for i in 0..count {
+        bytes[i] = message[start + i];
+    }
+    bytes[count] = 1;
+    (load64(&bytes, 0), load64(&bytes, 8), bytes[16] as u64)
+}
+
+/// One step of the sum: `(h + n) * r`, reduced by multiples of 2 ^ 130 - 5 until it fits.
+/// `r.1` is a multiple of 4, so 2 ^ 128 * r.1 = 2 ^ 130 * (r.1 / 4), which counts as 5 * (r.1 / 4).
+#[total]
+fn step(h: (u64, u64, u64), n: (u64, u64, u64), r: (u64, u64)) -> (u64, u64, u64)
+    requires { h.2 ≤ 4 × n.2 ≤ 1 × r.0 < 2 ^ 60 × r.1 < 2 ^ 60 × r.1 % 4 ≡ 0 }
+    ensures small { result.2 ≤ 4 }
+    ensures value {
+        (result.0 + result.1 * 2 ^ 64 + result.2 * 2 ^ 128) % specs.p
+            ≡ (h.0 + h.1 * 2 ^ 64 + h.2 * 2 ^ 128 + (n.0 + n.1 * 2 ^ 64 + n.2 * 2 ^ 128))
+                * (r.0 + r.1 * 2 ^ 64) % specs.p
+    }
+{
+    let (a0, c0) = h.0.carrying_add(n.0, false);
+    let (a1, c1) = h.1.carrying_add(n.1, c0);
+    let a2 = h.2 + n.2 + c1 as u64;
+    let s = r.1 / 4 * 5;
+    prove! { a2 * s < 2 ^ 63 };
+    let (l0, l1) = a0.carrying_mul(r.0, 0);
+    let (d0, k0) = a1.carrying_mul_add(s, l0, 0);
+    let (m0, m1) = a0.carrying_mul_add(r.1, l1, k0);
+    let (d1, k1) = a1.carrying_mul_add(r.0, m0, a2 * s);
+    prove! { a2 * r.0 + m1 + k1 < 2 ^ 63 + 2 ^ 60 };
+    let d2 = a2 * r.0 + m1 + k1;
+    let (e0, c2) = d0.carrying_add(d2 / 4 * 5, false);
+    let (e1, c3) = d1.carrying_add(0, c2);
+    (e0, e1, d2 % 4 + c3 as u64)
+}
+
+/// The end: `h mod 2 ^ 130 - 5`, plus `s`, as the 16 lowest bytes.
+/// `t` is 1 if `h` is at least 2 ^ 130 - 5, and 0 if not. To take that prime away once is to
+/// add 5 in the low 128 bits, so `5 * t` is added and nothing branches on `t`.
+#[total]
+fn finish(h: (u64, u64, u64), s: (u64, u64)) -> [u8; 16]
+    requires { h.2 ≤ 4 }
+    ensures {
+        result ≡ specs.little_endian 16
+            ((h.0 + h.1 * 2 ^ 64 + h.2 * 2 ^ 128) % specs.p + (s.0 + s.1 * 2 ^ 64))
+    }
+{
+    let (_, c0) = h.0.carrying_add(5, false);
+    let (_, c1) = h.1.carrying_add(0, c0);
+    let t = (h.2 + c1 as u64) / 4;
+    let (a0, c2) = h.0.carrying_add(5 * t, false);
+    let (a1, _) = h.1.carrying_add(0, c2);
+    let (b0, c3) = a0.carrying_add(s.0, false);
+    let (b1, _) = a1.carrying_add(s.1, c3);
+    ((b1 as u128) * 0x1_0000_0000_0000_0000 + b0 as u128).to_le_bytes()
+}
+
+/// Section 2.5.1: the tag of a message. A key must never be used for two messages.
+#[total]
+pub fn poly1305(key: &[u8; 32], message: &[u8]) -> [u8; 16]
+    ensures { result ≡ specs.poly1305 key.now message.now }
+{
+    let r = (load64(key, 0) & 0x0ffffffc0fffffff, load64(key, 8) & 0x0ffffffc0ffffffc);
+    let mut h = (0, 0, 0);
+    let count = (message.len() + 15) / 16;
+    for i in 0..count {
+        h = step(h, load_block(message, 16 * i), r);
+    }
+    finish(h, (load64(key, 16), load64(key, 24)))
+}

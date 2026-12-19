@@ -1,0 +1,284 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Poly ⦃this_target : ThisTarget⦄ where
+
+-- Poly1305: loading blocks, and the sum over a message (RFC 8439, section 2.5).
+
+from Rattle.chacha20poly1305.crate.needs use
+    poly1305-load64-returns-goal, poly1305-load_block-loop-i-preserved-goal,
+    poly1305-load_block-returns-clause-small-goal, poly1305-load_block-returns-goal,
+    poly1305-poly1305-loop-i-init-goal, poly1305-poly1305-loop-i-preserved-goal,
+    poly1305-poly1305-returns-goal, poly1305-poly1305-step-h-requires-goal
+from Rattle.chacha20poly1305.crate.proofs.Bytes use
+    replicate-suc, set_middle, seventeen, sixteen, with_zeros
+from Rattle.chacha20poly1305.specs.Poly1305 use
+    accumulator, clamped_r, key_s, message_block, p, poly1305
+from Rattle.core.specs.Lemmas.Lists use at_replicate
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_drop
+from RattleLanguage.Target use address_space
+from native.Bits use bit_and-div-two-pow, bit_and-le_right, bit_and-mod-two-pow, bit_and-zero
+from native.List use
+    drop-drop, drop-take, length-drop, length-set, length-take, length-take_of_le, take_of_length-le
+from native.Nat use mod-add-mod, mod-mul-mod
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next, written_next
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian, rotate_left
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append, lengths, replicate, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub poly1305-load64-returns {𝓁} : poly1305-load64-returns-goal {𝓁}
+poly1305-load64-returns known =
+    let k = known.args.at in
+    let bytes = known.args.bytes.now in
+    let cut : drop k (take (k + 8) bytes) ≡ take (k + 8 - k) (drop k bytes) = drop-take k (k + 8) bytes in
+    let width : k + 8 - k ≡ 8 = omega in
+    grind (cut, width, known.index.ensures.value, known.as_array.ensures.value, known.unwrap.ensures.value,
+        known.from_le_bytes.ensures.value.0)
+
+-- ---- One block, with its last byte 0x01 and zeros after it
+
+-- Writing the next place of the buffer.
+written : (rest : List ℕ) (i v : ℕ) → i ≤ 16 → i ≤ length rest
+    → set (take i rest ++ replicate (17 - i) 0) i v ≡ take i rest ++ v ∷ replicate (16 - i) 0
+written rest i v small within =
+    let size : length (take i rest) ≡ i = length-take_of_le i rest within in
+    let more : 17 - i ≡ suc (16 - i) = omega in
+    let zeros : replicate (17 - i) 0 ≡ 0 ∷ replicate (16 - i) 0 =
+        ap (λ n. replicate n 0) more ∙ replicate-suc (16 - i) 0 in
+    ap (λ l. set (take i rest ++ l) i v) zeros
+      ∙ sym (ap (λ n. set (take i rest ++ 0 ∷ replicate (16 - i) 0) n v) size)
+      ∙ set_middle (take i rest) 0 v (replicate (16 - i) 0)
+
+-- An element of what is left after `k`.
+at_rest : (xs : List ℕ) (k i : ℕ) → get_elem? (drop k xs) i ≡ get_elem? xs (k + i)
+at_rest xs k i =
+    sym (at_drop (drop k xs) i) ∙ ap (λ l. get_elem? l 0) (drop-drop i k xs) ∙ at_drop xs (k + i)
+
+pub poly1305-load_block-loop-i-preserved {𝓁} : poly1305-load_block-loop-i-preserved-goal {𝓁}
+poly1305-load_block-loop-i-preserved known =
+    let i = known.loop-i.i in
+    let v = known.element-message.value in
+    let rest = drop known.args.start known.args.message.now in
+    let small : i < 16 = elim known.if-rest-lt16.branch [
+          inl way ↦ omega only (known.loop-i-test.is, way.count-is, way.if-rest-lt16.is)
+          | inr way ↦ omega only (known.loop-i-test.is, way.count-is)
+        ] in
+    let here : get_elem? rest i ≡ Some v = at_rest known.args.message.now known.args.start i ∙ known.element-message.is in
+    let within : i < length rest = at_bound rest i here in
+    let next : (i + 1) % address_space known.target ≡ i + 1 =
+        grind only (known.wide_words.address_space, small) in
+    let fewer : 16 - i ≡ 17 - (i + 1) = omega in
+    ap (λ l. set l i v) known.loop-i.invariant
+      ∙ written rest i v (omega only small) (omega only within)
+      ∙ sym (append_assoc (take i rest) [ v ] (replicate (16 - i) 0))
+      ∙ ap (λ l. l ++ replicate (16 - i) 0) (sym (take_next rest i here))
+      ∙ ap (λ n. take (i + 1) rest ++ replicate n 0) fewer
+      ∙ sym (ap (λ n. take n rest ++ replicate (17 - n) 0) next)
+
+-- The number of bytes that were copied: all that are left, or 16.
+record Copied (rest : List ℕ) (count : ℕ) : Type 0 where
+  small : count ≤ 16
+  within : count ≤ length rest
+  enough : take count rest ≡ take 16 rest
+
+copied : (rest : List ℕ) (count : ℕ)
+    → ((count ≡ length rest) × (length rest < 16)) ⊎ ((count ≡ 16) × (16 ≤ length rest))
+    → Copied rest count
+copied rest count (inl (all, few)) = record {
+  small = omega;
+  within = omega;
+  enough = take_of_length-le rest {i = count} (omega only all) ∙ sym (take_of_length-le rest {i = 16} (omega only few));
+}
+copied rest count (inr (is, many)) = record {
+  small = omega;
+  within = omega;
+  enough = ap (λ n. take n rest) is;
+}
+
+-- The buffer at the end, whose limbs the code reads.
+buffer : (rest : List ℕ) (count : ℕ) → Copied rest count
+    → set (take count rest ++ replicate (17 - count) 0) count 1
+      ≡ (take 16 rest ++ [ 1 ]) ++ replicate (16 - count) 0
+buffer rest count it =
+    written rest count 1 it.small it.within
+      ∙ ap (λ l. l ++ 1 ∷ replicate (16 - count) 0) it.enough
+      ∙ sym (append_assoc (take 16 rest) [ 1 ] (replicate (16 - count) 0))
+
+last_small : (rest : List ℕ) (count v : ℕ) → Copied rest count
+    → get_elem? (set (take count rest ++ replicate (17 - count) 0) count 1) 16 ≡ Some v
+    → v ≤ 1
+last_small rest count v it found =
+    let front = take count rest in
+    let zeros = replicate (17 - count) 0 in
+    elim (at_set (front ++ zeros) count 16 1 found) [
+      inl here ↦ omega only here.1
+      | inr (other, old) ↦
+        let size : length front ≡ count = length-take_of_le count rest it.within in
+        let under : count < 16 = omega (other, it.small) in
+        let zero_there : get_elem? (front ++ zeros) 16 ≡ Some 0 =
+            at_back front zeros 16 (16 - count) (omega only (size, under))
+              ∙ at_replicate (17 - count) (16 - count) 0 (omega only under) in
+        let same : v ≡ 0 = grind_qf only (old, zero_there) in
+        omega only same
+    ]
+
+pub poly1305-load_block-returns-clause-small {𝓁} : poly1305-load_block-returns-clause-small-goal {𝓁}
+poly1305-load_block-returns-clause-small known =
+    let rest = drop known.args.start known.args.message.now in
+    let count = known.if-rest-lt16.count in
+    let left : known.rest.result ≡ length rest =
+        grind_qf only (known.rest.is, known.len.ensures.value, length-drop known.args.start known.args.message.now) in
+    let it : Copied rest count = copied rest count (elim known.if-rest-lt16.branch [
+          inl way ↦ inl (way.count-is ∙ left, subst (λ n. n < 16) left way.if-rest-lt16.is)
+          | inr way ↦ inr (way.count-is, subst (λ n. 16 ≤ n) left way.if-rest-lt16.is)
+        ]) in
+    let done : known.loop-i.i ≡ count = omega only (known.loop-i.is-between, known.loop-i-test.is) in
+    let bytes : known.loop-i.bytes ≡ take count rest ++ replicate (17 - count) 0 =
+        known.loop-i.invariant ∙ ap (λ n. take n rest ++ replicate (17 - n) 0) done in
+    last_small rest count _ it
+      (sym (ap (λ l. get_elem? (set l count 1) 16) bytes) ∙ known.element-bytes-2.is)
+
+pub poly1305-load_block-returns {𝓁} : poly1305-load_block-returns-goal {𝓁}
+poly1305-load_block-returns known =
+    let rest = drop known.args.start known.args.message.now in
+    let count = known.if-rest-lt16.count in
+    let left : known.rest.result ≡ length rest =
+        grind_qf only (known.rest.is, known.len.ensures.value, length-drop known.args.start known.args.message.now) in
+    let it : Copied rest count = copied rest count (elim known.if-rest-lt16.branch [
+          inl way ↦ inl (way.count-is ∙ left, subst (λ n. n < 16) left way.if-rest-lt16.is)
+          | inr way ↦ inr (way.count-is, subst (λ n. 16 ≤ n) left way.if-rest-lt16.is)
+        ]) in
+    let done : known.loop-i.i ≡ count = omega only (known.loop-i.is-between, known.loop-i-test.is) in
+    let bytes : known.loop-i.bytes ≡ take count rest ++ replicate (17 - count) 0 =
+        known.loop-i.invariant ∙ ap (λ n. take n rest ++ replicate (17 - n) 0) done in
+    let final = set known.loop-i.bytes count 1 in
+    let size : length final ≡ 17 = length-set known.loop-i.bytes count 1 ∙ known.ranges-loop-i.bytes-length in
+    let limbs = seventeen final known.element-bytes-2.value size known.element-bytes-2.is in
+    let low = known.load64.ensures.value in
+    let high = known.load64-2.ensures.value in
+    ap (λ n. n + known.load64-2.result * 2 ^ 64 + known.element-bytes-2.value * 2 ^ 128) low
+      ∙ ap (λ n. of_little_endian (take 8 final) + n * 2 ^ 64 + known.element-bytes-2.value * 2 ^ 128) high
+      ∙ limbs
+      ∙ ap (λ l. of_little_endian (set l count 1)) bytes
+      ∙ ap of_little_endian (buffer rest count it)
+      ∙ with_zeros (take 16 rest ++ [ 1 ]) (16 - count)
+
+-- ---- The key
+
+-- Masking a number of two limbs is masking each limb.
+masked : (a b m n : ℕ) → a < 2 ^ 64 → m < 2 ^ 64
+    → bit_and (a + b * 2 ^ 64) (m + n * 2 ^ 64) ≡ bit_and a m + bit_and b n * 2 ^ 64
+masked a b m n small_a small_m =
+    let x = a + b * 2 ^ 64 in
+    let y = m + n * 2 ^ 64 in
+    let low_x : x % 2 ^ 64 ≡ a = omega in
+    let low_y : y % 2 ^ 64 ≡ m = omega in
+    let high_x : x / 2 ^ 64 ≡ b = omega in
+    let high_y : y / 2 ^ 64 ≡ n = omega in
+    let low : bit_and x y % 2 ^ 64 ≡ bit_and a m =
+        bit_and-mod-two-pow 64 x y ∙ ap (λ u. bit_and u (y % 2 ^ 64)) low_x ∙ ap (bit_and a) low_y in
+    let high : bit_and x y / 2 ^ 64 ≡ bit_and b n =
+        bit_and-div-two-pow 64 x y ∙ ap (λ u. bit_and u (y / 2 ^ 64)) high_x ∙ ap (bit_and b) high_y in
+    omega only (low, high)
+
+r_limbs : (key : List ℕ) (a b : ℕ) → length key ≡ 32 → a < 2 ^ 64
+    → a ≡ of_little_endian (take 8 key)
+    → b ≡ of_little_endian (take 8 (drop 8 key))
+    → bit_and a 0x0ffffffc0fffffff + bit_and b 0x0ffffffc0ffffffc * 2 ^ 64 ≡ clamped_r key
+unfolding clamped_r
+r_limbs key a b long small low high =
+    sym (masked a b 0x0ffffffc0fffffff 0x0ffffffc0ffffffc small omega)
+      ∙ ap (λ n. bit_and n 0x0ffffffc0ffffffc0ffffffc0fffffff)
+        (omega only (low, high, sixteen key 0 (omega only long)))
+
+s_limbs : (key : List ℕ) (a b : ℕ) → length key ≡ 32
+    → a ≡ of_little_endian (take 8 (drop 16 key))
+    → b ≡ of_little_endian (take 8 (drop 24 key))
+    → a + b * 2 ^ 64 ≡ key_s key
+unfolding key_s
+s_limbs key a b long low high = omega only (low, high, sixteen key 16 (omega only long))
+
+fourfold : (b : ℕ) → bit_and b 0x0ffffffc0ffffffc % 4 ≡ 0
+fourfold b = bit_and-mod-two-pow 2 b 0x0ffffffc0ffffffc ∙ bit_and-zero (b % 4)
+
+pub poly1305-poly1305-step-h-requires {𝓁} : poly1305-poly1305-step-h-requires-goal {𝓁}
+poly1305-poly1305-step-h-requires known =
+    let low = bit_and-le_right known.load64.result 0x0ffffffc0fffffff in
+    let high = bit_and-le_right known.load64-2.result 0x0ffffffc0ffffffc in
+    (known.loop-i.invariant.0, known.load_block.ensures.small, omega only low, omega only high,
+      fourfold known.load64-2.result)
+
+-- ---- The sum
+
+accumulator-zero : (r : ℕ) (message : List ℕ) → accumulator r message 0 ≡ 0
+unfolding accumulator
+accumulator-zero r message = refl
+
+accumulator-suc : (r : ℕ) (message : List ℕ) (n : ℕ)
+    → accumulator r message (suc n) ≡ (accumulator r message n + message_block message n) * r % p
+unfolding accumulator
+accumulator-suc r message n = refl
+
+message_block_is : (message : List ℕ) (i : ℕ)
+    → message_block message i ≡ of_little_endian (take 16 (drop (16 * i) message) ++ [ 1 ])
+unfolding message_block
+message_block_is message i = refl
+
+-- A sum may be reduced before a step as well as after it.
+reduced_first : (h n r m : ℕ) → (h + n) * r % m ≡ (h % m + n) * r % m
+reduced_first h n r m =
+    sym (mod-mul-mod (h + n) r m)
+      ∙ ap (λ x. x * r % m) (sym (mod-add-mod h m n))
+      ∙ mod-mul-mod (h % m + n) r m
+
+pub poly1305-poly1305-loop-i-init {𝓁} : poly1305-poly1305-loop-i-init-goal {𝓁}
+poly1305-poly1305-loop-i-init known =
+    (omega, sym (accumulator-zero (clamped_r known.args.key.now) known.args.message.now))
+
+pub poly1305-poly1305-loop-i-preserved {𝓁} : poly1305-poly1305-loop-i-preserved-goal {𝓁}
+poly1305-poly1305-loop-i-preserved known =
+    let i = known.loop-i.i in
+    let key = known.args.key.now in
+    let message = known.args.message.now in
+    let h = known.loop-i.h.0 + known.loop-i.h.1 * 2 ^ 64 + known.loop-i.h.2 * 2 ^ 128 in
+    let n = known.load_block.result.0 + known.load_block.result.1 * 2 ^ 64 + known.load_block.result.2 * 2 ^ 128 in
+    let r = bit_and known.load64.result 0x0ffffffc0fffffff
+        + bit_and known.load64-2.result 0x0ffffffc0ffffffc * 2 ^ 64 in
+    let below : i < (length message + 15) / 16 =
+        grind_qf only (known.loop-i-test.is, known.count.is, known.len.ensures.value) in
+    let next : (i + 1) % address_space known.target ≡ suc i =
+        grind only (known.wide_words.address_space, below, known.ranges.message-length) in
+    let r_is : r ≡ clamped_r key =
+        r_limbs key known.load64.result known.load64-2.result known.ranges.key-length known.load64.range
+          known.load64.ensures.value known.load64-2.ensures.value in
+    let n_is : n ≡ message_block message i = known.load_block.ensures.value ∙ sym (message_block_is message i) in
+    (known.step-h.ensures.small,
+      known.step-h.ensures.value
+        ∙ reduced_first h n r p
+        ∙ ap (λ a. (a + n) * r % p) known.loop-i.invariant.1
+        ∙ ap (λ b. (accumulator (clamped_r key) message i + b) * r % p) n_is
+        ∙ ap (λ x. (accumulator (clamped_r key) message i + message_block message i) * x % p) r_is
+        ∙ sym (accumulator-suc (clamped_r key) message i)
+        ∙ sym (ap (accumulator (clamped_r key) message) next))
+
+pub poly1305-poly1305-returns {𝓁} : poly1305-poly1305-returns-goal {𝓁}
+unfolding poly1305
+poly1305-poly1305-returns known =
+    let key = known.args.key.now in
+    let message = known.args.message.now in
+    let count : known.loop-i.i ≡ (length message + 15) / 16 =
+        grind_qf only (known.loop-i.is-between, known.loop-i-test.is, known.count.is, known.len.ensures.value) in
+    let s_is : known.load64-3.result + known.load64-4.result * 2 ^ 64 ≡ key_s key =
+        s_limbs key known.load64-3.result known.load64-4.result known.ranges.key-length
+          known.load64-3.ensures.value known.load64-4.ensures.value in
+    known.finish.ensures.value
+      ∙ ap (λ a. little_endian 16 (a + (known.load64-3.result + known.load64-4.result * 2 ^ 64)))
+        (known.loop-i.invariant.1 ∙ ap (accumulator (clamped_r key) message) count)
+      ∙ ap (λ s. little_endian 16 (accumulator (clamped_r key) message ((length message + 15) / 16) + s)) s_is

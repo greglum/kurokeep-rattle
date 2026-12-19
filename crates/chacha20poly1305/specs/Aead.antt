@@ -1,0 +1,58 @@
+-- The AEAD of RFC 8439 (sections 2.6 and 2.8), over mathematical values.
+
+from Rattle.chacha20poly1305.specs.Chacha20 use block, encrypt
+from Rattle.chacha20poly1305.specs.Poly1305 use poly1305
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next, written_next
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian, rotate_left
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append, lengths, replicate, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Section 2.6: the one-time key for Poly1305 is the first 32 bytes of the block with counter 0.
+unfoldable pub one_time_key : (key nonce : List ℕ) → List ℕ
+one_time_key key nonce = take 32 (block key 0 nonce)
+
+-- Section 2.8, pad16: the fewest zeros that bring `n` bytes to a multiple of 16.
+abbrev pub padding : ℕ → List ℕ
+padding n = replicate ((16 - n % 16) % 16) 0
+
+-- Section 2.8: what the tag is computed from. The two lengths take 8 bytes each, the lowest first.
+unfoldable pub mac_data : (aad ciphertext : List ℕ) → List ℕ
+mac_data aad ciphertext =
+    aad ++ padding (length aad) ++ ciphertext ++ padding (length ciphertext)
+        ++ little_endian 8 (length aad) ++ little_endian 8 (length ciphertext)
+
+unfoldable pub tag : (key nonce aad ciphertext : List ℕ) → List ℕ
+tag key nonce aad ciphertext = poly1305 (one_time_key key nonce) (mac_data aad ciphertext)
+
+-- Section 2.8: the ciphertext, encrypted from counter 1 on, and then its tag of 16 bytes.
+unfoldable pub seal : (key nonce aad plaintext : List ℕ) → List ℕ
+seal key nonce aad plaintext =
+    let ciphertext = encrypt key 1 nonce plaintext in
+    ciphertext ++ tag key nonce aad ciphertext
+
+-- Whether two lists of bytes are the same.
+abbrev pub same_bytes : List ℕ → List ℕ → Bool
+same_bytes [] [] = true
+same_bytes [] (_ ∷ _) = false
+same_bytes (_ ∷ _) [] = false
+same_bytes (x ∷ xs) (y ∷ ys) = eqb x y && same_bytes xs ys
+
+-- Section 2.8: the last 16 bytes are the tag that came. Compute the tag of what is before them,
+-- compare, and decrypt only if the two are the same. Fewer than 16 bytes hold no tag.
+-- (The code calls this `open`, which is a reserved word here.)
+unfoldable pub unseal : (key nonce aad sealed : List ℕ) → Option (List ℕ)
+unseal key nonce aad sealed =
+    let ciphertext = take (length sealed - 16) sealed in
+    let received = drop (length sealed - 16) sealed in
+    cond (leb 16 (length sealed) && same_bytes received (tag key nonce aad ciphertext))
+      (Some (encrypt key 1 nonce ciphertext))
+      None
