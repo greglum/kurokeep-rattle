@@ -4,7 +4,7 @@ A milestone is done when its gate passes on a verified build (`bazel build`, no 
 
 | # | Milestone | Gate |
 | --- | --- | --- |
-| M0 | Toolchain | Pinned Rattle compiler bootstraps in the container. A proved TCP echo server runs |
+| M0 | Toolchain | Pinned Rattle compiler bootstraps in the container. A verified TCP echo server runs. **Done 2026-12-19** |
 | M1 | Text (L0) | `json`, `base64`, `hex`, `utf8` proved. JSON passes the JSONTestSuite cases |
 | M2 | Crypto (L1) | Every primitive passes its published vectors and Wycheproof cases |
 | M3 | PKI (L2) | Chain validation passes a public path-validation suite |
