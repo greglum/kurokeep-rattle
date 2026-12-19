@@ -1,0 +1,113 @@
+-- X25519 as RFC 7748 defines it (section 5), on lists of 32 bytes.
+
+from Rattle.x25519.specs.Field use field_add, field_inverse, field_mul, field_sub, p
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next, written_next
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append, lengths, replicate, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Section 5: decoding and encoding
+
+-- decodeUCoordinate with bits = 255: the top bit of the last byte is cleared, and the bytes are
+-- read with the lowest first. The result may be p or more.
+unfoldable pub decode_u_coordinate : List ℕ → ℕ
+decode_u_coordinate u = of_little_endian (set u 31 (bit_and (get_or u 31 0) 127))
+
+-- decodeScalar25519: the low 3 bits are cleared, bit 255 is cleared, and bit 254 is set.
+unfoldable pub clamp : List ℕ → List ℕ
+clamp k = set (set k 0 (bit_and (get_or k 0 0) 248)) 31 (bit_or (bit_and (get_or k 31 0) 127) 64)
+
+unfoldable pub decode_scalar : List ℕ → ℕ
+decode_scalar k = of_little_endian (clamp k)
+
+-- encodeUCoordinate: 32 bytes, the lowest first.
+unfoldable pub encode_u_coordinate : ℕ → List ℕ
+encode_u_coordinate u = little_endian 32 (u % p)
+
+-- ---- Section 5: the Montgomery ladder
+
+-- (A - 2) / 4 for curve25519, whose A is 486662.
+abbrev pub a24 : ℕ
+a24 = 121665
+
+-- The variables that the RFC's loop changes.
+pub record Ladder : Type 0 where
+  pub x_2 : ℕ
+  pub z_2 : ℕ
+  pub x_3 : ℕ
+  pub z_3 : ℕ
+  pub swap : ℕ
+
+-- The two parts of cswap(swap, a, b).
+unfoldable pub cswap_first : (swap a b : ℕ) → ℕ
+cswap_first swap a b = cond (eqb swap 1) b a
+
+unfoldable pub cswap_second : (swap a b : ℕ) → ℕ
+cswap_second swap a b = cond (eqb swap 1) a b
+
+-- The body of the loop after its swaps: one doubling and one addition.
+unfoldable pub double_and_add : (x_1 k_t x_2 z_2 x_3 z_3 : ℕ) → Ladder
+double_and_add x_1 k_t x_2 z_2 x_3 z_3 =
+    let A = field_add x_2 z_2 in
+    let AA = field_mul A A in
+    let B = field_sub x_2 z_2 in
+    let BB = field_mul B B in
+    let E = field_sub AA BB in
+    let C = field_add x_3 z_3 in
+    let D = field_sub x_3 z_3 in
+    let DA = field_mul D A in
+    let CB = field_mul C B in
+    let sum = field_add DA CB in
+    let difference = field_sub DA CB in
+    record {
+      x_2 = field_mul AA BB;
+      z_2 = field_mul E (field_add AA (field_mul a24 E));
+      x_3 = field_mul sum sum;
+      z_3 = field_mul x_1 (field_mul difference difference);
+      swap = k_t;
+    }
+
+-- One pass of the loop, for the scalar's bit k_t.
+unfoldable pub ladder_step : (x_1 k_t : ℕ) → Ladder → Ladder
+ladder_step x_1 k_t s =
+    let swap = bit_xor s.swap k_t in
+    double_and_add x_1 k_t
+      (cswap_first swap s.x_2 s.x_3)
+      (cswap_first swap s.z_2 s.z_3)
+      (cswap_second swap s.x_2 s.x_3)
+      (cswap_second swap s.z_2 s.z_3)
+
+-- The state after `n` passes. Pass number n, counting from 0, is for bit t = 254 - n.
+unfoldable pub ladder : (k u n : ℕ) → Ladder
+ladder k u zero = record { x_2 = 1; z_2 = 0; x_3 = u; z_3 = 1; swap = 0 }
+ladder k u (suc n) = ladder_step u (k / 2 ^ (254 - n) % 2) (ladder k u n)
+
+-- All 255 passes, the last swap, and x_2 * z_2 ^ (p - 2).
+unfoldable pub scalar_multiply : (k u : ℕ) → ℕ
+scalar_multiply k u =
+    let s = ladder k u 255 in
+    field_mul (cswap_first s.swap s.x_2 s.x_3) (field_inverse (cswap_first s.swap s.z_2 s.z_3))
+
+-- A u coordinate of p or more goes into the ladder as it is, as in the RFC's pseudocode.
+unfoldable pub x25519 : (scalar u : List ℕ) → List ℕ
+x25519 scalar u = encode_u_coordinate (scalar_multiply (decode_scalar scalar) (decode_u_coordinate u))
+
+-- Section 4.1: the base point has u = 9.
+unfoldable pub base_point : List ℕ
+base_point = 9 ∷ replicate 31 0
+
+-- ---- The check on a shared secret (section 6.1)
+
+-- Whether each byte is 0.
+abbrev pub all_zero : List ℕ → Bool
+all_zero [] = true
+all_zero (byte ∷ rest) = eqb byte 0 && all_zero rest

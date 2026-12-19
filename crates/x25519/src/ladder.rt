@@ -1,0 +1,144 @@
+//! The X25519 function: RFC 7748, section 5.
+//!
+//! Nothing here branches on a byte of the scalar or of the point, or uses one as an index.
+
+use crate::bytes::{load, store};
+use crate::field::{add, mul, mul_a24, reduce, square, sub, Element};
+use crate::inverse::inverse;
+use std::hint::black_box;
+
+/// The RFC's `x_2`, `z_2`, `x_3`, `z_3` and `swap`.
+type State = (Element, Element, Element, Element, u64);
+
+/// `(a, b)` if `mask` is 0, and `(b, a)` if all its bits are 1.
+#[total]
+fn swap_word(mask: u64, a: u64, b: u64) -> (u64, u64)
+    ensures keeps { mask ≡ 0 → (result.0 ≡ a) × (result.1 ≡ b) }
+    ensures swaps { mask ≡ 2 ^ 64 - 1 → (result.0 ≡ b) × (result.1 ≡ a) }
+{
+    let difference = mask & (a ^ b);
+    (a ^ difference, b ^ difference)
+}
+
+/// The RFC's `cswap`. `black_box` keeps the compiler from turning the mask into a branch.
+#[total]
+fn cswap(swap: u64, a: Element, b: Element) -> (Element, Element)
+    requires { swap ≤ 1 }
+    ensures first { specs.value result.0 ≡ specs.cswap_first swap (specs.value a) (specs.value b) }
+    ensures second { specs.value result.1 ≡ specs.cswap_second swap (specs.value a) (specs.value b) }
+{
+    let mask = black_box(swap.wrapping_neg());
+    let (a0, b0) = swap_word(mask, a.0, b.0);
+    let (a1, b1) = swap_word(mask, a.1, b.1);
+    let (a2, b2) = swap_word(mask, a.2, b.2);
+    let (a3, b3) = swap_word(mask, a.3, b.3);
+    ((a0, a1, a2, a3), (b0, b1, b2, b3))
+}
+
+/// The body of the RFC's loop after its swaps.
+#[total]
+fn double_and_add(x_1: Element, bit: u64, x_2: Element, z_2: Element, x_3: Element, z_3: Element) -> State
+    ensures {
+        specs.state result
+            ≡ specs.double_and_add (specs.value x_1) bit
+                (specs.value x_2) (specs.value z_2) (specs.value x_3) (specs.value z_3)
+    }
+{
+    let a = add(x_2, z_2);
+    let aa = square(a);
+    let b = sub(x_2, z_2);
+    let bb = square(b);
+    let e = sub(aa, bb);
+    let c = add(x_3, z_3);
+    let d = sub(x_3, z_3);
+    let da = mul(d, a);
+    let cb = mul(c, b);
+    let sum = add(da, cb);
+    let difference = sub(da, cb);
+    let squared = square(difference);
+    let e_24 = mul_a24(e);
+    let aa_e = add(aa, e_24);
+    let x_4 = mul(aa, bb);
+    let z_4 = mul(e, aa_e);
+    let x_5 = square(sum);
+    let z_5 = mul(x_1, squared);
+    (x_4, z_4, x_5, z_5, bit)
+}
+
+/// One pass of the loop, for the scalar's next bit.
+#[total]
+fn ladder_step(x_1: Element, bit: u64, s: State) -> State
+    requires { bit ≤ 1 × s.4 ≤ 1 }
+    ensures { specs.state result ≡ specs.ladder_step (specs.value x_1 % specs.p) bit (specs.state s) }
+{
+    let swap = s.4 ^ bit;
+    let (x_2, x_3) = cswap(swap, s.0, s.2);
+    let (z_2, z_3) = cswap(swap, s.1, s.3);
+    double_and_add(x_1, bit, x_2, z_2, x_3, z_3)
+}
+
+/// Bit `t` of a scalar, where `t` is no secret.
+#[total]
+fn scalar_bit(k: &[u8; 32], t: usize) -> u64
+    requires { t < 256 }
+    ensures { result ≡ specs.of_little_endian k.now / 2 ^ t % 2 }
+{
+    ((k[t / 8] >> (t % 8)) % 2) as u64
+}
+
+/// All 255 passes, the last swap, and the division.
+#[total]
+fn scalar_multiply(k: &[u8; 32], u: Element) -> Element
+    ensures {
+        specs.value result % specs.p
+            ≡ specs.scalar_multiply (specs.of_little_endian k.now) (specs.value u % specs.p)
+    }
+{
+    let mut s = ((1, 0, 0, 0), (0, 0, 0, 0), u, (1, 0, 0, 0), 0);
+    for n in 0..255usize {
+        s = ladder_step(u, scalar_bit(k, 254 - n), s);
+    }
+    let (x_2, _) = cswap(s.4, s.0, s.2);
+    let (z_2, _) = cswap(s.4, s.1, s.3);
+    mul(x_2, inverse(z_2))
+}
+
+/// Section 5: the scalar's bytes, with the bits cleared and set that the RFC names.
+#[total]
+fn clamp(scalar: &[u8; 32]) -> [u8; 32]
+    ensures { result ≡ specs.clamp scalar.now }
+{
+    let mut k = *scalar;
+    k[0] = scalar[0] & 248;
+    k[31] = (scalar[31] & 127) | 64;
+    k
+}
+
+/// Section 5: the u coordinate, without the top bit of its last byte.
+#[total]
+fn decode_u_coordinate(u: &[u8; 32]) -> Element
+    ensures { specs.value result ≡ specs.decode_u_coordinate u.now }
+{
+    let mut bytes = *u;
+    bytes[31] = u[31] & 127;
+    load(&bytes)
+}
+
+/// Section 5: the X25519 function. A caller has to refuse a result of zeros where its protocol
+/// asks for that, as TLS 1.3 does: see `is_zero_fixed`.
+#[total]
+pub fn x25519(scalar: &[u8; 32], u: &[u8; 32]) -> [u8; 32]
+    ensures { result ≡ specs.x25519 scalar.now u.now }
+{
+    store(reduce(scalar_multiply(&clamp(scalar), decode_u_coordinate(u))))
+}
+
+/// Section 6.1: the public key of a scalar, which is X25519 at the base point u = 9.
+#[total]
+pub fn public_key(scalar: &[u8; 32]) -> [u8; 32]
+    ensures { result ≡ specs.x25519 scalar.now specs.base_point }
+{
+    let mut base = [0; 32];
+    base[0] = 9;
+    x25519(scalar, &base)
+}

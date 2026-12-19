@@ -1,0 +1,383 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Ladder ⦃this_target : ThisTarget⦄ where
+
+-- The Montgomery ladder, and the functions around it (RFC 7748, section 5).
+
+from Rattle.x25519.crate.needs use
+    ladder-clamp-returns-goal, ladder-cswap-returns-clause-first-goal, ladder-cswap-returns-clause-second-goal,
+    ladder-decode_u_coordinate-returns-goal, ladder-double_and_add-returns-goal,
+    ladder-ladder_step-returns-goal, ladder-public_key-returns-goal, ladder-scalar_multiply-loop-n-init-goal,
+    ladder-scalar_multiply-loop-n-preserved-goal, ladder-scalar_multiply-returns-goal,
+    ladder-swap_word-returns-clause-keeps-goal, ladder-swap_word-returns-clause-swaps-goal,
+    ladder-x25519-returns-goal
+from Rattle.x25519.specs.Field use field_add, field_inverse, field_mul, field_sub, p
+from Rattle.x25519.specs.Held use Words, state, value, words
+from Rattle.x25519.specs.Rfc7748 use
+    Ladder, a24, base_point, clamp, cswap_first, cswap_second, decode_scalar, decode_u_coordinate,
+    double_and_add, encode_u_coordinate, ladder, ladder_step, scalar_multiply, x25519
+from Rattle.x25519.crate.proofs.Inverse use power_mod
+from RattleLanguage.Target use address_space
+from native.Bits use
+    bit_and-two-pow-sub-one, bit_and_comm, bit_xor-lt-two-pow, bit_xor-zero, bit_xor_cancel_left,
+    bit_xor_comm, zero-bit_and
+from native.Nat use add-mod-mod, mod-add-mod, mod-eq_of_lt, mod-mod, mod-mul-mod, mul-mod-mod
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next, written_next
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append, lengths, replicate, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- An element that was read, as the specification reads it.
+read : (xs : List ℕ) (i v : ℕ) → get_elem? xs i ≡ Some v → get_or xs i 0 ≡ v
+read xs i v found =
+    let below : i < length xs = at_bound xs i found in
+    let same : Some (get_or xs i 0) ≡ Some v = sym (get_elem?-eq-get_or xs 0 below) ∙ found in
+    cc only same
+
+-- ---- The swap
+
+pub ladder-swap_word-returns-clause-keeps {𝓁} : ladder-swap_word-returns-clause-keeps-goal {𝓁}
+ladder-swap_word-returns-clause-keeps known none =
+    let a = known.args.a in
+    let b = known.args.b in
+    let zero_mask : known.difference.result ≡ 0 =
+        known.difference.is ∙ ap (λ m. bit_and m (bit_xor a b)) none ∙ zero-bit_and (bit_xor a b) in
+    (ap (bit_xor a) zero_mask ∙ bit_xor-zero a, ap (bit_xor b) zero_mask ∙ bit_xor-zero b)
+
+pub ladder-swap_word-returns-clause-swaps {𝓁} : ladder-swap_word-returns-clause-swaps-goal {𝓁}
+ladder-swap_word-returns-clause-swaps known all =
+    let a = known.args.a in
+    let b = known.args.b in
+    let x = bit_xor a b in
+    let small : x < 2 ^ 64 = bit_xor-lt-two-pow 64 a b known.ranges.a known.ranges.b in
+    let whole : known.difference.result ≡ x =
+        known.difference.is ∙ ap (λ m. bit_and m x) all ∙ bit_and_comm (2 ^ 64 - 1) x
+          ∙ bit_and-two-pow-sub-one 64 x ∙ mod-eq_of_lt small in
+    (ap (bit_xor a) whole ∙ bit_xor_cancel_left a b,
+      ap (bit_xor b) (whole ∙ bit_xor_comm a b) ∙ bit_xor_cancel_left b a)
+
+-- What the mask for `swap` does to one word of each number.
+word : (swap mask a b r s : ℕ) → swap ≤ 1 → mask ≡ (2 ^ 64 - swap) % 2 ^ 64
+    → (mask ≡ 0 → (r ≡ a) × (s ≡ b))
+    → (mask ≡ 2 ^ 64 - 1 → (r ≡ b) × (s ≡ a))
+    → (r ≡ cond (eqb swap 1) b a) × (s ≡ cond (eqb swap 1) a b)
+word zero mask a b r s _ is keeps _ = keeps is
+word (suc zero) mask a b r s _ is _ swaps = swaps is
+word (suc (suc n)) mask a b r s small _ _ _ = absurd omega
+
+-- To choose each word is to choose the number.
+choose : (c : Bool) (a b : Words)
+    → words (cond c a.0 b.0) (cond c a.1 b.1) (cond c a.2 b.2) (cond c a.3 b.3) ≡ cond c (value a) (value b)
+choose true a b = refl
+choose false a b = refl
+
+words_same : (a0 a1 a2 a3 b0 b1 b2 b3 : ℕ) → a0 ≡ b0 → a1 ≡ b1 → a2 ≡ b2 → a3 ≡ b3
+    → words a0 a1 a2 a3 ≡ words b0 b1 b2 b3
+words_same a0 a1 a2 a3 b0 b1 b2 b3 e0 e1 e2 e3 = omega only (e0, e1, e2, e3)
+
+pub ladder-cswap-returns-clause-first {𝓁} : ladder-cswap-returns-clause-first-goal {𝓁}
+unfolding cswap_first
+ladder-cswap-returns-clause-first known =
+    let a = known.args.a in
+    let b = known.args.b in
+    let mask = known.black_box-mask.ensures.value ∙ known.wrapping_neg.ensures.value in
+    let w0 = word known.args.swap _ a.0 b.0 _ _ known.requires mask
+        known.swap_word-a0.ensures.keeps known.swap_word-a0.ensures.swaps in
+    let w1 = word known.args.swap _ a.1 b.1 _ _ known.requires mask
+        known.swap_word-a1.ensures.keeps known.swap_word-a1.ensures.swaps in
+    let w2 = word known.args.swap _ a.2 b.2 _ _ known.requires mask
+        known.swap_word-a2.ensures.keeps known.swap_word-a2.ensures.swaps in
+    let w3 = word known.args.swap _ a.3 b.3 _ _ known.requires mask
+        known.swap_word-a3.ensures.keeps known.swap_word-a3.ensures.swaps in
+    words_same _ _ _ _ _ _ _ _ w0.0 w1.0 w2.0 w3.0 ∙ choose (eqb known.args.swap 1) b a
+
+pub ladder-cswap-returns-clause-second {𝓁} : ladder-cswap-returns-clause-second-goal {𝓁}
+unfolding cswap_second
+ladder-cswap-returns-clause-second known =
+    let a = known.args.a in
+    let b = known.args.b in
+    let mask = known.black_box-mask.ensures.value ∙ known.wrapping_neg.ensures.value in
+    let w0 = word known.args.swap _ a.0 b.0 _ _ known.requires mask
+        known.swap_word-a0.ensures.keeps known.swap_word-a0.ensures.swaps in
+    let w1 = word known.args.swap _ a.1 b.1 _ _ known.requires mask
+        known.swap_word-a1.ensures.keeps known.swap_word-a1.ensures.swaps in
+    let w2 = word known.args.swap _ a.2 b.2 _ _ known.requires mask
+        known.swap_word-a2.ensures.keeps known.swap_word-a2.ensures.swaps in
+    let w3 = word known.args.swap _ a.3 b.3 _ _ known.requires mask
+        known.swap_word-a3.ensures.keeps known.swap_word-a3.ensures.swaps in
+    words_same _ _ _ _ _ _ _ _ w0.1 w1.1 w2.1 w3.1 ∙ choose (eqb known.args.swap 1) a b
+
+-- ---- An operand may be reduced modulo p before an operation
+
+add_of : (a b a' b' : ℕ) → a % p ≡ a' → b % p ≡ b' → field_add a b ≡ field_add a' b'
+unfolding field_add
+add_of a b a' b' first second =
+    sym (mod-add-mod a p b) ∙ sym (add-mod-mod (a % p) b p)
+      ∙ ap (λ x. (x + b % p) % p) first ∙ ap (λ y. (a' + y) % p) second
+
+sub_of : (a b a' b' : ℕ) → a % p ≡ a' → b % p ≡ b' → field_sub a b ≡ field_sub a' b'
+unfolding field_sub
+sub_of a b a' b' first second =
+    sym (mod-add-mod a p (p - b % p))
+      ∙ ap (λ x. (x + (p - b % p)) % p) first
+      ∙ ap (λ y. (a' + (p - y)) % p) (sym (mod-mod b p) ∙ ap (λ y. y % p) second)
+
+mul_right : (a b b' : ℕ) → b % p ≡ b' → field_mul a b ≡ field_mul a b'
+unfolding field_mul
+mul_right a b b' second = sym (mul-mod-mod a b p) ∙ ap (λ y. a * y % p) second
+
+mul_of : (a b a' b' : ℕ) → a % p ≡ a' → b % p ≡ b' → field_mul a b ≡ field_mul a' b'
+unfolding field_mul
+mul_of a b a' b' first second =
+    sym (mod-mul-mod a b p) ∙ ap (λ x. x * b % p) first
+      ∙ sym (mul-mod-mod a' b p) ∙ ap (λ y. a' * y % p) second
+
+inverse_of : (a a' : ℕ) → a % p ≡ a' → field_inverse a ≡ field_inverse a'
+unfolding field_inverse
+inverse_of a a' same = power_mod a (p - 2) p ∙ ap (λ x. x ^ (p - 2) % p) same
+
+-- ---- One pass of the loop
+
+ladder_same : (a b : Ladder) → a.x_2 ≡ b.x_2 → a.z_2 ≡ b.z_2 → a.x_3 ≡ b.x_3 → a.z_3 ≡ b.z_3
+    → a.swap ≡ b.swap → a ≡ b
+ladder_same a b x z u w s = λ i. record { x_2 = x i; z_2 = z i; x_3 = u i; z_3 = w i; swap = s i }
+
+pub ladder-double_and_add-returns {𝓁} : ladder-double_and_add-returns-goal {𝓁}
+unfolding double_and_add
+ladder-double_and_add-returns known =
+    let a = known.add-a.ensures.value in
+    let aa = known.square-aa.ensures.value ∙ mul_of _ _ _ _ a a in
+    let b = known.sub-b.ensures.value in
+    let bb = known.square-bb.ensures.value ∙ mul_of _ _ _ _ b b in
+    let e = known.sub-e.ensures.value ∙ sub_of _ _ _ _ aa bb in
+    let c = known.add-c.ensures.value in
+    let d = known.sub-d.ensures.value in
+    let da = known.mul-da.ensures.value ∙ mul_of _ _ _ _ d a in
+    let cb = known.mul-cb.ensures.value ∙ mul_of _ _ _ _ c b in
+    let sum = known.add-sum.ensures.value ∙ add_of _ _ _ _ da cb in
+    let difference = known.sub-difference.ensures.value ∙ sub_of _ _ _ _ da cb in
+    let squared = known.square-squared.ensures.value ∙ mul_of _ _ _ _ difference difference in
+    let e_24 = known.mul_a24-e_24.ensures.value ∙ mul_right a24 _ _ e in
+    let aa_e = known.add-aa_e.ensures.value ∙ add_of _ _ _ _ aa e_24 in
+    ladder_same _ _
+      (known.mul-x_4.ensures.value ∙ mul_of _ _ _ _ aa bb)
+      (known.mul-z_4.ensures.value ∙ mul_of _ _ _ _ e aa_e)
+      (known.square-x_5.ensures.value ∙ mul_of _ _ _ _ sum sum)
+      (known.mul-z_5.ensures.value ∙ mul_right (value known.args.x_1) _ _ squared)
+      refl
+
+mod_field_mul : (a b : ℕ) → field_mul a b % p ≡ field_mul a b
+unfolding field_mul
+mod_field_mul a b = mod-mod (a * b) p
+
+-- The same, when each number that goes in is reduced first.
+double_and_add_of : (x_1 k x_2 z_2 x_3 z_3 : ℕ)
+    → double_and_add x_1 k x_2 z_2 x_3 z_3 ≡ double_and_add (x_1 % p) k (x_2 % p) (z_2 % p) (x_3 % p) (z_3 % p)
+unfolding double_and_add
+double_and_add_of x_1 k x_2 z_2 x_3 z_3 =
+    let after : (x a b c d : ℕ) → Ladder = λ x a b c d.
+        let aa = field_mul a a in
+        let bb = field_mul b b in
+        let e = field_sub aa bb in
+        let da = field_mul d a in
+        let cb = field_mul c b in
+        record {
+          x_2 = field_mul aa bb;
+          z_2 = field_mul e (field_add aa (field_mul a24 e));
+          x_3 = field_mul (field_add da cb) (field_add da cb);
+          z_3 = field_mul x (field_mul (field_sub da cb) (field_sub da cb));
+          swap = k;
+        } in
+    let a = add_of x_2 z_2 (x_2 % p) (z_2 % p) refl refl in
+    let b = sub_of x_2 z_2 (x_2 % p) (z_2 % p) refl refl in
+    let c = add_of x_3 z_3 (x_3 % p) (z_3 % p) refl refl in
+    let d = sub_of x_3 z_3 (x_3 % p) (z_3 % p) refl refl in
+    let inputs : after x_1 (field_add x_2 z_2) (field_sub x_2 z_2) (field_add x_3 z_3) (field_sub x_3 z_3)
+        ≡ after x_1 (field_add (x_2 % p) (z_2 % p)) (field_sub (x_2 % p) (z_2 % p))
+          (field_add (x_3 % p) (z_3 % p)) (field_sub (x_3 % p) (z_3 % p)) =
+        λ i. after x_1 (a i) (b i) (c i) (d i) in
+    inputs ∙ ladder_same _ _ refl refl refl (mul_of x_1 _ (x_1 % p) _ refl (mod_field_mul _ _)) refl
+
+choose_mod : (c : Bool) (a b : ℕ) → cond c a b % p ≡ cond c (a % p) (b % p)
+choose_mod true a b = refl
+choose_mod false a b = refl
+
+first_mod : (swap a b : ℕ) → cswap_first swap a b % p ≡ cswap_first swap (a % p) (b % p)
+unfolding cswap_first
+first_mod swap a b = choose_mod (eqb swap 1) b a
+
+second_mod : (swap a b : ℕ) → cswap_second swap a b % p ≡ cswap_second swap (a % p) (b % p)
+unfolding cswap_second
+second_mod swap a b = choose_mod (eqb swap 1) a b
+
+pub ladder-ladder_step-returns {𝓁} : ladder-ladder_step-returns-goal {𝓁}
+unfolding ladder_step
+ladder-ladder_step-returns known =
+    let s = known.args.s in
+    let bit = known.args.bit in
+    let x_1 = value known.args.x_1 in
+    let swap = known.swap.result in
+    let x2 = ap (λ n. n % p) known.cswap-x_2.ensures.first ∙ first_mod swap (value s.0) (value s.2) in
+    let z2 = ap (λ n. n % p) known.cswap-z_2.ensures.first ∙ first_mod swap (value s.1) (value s.3) in
+    let x3 = ap (λ n. n % p) known.cswap-x_2.ensures.second ∙ second_mod swap (value s.0) (value s.2) in
+    let z3 = ap (λ n. n % p) known.cswap-z_2.ensures.second ∙ second_mod swap (value s.1) (value s.3) in
+    known.double_and_add.ensures.value
+      ∙ double_and_add_of x_1 bit _ _ _ _
+      ∙ (λ i. double_and_add (x_1 % p) bit (x2 i) (z2 i) (x3 i) (z3 i))
+      ∙ ap (λ w. double_and_add (x_1 % p) bit
+          (cswap_first w (value s.0 % p) (value s.2 % p)) (cswap_first w (value s.1 % p) (value s.3 % p))
+          (cswap_second w (value s.0 % p) (value s.2 % p)) (cswap_second w (value s.1 % p) (value s.3 % p)))
+        known.swap.is
+
+-- ---- The whole ladder
+
+ladder-zero : (k u : ℕ)
+    → ladder k u 0 ≡ record { x_2 = 1; z_2 = 0; x_3 = u; z_3 = 1; swap = 0 }
+unfolding ladder
+ladder-zero k u = refl
+
+ladder-suc : (k u n : ℕ) → ladder k u (suc n) ≡ ladder_step u (k / 2 ^ (254 - n) % 2) (ladder k u n)
+unfolding ladder
+ladder-suc k u n = refl
+
+step-swap : (x k : ℕ) (s : Ladder) → (ladder_step x k s).swap ≡ k
+unfolding ladder_step double_and_add
+step-swap x k s = refl
+
+pub ladder-scalar_multiply-loop-n-init {𝓁} : ladder-scalar_multiply-loop-n-init-goal {𝓁}
+ladder-scalar_multiply-loop-n-init known =
+    (omega, sym (ladder-zero (of_little_endian known.args.k.now) (value known.args.u % p)))
+
+pub ladder-scalar_multiply-loop-n-preserved {𝓁} : ladder-scalar_multiply-loop-n-preserved-goal {𝓁}
+ladder-scalar_multiply-loop-n-preserved known =
+    let n = known.loop-n.n in
+    let k = of_little_endian known.args.k.now in
+    let u = value known.args.u % p in
+    let bit = known.scalar_bit.result in
+    let next : (n + 1) % address_space known.target ≡ suc n =
+        grind only (known.wide_words.address_space, known.loop-n-test.is) in
+    let held : known.ladder_step-s.result.4 ≡ bit =
+        ap (λ (l : Ladder). l.swap) known.ladder_step-s.ensures.value ∙ step-swap u bit (state known.loop-n.s) in
+    (omega only (held, known.scalar_bit.ensures.value),
+      known.ladder_step-s.ensures.value
+        ∙ ap (ladder_step u bit) known.loop-n.invariant.1
+        ∙ ap (λ b. ladder_step u b (ladder k u n)) known.scalar_bit.ensures.value
+        ∙ sym (ladder-suc k u n)
+        ∙ ap (ladder k u) (sym next))
+
+-- The last swap and the division, for any state.
+finish : Ladder → ℕ
+finish s = field_mul (cswap_first s.swap s.x_2 s.x_3) (field_inverse (cswap_first s.swap s.z_2 s.z_3))
+
+scalar_multiply_is : (k u : ℕ) → scalar_multiply k u ≡ finish (ladder k u 255)
+unfolding scalar_multiply finish
+scalar_multiply_is k u = refl
+
+pub ladder-scalar_multiply-returns {𝓁} : ladder-scalar_multiply-returns-goal {𝓁}
+unfolding finish
+ladder-scalar_multiply-returns known =
+    let s = known.loop-n.s in
+    let k = of_little_endian known.args.k.now in
+    let u = value known.args.u % p in
+    let all : known.loop-n.n ≡ 255 = omega only (known.loop-n.is-between, known.loop-n-test.is) in
+    let x2 = ap (λ n. n % p) known.cswap-x_2.ensures.first ∙ first_mod s.4 (value s.0) (value s.2) in
+    let z2 = ap (λ n. n % p) known.cswap-z_2.ensures.first ∙ first_mod s.4 (value s.1) (value s.3) in
+    known.mul.ensures.value
+      ∙ mul_of _ _ _ _ x2 (known.inverse.ensures.value ∙ inverse_of _ _ z2)
+      ∙ ap finish (known.loop-n.invariant.1 ∙ ap (ladder k u) all)
+      ∙ sym (scalar_multiply_is k u)
+
+-- ---- A u coordinate may be reduced before the ladder
+
+abbrev mod_state : Ladder → Ladder
+mod_state s = record {
+  x_2 = s.x_2 % p;
+  z_2 = s.z_2 % p;
+  x_3 = s.x_3 % p;
+  z_3 = s.z_3 % p;
+  swap = s.swap;
+}
+
+-- One pass depends on its numbers only modulo p.
+step_of : (x k : ℕ) (s : Ladder) → ladder_step x k s ≡ ladder_step (x % p) k (mod_state s)
+unfolding ladder_step
+step_of x k s =
+    let w = bit_xor s.swap k in
+    double_and_add_of x k _ _ _ _
+      ∙ (λ i. double_and_add (x % p) k (first_mod w s.x_2 s.x_3 i) (first_mod w s.z_2 s.z_3 i)
+          (second_mod w s.x_2 s.x_3 i) (second_mod w s.z_2 s.z_3 i))
+
+next_same : (k u n : ℕ) → mod_state (ladder k u n) ≡ mod_state (ladder k (u % p) n)
+    → ladder k u (suc n) ≡ ladder k (u % p) (suc n)
+next_same k u n before =
+    let bit = k / 2 ^ (254 - n) % 2 in
+    ladder-suc k u n
+      ∙ step_of u bit (ladder k u n)
+      ∙ ap (ladder_step (u % p) bit) before
+      ∙ ap (λ x. ladder_step x bit (mod_state (ladder k (u % p) n))) (sym (mod-mod u p))
+      ∙ sym (step_of (u % p) bit (ladder k (u % p) n))
+      ∙ sym (ladder-suc k (u % p) n)
+
+states_same : (k u n : ℕ) → mod_state (ladder k u n) ≡ mod_state (ladder k (u % p) n)
+states_same k u zero =
+    ap mod_state (ladder-zero k u)
+      ∙ ladder_same _ _ refl refl (sym (mod-mod u p)) refl refl
+      ∙ sym (ap mod_state (ladder-zero k (u % p)))
+states_same k u (suc n) = ap mod_state (next_same k u n (states_same k u n))
+
+scalar_multiply_mod : (k u : ℕ) → scalar_multiply k u ≡ scalar_multiply k (u % p)
+scalar_multiply_mod k u =
+    scalar_multiply_is k u
+      ∙ ap finish (next_same k u 254 (states_same k u 254))
+      ∙ sym (scalar_multiply_is k (u % p))
+
+-- ---- Decoding, and the functions as a whole
+
+pub ladder-clamp-returns {𝓁} : ladder-clamp-returns-goal {𝓁}
+unfolding clamp
+ladder-clamp-returns known =
+    let k = known.args.scalar.now in
+    let first = sym (read k 0 known.element-scalar.value known.element-scalar.is) in
+    let last = sym (read k 31 known.element-scalar-2.value known.element-scalar-2.is) in
+    ap (λ v. set (set k 0 (bit_and v 248)) 31 (bit_or (bit_and known.element-scalar-2.value 127) 64)) first
+      ∙ ap (λ v. set (set k 0 (bit_and (get_or k 0 0) 248)) 31 (bit_or (bit_and v 127) 64)) last
+
+pub ladder-decode_u_coordinate-returns {𝓁} : ladder-decode_u_coordinate-returns-goal {𝓁}
+unfolding decode_u_coordinate
+ladder-decode_u_coordinate-returns known =
+    let u = known.args.u.now in
+    let last = sym (read u 31 known.element-u.value known.element-u.is) in
+    known.load.ensures.value ∙ ap (λ v. of_little_endian (set u 31 (bit_and v 127))) last
+
+pub ladder-x25519-returns {𝓁} : ladder-x25519-returns-goal {𝓁}
+unfolding x25519 encode_u_coordinate decode_scalar
+ladder-x25519-returns known =
+    let product = value known.scalar_multiply.result in
+    let same : product % p
+        ≡ scalar_multiply (of_little_endian (clamp known.args.scalar.now))
+          (decode_u_coordinate known.args.u.now) =
+        known.scalar_multiply.ensures.value
+          ∙ ap (λ k. scalar_multiply (of_little_endian k) (value known.decode_u_coordinate.result % p))
+            known.clamp.ensures.value
+          ∙ ap (λ u. scalar_multiply (of_little_endian (clamp known.args.scalar.now)) (u % p))
+            known.decode_u_coordinate.ensures.value
+          ∙ sym (scalar_multiply_mod (of_little_endian (clamp known.args.scalar.now))
+            (decode_u_coordinate known.args.u.now)) in
+    known.store.ensures.value
+      ∙ ap (little_endian 32) (known.reduce.ensures.value ∙ sym (mod-mod product p) ∙ ap (λ n. n % p) same)
+
+base_bytes : set (replicate 32 0) 0 9 ≡ base_point
+unfolding base_point replicate
+base_bytes = refl
+
+pub ladder-public_key-returns {𝓁} : ladder-public_key-returns-goal {𝓁}
+ladder-public_key-returns known =
+    known.x25519.ensures.value ∙ ap (x25519 known.args.scalar.now) base_bytes
