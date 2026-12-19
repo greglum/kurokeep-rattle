@@ -1,0 +1,169 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Every element of a list is a byte (below 256).
+abbrev pub AllBytes : List ℕ → Type 0
+AllBytes [] = ⊤
+AllBytes (b ∷ rest) = (b < 256) × AllBytes rest
+
+-- Standard RFC 4648 section 4 alphabet for a 6-bit value (0..63).
+-- A..Z (0..25), a..z (26..51), 0..9 (52..61), '+' (62), '/' (63).
+abbrev pub std_char : ℕ → ℕ
+std_char v =
+    cond (ltb v 26) (65 + v)
+      (cond (ltb v 52) (71 + v)
+        (cond (ltb v 62) (v - 4)
+          (cond (eqb v 62) 43 47)))
+
+-- URL-safe RFC 4648 section 5 alphabet for a 6-bit value (0..63).
+-- A..Z (0..25), a..z (26..51), 0..9 (52..61), '-' (62), '_' (63).
+abbrev pub url_char : ℕ → ℕ
+url_char v =
+    cond (ltb v 26) (65 + v)
+      (cond (ltb v 52) (71 + v)
+        (cond (ltb v 62) (v - 4)
+          (cond (eqb v 62) 45 95)))
+
+-- Decode one standard RFC 4648 section 4 alphabet byte to its 6-bit value.
+abbrev pub decode_std_char : ℕ → Option ℕ
+decode_std_char c =
+    cond (leb 65 c && leb c 90) (Some (c - 65))
+      (cond (leb 97 c && leb c 122) (Some (c - 71))
+        (cond (leb 48 c && leb c 57) (Some (c + 4))
+          (cond (eqb c 43) (Some 62)
+            (cond (eqb c 47) (Some 63) None))))
+
+-- Decode one URL-safe RFC 4648 section 5 alphabet byte to its 6-bit value.
+abbrev pub decode_url_char : ℕ → Option ℕ
+decode_url_char c =
+    cond (leb 65 c && leb c 90) (Some (c - 65))
+      (cond (leb 97 c && leb c 122) (Some (c - 71))
+        (cond (leb 48 c && leb c 57) (Some (c + 4))
+          (cond (eqb c 45) (Some 62)
+            (cond (eqb c 95) (Some 63) None))))
+
+-- RFC 4648 section 4: standard base64 with `=` (61) padding.
+abbrev pub encode : List ℕ → List ℕ
+encode [] = []
+encode (b0 ∷ []) =
+    [ std_char (b0 / 4), std_char ((b0 % 4) * 16), 61, 61 ]
+encode (b0 ∷ b1 ∷ []) =
+    [ std_char (b0 / 4), std_char ((b0 % 4) * 16 + b1 / 16), std_char ((b1 % 16) * 4), 61 ]
+encode (b0 ∷ b1 ∷ b2 ∷ rest) =
+    std_char (b0 / 4)
+      ∷ std_char ((b0 % 4) * 16 + b1 / 16)
+      ∷ std_char ((b1 % 16) * 4 + b2 / 64)
+      ∷ std_char (b2 % 64)
+      ∷ encode rest
+
+-- RFC 4648 section 5: URL-safe base64 without padding.
+abbrev pub encode_url : List ℕ → List ℕ
+encode_url [] = []
+encode_url (b0 ∷ []) =
+    [ url_char (b0 / 4), url_char ((b0 % 4) * 16) ]
+encode_url (b0 ∷ b1 ∷ []) =
+    [ url_char (b0 / 4), url_char ((b0 % 4) * 16 + b1 / 16), url_char ((b1 % 16) * 4) ]
+encode_url (b0 ∷ b1 ∷ b2 ∷ rest) =
+    url_char (b0 / 4)
+      ∷ url_char ((b0 % 4) * 16 + b1 / 16)
+      ∷ url_char ((b1 % 16) * 4 + b2 / 64)
+      ∷ url_char (b2 % 64)
+      ∷ encode_url rest
+
+-- Concatenate two optional byte lists; fails if either side is None.
+abbrev pub opt_concat : Option (List ℕ) → Option (List ℕ) → Option (List ℕ)
+opt_concat None _ = None
+opt_concat (Some _) None = None
+opt_concat (Some xs) (Some ys) = Some (xs ++ ys)
+
+-- Strict decode of a 2-character trailing group (1 output byte, low 4 bits zero).
+abbrev pub decode_pair : (ℕ → Option ℕ) → ℕ → ℕ → Option (List ℕ)
+decode_pair dec c0 c1 =
+    elim (dec c0) [
+      | None ↦ None
+      | Some s0 ↦
+        elim (dec c1) [
+          | None ↦ None
+          | Some s1 ↦
+            cond (eqb (s1 % 16) 0) (Some [ s0 * 4 + s1 / 16 ]) None
+        ]
+    ]
+
+-- Strict decode of a 3-character trailing group (2 output bytes, low 2 bits zero).
+abbrev pub decode_triple : (ℕ → Option ℕ) → ℕ → ℕ → ℕ → Option (List ℕ)
+decode_triple dec c0 c1 c2 =
+    elim (dec c0) [
+      | None ↦ None
+      | Some s0 ↦
+        elim (dec c1) [
+          | None ↦ None
+          | Some s1 ↦
+            elim (dec c2) [
+              | None ↦ None
+              | Some s2 ↦
+                cond (eqb (s2 % 4) 0)
+                  (Some [ s0 * 4 + s1 / 16, (s1 % 16) * 16 + s2 / 4 ])
+                  None
+            ]
+        ]
+    ]
+
+-- Strict decode of a 4-character non-padded group (3 output bytes).
+abbrev pub decode_quad : (ℕ → Option ℕ) → ℕ → ℕ → ℕ → ℕ → Option (List ℕ)
+decode_quad dec c0 c1 c2 c3 =
+    elim (dec c0) [
+      | None ↦ None
+      | Some s0 ↦
+        elim (dec c1) [
+          | None ↦ None
+          | Some s1 ↦
+            elim (dec c2) [
+              | None ↦ None
+              | Some s2 ↦
+                elim (dec c3) [
+                  | None ↦ None
+                  | Some s3 ↦
+                    Some [ s0 * 4 + s1 / 16, (s1 % 16) * 16 + s2 / 4, (s2 % 4) * 64 + s3 ]
+                ]
+            ]
+        ]
+    ]
+
+-- Strict decode of the final 4-character quantum in standard base64.
+abbrev pub decode_final_std : ℕ → ℕ → ℕ → ℕ → Option (List ℕ)
+decode_final_std c0 c1 c2 c3 =
+    cond (eqb c2 61 && eqb c3 61)
+      (decode_pair decode_std_char c0 c1)
+      (cond (eqb c3 61)
+        (decode_triple decode_std_char c0 c1 c2)
+        (decode_quad decode_std_char c0 c1 c2 c3))
+
+-- Strict RFC 4648 section 4 decoder.
+abbrev pub decode : List ℕ → Option (List ℕ)
+decode [] = Some []
+decode (_ ∷ []) = None
+decode (_ ∷ _ ∷ []) = None
+decode (_ ∷ _ ∷ _ ∷ []) = None
+decode (c0 ∷ c1 ∷ c2 ∷ c3 ∷ []) = decode_final_std c0 c1 c2 c3
+decode (c0 ∷ c1 ∷ c2 ∷ c3 ∷ c4 ∷ rest) =
+    opt_concat (decode_quad decode_std_char c0 c1 c2 c3) (decode (c4 ∷ rest))
+
+-- Strict RFC 4648 section 5 decoder (URL-safe, unpadded).
+abbrev pub decode_url : List ℕ → Option (List ℕ)
+decode_url [] = Some []
+decode_url (_ ∷ []) = None
+decode_url (c0 ∷ c1 ∷ []) = decode_pair decode_url_char c0 c1
+decode_url (c0 ∷ c1 ∷ c2 ∷ []) = decode_triple decode_url_char c0 c1 c2
+decode_url (c0 ∷ c1 ∷ c2 ∷ c3 ∷ rest) =
+    opt_concat (decode_quad decode_url_char c0 c1 c2 c3) (decode_url rest)
