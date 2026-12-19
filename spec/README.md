@@ -66,3 +66,8 @@ Terms used in Kurokeep's code that are absent from `docs/GLOSSARY.md`:
 - `python3 -m json.tool` on `surface.json`, `cli.json`, `config.json`: exit `0`.
 - `python3 spec/check_sources.py ../kuro-keep`: exit `0` (245 source references verified across 3 JSON files, 19 distinct source files).
 - Router grep cross-check: 101 `.route()` calls, 100 unique paths in grep == 100 unique paths in `surface.json` (diff `[]` both ways); 96 `/api/v1/*` `(method, path)` pairs in `docs/openapi-operator.json` == 96 in `surface.json` (diff `[]` both ways).
+
+## Corrections found while writing conformance cases
+
+- Rule 84: not every response carries `traceparent`. A 421 for an unknown host has only `x-mw-request-id` (`crates/kernel/src/context.rs:143-155`).
+- Rule 55: multi-segment system prompt scanning applies to `/v1/responses` only. Chat completions pass no separate system segments (`crates/resources/src/openai_gateway/chat.rs:104`).
