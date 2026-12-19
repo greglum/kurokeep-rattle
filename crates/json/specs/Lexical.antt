@@ -1,0 +1,247 @@
+-- RFC 8259 JSON AST, whitespace (Section 2), literals (Section 3), and numbers (Section 6).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, ltb, max, not, pos,
+    take, true, ℕ, ℤ, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌-ℤ◌, ◌||◌, ◌∷◌
+
+-- AST of a JSON value.
+-- Numbers hold their validated decimal text as bytes (no floats).
+-- Strings hold decoded valid UTF-8 bytes.
+-- Objects keep member order, including duplicate keys.
+mutual
+  pub data JsonValue : Type 0 where
+    jnull : JsonValue
+    jbool : Bool → JsonValue
+    jnum : List ℕ → JsonValue
+    jstr : List ℕ → JsonValue
+    jarr : JsonArray → JsonValue
+    jobj : JsonObject → JsonValue
+
+  pub data JsonArray : Type 0 where
+    jnil : JsonArray
+    jcons : JsonValue → JsonArray → JsonArray
+
+  pub data JsonObject : Type 0 where
+    jonil : JsonObject
+    jocons : List ℕ → JsonValue → JsonObject → JsonObject
+
+abbrev pub to_jarr : List JsonValue → JsonArray
+to_jarr [] = jnil
+to_jarr (v ∷ vs) = jcons v (to_jarr vs)
+
+abbrev pub from_jarr : JsonArray → List JsonValue
+from_jarr jnil = []
+from_jarr (jcons v vs) = v ∷ from_jarr vs
+
+abbrev pub to_jobj : List (List ℕ × JsonValue) → JsonObject
+to_jobj [] = jonil
+to_jobj (m ∷ ms) = jocons m.0 m.1 (to_jobj ms)
+
+abbrev pub from_jobj : JsonObject → List (List ℕ × JsonValue)
+from_jobj jonil = []
+from_jobj (jocons k v ms) = (k, v) ∷ from_jobj ms
+
+-- Size of a JsonValue tree (used as termination measure for recursive operations).
+abbrev mutual
+  pub json_size : JsonValue → ℕ
+  json_size jnull = 1
+  json_size (jbool _) = 1
+  json_size (jnum _) = 1
+  json_size (jstr _) = 1
+  json_size (jarr xs) = suc (jarr_size xs)
+  json_size (jobj ms) = suc (jobj_size ms)
+
+  pub jarr_size : JsonArray → ℕ
+  jarr_size jnil = 0
+  jarr_size (jcons v vs) = json_size v + jarr_size vs
+
+  pub jobj_size : JsonObject → ℕ
+  jobj_size jonil = 0
+  jobj_size (jocons _ v ms) = suc (json_size v + jobj_size ms)
+
+-- Nesting depth of a JsonValue (0 for scalars, 1 + max child depth for containers).
+abbrev mutual
+  pub json_depth : JsonValue → ℕ
+  json_depth jnull = 0
+  json_depth (jbool _) = 0
+  json_depth (jnum _) = 0
+  json_depth (jstr _) = 0
+  json_depth (jarr xs) = suc (jarr_depth xs)
+  json_depth (jobj ms) = suc (jobj_depth ms)
+
+  pub jarr_depth : JsonArray → ℕ
+  jarr_depth jnil = 0
+  jarr_depth (jcons v vs) = max (json_depth v) (jarr_depth vs)
+
+  pub jobj_depth : JsonObject → ℕ
+  jobj_depth jonil = 0
+  jobj_depth (jocons _ v ms) = max (json_depth v) (jobj_depth ms)
+
+-- =============================================================================
+-- Whitespace (RFC 8259 Section 2)
+-- ws = *( %x20 / %x09 / %x0A / %x0D )
+-- =============================================================================
+
+abbrev pub is_ws : ℕ → Bool
+is_ws b = eqb b 0x20 || eqb b 0x09 || eqb b 0x0A || eqb b 0x0D
+
+abbrev pub skip_ws : List ℕ → List ℕ
+skip_ws [] = []
+skip_ws (b ∷ rest) = cond (is_ws b) (skip_ws rest) (b ∷ rest)
+
+-- =============================================================================
+-- Literals (RFC 8259 Section 3)
+-- =============================================================================
+
+abbrev pub lit_null : List ℕ
+lit_null = [ 0x6E, 0x75, 0x6C, 0x6C ]
+
+abbrev pub lit_true : List ℕ
+lit_true = [ 0x74, 0x72, 0x75, 0x65 ]
+
+abbrev pub lit_false : List ℕ
+lit_false = [ 0x66, 0x61, 0x6C, 0x73, 0x65 ]
+
+abbrev pub match_prefix : List ℕ → List ℕ → Option (List ℕ)
+match_prefix [] bs = Some bs
+match_prefix (_ ∷ _) [] = None
+match_prefix (p ∷ ps) (b ∷ bs) = cond (eqb p b) (match_prefix ps bs) None
+
+abbrev pub parse_literal : List ℕ → Option (JsonValue × List ℕ)
+parse_literal bs =
+  elim (match_prefix lit_null bs) [
+    Some rest ↦ Some (jnull, rest)
+  | None ↦ elim (match_prefix lit_true bs) [
+      Some rest ↦ Some (jbool true, rest)
+    | None ↦ elim (match_prefix lit_false bs) [
+        Some rest ↦ Some (jbool false, rest)
+      | None ↦ None
+      ]
+    ]
+  ]
+
+-- =============================================================================
+-- Numbers (RFC 8259 Section 6)
+-- number = [ minus ] int [ frac ] [ exp ]
+-- int    = zero / ( digit1-9 *DIGIT )
+-- frac   = decimal-point 1*DIGIT
+-- exp    = e [ minus / plus ] 1*DIGIT
+-- =============================================================================
+
+abbrev pub is_digit : ℕ → Bool
+is_digit b = leb 0x30 b && leb b 0x39
+
+abbrev pub is_digit19 : ℕ → Bool
+is_digit19 b = leb 0x31 b && leb b 0x39
+
+abbrev pub is_exp_char : ℕ → Bool
+is_exp_char b = eqb b 0x65 || eqb b 0x45
+
+abbrev pub count_digits : List ℕ → ℕ
+count_digits [] = 0
+count_digits (b ∷ rest) = cond (is_digit b) (suc (count_digits rest)) 0
+
+abbrev pub scan_int : List ℕ → ℕ
+scan_int [] = 0
+scan_int (b ∷ rest) =
+  cond (eqb b 0x30) 1
+    (cond (is_digit19 b) (suc (count_digits rest)) 0)
+
+abbrev pub scan_frac : List ℕ → Option ℕ
+scan_frac [] = Some 0
+scan_frac (b ∷ rest) =
+  cond (eqb b 0x2E)
+    (let d = count_digits rest in cond (ltb 0 d) (Some (suc d)) None)
+    (Some 0)
+
+abbrev pub scan_exp : List ℕ → Option ℕ
+scan_exp [] = Some 0
+scan_exp (b ∷ rest) =
+  cond (is_exp_char b)
+    (elim rest [
+      [] ↦ None
+    | s ∷ rs ↦
+        cond (eqb s 0x2B || eqb s 0x2D)
+          (let d = count_digits rs in cond (ltb 0 d) (Some (suc (suc d))) None)
+          (let d = count_digits (s ∷ rs) in cond (ltb 0 d) (Some (suc d)) None)
+    ])
+    (Some 0)
+
+abbrev pub scan_number_len : List ℕ → Option ℕ
+scan_number_len bs =
+  let sign_len : ℕ = elim bs [ [] ↦ 0 | b ∷ _ ↦ cond (eqb b 0x2D) 1 0 ] in
+  let after_sign = drop sign_len bs in
+  let int_len = scan_int after_sign in
+  cond (eqb int_len 0) None
+    (let after_int = drop int_len after_sign in
+     elim (scan_frac after_int) [
+       None ↦ None
+     | Some frac_len ↦
+         let after_frac = drop frac_len after_int in
+         elim (scan_exp after_frac) [
+           None ↦ None
+         | Some exp_len ↦ Some (sign_len + int_len + frac_len + exp_len)
+         ]
+     ])
+
+abbrev pub parse_number : List ℕ → Option (List ℕ × List ℕ)
+parse_number bs =
+  elim (scan_number_len bs) [
+    None ↦ None
+  | Some n ↦ Some (take n bs, drop n bs)
+  ]
+
+abbrev pub is_valid_number : List ℕ → Bool
+is_valid_number bs =
+  elim (scan_number_len bs) [
+    None ↦ false
+  | Some n ↦ eqb n (length bs)
+  ]
+
+-- True when the next byte cannot continue a JSON number token.
+abbrev pub is_num_delim : List ℕ → Bool
+is_num_delim [] = true
+is_num_delim (b ∷ _) = not (is_digit b || eqb b 0x2E || is_exp_char b)
+
+-- Integer helpers: as_u64 and as_i64.
+abbrev pub digits_to_nat_acc : ℕ → List ℕ → ℕ
+digits_to_nat_acc acc [] = acc
+digits_to_nat_acc acc (b ∷ rest) = digits_to_nat_acc (acc * 10 + (b - 0x30)) rest
+
+abbrev pub all_digits : List ℕ → Bool
+all_digits [] = true
+all_digits (b ∷ rest) = is_digit b && all_digits rest
+
+abbrev pub is_uint_text : List ℕ → Bool
+is_uint_text [] = false
+is_uint_text [ b ] = is_digit b
+is_uint_text (b ∷ b1 ∷ rest) = is_digit19 b && all_digits (b1 ∷ rest)
+
+abbrev pub u64_max : ℕ
+u64_max = 18446744073709551615
+
+abbrev pub i64_max : ℕ
+i64_max = 9223372036854775807
+
+abbrev pub i64_neg_limit : ℕ
+i64_neg_limit = 9223372036854775808
+
+abbrev pub parse_u64 : List ℕ → Option ℕ
+parse_u64 bs =
+  cond (is_uint_text bs)
+    (let n = digits_to_nat_acc 0 bs in cond (leb n u64_max) (Some n) None)
+    None
+
+abbrev pub parse_i64 : List ℕ → Option ℤ
+parse_i64 [] = None
+parse_i64 (b ∷ rest) =
+  cond (eqb b 0x2D)
+    (cond (is_uint_text rest)
+      (let mag = digits_to_nat_acc 0 rest in
+       cond (leb mag i64_neg_limit) (Some (pos 0 -ℤ pos mag)) None)
+      None)
+    (cond (is_uint_text (b ∷ rest))
+      (let mag = digits_to_nat_acc 0 (b ∷ rest) in
+       cond (leb mag i64_max) (Some (pos mag)) None)
+      None)

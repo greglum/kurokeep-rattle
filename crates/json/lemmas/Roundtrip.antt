@@ -1,0 +1,285 @@
+-- Full layered roundtrip theorem: parse (print v) ≡ Some v for all valid JsonValues,
+-- plus duplicate-key order preservation theorem.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, max,
+    not, refl, take, true, ℕ, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌||◌, ◌⊎◌
+from native.List use length-append, lengths
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.json.specs.Rfc8259 use
+    JsonArray, JsonObject, JsonValue, is_digit, is_exp_char, is_num_delim, is_valid_array,
+    is_valid_number, is_valid_object, is_valid_utf8, is_valid_value, is_ws, jarr, jbool, jcons,
+    jnil, jnull, jobj, jocons, jonil, json_depth, jarr_depth, jobj_depth, jnum, jstr, lit_false,
+    lit_null, lit_true, parse, parse_array_more_with, parse_array_with, parse_depth,
+    parse_literal, parse_member_with, parse_number, parse_object_more_with, parse_object_with,
+    parse_scalar, parse_string, parse_value_depth, prepend_mem, prepend_val, print, print_array,
+    print_object, print_string, scan_number_len, skip_ws
+from Rattle.json.specs.Lemmas.Literals use parse_value_depth_bool, parse_value_depth_null
+from Rattle.json.specs.Lemmas.Numbers use parse_number_roundtrip
+from Rattle.json.specs.Lemmas.Strings use parse_string_roundtrip
+
+-- A valid JSON number starts with '-' (0x2D) or an ASCII digit ('0'..'9').
+pub valid_number_head : (num : List ℕ)
+    → is_valid_number num ≡ true
+    → (b : ℕ) × (bs : List ℕ) × (num ≡ b ∷ bs)
+      × (eqb b 0x2D || (leb 0x30 b && leb b 0x39) ≡ true)
+valid_number_head [] h = absurd (cc only h)
+valid_number_head (b ∷ bs) h = (b, bs, refl, grind only h)
+
+-- Non-whitespace first byte leaves `skip_ws` unchanged.
+pub skip_ws_head : (b : ℕ) (rest : List ℕ) → is_ws b ≡ false → skip_ws (b ∷ rest) ≡ b ∷ rest
+skip_ws_head b rest h = grind only h
+
+-- `parse_scalar` on a valid number followed by a delimiter returns `Some (jnum num, rest)`.
+pub parse_scalar_num : (num rest : List ℕ)
+    → is_valid_number num ≡ true
+    → is_num_delim rest ≡ true
+    → parse_scalar (num ++ rest) ≡ Some (jnum num, rest)
+parse_scalar_num num rest hv hd =
+  let hhd = valid_number_head num hv in
+  let hlit : parse_literal (num ++ rest) ≡ None = grind only (hhd.2, hhd.3) in
+  let hstr : parse_string (num ++ rest) ≡ None = grind only (hhd.2, hhd.3) in
+  let hnum : parse_number (num ++ rest) ≡ Some (num, rest) = parse_number_roundtrip num rest hv hd in
+  grind only (hlit, hstr, hnum)
+
+-- `parse_value_depth` on a valid number followed by a delimiter.
+pub parse_value_depth_num : (d : ℕ) (num rest : List ℕ)
+    → is_valid_number num ≡ true
+    → is_num_delim rest ≡ true
+    → parse_value_depth d (num ++ rest) ≡ Some (jnum num, rest)
+parse_value_depth_num zero num rest hv hd =
+  let hhd = valid_number_head num hv in
+  let hws : skip_ws (num ++ rest) ≡ num ++ rest = grind only (hhd.2, hhd.3) in
+  rw hws (parse_scalar_num num rest hv hd)
+parse_value_depth_num (suc _) num rest hv hd =
+  let hhd = valid_number_head num hv in
+  let hws : skip_ws (num ++ rest) ≡ num ++ rest = grind only (hhd.2, hhd.3) in
+  let hps = parse_scalar_num num rest hv hd in
+  grind only (hhd.2, hhd.3, hws, hps)
+
+-- `parse_value_depth` on a valid string followed by any `rest`.
+pub parse_value_depth_str : (d : ℕ) (s rest : List ℕ)
+    → is_valid_utf8 s ≡ true
+    → parse_value_depth d (print_string s ++ rest) ≡ Some (jstr s, rest)
+parse_value_depth_str zero s rest hv =
+  let hps = parse_string_roundtrip s rest hv in
+  grind only hps
+parse_value_depth_str (suc _) s rest hv =
+  let hps = parse_string_roundtrip s rest hv in
+  grind only hps
+
+-- Nesting depth never exceeds printed byte length.
+mutual
+  pub print_depth_le_len : (v : JsonValue) → is_valid_value v ≡ true → json_depth v ≤ length (print v)
+  print_depth_le_len jnull _ = omega
+  print_depth_le_len (jbool _) _ = omega
+  print_depth_le_len (jnum _) _ = omega
+  print_depth_le_len (jstr _) _ = omega
+  print_depth_le_len (jarr xs) hv =
+    let h = print_array_depth_le_len xs hv in
+    grind only (lengths, h)
+  print_depth_le_len (jobj ms) hv =
+    let h = print_object_depth_le_len ms hv in
+    grind only (lengths, h)
+
+  pub print_array_depth_le_len : (xs : JsonArray) → is_valid_array xs ≡ true → jarr_depth xs ≤ length (print_array xs)
+  print_array_depth_le_len jnil _ = omega
+  print_array_depth_le_len (jcons v jnil) hv =
+    let h = print_depth_le_len v (grind only hv) in
+    grind only h
+  print_array_depth_le_len (jcons v (jcons w rest)) hv =
+    let hv1 : is_valid_value v ≡ true = grind only hv in
+    let hv2 : is_valid_array (jcons w rest) ≡ true = grind only hv in
+    let h1 = print_depth_le_len v hv1 in
+    let h2 = print_array_depth_le_len (jcons w rest) hv2 in
+    grind only (lengths, h1, h2)
+
+  pub print_object_depth_le_len : (ms : JsonObject) → is_valid_object ms ≡ true → jobj_depth ms ≤ length (print_object ms)
+  print_object_depth_le_len jonil _ = omega
+  print_object_depth_le_len (jocons k v jonil) hv =
+    let hv1 : is_valid_value v ≡ true = grind only hv in
+    let h1 = print_depth_le_len v hv1 in
+    grind only (lengths, h1)
+  print_object_depth_le_len (jocons k v (jocons k2 v2 rest)) hv =
+    let hv1 : is_valid_value v ≡ true = grind only hv in
+    let hv2 : is_valid_object (jocons k2 v2 rest) ≡ true = grind only hv in
+    let h1 = print_depth_le_len v hv1 in
+    let h2 = print_object_depth_le_len (jocons k2 v2 rest) hv2 in
+    grind only (lengths, h1, h2)
+
+-- Printed JSON values never start with whitespace, ']', '}', ',', or ':'.
+pub print_head_ok : (v : JsonValue)
+    → is_valid_value v ≡ true
+    → (b : ℕ) × (bs : List ℕ) × (print v ≡ b ∷ bs)
+      × (is_ws b ≡ false) × (eqb b 0x5D ≡ false) × (eqb b 0x7D ≡ false)
+print_head_ok jnull _ = (0x6E, [ 0x75, 0x6C, 0x6C ], refl, refl, refl, refl)
+print_head_ok (jbool true) _ = (0x74, [ 0x72, 0x75, 0x65 ], refl, refl, refl, refl)
+print_head_ok (jbool false) _ = (0x66, [ 0x61, 0x6C, 0x73, 0x65 ], refl, refl, refl, refl)
+print_head_ok (jnum num) hv =
+  let hhd = valid_number_head num hv in
+  (hhd.0, hhd.1, hhd.2, grind only hhd.3, grind only hhd.3, grind only hhd.3)
+print_head_ok (jstr s) _ = (0x22, _, refl, refl, refl, refl)
+print_head_ok (jarr xs) _ = (0x5B, _, refl, refl, refl, refl)
+print_head_ok (jobj ms) _ = (0x7B, _, refl, refl, refl, refl)
+
+abbrev pub arr_tail : JsonArray → List ℕ → List ℕ
+arr_tail jnil rest = [ 0x5D ] ++ rest
+arr_tail (jcons w ws) rest = [ 0x2C ] ++ print_array (jcons w ws) ++ [ 0x5D ] ++ rest
+
+abbrev pub obj_tail : JsonObject → List ℕ → List ℕ
+obj_tail jonil rest = [ 0x7D ] ++ rest
+obj_tail (jocons k2 v2 ms2) rest = [ 0x2C ] ++ print_object (jocons k2 v2 ms2) ++ [ 0x7D ] ++ rest
+
+pub is_num_delim_arr_tail : (xs : JsonArray) (rest : List ℕ) → is_num_delim (arr_tail xs rest) ≡ true
+is_num_delim_arr_tail jnil _ = refl
+is_num_delim_arr_tail (jcons _ _) _ = refl
+
+pub is_num_delim_obj_tail : (ms : JsonObject) (rest : List ℕ) → is_num_delim (obj_tail ms rest) ≡ true
+is_num_delim_obj_tail jonil _ = refl
+is_num_delim_obj_tail (jocons _ _ _) _ = refl
+
+-- Core layered roundtrip by mutual structural recursion on JsonValue, JsonArray, JsonObject.
+mutual
+  pub parse_value_depth_print : (v : JsonValue) (rest : List ℕ) (d : ℕ)
+      → is_valid_value v ≡ true
+      → json_depth v ≤ d
+      → is_num_delim rest ≡ true
+      → parse_value_depth d (print v ++ rest) ≡ Some (v, rest)
+  parse_value_depth_print jnull rest d _ _ _ = parse_value_depth_null d rest
+  parse_value_depth_print (jbool b) rest d _ _ _ = parse_value_depth_bool d b rest
+  parse_value_depth_print (jnum num) rest d hv _ hd = parse_value_depth_num d num rest hv hd
+  parse_value_depth_print (jstr s) rest d hv _ _ = parse_value_depth_str d s rest hv
+  parse_value_depth_print (jarr jnil) rest zero _ hdep _ = absurd (omega only hdep)
+  parse_value_depth_print (jarr jnil) rest (suc _) _ _ _ = refl
+  parse_value_depth_print (jarr (jcons v vs)) rest zero _ hdep _ = absurd (omega only hdep)
+  parse_value_depth_print (jarr (jcons v vs)) rest (suc d) hv hdep hd =
+    let hvv : is_valid_value v ≡ true = grind only hv in
+    let hvs : is_valid_array vs ≡ true = grind only hv in
+    let hdv : json_depth v ≤ d = grind only hdep in
+    let hdvs : jarr_depth vs ≤ d = grind only hdep in
+    let tail = arr_tail vs rest in
+    let hdel : is_num_delim tail ≡ true = is_num_delim_arr_tail vs rest in
+    let hprint_eq : print_array (jcons v vs) ++ [ 0x5D ] ++ rest ≡ print v ++ tail =
+      elim vs as (λ xs. print_array (jcons v xs) ++ [ 0x5D ] ++ rest ≡ print v ++ arr_tail xs rest) [
+        jnil ↦ append_assoc (print v) [ 0x5D ] rest
+      | jcons w ws ↦ grind only append_assoc
+      ] in
+    let h1 = parse_value_depth_print v tail d hvv hdv hdel in
+    let hhd = print_head_ok v hvv in
+    let h2 = parse_array_more_print vs rest d (length tail) hvs hdvs hd (omega) in
+    let hjoin : parse_array_with (parse_value_depth d) (print_array (jcons v vs) ++ [ 0x5D ] ++ rest)
+        ≡ Some (jcons v vs, rest) =
+      grind only (hprint_eq, hhd.2, hhd.3, hhd.4, h1, h2) in
+    grind only hjoin
+  parse_value_depth_print (jobj jonil) rest zero _ hdep _ = absurd (omega only hdep)
+  parse_value_depth_print (jobj jonil) rest (suc _) _ _ _ = refl
+  parse_value_depth_print (jobj (jocons k v ms)) rest zero _ hdep _ = absurd (omega only hdep)
+  parse_value_depth_print (jobj (jocons k v ms)) rest (suc d) hv hdep hd =
+    let hvk : is_valid_utf8 k ≡ true = grind only hv in
+    let hvv : is_valid_value v ≡ true = grind only hv in
+    let hms : is_valid_object ms ≡ true = grind only hv in
+    let hdv : json_depth v ≤ d = grind only hdep in
+    let hdms : jobj_depth ms ≤ d = grind only hdep in
+    let tail = obj_tail ms rest in
+    let hdel : is_num_delim tail ≡ true = is_num_delim_obj_tail ms rest in
+    let hprint_eq : print_object (jocons k v ms) ++ [ 0x7D ] ++ rest
+        ≡ print_string k ++ [ 0x3A ] ++ print v ++ tail =
+      elim ms as (λ xs. print_object (jocons k v xs) ++ [ 0x7D ] ++ rest ≡ print_string k ++ [ 0x3A ] ++ print v ++ obj_tail xs rest) [
+        jonil ↦ grind only append_assoc
+      | jocons k2 v2 ms2 ↦ grind only append_assoc
+      ] in
+    let hk = parse_string_roundtrip k ([ 0x3A ] ++ print v ++ tail) hvk in
+    let hhd = print_head_ok v hvv in
+    let hws : skip_ws (print v ++ tail) ≡ print v ++ tail = grind only (hhd.2, hhd.3) in
+    let hv_step = parse_value_depth_print v tail d hvv hdv hdel in
+    let h2 = parse_object_more_print ms rest d (length tail) hms hdms hd (omega) in
+    let hjoin : parse_object_with (parse_value_depth d) (print_object (jocons k v ms) ++ [ 0x7D ] ++ rest)
+        ≡ Some (jocons k v ms, rest) =
+      grind only (hprint_eq, hk, hws, hv_step, h2, append_assoc) in
+    grind only hjoin
+
+  pub parse_array_more_print : (xs : JsonArray) (rest : List ℕ) (d fuel : ℕ)
+      → is_valid_array xs ≡ true
+      → jarr_depth xs ≤ d
+      → is_num_delim rest ≡ true
+      → length (arr_tail xs rest) ≤ fuel
+      → parse_array_more_with (parse_value_depth d) fuel (arr_tail xs rest) ≡ Some (xs, rest)
+  parse_array_more_print jnil rest _ zero _ _ _ hf = absurd (omega only (lengths, hf))
+  parse_array_more_print jnil rest _ (suc _) _ _ _ _ = refl
+  parse_array_more_print (jcons v vs) rest _ zero _ _ _ hf = absurd (omega only (lengths, hf))
+  parse_array_more_print (jcons v vs) rest d (suc fuel) hv hdep hd hf =
+    let hvv : is_valid_value v ≡ true = grind only hv in
+    let hvs : is_valid_array vs ≡ true = grind only hv in
+    let hdv : json_depth v ≤ d = grind only hdep in
+    let hdvs : jarr_depth vs ≤ d = grind only hdep in
+    let tail = arr_tail vs rest in
+    let hdel : is_num_delim tail ≡ true = is_num_delim_arr_tail vs rest in
+    let hprint_eq : print_array (jcons v vs) ++ [ 0x5D ] ++ rest ≡ print v ++ tail =
+      elim vs as (λ xs. print_array (jcons v xs) ++ [ 0x5D ] ++ rest ≡ print v ++ arr_tail xs rest) [
+        jnil ↦ append_assoc (print v) [ 0x5D ] rest
+      | jcons w ws ↦ grind only append_assoc
+      ] in
+    let h1 = parse_value_depth_print v tail d hvv hdv hdel in
+    let hhd = print_head_ok v hvv in
+    let hws : skip_ws (print v ++ tail) ≡ print v ++ tail = grind only (hhd.2, hhd.3) in
+    let htail_le : length tail ≤ fuel =
+      let hpv_pos : 1 ≤ length (print v) = grind only (lengths, hhd.2) in
+      grind only (lengths, hprint_eq, hpv_pos, hf) in
+    let h2 = parse_array_more_print vs rest d fuel hvs hdvs hd htail_le in
+    grind only (hprint_eq, hws, h1, h2)
+
+  pub parse_object_more_print : (ms : JsonObject) (rest : List ℕ) (d fuel : ℕ)
+      → is_valid_object ms ≡ true
+      → jobj_depth ms ≤ d
+      → is_num_delim rest ≡ true
+      → length (obj_tail ms rest) ≤ fuel
+      → parse_object_more_with (parse_value_depth d) fuel (obj_tail ms rest) ≡ Some (ms, rest)
+  parse_object_more_print jonil rest _ zero _ _ _ hf = absurd (omega only (lengths, hf))
+  parse_object_more_print jonil rest _ (suc _) _ _ _ _ = refl
+  parse_object_more_print (jocons k v ms) rest _ zero _ _ _ hf = absurd (omega only (lengths, hf))
+  parse_object_more_print (jocons k v ms) rest d (suc fuel) hv hdep hd hf =
+    let hvk : is_valid_utf8 k ≡ true = grind only hv in
+    let hvv : is_valid_value v ≡ true = grind only hv in
+    let hms : is_valid_object ms ≡ true = grind only hv in
+    let hdv : json_depth v ≤ d = grind only hdep in
+    let hdms : jobj_depth ms ≤ d = grind only hdep in
+    let tail = obj_tail ms rest in
+    let hdel : is_num_delim tail ≡ true = is_num_delim_obj_tail ms rest in
+    let hprint_eq : print_object (jocons k v ms) ++ [ 0x7D ] ++ rest
+        ≡ print_string k ++ [ 0x3A ] ++ print v ++ tail =
+      elim ms as (λ xs. print_object (jocons k v xs) ++ [ 0x7D ] ++ rest ≡ print_string k ++ [ 0x3A ] ++ print v ++ obj_tail xs rest) [
+        jonil ↦ grind only append_assoc
+      | jocons k2 v2 ms2 ↦ grind only append_assoc
+      ] in
+    let hk = parse_string_roundtrip k ([ 0x3A ] ++ print v ++ tail) hvk in
+    let hhd = print_head_ok v hvv in
+    let hws : skip_ws (print v ++ tail) ≡ print v ++ tail = grind only (hhd.2, hhd.3) in
+    let hv_step = parse_value_depth_print v tail d hvv hdv hdel in
+    let htail_le : length tail ≤ fuel = grind only (lengths, hprint_eq, hf) in
+    let h2 = parse_object_more_print ms rest d fuel hms hdms hd htail_le in
+    grind only (hprint_eq, hk, hws, hv_step, h2, append_assoc)
+
+-- Theorem (a): `parse (print v) ≡ Some v` for every value whose strings are valid UTF-8
+-- and whose numbers are valid RFC 8259 number texts.
+pub parse_print : (v : JsonValue) → is_valid_value v ≡ true → parse (print v) ≡ Some v
+parse_print v hv =
+  let hdep = print_depth_le_len v hv in
+  let happ : print v ++ [] ≡ print v = append-nil (print v) in
+  let hstep : parse_value_depth (length (print v)) (print v) ≡ Some (v, []) =
+    subst (λ xs. parse_value_depth (length (print v)) xs ≡ Some (v, [])) happ
+      (parse_value_depth_print v [] (length (print v)) hv hdep refl) in
+  grind only hstep
+
+-- Theorem (b): duplicate keys in an object are kept in exact member order.
+-- `JsonValue.jobj` wraps `JsonObject` (an ordered cons list of key-value pairs), not a map.
+-- Printing and re-parsing an object with two entries sharing key `k` returns both entries in order.
+pub parse_duplicate_keys_in_order : (k : List ℕ) (v1 v2 : JsonValue)
+    → is_valid_utf8 k ≡ true
+    → is_valid_value v1 ≡ true
+    → is_valid_value v2 ≡ true
+    → parse (print (jobj (jocons k v1 (jocons k v2 jonil))))
+      ≡ Some (jobj (jocons k v1 (jocons k v2 jonil)))
+parse_duplicate_keys_in_order k v1 v2 hk hv1 hv2 =
+  parse_print (jobj (jocons k v1 (jocons k v2 jonil))) (grind only (hk, hv1, hv2))

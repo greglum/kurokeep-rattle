@@ -1,0 +1,154 @@
+-- Roundtrip theorems for RFC 8259 JSON strings over valid UTF-8 byte sequences.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, inl, inr, leb, length, ltb, not,
+    refl, take, true, ℕ, ◌%◌, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use drop_left, length-append, lengths, take_left
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.utf8.specs.Lemmas.Roundtrip use decode_all_some_encodes, decode_prefix_complete, encode_scalar_length_bounds
+from Rattle.utf8.specs.Rfc3629 use are_scalars, decode_all, decode_prefix, encode_all, encode_scalar, is_scalar
+from Rattle.json.specs.Rfc8259 use
+    escape_byte, hex_lower, hex_val, is_valid_utf8, jstr, parse, parse_escape, parse_hex4,
+    parse_string, parse_string_body_fuel, prepend_bytes, print, print_string, print_string_body
+
+pub hex_val_lower : (n : ℕ) → n < 16 → hex_val (hex_lower n) ≡ Some n
+hex_val_lower n h = grind only h
+
+pub parse_hex4_byte : (b : ℕ) (rest : List ℕ) → b < 32
+    → parse_hex4 (0x30 ∷ 0x30 ∷ hex_lower (b / 16) ∷ hex_lower (b % 16) ∷ rest) ≡ Some (b, rest)
+parse_hex4_byte b rest h =
+  let h1 = hex_val_lower (b / 16) (omega only h) in
+  let h2 = hex_val_lower (b % 16) (omega only h) in
+  grind only (h, h1, h2)
+
+-- A single escaped control byte followed by `rest` decodes back to `[ b ]` and `rest`.
+pub parse_escape_ctrl_prefix : (b : ℕ) (rest : List ℕ) → b < 32
+    → parse_escape (drop 1 (escape_byte b ++ rest)) ≡ Some ([ b ], rest)
+parse_escape_ctrl_prefix b rest h =
+  let c08 : (eqb b 0x08 ≡ true) ⊎ (eqb b 0x08 ≡ false) = grind in
+  elim c08 [ inl e ↦ grind only e | inr n08 ↦
+  let c0C : (eqb b 0x0C ≡ true) ⊎ (eqb b 0x0C ≡ false) = grind in
+  elim c0C [ inl e ↦ grind only (n08, e) | inr n0C ↦
+  let c0A : (eqb b 0x0A ≡ true) ⊎ (eqb b 0x0A ≡ false) = grind in
+  elim c0A [ inl e ↦ grind only (n08, n0C, e) | inr n0A ↦
+  let c0D : (eqb b 0x0D ≡ true) ⊎ (eqb b 0x0D ≡ false) = grind in
+  elim c0D [ inl e ↦ grind only (n08, n0C, n0A, e) | inr n0D ↦
+  let c09 : (eqb b 0x09 ≡ true) ⊎ (eqb b 0x09 ≡ false) = grind in
+  elim c09 [ inl e ↦ grind only (n08, n0C, n0A, n0D, e) | inr n09 ↦
+    let hx = parse_hex4_byte b rest h in
+    grind only (h, n08, n0C, n0A, n0D, n09, hx)
+  ] ] ] ] ]
+
+-- Every escaped control byte starts with backslash (0x5C).
+pub escape_byte_ctrl_head : (b : ℕ) → b < 32
+    → (tail : List ℕ) × (escape_byte b ≡ 0x5C ∷ tail)
+escape_byte_ctrl_head b h = grind only h
+
+-- A single Unicode scalar >= 0x80 encodes to UTF-8 bytes all >= 0x80, so `print_string_body` is the identity on it.
+pub print_string_body_scalar_hi : (c : ℕ) → 0x80 ≤ c → is_scalar c ≡ true
+    → print_string_body (encode_scalar c) ≡ encode_scalar c
+print_string_body_scalar_hi c hge hsc = grind only (hge, hsc)
+
+-- `print_string_body` distributes over append.
+pub print_string_body_append : (xs ys : List ℕ)
+    → print_string_body (xs ++ ys) ≡ print_string_body xs ++ print_string_body ys
+print_string_body_append [] ys = refl
+print_string_body_append (x ∷ xs) ys =
+  ap (λ zs. escape_byte x ++ zs) (print_string_body_append xs ys)
+    ∙ sym (append_assoc (escape_byte x) (print_string_body xs) (print_string_body ys))
+
+-- Core scalar-list roundtrip for `parse_string_body_fuel` at any sufficient fuel.
+pub parse_string_body_scalars : (cs rest : List ℕ) (fuel : ℕ)
+    → are_scalars cs ≡ true
+    → length (print_string_body (encode_all cs) ++ [ 0x22 ] ++ rest) ≤ fuel
+    → parse_string_body_fuel fuel (print_string_body (encode_all cs) ++ [ 0x22 ] ++ rest)
+      ≡ Some (encode_all cs, rest)
+parse_string_body_scalars [] rest zero _ hfuel = absurd (omega only (lengths, hfuel))
+parse_string_body_scalars [] rest (suc _) _ _ = refl
+parse_string_body_scalars (c ∷ cs) rest zero hsc hfuel =
+  let hc : is_scalar c ≡ true = grind only hsc in
+  let h0 : 0 < length (escape_byte c) = grind only hc in
+  let h1 : 1 ≤ length (encode_scalar c) = (encode_scalar_length_bounds c).0 in
+  absurd (grind only (lengths, h0, h1, hfuel))
+parse_string_body_scalars (c ∷ cs) rest (suc fuel) hsc hfuel =
+  let hc : is_scalar c ≡ true = grind only hsc in
+  let hcs : are_scalars cs ≡ true = grind only hsc in
+  let tail = print_string_body (encode_all cs) ++ [ 0x22 ] ++ rest in
+  let hlt32 : (ltb c 0x20 ≡ true) ⊎ (ltb c 0x20 ≡ false) = grind in
+  elim hlt32 [
+    inl hctrl ↦
+      let hc32 : c < 32 = grind only hctrl in
+      let htail_le : length tail ≤ fuel =
+        let h2 : 1 ≤ length (escape_byte c) = grind only hc32 in
+        let happ = print_string_body_append (encode_scalar c) (encode_all cs) in
+        grind only (lengths, hc32, h2, happ, hfuel) in
+      let ih = parse_string_body_scalars cs rest fuel hcs htail_le in
+      let he = escape_byte_ctrl_head c hc32 in
+      let hpe = parse_escape_ctrl_prefix c tail hc32 in
+      let happ = print_string_body_append (encode_scalar c) (encode_all cs) in
+      grind only (hc32, he, hpe, happ, append_assoc, ih)
+  | inr hnc ↦
+      let hlt128 : (ltb c 0x80 ≡ true) ⊎ (ltb c 0x80 ≡ false) = grind in
+      elim hlt128 [
+        inl hasc ↦
+          let heq22 : (eqb c 0x22 ≡ true) ⊎ (eqb c 0x22 ≡ false) = grind in
+          elim heq22 [
+            inl q ↦
+              let happ = print_string_body_append (encode_scalar c) (encode_all cs) in
+              let ih = parse_string_body_scalars cs rest fuel hcs (grind only (lengths, q, happ, hfuel)) in
+              grind only (q, happ, append_assoc, ih)
+          | inr nq ↦
+              let heq5c : (eqb c 0x5C ≡ true) ⊎ (eqb c 0x5C ≡ false) = grind in
+              elim heq5c [
+                inl bs ↦
+                  let happ = print_string_body_append (encode_scalar c) (encode_all cs) in
+                  let ih = parse_string_body_scalars cs rest fuel hcs (grind only (lengths, bs, happ, hfuel)) in
+                  grind only (bs, happ, append_assoc, ih)
+              | inr nbs ↦
+                  let happ = print_string_body_append (encode_scalar c) (encode_all cs) in
+                  let ih = parse_string_body_scalars cs rest fuel hcs (grind only (lengths, hnc, hasc, nq, nbs, happ, hfuel)) in
+                  grind only (hnc, hasc, nq, nbs, happ, append_assoc, ih)
+              ]
+          ]
+      | inr hhi ↦
+          let hge : 0x80 ≤ c = grind only hhi in
+          let hid = print_string_body_scalar_hi c hge hc in
+          let enc = encode_scalar c in
+          let happ = print_string_body_append enc (encode_all cs) in
+          let hbnd = encode_scalar_length_bounds c in
+          let hpre = decode_prefix_complete (enc ++ tail) c hc (take_left enc tail) in
+          let ih = parse_string_body_scalars cs rest fuel hcs (grind only (lengths, hid, happ, hbnd, hfuel)) in
+          grind only (hge, hc, hid, happ, append_assoc, hbnd, hpre, take_left, drop_left, ih)
+      ]
+  ]
+
+-- Full string roundtrip: `parse_string (print_string s ++ rest) ≡ Some (s, rest)` for all valid UTF-8 `s`.
+pub parse_string_roundtrip : (s rest : List ℕ)
+    → is_valid_utf8 s ≡ true
+    → parse_string (print_string s ++ rest) ≡ Some (s, rest)
+parse_string_roundtrip s rest hv =
+  let hda : (cs : List ℕ) × (decode_all s ≡ Some cs) = go (decode_all s) refl hv in
+  let hsc_eq = decode_all_some_encodes s hda.0 hda.1 in
+  let hbody = parse_string_body_scalars hda.0 rest (length (print_string_body (encode_all hda.0) ++ [ 0x22 ] ++ rest)) hsc_eq.0 (omega) in
+  let hbody_s : parse_string_body_fuel (length (print_string_body s ++ [ 0x22 ] ++ rest)) (print_string_body s ++ [ 0x22 ] ++ rest) ≡ Some (s, rest) =
+    subst (λ xs. parse_string_body_fuel (length (print_string_body xs ++ [ 0x22 ] ++ rest)) (print_string_body xs ++ [ 0x22 ] ++ rest) ≡ Some (xs, rest)) (sym hsc_eq.1) hbody in
+  grind only (hbody_s, append_assoc)
+  where
+    go : (r : Option (List ℕ)) → decode_all s ≡ r
+        → ◌≡◌ {A = Bool} (elim r [ Some _ ↦ true | None ↦ false ]) true
+        → (cs : List ℕ) × (decode_all s ≡ Some cs)
+    go None _ h = absurd (cc only h)
+    go (Some cs) ep _ = (cs, ep)
+
+-- Top-level string value roundtrip.
+pub parse_print_str : (s : List ℕ)
+    → is_valid_utf8 s ≡ true
+    → parse (print (jstr s)) ≡ Some (jstr s)
+parse_print_str s hv =
+  let hps = parse_string_roundtrip s [] hv in
+  let happ : print_string s ++ [] ≡ print_string s = append-nil (print_string s) in
+  let hps2 : parse_string (print_string s) ≡ Some (s, []) =
+    subst (λ xs. parse_string xs ≡ Some (s, [])) happ hps in
+  grind only hps2

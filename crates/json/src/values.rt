@@ -1,0 +1,286 @@
+//! JSON value tree, limits, errors, and depth-bounded RFC 8259 recursive-descent parser.
+
+use core::marker::Model;
+use crate::lexing::{parse_literal, skip_ws};
+use crate::numbers::parse_number;
+use crate::strings::parse_string;
+
+/// Bounds enforced by `parse` to prevent unbounded memory use or stack exhaustion.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub max_depth: usize,
+    pub max_size: usize,
+}
+
+/// Reason a byte slice was rejected by `parse`.
+#[derive(Clone, Copy)]
+pub enum Error {
+    DepthLimit,
+    SizeLimit,
+    InvalidSyntax,
+}
+
+/// Decoded JSON value.
+/// Numbers hold their validated decimal text as bytes (no floats).
+/// Strings hold decoded valid UTF-8 bytes.
+/// Objects keep member order, including duplicate keys.
+#[derive(Drop)]
+#[total]
+pub enum Value {
+    Null,
+    Bool(bool),
+    Number(Vec<u8>),
+    String(Vec<u8>),
+    Array(Vec<Value>),
+    Object(Vec<(Vec<u8>, Value)>),
+}
+
+impl Model for Value {
+    ghost Value = { specs.JsonValue };
+    ghost Null = { specs.jnull };
+    ghost Bool = { λ b. specs.jbool b };
+    ghost Number = { λ bs. specs.jnum bs };
+    ghost String = { λ bs. specs.jstr bs };
+    ghost Array = { λ vs. specs.jarr (specs.to_jarr vs) };
+    ghost Object = { λ ms. specs.jobj (specs.to_jobj ms) };
+}
+
+/// Parse a scalar value (literal, string, or number) at `pos` (no leading whitespace skipped).
+#[total]
+fn parse_scalar(text: &[u8], pos: usize) -> Result<(Value, usize), Error>
+    requires { pos ≤ length text.now }
+    ensures ok {
+        (v : specs.JsonValue) (next : ℕ) → result ≡ Ok (v, next) →
+            (pos < next)
+            × (next ≤ length text.now)
+            × (specs.parse_scalar (drop pos text.now) ≡ Some (v, drop next text.now))
+    }
+    ensures err {
+        (e : _) → result ≡ Err e → specs.parse_scalar (drop pos text.now) ≡ None
+    }
+{
+    match parse_literal(text, pos) {
+        Some((v, next)) => return Ok((v, next)),
+        None => {}
+    }
+    match parse_string(text, pos) {
+        Some((bs, next)) => return Ok((Value::String(bs), next)),
+        None => {}
+    }
+    match parse_number(text, pos) {
+        Some((bs, next)) => Ok((Value::Number(bs), next)),
+        None => Err(Error::InvalidSyntax),
+    }
+}
+
+/// Parse the remainder of an array right after `[`, with child depth bounded by `child_depth`.
+#[total]
+fn parse_array(text: &[u8], pos: usize, child_depth: usize) -> Result<(Vec<Value>, usize), Error>
+    requires { pos ≤ length text.now }
+    ensures ok {
+        (vs : List specs.JsonValue) (next : ℕ) → result ≡ Ok (vs, next) →
+            (pos < next)
+            × (next ≤ length text.now)
+            × (specs.parse_array_with (specs.parse_value_depth child_depth) (drop pos text.now)
+                ≡ Some (specs.to_jarr vs, drop next text.now))
+    }
+    ensures err {
+        (e : _) → result ≡ Err e →
+            specs.parse_array_with (specs.parse_value_depth child_depth) (drop pos text.now) ≡ None
+    }
+{
+    let len = text.len();
+    let mut i = skip_ws(text, pos);
+    if i >= len {
+        return Err(Error::InvalidSyntax);
+    }
+    if text[i] == 0x5D {
+        return Ok((Vec::new(), i + 1));
+    }
+    let mut items = Vec::new();
+    let (first, next) = match parse_value_depth(text, i, child_depth) {
+        Ok(pair) => pair,
+        Err(e) => return Err(e),
+    };
+    items.push(first);
+    i = next;
+    while i < len {
+        i = skip_ws(text, i);
+        if i >= len {
+            return Err(Error::InvalidSyntax);
+        }
+        let b = text[i];
+        if b == 0x5D {
+            return Ok((items, i + 1));
+        } else if b == 0x2C {
+            let after_comma = skip_ws(text, i + 1);
+            let (elem, next2) = match parse_value_depth(text, after_comma, child_depth) {
+                Ok(pair) => pair,
+                Err(e) => return Err(e),
+            };
+            items.push(elem);
+            i = next2;
+        } else {
+            return Err(Error::InvalidSyntax);
+        }
+    }
+    Err(Error::InvalidSyntax)
+}
+
+/// Parse one `"key": value` member starting at `pos`.
+#[total]
+fn parse_member(text: &[u8], pos: usize, child_depth: usize) -> Result<((Vec<u8>, Value), usize), Error>
+    requires { pos ≤ length text.now }
+    ensures ok {
+        (m : List ℕ × specs.JsonValue) (next : ℕ) → result ≡ Ok (m, next) →
+            (pos < next)
+            × (next ≤ length text.now)
+            × (specs.parse_member_with (specs.parse_value_depth child_depth) (drop pos text.now)
+                ≡ Some (m, drop next text.now))
+    }
+    ensures err {
+        (e : _) → result ≡ Err e →
+            specs.parse_member_with (specs.parse_value_depth child_depth) (drop pos text.now) ≡ None
+    }
+{
+    let len = text.len();
+    let key_start = skip_ws(text, pos);
+    let (key, after_key) = match parse_string(text, key_start) {
+        Some(pair) => pair,
+        None => return Err(Error::InvalidSyntax),
+    };
+    let colon = skip_ws(text, after_key);
+    if colon >= len || text[colon] != 0x3A {
+        return Err(Error::InvalidSyntax);
+    }
+    let val_start = skip_ws(text, colon + 1);
+    let (val, next) = match parse_value_depth(text, val_start, child_depth) {
+        Ok(pair) => pair,
+        Err(e) => return Err(e),
+    };
+    Ok(((key, val), next))
+}
+
+/// Parse the remainder of an object right after `{`, with child depth bounded by `child_depth`.
+#[total]
+fn parse_object(text: &[u8], pos: usize, child_depth: usize) -> Result<(Vec<(Vec<u8>, Value)>, usize), Error>
+    requires { pos ≤ length text.now }
+    ensures ok {
+        (ms : List (List ℕ × specs.JsonValue)) (next : ℕ) → result ≡ Ok (ms, next) →
+            (pos < next)
+            × (next ≤ length text.now)
+            × (specs.parse_object_with (specs.parse_value_depth child_depth) (drop pos text.now)
+                ≡ Some (specs.to_jobj ms, drop next text.now))
+    }
+    ensures err {
+        (e : _) → result ≡ Err e →
+            specs.parse_object_with (specs.parse_value_depth child_depth) (drop pos text.now) ≡ None
+    }
+{
+    let len = text.len();
+    let mut i = skip_ws(text, pos);
+    if i >= len {
+        return Err(Error::InvalidSyntax);
+    }
+    if text[i] == 0x7D {
+        return Ok((Vec::new(), i + 1));
+    }
+    let mut members = Vec::new();
+    let (first, next) = match parse_member(text, i, child_depth) {
+        Ok(pair) => pair,
+        Err(e) => return Err(e),
+    };
+    members.push(first);
+    i = next;
+    while i < len {
+        i = skip_ws(text, i);
+        if i >= len {
+            return Err(Error::InvalidSyntax);
+        }
+        let b = text[i];
+        if b == 0x7D {
+            return Ok((members, i + 1));
+        } else if b == 0x2C {
+            let (mem, next2) = match parse_member(text, i + 1, child_depth) {
+                Ok(pair) => pair,
+                Err(e) => return Err(e),
+            };
+            members.push(mem);
+            i = next2;
+        } else {
+            return Err(Error::InvalidSyntax);
+        }
+    }
+    Err(Error::InvalidSyntax)
+}
+
+/// Parse a JSON value starting at `pos`, bounding container nesting depth to `rem_depth`.
+#[total]
+fn parse_value_depth(text: &[u8], pos: usize, rem_depth: usize) -> Result<(Value, usize), Error>
+    requires { pos ≤ length text.now }
+    ensures ok {
+        (v : specs.JsonValue) (next : ℕ) → result ≡ Ok (v, next) →
+            (pos < next)
+            × (next ≤ length text.now)
+            × (specs.parse_value_depth rem_depth (drop pos text.now) ≡ Some (v, drop next text.now))
+    }
+    ensures err {
+        (e : _) → result ≡ Err e →
+            specs.parse_value_depth rem_depth (drop pos text.now) ≡ None
+    }
+{
+    let len = text.len();
+    let start = skip_ws(text, pos);
+    if start >= len {
+        return Err(Error::InvalidSyntax);
+    }
+    let b = text[start];
+    if b == 0x5B {
+        if rem_depth == 0 {
+            return Err(Error::DepthLimit);
+        }
+        return match parse_array(text, start + 1, rem_depth - 1) {
+            Ok((items, next)) => Ok((Value::Array(items), next)),
+            Err(e) => Err(e),
+        };
+    }
+    if b == 0x7B {
+        if rem_depth == 0 {
+            return Err(Error::DepthLimit);
+        }
+        return match parse_object(text, start + 1, rem_depth - 1) {
+            Ok((members, next)) => Ok((Value::Object(members), next)),
+            Err(e) => Err(e),
+        };
+    }
+    parse_scalar(text, start)
+}
+
+/// Parse a complete RFC 8259 JSON document within `limits`.
+/// Rejects trailing non-whitespace bytes, invalid UTF-8, lone surrogates,
+/// malformed numbers, inputs larger than `limits.max_size`, and nesting deeper than `limits.max_depth`.
+#[total]
+pub fn parse(text: &[u8], limits: Limits) -> Result<Value, Error>
+    ensures ok {
+        (v : specs.JsonValue) → result ≡ Ok v →
+            specs.parse_limited limits.max_depth limits.max_size text.now ≡ Some v
+    }
+    ensures err {
+        (e : _) → result ≡ Err e →
+            specs.parse_limited limits.max_depth limits.max_size text.now ≡ None
+    }
+{
+    if text.len() > limits.max_size {
+        return Err(Error::SizeLimit);
+    }
+    let (val, next) = match parse_value_depth(text, 0, limits.max_depth) {
+        Ok(pair) => pair,
+        Err(e) => return Err(e),
+    };
+    let end = skip_ws(text, next);
+    if end == text.len() {
+        Ok(val)
+    } else {
+        Err(Error::InvalidSyntax)
+    }
+}

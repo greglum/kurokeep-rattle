@@ -1,0 +1,187 @@
+-- RFC 8259 arrays, objects, values (Sections 2, 4, 5), canonical printer, and validity.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, leb, length, true, ℕ, ◌&&◌, ◌++◌, ◌∷◌
+from Rattle.json.specs.Lexical use
+    JsonArray, JsonObject, JsonValue, is_valid_number, jarr, jbool, jcons, jnil, jnull, jobj,
+    jocons, jonil, jnum, jstr, lit_false, lit_null, lit_true, parse_literal, parse_number, skip_ws
+from Rattle.json.specs.Strings use is_valid_utf8, parse_string, print_string
+
+abbrev pub prepend_val : JsonValue → Option (JsonArray × List ℕ) → Option (JsonArray × List ℕ)
+prepend_val _ None = None
+prepend_val v (Some pair) = Some (jcons v pair.0, pair.1)
+
+abbrev pub parse_array_more_with
+  : (List ℕ → Option (JsonValue × List ℕ)) → ℕ → List ℕ → Option (JsonArray × List ℕ)
+parse_array_more_with _ zero _ = None
+parse_array_more_with pv (suc fuel) bs =
+  elim (skip_ws bs) [
+    [] ↦ None
+  | b ∷ rest ↦
+      cond (eqb b 0x5D) (Some (jnil, rest))
+        (cond (eqb b 0x2C)
+          (elim (pv (skip_ws rest)) [
+            None ↦ None
+          | Some pair ↦ prepend_val pair.0 (parse_array_more_with pv fuel pair.1)
+          ])
+          None)
+  ]
+
+abbrev pub parse_array_with
+  : (List ℕ → Option (JsonValue × List ℕ)) → List ℕ → Option (JsonArray × List ℕ)
+parse_array_with pv bs =
+  elim (skip_ws bs) [
+    [] ↦ None
+  | b ∷ rest ↦
+      cond (eqb b 0x5D) (Some (jnil, rest))
+        (elim (pv (b ∷ rest)) [
+          None ↦ None
+        | Some pair ↦ prepend_val pair.0 (parse_array_more_with pv (length pair.1) pair.1)
+        ])
+  ]
+
+abbrev pub prepend_mem
+  : List ℕ → JsonValue → Option (JsonObject × List ℕ) → Option (JsonObject × List ℕ)
+prepend_mem _ _ None = None
+prepend_mem k v (Some pair) = Some (jocons k v pair.0, pair.1)
+
+abbrev pub parse_member_with
+  : (List ℕ → Option (JsonValue × List ℕ)) → List ℕ → Option ((List ℕ × JsonValue) × List ℕ)
+parse_member_with pv bs =
+  elim (parse_string (skip_ws bs)) [
+    None ↦ None
+  | Some kp ↦
+      elim (skip_ws kp.1) [
+        [] ↦ None
+      | c ∷ rest ↦
+          cond (eqb c 0x3A)
+            (elim (pv (skip_ws rest)) [
+              None ↦ None
+            | Some vp ↦ Some ((kp.0, vp.0), vp.1)
+            ])
+            None
+      ]
+  ]
+
+abbrev pub parse_object_more_with
+  : (List ℕ → Option (JsonValue × List ℕ)) → ℕ → List ℕ → Option (JsonObject × List ℕ)
+parse_object_more_with _ zero _ = None
+parse_object_more_with pv (suc fuel) bs =
+  elim (skip_ws bs) [
+    [] ↦ None
+  | b ∷ rest ↦
+      cond (eqb b 0x7D) (Some (jonil, rest))
+        (cond (eqb b 0x2C)
+          (elim (parse_member_with pv rest) [
+            None ↦ None
+          | Some mp ↦ prepend_mem mp.0.0 mp.0.1 (parse_object_more_with pv fuel mp.1)
+          ])
+          None)
+  ]
+
+abbrev pub parse_object_with
+  : (List ℕ → Option (JsonValue × List ℕ)) → List ℕ → Option (JsonObject × List ℕ)
+parse_object_with pv bs =
+  elim (skip_ws bs) [
+    [] ↦ None
+  | b ∷ rest ↦
+      cond (eqb b 0x7D) (Some (jonil, rest))
+        (elim (parse_member_with pv (b ∷ rest)) [
+          None ↦ None
+        | Some mp ↦ prepend_mem mp.0.0 mp.0.1 (parse_object_more_with pv (length mp.1) mp.1)
+        ])
+  ]
+
+abbrev pub parse_scalar : List ℕ → Option (JsonValue × List ℕ)
+parse_scalar bs =
+  elim (parse_literal bs) [
+    Some pair ↦ Some pair
+  | None ↦ elim (parse_string bs) [
+      Some sp ↦ Some (jstr sp.0, sp.1)
+    | None ↦ elim (parse_number bs) [
+        Some np ↦ Some (jnum np.0, np.1)
+      | None ↦ None
+      ]
+    ]
+  ]
+
+abbrev pub parse_value_depth : ℕ → List ℕ → Option (JsonValue × List ℕ)
+parse_value_depth zero bs = parse_scalar (skip_ws bs)
+parse_value_depth (suc d) bs =
+  let s = skip_ws bs in
+  elim s [
+    [] ↦ None
+  | b ∷ rest ↦
+      cond (eqb b 0x5B)
+        (elim (parse_array_with (parse_value_depth d) rest) [
+          None ↦ None
+        | Some apair ↦ Some (jarr apair.0, apair.1)
+        ])
+        (cond (eqb b 0x7B)
+          (elim (parse_object_with (parse_value_depth d) rest) [
+            None ↦ None
+          | Some opair ↦ Some (jobj opair.0, opair.1)
+          ])
+          (parse_scalar (b ∷ rest)))
+  ]
+
+abbrev pub parse_depth : ℕ → List ℕ → Option JsonValue
+parse_depth d bs =
+  elim (parse_value_depth d bs) [
+    None ↦ None
+  | Some pair ↦
+      elim (skip_ws pair.1) [
+        [] ↦ Some pair.0
+      | _ ↦ None
+      ]
+  ]
+
+abbrev pub parse_limited : ℕ → ℕ → List ℕ → Option JsonValue
+parse_limited max_depth max_size bs =
+  cond (leb (length bs) max_size) (parse_depth max_depth bs) None
+
+abbrev pub parse : List ℕ → Option JsonValue
+parse bs = parse_depth (length bs) bs
+
+-- =============================================================================
+-- Canonical compact printer
+-- =============================================================================
+
+abbrev mutual
+  pub print : JsonValue → List ℕ
+  print jnull = lit_null
+  print (jbool b) = cond b lit_true lit_false
+  print (jnum bs) = bs
+  print (jstr bs) = print_string bs
+  print (jarr xs) = [ 0x5B ] ++ print_array xs ++ [ 0x5D ]
+  print (jobj ms) = [ 0x7B ] ++ print_object ms ++ [ 0x7D ]
+
+  pub print_array : JsonArray → List ℕ
+  print_array jnil = []
+  print_array (jcons v jnil) = print v
+  print_array (jcons v (jcons w rest)) = print v ++ [ 0x2C ] ++ print_array (jcons w rest)
+
+  pub print_object : JsonObject → List ℕ
+  print_object jonil = []
+  print_object (jocons k v jonil) = print_string k ++ [ 0x3A ] ++ print v
+  print_object (jocons k v (jocons k2 v2 rest)) =
+    print_string k ++ [ 0x3A ] ++ print v ++ [ 0x2C ] ++ print_object (jocons k2 v2 rest)
+
+-- Well-formedness of a JsonValue (for roundtrip theorems).
+abbrev mutual
+  pub is_valid_value : JsonValue → Bool
+  is_valid_value jnull = true
+  is_valid_value (jbool _) = true
+  is_valid_value (jnum bs) = is_valid_number bs
+  is_valid_value (jstr bs) = is_valid_utf8 bs
+  is_valid_value (jarr xs) = is_valid_array xs
+  is_valid_value (jobj ms) = is_valid_object ms
+
+  pub is_valid_array : JsonArray → Bool
+  is_valid_array jnil = true
+  is_valid_array (jcons v vs) = is_valid_value v && is_valid_array vs
+
+  pub is_valid_object : JsonObject → Bool
+  is_valid_object jonil = true
+  is_valid_object (jocons k v ms) = is_valid_utf8 k && is_valid_value v && is_valid_object ms

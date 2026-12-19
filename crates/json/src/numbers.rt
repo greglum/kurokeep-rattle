@@ -1,0 +1,259 @@
+//! RFC 8259 number scanning and exact integer conversion helpers (no floats).
+
+/// True for ASCII decimal digits `0`..=`9`.
+#[total]
+pub fn is_digit(b: u8) -> bool
+    ensures { result ≡ specs.is_digit b }
+{
+    b >= 0x30 && b <= 0x39
+}
+
+/// True for ASCII non-zero decimal digits `1`..=`9`.
+#[total]
+pub fn is_digit19(b: u8) -> bool
+    ensures { result ≡ specs.is_digit19 b }
+{
+    b >= 0x31 && b <= 0x39
+}
+
+/// True for `e` or `E`.
+#[total]
+pub fn is_exp_char(b: u8) -> bool
+    ensures { result ≡ specs.is_exp_char b }
+{
+    b == 0x65 || b == 0x45
+}
+
+/// Count leading ASCII decimal digits starting at `pos`.
+#[total]
+pub fn count_digits(text: &[u8], pos: usize) -> usize
+    requires { pos ≤ length text.now }
+    ensures {
+        (result ≤ length text.now - pos)
+        × (result ≡ specs.count_digits (drop pos text.now))
+    }
+{
+    let len = text.len();
+    let mut i = pos;
+    while i < len && is_digit(text[i]) {
+        i = i + 1;
+    }
+    i - pos
+}
+
+/// Length of the integer part (after an optional `-`), or `0` if invalid.
+#[total]
+fn scan_int(text: &[u8], pos: usize) -> usize
+    requires { pos ≤ length text.now }
+    ensures {
+        (result ≤ length text.now - pos)
+        × (result ≡ specs.scan_int (drop pos text.now))
+    }
+{
+    let len = text.len();
+    if pos >= len {
+        return 0;
+    }
+    let b = text[pos];
+    if b == 0x30 {
+        1
+    } else if is_digit19(b) {
+        1 + count_digits(text, pos + 1)
+    } else {
+        0
+    }
+}
+
+/// Length of the optional fraction part (`'.' 1*DIGIT`), or `None` if malformed.
+#[total]
+fn scan_frac(text: &[u8], pos: usize) -> Option<usize>
+    requires { pos ≤ length text.now }
+    ensures {
+        (result ≡ specs.scan_frac (drop pos text.now))
+        × ((n : ℕ) → result ≡ Some n → n ≤ length text.now - pos)
+    }
+{
+    let len = text.len();
+    if pos >= len || text[pos] != 0x2E {
+        return Some(0);
+    }
+    let d = count_digits(text, pos + 1);
+    if d == 0 {
+        None
+    } else {
+        Some(1 + d)
+    }
+}
+
+/// Length of the optional exponent part (`('e'|'E') ('+'|'-')? 1*DIGIT`), or `None` if malformed.
+#[total]
+fn scan_exp(text: &[u8], pos: usize) -> Option<usize>
+    requires { pos ≤ length text.now }
+    ensures {
+        (result ≡ specs.scan_exp (drop pos text.now))
+        × ((n : ℕ) → result ≡ Some n → n ≤ length text.now - pos)
+    }
+{
+    let len = text.len();
+    if pos >= len || !is_exp_char(text[pos]) {
+        return Some(0);
+    }
+    if pos + 1 >= len {
+        return None;
+    }
+    let s = text[pos + 1];
+    if s == 0x2B || s == 0x2D {
+        let d = count_digits(text, pos + 2);
+        if d == 0 { None } else { Some(2 + d) }
+    } else {
+        let d = count_digits(text, pos + 1);
+        if d == 0 { None } else { Some(1 + d) }
+    }
+}
+
+/// Length of a valid RFC 8259 number prefix starting at `pos`, or `None`.
+#[total]
+pub fn scan_number_len(text: &[u8], pos: usize) -> Option<usize>
+    requires { pos ≤ length text.now }
+    ensures {
+        (result ≡ specs.scan_number_len (drop pos text.now))
+        × ((n : ℕ) → result ≡ Some n → (1 ≤ n) × (n ≤ length text.now - pos))
+    }
+{
+    let len = text.len();
+    let sign_len: usize = if pos < len && text[pos] == 0x2D { 1 } else { 0 };
+    let after_sign = pos + sign_len;
+    let int_len = scan_int(text, after_sign);
+    if int_len == 0 {
+        return None;
+    }
+    let after_int = after_sign + int_len;
+    let frac_len = match scan_frac(text, after_int) {
+        Some(n) => n,
+        None => return None,
+    };
+    let after_frac = after_int + frac_len;
+    let exp_len = match scan_exp(text, after_frac) {
+        Some(n) => n,
+        None => return None,
+    };
+    Some(sign_len + int_len + frac_len + exp_len)
+}
+
+/// Copy `text[start..end]` into a fresh `Vec<u8>`.
+#[total]
+pub fn slice_to_vec(text: &[u8], start: usize, end: usize) -> Vec<u8>
+    requires { (start ≤ end) × (end ≤ length text.now) }
+    ensures { result ≡ take (end - start) (drop start text.now) }
+{
+    let mut out = Vec::new();
+    let mut i = start;
+    while i < end {
+        out.push(text[i]);
+        i = i + 1;
+    }
+    out
+}
+
+/// Parse a JSON number token starting at `pos`.
+#[total]
+pub fn parse_number(text: &[u8], pos: usize) -> Option<(Vec<u8>, usize)>
+    requires { pos ≤ length text.now }
+    ensures some {
+        (bs : List ℕ) (next : ℕ) → result ≡ Some (bs, next) →
+            (pos < next)
+            × (next ≤ length text.now)
+            × (specs.parse_number (drop pos text.now) ≡ Some (bs, drop next text.now))
+    }
+    ensures none {
+        result ≡ None → specs.parse_number (drop pos text.now) ≡ None
+    }
+{
+    match scan_number_len(text, pos) {
+        None => None,
+        Some(n) => {
+            let num = slice_to_vec(text, pos, pos + n);
+            Some((num, pos + n))
+        }
+    }
+}
+
+/// Parse a canonical non-negative integer JSON number text in `0..=u64::MAX`.
+#[total]
+fn parse_uint_bounded(bytes: &[u8], start: usize, limit: u64) -> Option<u64>
+    requires { start ≤ length bytes.now }
+    ensures {
+        result ≡ cond (specs.is_uint_text (drop start bytes.now))
+            (cond (leb (specs.digits_to_nat_acc 0 (drop start bytes.now)) limit)
+                (Some (specs.digits_to_nat_acc 0 (drop start bytes.now)))
+                None)
+            None
+    }
+{
+    let len = bytes.len();
+    if start >= len {
+        return None;
+    }
+    let first = bytes[start];
+    if !is_digit(first) {
+        return None;
+    }
+    if start + 1 < len && first == 0x30 {
+        return None;
+    }
+    let mut acc: u64 = (first - 0x30) as u64;
+    let mut i = start + 1;
+    if acc > limit {
+        return None;
+    }
+    while i < len {
+        let b = bytes[i];
+        if !is_digit(b) {
+            return None;
+        }
+        let d = (b - 0x30) as u64;
+        if d > limit || acc > (limit - d) / 10 {
+            return None;
+        }
+        acc = acc * 10 + d;
+        i = i + 1;
+    }
+    Some(acc)
+}
+
+/// Convert a JSON number text to `u64` if it is a canonical integer in `0..=u64::MAX`.
+/// Rejects signs, leading zeros, fractions, exponents, and out-of-range values.
+#[total]
+pub fn as_u64(number_text: &[u8]) -> Option<u64>
+    ensures { result ≡ specs.parse_u64 number_text.now }
+{
+    parse_uint_bounded(number_text, 0, 18446744073709551615)
+}
+
+/// Convert a JSON number text to `i64` if it is a canonical integer in `i64::MIN..=i64::MAX`.
+/// Accepts `-0` as `0`. Rejects leading `+`, leading zeros, fractions, exponents, and overflow.
+#[total]
+pub fn as_i64(number_text: &[u8]) -> Option<i64>
+    ensures { result ≡ specs.parse_i64 number_text.now }
+{
+    if number_text.len() == 0 {
+        return None;
+    }
+    if number_text[0] == 0x2D {
+        match parse_uint_bounded(number_text, 1, 9223372036854775808) {
+            None => None,
+            Some(mag) => {
+                if mag == 9223372036854775808 {
+                    Some(-9223372036854775807 - 1)
+                } else {
+                    Some(-(mag as i64))
+                }
+            }
+        }
+    } else {
+        match parse_uint_bounded(number_text, 0, 9223372036854775807) {
+            None => None,
+            Some(mag) => Some(mag as i64),
+        }
+    }
+}
