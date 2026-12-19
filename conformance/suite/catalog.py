@@ -19,6 +19,11 @@ One line per case: id, what it asserts, and the Kurokeep source file the expecta
 Source paths are relative to the root of the existing Kurokeep repository.
 `python3 -m suite.catalog` writes this file from the `@case` lines; do not edit it by hand.
 
+Every case that signs in also depends on two facts in `suite/session.py`. The sign-in routes share
+10 calls per client and then one a second, which no setting changes, so the suite paces itself
+(`crates/access/src/ratelimit.rs:20`). The fixture issuer redirects with 303, not 302
+(`crates/fixtures/src/oidc.rs:263`).
+
 **Provisional** cases carry an expectation that source did not settle. The note says why. Confirm
 them against a running Kurokeep before treating a failure as a defect of the target.
 """

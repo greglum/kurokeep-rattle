@@ -4,10 +4,15 @@ One line per case: id, what it asserts, and the Kurokeep source file the expecta
 Source paths are relative to the root of the existing Kurokeep repository.
 `python3 -m suite.catalog` writes this file from the `@case` lines; do not edit it by hand.
 
+Every case that signs in also depends on two facts in `suite/session.py`. The sign-in routes share
+10 calls per client and then one a second, which no setting changes, so the suite paces itself
+(`crates/access/src/ratelimit.rs:20`). The fixture issuer redirects with 303, not 302
+(`crates/fixtures/src/oidc.rs:263`).
+
 **Provisional** cases carry an expectation that source did not settle. The note says why. Confirm
 them against a running Kurokeep before treating a failure as a defect of the target.
 
-351 cases, 9 provisional.
+351 cases, 0 provisional.
 
 ## GW-CHAT: OpenAI chat completions
 
@@ -391,15 +396,15 @@ them against a running Kurokeep before treating a failure as a defect of the tar
 
 ## HTTP: HTTP hygiene
 
-- `HTTP-001` two different Content-Length headers are refused and the connection closes. Source: `crates/server/src/main.rs`. **Provisional:** the HTTP library behind this file decides the exact status; Kurokeep's own source does not state it.
-- `HTTP-002` with Content-Length and chunked together the bytes never turn into a second request. Source: `crates/server/src/main.rs`. **Provisional:** the HTTP library behind this file decides the exact status; Kurokeep's own source does not state it.
-- `HTTP-003` a Transfer-Encoding that does not end in chunked is refused. Source: `crates/server/src/main.rs`. **Provisional:** the HTTP library behind this file decides the exact status; Kurokeep's own source does not state it.
-- `HTTP-004` a space before the colon of a header name is refused. Source: `crates/server/src/main.rs`. **Provisional:** the HTTP library behind this file decides the exact status; Kurokeep's own source does not state it.
-- `HTTP-005` a folded header line is refused. Source: `crates/server/src/main.rs`. **Provisional:** the HTTP library behind this file decides the exact status; Kurokeep's own source does not state it.
-- `HTTP-006` a negative, signed or non-numeric Content-Length is refused. Source: `crates/server/src/main.rs`. **Provisional:** the HTTP library behind this file decides the exact status; Kurokeep's own source does not state it.
-- `HTTP-007` a malformed chunk size never becomes a served request. Source: `crates/server/src/main.rs`. **Provisional:** the HTTP library behind this file decides the exact status; Kurokeep's own source does not state it.
-- `HTTP-008` a request without Host, or with two, is refused. Source: `crates/kernel/src/context.rs`. **Provisional:** source answers 421 for both; 400 is accepted because the HTTP standard asks for it.
-- `HTTP-009` an oversized header block is refused. Source: `crates/server/src/main.rs`. **Provisional:** the HTTP library behind this file decides the exact status; Kurokeep's own source does not state it.
+- `HTTP-001` two different Content-Length headers are 400 and the connection closes. Source: `crates/server/src/main.rs:165`, `Cargo.lock:1256`.
+- `HTTP-002` with Content-Length and chunked together the body is read as chunked: one 400, never a second request. Source: `crates/server/src/main.rs:165`, `Cargo.lock:1256`.
+- `HTTP-003` a Transfer-Encoding that does not end in chunked is 400. Source: `crates/server/src/main.rs:165`, `Cargo.lock:1256`.
+- `HTTP-004` a space before the colon of a header name is 400. Source: `crates/server/src/main.rs:165`, `Cargo.lock:1256`.
+- `HTTP-005` a folded header line is 400. Source: `crates/server/src/main.rs:165`, `Cargo.lock:1256`.
+- `HTTP-006` a negative, signed or non-numeric Content-Length is 400. Source: `crates/server/src/main.rs:165`, `Cargo.lock:1256`.
+- `HTTP-007` a malformed chunk size is 400 and reaches no vendor. Source: `crates/server/src/main.rs:165`, `Cargo.lock:1256`.
+- `HTTP-008` a request without Host, or with two, is 421 unknown_origin. Source: `crates/kernel/src/context.rs:232`.
+- `HTTP-009` a header block of 1 MiB is 431. Source: `crates/server/src/main.rs:165`, `Cargo.lock:1256`.
 - `HTTP-010` a gateway body over the limit is 413 payload_too_large and reaches no vendor. Source: `crates/server/src/origin_paths.rs`.
 - `HTTP-011` a chunked body has no declared length and is still cut off at the limit. Source: `crates/server/src/origin_paths.rs`.
 - `HTTP-012` a body that is not JSON is 400 in each gateway's own envelope. Source: `crates/resources/src/openai_gateway/parse.rs`.

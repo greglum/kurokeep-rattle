@@ -6,10 +6,8 @@ that later API calls show.
 
 Everything here is Python 3 standard library. There is nothing to install.
 
-> [!IMPORTANT]
-> The cases were written from the existing Kurokeep's source. They have not yet run against a
-> live Kurokeep. On the first live run, treat a failure as a question about the case as much as
-> about the target.
+The existing Kurokeep is the reference: every case passes against it. [BASELINE.md](BASELINE.md)
+has the commit, the settings, the results and what the first live run corrected.
 
 ## Run it
 
@@ -55,6 +53,7 @@ target may read the issuer's metadata at startup. Then set on the target:
 | Preview origin | `http://preview.localhost:8080` |
 | Cookies | allowed over plain HTTP (`dev_insecure_cookies` in Kurokeep) |
 | `limits.login_starts_burst` | 50 or more. The default of 5 is too low: the suite signs in about five times, and the sign-in cases add more |
+| Sign-in routes | At least 10 calls at once from one client, then one a second. Kurokeep fixes this and has no setting for it. The suite paces itself to stay inside, so sign-ins add waits of about a second |
 | `limits.request_body_bytes` | 1 MiB, or set `KEEP_BODY_LIMIT` to match |
 | `limits.model_max_input_chars` | 32,000, or set `KEEP_INPUT_CHARS` to match. At least 20,000, which GUARD-022 sends |
 
@@ -146,8 +145,8 @@ runs and counts it like any other, and the scorecard marks it.
 | `MCP` | MCP | 20 | 0 |
 | `ADMIN` | Admin API | 22 | 0 |
 | `REL` | Release hosting | 25 | 0 |
-| `HTTP` | HTTP hygiene | 22 | 9 |
-| **All** | | **351** | **9** |
+| `HTTP` | HTTP hygiene | 22 | 0 |
+| **All** | | **351** | **0** |
 <!-- /areas -->
 
 To add a case, write a method with `@case(id, asserts, source)` in `suite/areas/`, then run
@@ -199,6 +198,9 @@ this to show that a refused call never left the gateway and that a retry was not
 - Which of cache reads and cache writes is cut first when both exceed the input. Neither vendor
   protocol here can report that: one has no cache writes, the other adds both to the total.
 - The half-open state of the circuit breaker, which needs a 30 second wait.
+- The fixed limit on sign-in calls itself: reaching it would refuse the sign-ins of later cases.
+- The body of the 400 for a malformed chunk. Kurokeep sends plain text there, not its error
+  envelope (see BASELINE.md).
 - SQL, vector and search resources, which need databases. Images, rerank and MCP upstreams.
 - Crash recovery and behavior across a restart: the suite only speaks HTTP.
 - TLS, and the console's pages.

@@ -12,11 +12,13 @@ from ..base import Case, user
 from ..registry import case
 from ..world import ADMIN
 
-LIBRARY = "crates/server/src/main.rs"
+# Kurokeep hands framing to its HTTP library, so these statuses were observed on a live target and
+# hold for the version its lock file names.
+LIBRARY = "crates/server/src/main.rs:165`, `Cargo.lock:1256"
 PATHS = "crates/server/src/origin_paths.rs"
 CONTEXT = "crates/kernel/src/context.rs"
+HOST = "crates/kernel/src/context.rs:232"
 ERRORS = "crates/kernel/src/error.rs"
-PARSER = "the HTTP library behind this file decides the exact status; Kurokeep's own source does not state it"
 
 
 class Framing(Case):
@@ -34,26 +36,25 @@ class Framing(Case):
         r = self.raw(self.request(["Connection: close"], path="/healthz", method="GET"))
         self.assertEqual(r.statuses, [200], str(r))
 
-    def rejected(self, payload, *statuses):
-        """One refusal with one of `statuses`, or a close without an answer. Never two responses."""
+    def rejected(self, payload, status=400):
+        """Exactly one response, with this status, and then the connection closes."""
         self.control()
         r = self.raw(payload)
+        self.assertEqual(r.statuses, [status], str(r))
         self.assertTrue(r.closed, f"the connection stayed open: {r}")
-        self.assertLessEqual(len(r.statuses), 1, str(r))
-        for status in r.statuses:
-            self.assertIn(status, statuses, str(r))
+        return r
 
     def chat_body(self, rig):
         return json.dumps({"model": rig.resource, "messages": user("hi"), "max_tokens": 20}).encode()
 
-    @case("HTTP-001", "two different Content-Length headers are refused and the connection closes", LIBRARY, provisional=PARSER)
+    @case("HTTP-001", "two different Content-Length headers are 400 and the connection closes", LIBRARY)
     def test_001_two_lengths(self):
         smuggled = b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n"
-        self.rejected(self.request(["Content-Length: 0", f"Content-Length: {len(smuggled)}"], smuggled), 400)
+        for pair in ((0, len(smuggled)), (len(smuggled), 0)):
+            self.rejected(self.request([f"Content-Length: {n}" for n in pair], smuggled))
 
-    @case("HTTP-002", "with Content-Length and chunked together the bytes never turn into a second request", LIBRARY, provisional=PARSER)
+    @case("HTTP-002", "with Content-Length and chunked together the body is read as chunked: one 400, never a second request", LIBRARY)
     def test_002_length_and_chunked(self):
-        self.control()
         # Read as chunked this is one request with a bad body. Read by Content-Length, the chunk
         # data is a second request, which would answer 200. The outer request must not ask to
         # close: a target that frames by length would then drop the second one unseen.
@@ -64,28 +65,27 @@ class Framing(Case):
         key = self.world.shared("chat").key
         lines = [f"Authorization: Bearer {key}", "Content-Type: application/json"]
         lines += [f"Content-Length: {len(size)}", "Transfer-Encoding: chunked"]
-        r = self.raw(self.request(lines, body))
-        self.assertEqual(r.statuses, [400], str(r))
+        self.assertIn(b"validation_failed", self.rejected(self.request(lines, body)).data)
 
-    @case("HTTP-003", "a Transfer-Encoding that does not end in chunked is refused", LIBRARY, provisional=PARSER)
+    @case("HTTP-003", "a Transfer-Encoding that does not end in chunked is 400", LIBRARY)
     def test_003_unknown_coding(self):
-        self.rejected(self.request(["Transfer-Encoding: chunked, gzip"], b"0\r\n\r\n"), 400, 501)
-        self.rejected(self.request(["Transfer-Encoding: xchunked"], b"0\r\n\r\n"), 400, 501)
+        self.rejected(self.request(["Transfer-Encoding: chunked, gzip"], b"0\r\n\r\n"))
+        self.rejected(self.request(["Transfer-Encoding: xchunked"], b"0\r\n\r\n"))
 
-    @case("HTTP-004", "a space before the colon of a header name is refused", LIBRARY, provisional=PARSER)
+    @case("HTTP-004", "a space before the colon of a header name is 400", LIBRARY)
     def test_004_space_before_colon(self):
-        self.rejected(self.request(["Content-Length : 5"], b"hello"), 400)
+        self.rejected(self.request(["Content-Length : 5"], b"hello"))
 
-    @case("HTTP-005", "a folded header line is refused", LIBRARY, provisional=PARSER)
+    @case("HTTP-005", "a folded header line is 400", LIBRARY)
     def test_005_folded(self):
-        self.rejected(self.request(["X-Note: one", " two", "Content-Length: 0"]), 400)
+        self.rejected(self.request(["X-Note: one", " two", "Content-Length: 0"]))
 
-    @case("HTTP-006", "a negative, signed or non-numeric Content-Length is refused", LIBRARY, provisional=PARSER)
+    @case("HTTP-006", "a negative, signed or non-numeric Content-Length is 400", LIBRARY)
     def test_006_bad_length(self):
         for value in ("-1", "+5", "5x", "0x5"):
-            self.rejected(self.request([f"Content-Length: {value}"], b"hello"), 400)
+            self.rejected(self.request([f"Content-Length: {value}"], b"hello"))
 
-    @case("HTTP-007", "a malformed chunk size never becomes a served request", LIBRARY, provisional=PARSER)
+    @case("HTTP-007", "a malformed chunk size is 400 and reaches no vendor", LIBRARY)
     def test_007_bad_chunk(self):
         rig = self.world.rig("http-chunk")
         body = self.chat_body(rig)
@@ -93,21 +93,22 @@ class Framing(Case):
         good = f"{len(body):x}\r\n".encode() + body + b"\r\n0\r\n\r\n"
         ok = self.raw(self.request([*lines, "Connection: close"], good))
         self.assertEqual(ok.statuses, [200], str(ok))
-        self.rejected(self.request(lines, b"zz\r\n" + body + b"\r\n0\r\n\r\n"), 400, 422)
+        self.rejected(self.request(lines, b"zz\r\n" + body + b"\r\n0\r\n\r\n"))
         self.dispatched(rig, 1)
 
-    @case("HTTP-008", "a request without Host, or with two, is refused", CONTEXT, provisional="source answers 421 for both; 400 is accepted because the HTTP standard asks for it")
+    @case("HTTP-008", "a request without Host, or with two, is 421 unknown_origin", HOST)
     def test_008_host_header(self):
         self.control()
         host = urllib.parse.urlsplit(self.config.mgmt).netloc
-        for lines in ("", f"Host: {host}\r\nHost: other.test\r\n"):
+        for hosts in ((), (host, "other.test"), ("other.test", host), (host, host)):
+            lines = "".join(f"Host: {h}\r\n" for h in hosts)
             r = self.raw(f"GET /healthz HTTP/1.1\r\n{lines}Connection: close\r\n\r\n".encode())
-            self.assertEqual(len(r.statuses), 1, str(r))
-            self.assertIn(r.statuses[0], (400, 421), str(r))
+            self.assertEqual(r.statuses, [421], str(r))
+            self.assertIn(b"unknown_origin", r.data)
 
-    @case("HTTP-009", "an oversized header block is refused", LIBRARY, provisional=PARSER)
+    @case("HTTP-009", "a header block of 1 MiB is 431", LIBRARY)
     def test_009_huge_headers(self):
-        self.rejected(self.request(["X-Big: " + "a" * (1 << 20)], method="GET", path="/healthz"), 400, 431)
+        self.rejected(self.request(["X-Big: " + "a" * (1 << 20)], method="GET", path="/healthz"), 431)
 
 
 class Limits(Case):
