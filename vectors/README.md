@@ -1,6 +1,6 @@
 # Published Test Vectors
 
-Published test vectors for the cryptography, TLS 1.3, encoding, PostgreSQL wire (SCRAM-SHA-256), HTTP/1.1, and JSON crates. Every vector was extracted directly from its primary published source (RFC text at `rfc-editor.org`, NIST CSRC publications and CAVP archives, `C2SP/wycheproof`, or `nst/JSONTestSuite`).
+Published test vectors for the cryptography, TLS 1.3, encoding, PostgreSQL wire (SCRAM-SHA-256), HTTP/1.1, and JSON crates. Every vector was extracted directly from its primary published source (RFC text at `rfc-editor.org`, NIST CSRC publications and CAVP archives, `C2SP/wycheproof`, or `nst/JSONTestSuite`), with one exception: `computed-len65` in `hash/sha256-extra.json` is not published. Its digest was computed with two separate implementations, which its `source` names.
 
 ## Schema
 
@@ -27,6 +27,8 @@ Every non-Wycheproof file uses one uniform JSON schema:
 Rules enforced by `vectors/verify.py`:
 
 - Byte inputs are lowercase even-length hex strings (`^[0-9a-f]*$`). Integer parameters (such as iteration counts, key sizes, or salt lengths) and algorithm identifiers are JSON integers or strings.
+- A hash case may have an integer `repeat`: the message is then `msg` written that many times.
+- A file may have a `note`, and a case its own `source` where it differs from the file's.
 - Each JSON file is kept under 2 MB.
 - Every vector file is recorded in `MANIFEST.sha256`.
 
@@ -50,8 +52,8 @@ python3 vectors/verify.py --manifest  # check SHA-256 of every vector file
 `verify.py` is the CLI entry point for argument parsing, dispatch, and the summary report. The checkers live in `vectors/verifiers/`:
 
 - `common.py`: shared hex, schema, hash/HKDF, virtualenv, and `MANIFEST.sha256` helpers
-- `hashes.py`: SHA-2, HMAC, HKDF, PBKDF2, Base64, and SCRAM-SHA-256
-- `aead.py`: ChaCha20, Poly1305, ChaCha20-Poly1305, AES block, and AES-GCM
+- `hashes.py`: SHA-2, HMAC, HKDF, PBKDF2, Base16, Base64, and SCRAM-SHA-256
+- `aead.py`: ChaCha20, Poly1305 and its key generation, ChaCha20-Poly1305, AES block, and AES-GCM
 - `curves.py`: X25519, P-256 ECDH, P-256 ECDSA, and Ed25519
 - `rsa.py`: RSA PKCS#1 v1.5 and RSASSA-PSS
 - `tls13.py`: RFC 8448 TLS 1.3 key schedule and record decryption traces
@@ -64,12 +66,13 @@ Protocol shape lists (`http1/chunked.json`, `http1/smuggling.json`, `json/rfc825
 
 ## Corpus Table
 
-Total: 50 JSON files, 6,648 cases (6,300 machine-verified, 348 not machine-verified).
+Total: 53 JSON files, 6,658 cases (6,310 machine-verified, 348 not machine-verified).
 
 | File | Source | License | Cases | Verification |
 | --- | --- | --- | ---: | --- |
 | `aead/chacha20-poly1305.json` | RFC 8439 Section 2.8.2 and Appendix A.5 (AEAD_CHACHA20_POLY1305) | BSD-2-Clause (IETF TLP / BCP 78) | 2 | machine-verified |
 | `aead/chacha20.json` | RFC 8439 Sections 2.3.2, 2.4.2, and Appendix A.2 (ChaCha20) | BSD-2-Clause (IETF TLP / BCP 78) | 5 | machine-verified |
+| `aead/poly1305-keygen.json` | RFC 8439 Section 2.6.2 (Poly1305 key generation) | BSD-2-Clause (IETF TLP / BCP 78) | 1 | machine-verified |
 | `aead/poly1305.json` | RFC 8439 Section 2.5.2 and Appendix A.3 (Poly1305) | BSD-2-Clause (IETF TLP / BCP 78) | 12 | machine-verified |
 | `aes/aes-gcm.json` | NIST SP 800-38D Example Values (`AES_GCM.pdf`) and NIST CAVP GCM (`gcmDecrypt128.rsp`, `gcmDecrypt256.rsp`) | Public Domain (17 U.S.C. 105) | 112 | machine-verified |
 | `aes/aes128-block.json` | FIPS 197 Appendix B, NIST SP 800-38A (`AES_ECB.pdf`), and NIST CAVP `KAT_AES` (`ECBGFSbox128.rsp`, `ECBKeySbox128.rsp`) | Public Domain (17 U.S.C. 105) | 33 | machine-verified |
@@ -77,7 +80,9 @@ Total: 50 JSON files, 6,648 cases (6,300 machine-verified, 348 not machine-verif
 | `dh/x25519.json` | RFC 7748 Sections 5.2 and 6.1 (X25519 vectors, iterated 1 and 1,000 rounds, DH exchange) | BSD-2-Clause (IETF TLP / BCP 78) | 8 | machine-verified |
 | `ec/p256-ecdh.json` | NIST SP 800-56A Section 5.7.1.2 / NIST CAVP ECC CDH (`KAS_ECC_CDH_PrimitiveTest.txt`, `[P-256]`) | Public Domain (17 U.S.C. 105) | 25 | machine-verified |
 | `ec/p256-ecdsa-verify.json` | FIPS 186-4 / NIST CAVP ECDSA (`SigVer.rsp`, P-256 with SHA-256/384/512) | Public Domain (17 U.S.C. 105) | 45 | machine-verified |
+| `encoding/base16.json` | RFC 4648 Section 10 (Base16 Test Vectors, uppercase as published) | BSD-2-Clause (IETF TLP / BCP 78) | 7 | machine-verified |
 | `encoding/base64.json` | RFC 4648 Section 10 (Base64 Test Vectors) | BSD-2-Clause (IETF TLP / BCP 78) | 7 | machine-verified |
+| `hash/sha256-extra.json` | FIPS 180-2 Appendix B.3 (one million `a`), and one computed 65-byte case | Public Domain (17 U.S.C. 105) | 2 | machine-verified |
 | `hash/sha256.json` | FIPS 180-4 / NIST Example Values (`SHA256.pdf`, `SHA2_Additional.pdf`) and NIST CAVP `SHA256ShortMsg.rsp` | Public Domain (17 U.S.C. 105) | 76 | machine-verified |
 | `hash/sha384.json` | FIPS 180-4 / NIST Example Values (`SHA384.pdf`, `SHA2_Additional.pdf`) and NIST CAVP `SHA384ShortMsg.rsp` | Public Domain (17 U.S.C. 105) | 139 | machine-verified |
 | `hash/sha512.json` | FIPS 180-4 / NIST Example Values (`SHA512.pdf`, `SHA2_Additional.pdf`) and NIST CAVP `SHA512ShortMsg.rsp` | Public Domain (17 U.S.C. 105) | 139 | machine-verified |

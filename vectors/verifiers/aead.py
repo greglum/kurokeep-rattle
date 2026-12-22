@@ -37,6 +37,21 @@ def verify_poly1305(doc: dict[str, Any]) -> tuple[int, int]:
     return passed, len(doc["cases"])
 
 
+def verify_poly1305_keygen(doc: dict[str, Any]) -> tuple[int, int]:
+    """RFC 8439 Section 2.6: the first 32 bytes of the ChaCha20 block with counter 0."""
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
+
+    passed = 0
+    for c in doc["cases"]:
+        nonce16 = struct.pack("<I", 0) + from_hex(c["nonce"])
+        enc = Cipher(algorithms.ChaCha20(from_hex(c["key"]), nonce16), mode=None).encryptor()
+        got = enc.update(bytes(32)) + enc.finalize()
+        if got.hex() != c["expect"]:
+            raise AssertionError(f"{c['id']}: Poly1305 one-time key mismatch")
+        passed += 1
+    return passed, len(doc["cases"])
+
+
 def verify_chacha20_poly1305(doc: dict[str, Any]) -> tuple[int, int]:
     from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 

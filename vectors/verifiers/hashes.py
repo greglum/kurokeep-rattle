@@ -1,4 +1,4 @@
-"""Verifiers for hashes, HMAC, HKDF, PBKDF2, Base64, and SCRAM-SHA-256."""
+"""Verifiers for hashes, HMAC, HKDF, PBKDF2, Base16, Base64, and SCRAM-SHA-256."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ def verify_hash(doc: dict[str, Any], alg: str) -> tuple[int, int]:
     hfn = hash_alg_stdlib(alg)
     passed = 0
     for c in doc["cases"]:
-        got = hfn(from_hex(c["msg"])).hexdigest()
+        got = hfn(from_hex(c["msg"]) * c.get("repeat", 1)).hexdigest()
         if got != c["expect"]:
             raise AssertionError(f"{c['id']}: digest mismatch: got {got}, expect {c['expect']}")
         passed += 1
@@ -63,6 +63,19 @@ def verify_pbkdf2(doc: dict[str, Any]) -> tuple[int, int]:
         )
         if dk.hex() != c["expect"]:
             raise AssertionError(f"{c['id']}: PBKDF2 mismatch")
+        passed += 1
+    return passed, len(doc["cases"])
+
+
+def verify_base16(doc: dict[str, Any]) -> tuple[int, int]:
+    passed = 0
+    for c in doc["cases"]:
+        raw = from_hex(c["input"])
+        exp = from_hex(c["expect"])
+        if base64.b16encode(raw) != exp:
+            raise AssertionError(f"{c['id']}: base16 encode mismatch")
+        if base64.b16decode(exp) != raw:
+            raise AssertionError(f"{c['id']}: base16 decode mismatch")
         passed += 1
     return passed, len(doc["cases"])
 

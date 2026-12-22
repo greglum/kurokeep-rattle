@@ -21,6 +21,10 @@ from the RFC, with its section numbers.
 
 All are total: they cannot panic and they terminate.
 
+The definitions are RFC 8439 only where the RFC is defined: block numbers below 2^32, and associated
+data below 2^64 bytes. They give a result outside of that too, which is not the RFC's. The code
+cannot get there: the `requires` above bound the block numbers, and a slice is shorter than 2^64 bytes.
+
 ## Theorems for other crates
 
 [lemmas/Opening.antt](lemmas/Opening.antt) can be imported as
@@ -44,14 +48,20 @@ other than those named:
   without a long reduction. The last reduction adds 5 times a carry instead of choosing between two
   numbers, so it needs neither a branch nor a mask.
 - `seal` and `open` copy the associated data and the ciphertext once, to lay out what the tag covers.
+  The room for that copy is reserved once.
 - `open` compares the tags with `hex::equal_fixed`, which always reads all 16 bytes.
 
 ## Checked
 
 - `bazel build //crates/chacha20poly1305:all` exits 0 with no axioms.
-- `bazel test //crates/chacha20poly1305:chacha20poly1305_test` runs 39 tests: every case in
-  `vectors/aead/` (RFC 8439 sections 2.3.2, 2.4.2, 2.5.2 and 2.8.2, and appendices A.2, A.3 and A.5),
-  14 valid Wycheproof cases, 5 Wycheproof cases with a changed tag, and inputs too short for a tag.
+- `bazel test //crates/chacha20poly1305:chacha20poly1305_test` runs 52 tests:
+  - every case in `vectors/aead/` (RFC 8439 sections 2.3.2, 2.4.2, 2.5.2, 2.6.2 and 2.8.2, and
+    appendices A.2, A.3 and A.5);
+  - 14 valid Wycheproof cases, and 10 with a changed tag;
+  - one Wycheproof text that opens, and then is refused with a changed ciphertext, associated data,
+    key or nonce, and the tag kept;
+  - the tag of the empty message, the block with the last number, 2^32 - 1, and inputs too short for
+    a tag. These are not published cases.
 - The build refuses each of these broken bodies:
   - the block function with 9 double rounds, or with a wrong rotation;
   - `chacha20_xor` whose block counter never advances, or that reads the next byte of the stream;
@@ -64,12 +74,11 @@ other than those named:
 
 - **Security.** Nothing here says that ChaCha20 is hard to predict or that a tag is hard to forge.
 - **Fresh nonces.** Sealing twice with the same key and nonce breaks the AEAD, and reusing a Poly1305
-  key breaks Poly1305. The caller has to prevent both.
+  key breaks Poly1305. `chacha20_xor` with `counter` 0 uses the block that the AEAD takes its
+  Poly1305 key from. The caller has to prevent all three.
 - **Timing.** The source has no branch and no index that depends on the key, the text or a tag, except
   the branch in `open` on the answer of the whole comparison, which the caller sees anyway. That is a
   property of how it is written, and the contracts don't cover it. In one build of the tests, the
   compiled functions were read too: their conditional jumps depend only on lengths, loop counters, the
   stack limit and that answer, and they have no division. Other builds may differ.
 - **Wiping.** Keys, key streams and the sum are not erased from memory after use.
-- **The key generation vector of RFC 8439 section 2.6.2** is not in `vectors/`, so no test names it.
-  The contract covers key generation, and each AEAD case uses it.

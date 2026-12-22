@@ -5,7 +5,7 @@ SHA-256 (FIPS 180-4), proved equal to a specification written from the standard.
 ## What it promises
 
 - `digest(message)` returns exactly `specs.sha256 message`: the 32-byte digest that FIPS 180-4
-  defines for that message.
+  defines for that message, if it is below 2^61 bytes (see Limits).
 - `compress(state, block)` replaces the hash value by `specs.compress state block`: the next hash
   value of section 6.2.2, for one 64-byte block.
 - `Sha256` takes a message in pieces. Its model says what it stands for: `specs.fed m` is the
@@ -52,24 +52,27 @@ through it: the byte `0x80`, the zero bytes, then the bit length as 8 bytes.
 
 ## Limits
 
-- The standard defines the digest for messages shorter than 2^64 bits. `specs.pad` writes the bit
-  length as 8 bytes, so for a longer message it keeps the low 64 bits of the length. The code does
-  the same: `Sha256` counts bytes modulo 2^64. The contracts hold for every length, against that
-  specification; for 2^64 bits or more the result is not one that the standard defines.
+- The standard defines the digest for messages below 2^64 bits, which is 2^61 bytes. The bit length
+  wraps at 2^61 bytes, in `specs.pad` and in the code: both keep its low 64 bits. The contracts hold
+  for every length against that specification, but for a message of 2^61 bytes or more the result is
+  not SHA-256. Nothing reports that.
 - Timing is not proved. The code has no branch and no table index that depends on a message
   byte; the branches and indexes depend only on how many bytes were fed.
 - `absorb` copies one byte at a time. It allocates nothing, and it is slower than a version that
   compresses whole blocks straight from the input.
-- `finish` does not clear the buffer or the hash value. Nothing is promised about what stays in
+- `finish` does not wipe the buffer or the hash value, and neither does `digest`. Nothing is promised about what stays in
   memory.
 
 ## Checked
 
 - `bazel build //crates/sha256:all` exits 0 with no axioms.
-- `bazel test //crates/sha256:sha256_test` runs thirteen cases from `vectors/hash/sha256.json`.
-  Nine use `digest`: the FIPS 180-4 one-block and two-block examples, NIST CAVP short messages of
-  0, 55, 56, 57, 63 and 64 bytes, and a 1000-byte message. Four use `Sha256` with the message in
-  pieces, one of them 1005 bytes long. The file has no 65-byte case.
+- `bazel test //crates/sha256:sha256_test` runs 16 tests.
+  - Thirteen take cases from `vectors/hash/sha256.json`. Nine use `digest`: the FIPS 180-4 one-block
+    and two-block examples, NIST CAVP short messages of 0, 55, 56, 57, 63 and 64 bytes, and a
+    1000-byte message. Four use `Sha256` with the message in pieces, one of them 1005 bytes long.
+  - Two take cases from `vectors/hash/sha256-extra.json`: the one million `a` of FIPS 180-2, in 1000
+    pieces, and a 65-byte message. The 65-byte digest is computed, not published.
+  - One calls `compress` directly, on the padded block of `abc`, from the initial hash value.
 - Planted bugs, each refused by the build:
   - `compress` storing two words in swapped order; the schedule reading W(t-14) for W(t-15).
   - `Sha256::new` starting the byte count at 1.

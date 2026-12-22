@@ -8,6 +8,7 @@ from .aead import (
     verify_chacha20,
     verify_chacha20_poly1305,
     verify_poly1305,
+    verify_poly1305_keygen,
 )
 from .common import (
     VECTORS_DIR,
@@ -19,6 +20,7 @@ from .common import (
 )
 from .curves import verify_ed25519, verify_p256_ecdh, verify_p256_ecdsa, verify_x25519
 from .hashes import (
+    verify_base16,
     verify_base64,
     verify_hash,
     verify_hkdf,
@@ -33,6 +35,7 @@ from .wycheproof import verify_wycheproof
 
 DISPATCH = {
     "hash/sha256.json": lambda d: verify_hash(d, "sha256"),
+    "hash/sha256-extra.json": lambda d: verify_hash(d, "sha256"),
     "hash/sha384.json": lambda d: verify_hash(d, "sha384"),
     "hash/sha512.json": lambda d: verify_hash(d, "sha512"),
     "hmac/hmac-sha256.json": lambda d: verify_hmac(d, "sha256"),
@@ -40,10 +43,12 @@ DISPATCH = {
     "hmac/hmac-sha512.json": lambda d: verify_hmac(d, "sha512"),
     "kdf/hkdf.json": verify_hkdf,
     "kdf/pbkdf2-hmac-sha256.json": verify_pbkdf2,
+    "encoding/base16.json": verify_base16,
     "encoding/base64.json": verify_base64,
     "pgwire/scram-sha256.json": verify_scram_sha256,
     "aead/chacha20.json": verify_chacha20,
     "aead/poly1305.json": verify_poly1305,
+    "aead/poly1305-keygen.json": verify_poly1305_keygen,
     "aead/chacha20-poly1305.json": verify_chacha20_poly1305,
     "aes/aes128-block.json": verify_aes_block,
     "aes/aes256-block.json": verify_aes_block,
