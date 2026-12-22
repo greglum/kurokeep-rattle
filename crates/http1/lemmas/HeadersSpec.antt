@@ -1,0 +1,170 @@
+-- Prefix-accumulation and OWS-trimming lemmas for HTTP/1.1 header parsing.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    is_nil, swap_permutes, take_next
+from native.List use
+    drop-append_of_le, drop-drop, drop_left, elements, get_elem?, get_elem?-eq-get_or,
+    get_elem?-eq-none, get_or, length-append, length-drop, length-take, lengths, replicate, set,
+    take-add, take-append, take-append-drop, take-append_of_le, take-take, take_left
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.http1.specs.Rfc9112 use
+    ValidFieldLine, ValidFieldLines, all_bytes, count_header, header_slice, header_slices,
+    header_values, headers_ranges_valid, is_field_byte, is_ows, is_tchar, is_token,
+    is_trimmed_field_value, last_not_ows, range_valid
+from Rattle.http1.specs.Lemmas.Scanning use
+    all_bytes_append, field_line_head_ne_cr, field_line_is_line, is_line_byte, split_delim2_unique
+from Rattle.http1.specs.Lemmas.Determinism use count_header_eq_length_values, field_line_unique
+from Rattle.http1.types use Header
+
+-- Prefix relation for incremental header parsing:
+-- `bs` consists of valid field lines for `hs` followed by remaining bytes `rem`.
+abbrev pub ValidFieldLinesPrefix : List ℕ → List (List ℕ × List ℕ) → List ℕ → Type 0
+ValidFieldLinesPrefix bs [] rem = bs ≡ rem
+ValidFieldLinesPrefix bs ((n, v) ∷ rest) rem =
+  (line : List ℕ) × (tail : List ℕ)
+  × (bs ≡ line ++ [ 13, 10 ] ++ tail)
+  × ValidFieldLine line n v
+  × ValidFieldLinesPrefix tail rest rem
+
+pub vfl_prefix_snoc : (hs : List (List ℕ × List ℕ)) (bs line rem n v : List ℕ)
+    → ValidFieldLinesPrefix bs hs (line ++ [ 13, 10 ] ++ rem)
+    → ValidFieldLine line n v
+    → ValidFieldLinesPrefix bs (hs ++ [ (n, v) ]) rem
+vfl_prefix_snoc [] bs line rem _ _ heq hfl = (line, rem, heq, hfl, refl)
+vfl_prefix_snoc ((n0, v0) ∷ rest) bs line rem n v (l0, t0, heq, hfl0, hp) hfl =
+  (l0, t0, heq, hfl0, vfl_prefix_snoc rest t0 line rem n v hp hfl)
+
+pub vfl_prefix_finish : (hs : List (List ℕ × List ℕ)) (bs : List ℕ)
+    → ValidFieldLinesPrefix bs hs [ 13, 10 ]
+    → ValidFieldLines bs hs
+vfl_prefix_finish [] _ heq = heq
+vfl_prefix_finish ((_, _) ∷ rest) _ (l0, t0, heq, hfl0, hp) =
+  (l0, t0, heq, hfl0, vfl_prefix_finish rest t0 hp)
+
+pub vfl_prefix_split : (hs all_hs : List (List ℕ × List ℕ)) (bs rem : List ℕ)
+    → ValidFieldLinesPrefix bs hs rem
+    → ValidFieldLines bs all_hs
+    → (tail_hs : List (List ℕ × List ℕ)) × (all_hs ≡ hs ++ tail_hs) × ValidFieldLines rem tail_hs
+vfl_prefix_split [] all_hs bs rem heq hvalid =
+  (all_hs, refl, subst (λ xs. ValidFieldLines xs all_hs) heq hvalid)
+vfl_prefix_split ((n, v) ∷ _) [] bs _ (l0, t0, heq, hfl0, _) hvalid =
+  let hh = field_line_head_ne_cr l0 n v hfl0 in
+  let eq : hh.0 ∷ (hh.1 ++ [ 13, 10 ] ++ t0) ≡ [ 13, 10 ] =
+    grind only (append_assoc, heq, hh.2, hvalid) in
+  absurd (hh.3 (cc only eq))
+vfl_prefix_split ((n1, v1) ∷ r1) ((n2, v2) ∷ r2) bs rem
+    (l1, t1, e1, hfl1, hp1) (l2, t2, e2, hfl2, hv2) =
+  let hl1 = field_line_is_line l1 n1 v1 hfl1 in
+  let hl2 = field_line_is_line l2 n2 v2 hfl2 in
+  let sp = split_delim2_unique is_line_byte 13 10 (λ b h. grind only h)
+        l1 t1 l2 t2 hl1 hl2 (sym e1 ∙ e2) in
+  let hfl2' : ValidFieldLine l1 n2 v2 = subst (λ xs. ValidFieldLine xs n2 v2) (sym sp.0) hfl2 in
+  let hnv = field_line_unique l1 n1 v1 n2 v2 hfl1 hfl2' in
+  let hv2' : ValidFieldLines t1 r2 = subst (λ xs. ValidFieldLines xs r2) (sym sp.1) hv2 in
+  let ih = vfl_prefix_split r1 r2 t1 rem hp1 hv2' in
+  (ih.0, rw (hnv.0, hnv.1, ih.1) refl, ih.2)
+
+-- Helpers for `map` and `headers_ranges_valid` on `push` (append singleton).
+pub map_snoc : {A B : Type 0} → (f : A → B) (xs : List A) (x : A)
+    → map f (xs ++ [ x ]) ≡ map f xs ++ [ f x ]
+map_snoc _ [] _ = refl
+map_snoc f (a ∷ xs) x = ap (λ ys. f a ∷ ys) (map_snoc f xs x)
+
+pub headers_ranges_valid_snoc : (limit : ℕ) (hs : List Header) (h : Header)
+    → headers_ranges_valid limit hs
+    → range_valid limit h.name
+    → range_valid limit h.value
+    → headers_ranges_valid limit (hs ++ [ h ])
+headers_ranges_valid_snoc _ [] _ _ hn hv = (hn, hv, tt)
+headers_ranges_valid_snoc limit (_ ∷ rest) h (hn0, hv0, hrest) hn hv =
+  (hn0, hv0, headers_ranges_valid_snoc limit rest h hrest hn hv)
+
+pub headers_ranges_valid_weaken : (lim1 lim2 : ℕ) (hs : List Header)
+    → lim1 ≤ lim2 → headers_ranges_valid lim1 hs → headers_ranges_valid lim2 hs
+headers_ranges_valid_weaken _ _ [] _ _ = tt
+headers_ranges_valid_weaken lim1 lim2 (_ ∷ rest) hle ((n0, n1), (v0, v1), hrest) =
+  ((n0, omega (n1, hle)), (v0, omega (v1, hle)), headers_ranges_valid_weaken lim1 lim2 rest hle hrest)
+
+-- Last byte of a non-empty list is not OWS -> `last_not_ows` holds.
+pub last_not_ows_of_get_elem : (b : ℕ) (rest : List ℕ) (last : ℕ)
+    → get_elem? (b ∷ rest) (length rest) ≡ Some last
+    → is_ows last ≡ false
+    → last_not_ows b rest ≡ true
+last_not_ows_of_get_elem b [] last hat hne =
+  let hbl : b ≡ last = cc only hat in
+  grind only (hbl, hne)
+last_not_ows_of_get_elem _ (c ∷ rest) last hat hne =
+  last_not_ows_of_get_elem c rest last hat hne
+
+-- Subslice of `all_bytes p` also satisfies `all_bytes p`.
+pub all_bytes_subslice : (p : ℕ → Bool) (xs ys zs : List ℕ)
+    → all_bytes p (xs ++ ys ++ zs) ≡ true → all_bytes p ys ≡ true
+all_bytes_subslice p xs ys zs h =
+  let h1 : all_bytes p (xs ++ ys) ≡ true = grind only (all_bytes_append, h) in
+  grind only (all_bytes_append, h1)
+
+-- Helper: any token has no `:` (58), no SP (32), no HTAB (9).
+pub tchar_all_ne58 : (xs : List ℕ) → all_bytes is_tchar xs ≡ true → all_bytes (λ b. not (eqb b 58)) xs ≡ true
+tchar_all_ne58 [] _ = refl
+tchar_all_ne58 (_ ∷ xs) h = grind only (h, tchar_all_ne58 xs (grind only h))
+
+pub tchar_all_no_ows : (xs : List ℕ) → all_bytes is_tchar xs ≡ true → all_bytes (λ b. not (is_ows b)) xs ≡ true
+tchar_all_no_ows [] _ = refl
+tchar_all_no_ows (_ ∷ xs) h = grind only (h, tchar_all_no_ows xs (grind only h))
+
+-- Element lookup in `headers_ranges_valid`.
+pub headers_ranges_valid_at : (limit : ℕ) (hs : List Header) (i : ℕ) {h : Header}
+    → headers_ranges_valid limit hs
+    → get_elem? hs i ≡ Some h
+    → range_valid limit h.name × range_valid limit h.value
+headers_ranges_valid_at _ [] _ _ hat = absurd (cc only hat)
+headers_ranges_valid_at _ (h0 ∷ _) zero {h} (hn, hv, _) hat =
+  let heq : h0 ≡ h = cc only hat in
+  subst (λ x. range_valid _ x.name × range_valid _ x.value) heq (hn, hv)
+headers_ranges_valid_at limit (_ ∷ rest) (suc i) (_, _, hrest) hat =
+  headers_ranges_valid_at limit rest i hrest hat
+
+-- Relate `count_header` to the shape of `header_values`.
+pub header_values_nil_of_count_zero : (target : List ℕ) (hs : List (List ℕ × List ℕ))
+    → count_header target hs ≡ 0 → header_values target hs ≡ []
+header_values_nil_of_count_zero target hs hc =
+  let hl : length (header_values target hs) ≡ 0 = sym (count_header_eq_length_values target hs) ∙ hc in
+  is_nil (header_values target hs) hl
+
+pub header_values_singleton : (target v : List ℕ) (rest : List (List ℕ)) (hs : List (List ℕ × List ℕ))
+    → count_header target hs ≡ 1
+    → header_values target hs ≡ v ∷ rest
+    → header_values target hs ≡ [ v ]
+header_values_singleton target v rest hs hc hcons =
+  let hl : length (v ∷ rest) ≡ 1 =
+    ap length (sym hcons) ∙ sym (count_header_eq_length_values target hs) ∙ hc in
+  let hr : rest ≡ [] = is_nil rest (omega hl) in
+  hcons ∙ ap (λ xs. v ∷ xs) hr
+
+pub header_values_at_least_two : (target : List ℕ) (hs : List (List ℕ × List ℕ))
+    → 1 < count_header target hs
+    → (a : List ℕ) × (b : List ℕ) × (rest : List (List ℕ)) × (header_values target hs ≡ a ∷ b ∷ rest)
+header_values_at_least_two target hs hgt =
+  let hl : 1 < length (header_values target hs) =
+    subst (λ k. 1 < k) (count_header_eq_length_values target hs) hgt in
+  go (header_values target hs) refl hl
+  where
+    go : (vs : List (List ℕ)) → header_values target hs ≡ vs → 1 < length vs
+      → (a : List ℕ) × (b : List ℕ) × (rest : List (List ℕ)) × (header_values target hs ≡ a ∷ b ∷ rest)
+    go [] _ h = absurd (omega h)
+    go [ _ ] _ h = absurd (omega h)
+    go (a ∷ b ∷ rest) heq _ = (a, b, rest, heq)
+
+pub header_values_nonempty : (target : List ℕ) (hs : List (List ℕ × List ℕ))
+    → 0 < count_header target hs → header_values target hs ≢ []
+header_values_nonempty target hs hpos hnil =
+  let hl : length (header_values target hs) ≡ 0 = ap length hnil in
+  omega (hpos, count_header_eq_length_values target hs, hl)

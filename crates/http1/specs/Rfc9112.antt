@@ -1,0 +1,361 @@
+-- HTTP/1.1 message grammar and framing specification (RFC 9110 and RFC 9112).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.http1.types use
+    ByteRange, Chunked, Framing, Header, Http10, Http11, Length, Limits, NoBody, Version
+
+-- ---------------------------------------------------------------------------
+-- Character classes (RFC 5234 Appendix B.1, RFC 9110 Sections 5.5, 5.6.2, 5.6.3)
+-- ---------------------------------------------------------------------------
+
+-- RFC 5234: DIGIT = %x30-39 ("0".."9")
+abbrev pub is_digit : ℕ → Bool
+is_digit b = leb 48 b && leb b 57
+
+-- RFC 5234: ALPHA = %x41-5A / %x61-7A ("A".."Z" / "a".."z")
+abbrev pub is_alpha : ℕ → Bool
+is_alpha b = (leb 65 b && leb b 90) || (leb 97 b && leb b 122)
+
+-- RFC 5234: HEXDIG = DIGIT / "A"-"F" / "a"-"f"
+abbrev pub is_hexdig : ℕ → Bool
+is_hexdig b = is_digit b || (leb 65 b && leb b 70) || (leb 97 b && leb b 102)
+
+-- Numeric value of a hexadecimal digit (0..15), or None.
+abbrev pub hex_val : ℕ → Option ℕ
+hex_val b =
+  cond (is_digit b) (Some (b - 48))
+    (cond (leb 65 b && leb b 70) (Some (b - 55))
+      (cond (leb 97 b && leb b 102) (Some (b - 87)) None))
+
+-- RFC 5234: VCHAR = %x21-7E (visible printing ASCII)
+abbrev pub is_vchar : ℕ → Bool
+is_vchar b = leb 33 b && leb b 126
+
+-- RFC 9110 Section 5.6.4: obs-text = %x80-FF
+abbrev pub is_obs_text : ℕ → Bool
+is_obs_text b = leb 128 b && leb b 255
+
+-- RFC 9110 Section 5.6.3: OWS = *( SP / HTAB )
+abbrev pub is_ows : ℕ → Bool
+is_ows b = eqb b 32 || eqb b 9
+
+-- RFC 9110 Section 5.6.2:
+--   tchar = "!" / "#" / "$" / "%" / "&" / "'" / "*"
+--         / "+" / "-" / "." / "^" / "_" / "`" / "|" / "~"
+--         / DIGIT / ALPHA
+abbrev pub is_tchar : ℕ → Bool
+is_tchar b =
+  is_digit b || is_alpha b
+    || eqb b 33 || eqb b 35 || eqb b 36 || eqb b 37 || eqb b 38 || eqb b 39 || eqb b 42
+    || eqb b 43 || eqb b 45 || eqb b 46 || eqb b 94 || eqb b 95 || eqb b 96 || eqb b 124 || eqb b 126
+
+-- RFC 9110 Section 5.5: field-value bytes are HTAB / SP / VCHAR / obs-text.
+-- All other CTLs (%x00-08, %x0A-1F, %x7F) are refused.
+abbrev pub is_field_byte : ℕ → Bool
+is_field_byte b = is_ows b || is_vchar b || is_obs_text b
+
+-- ASCII lowercase normalization for case-insensitive header/coding comparison.
+abbrev pub ascii_lower : ℕ → ℕ
+ascii_lower b = cond (leb 65 b && leb b 90) (b + 32) b
+
+-- Predicate over every byte of a list.
+abbrev pub all_bytes : (ℕ → Bool) → List ℕ → Bool
+all_bytes _ [] = true
+all_bytes p (b ∷ rest) = p b && all_bytes p rest
+
+-- RFC 9110 Section 5.6.2: token = 1*tchar
+abbrev pub is_token : List ℕ → Bool
+is_token [] = false
+is_token (b ∷ rest) = is_tchar b && all_bytes is_tchar rest
+
+-- RFC 9112 Section 3.2: request-target (non-empty VCHAR sequence; no SP or CTLs).
+abbrev pub is_request_target : List ℕ → Bool
+is_request_target [] = false
+is_request_target (b ∷ rest) = is_vchar b && all_bytes is_vchar rest
+
+-- ASCII case-insensitive byte-list equality.
+abbrev pub eq_ci : List ℕ → List ℕ → Bool
+eq_ci [] [] = true
+eq_ci [] (_ ∷ _) = false
+eq_ci (_ ∷ _) [] = false
+eq_ci (a ∷ xs) (b ∷ ys) = eqb (ascii_lower a) (ascii_lower b) && eq_ci xs ys
+
+-- True if the last byte of a non-empty list (first ∷ rest) is not OWS.
+abbrev pub last_not_ows : ℕ → List ℕ → Bool
+last_not_ows b [] = not (is_ows b)
+last_not_ows _ (c ∷ rest) = last_not_ows c rest
+
+-- RFC 9110 Section 5.5: trimmed field-value has valid field bytes and no leading/trailing OWS.
+abbrev pub is_trimmed_field_value : List ℕ → Bool
+is_trimmed_field_value [] = true
+is_trimmed_field_value (b ∷ rest) =
+  not (is_ows b) && is_field_byte b && all_bytes is_field_byte rest && last_not_ows b rest
+
+-- ---------------------------------------------------------------------------
+-- Slice helpers for ByteRange / Header projections
+-- ---------------------------------------------------------------------------
+
+abbrev pub slice_bytes : List ℕ → ByteRange → List ℕ
+slice_bytes bs r = take (r.end - r.start) (drop r.start bs)
+
+abbrev pub range_valid : ℕ → ByteRange → Type 0
+range_valid limit r = (r.start ≤ r.end) × (r.end ≤ limit)
+
+abbrev pub header_slice : List ℕ → Header → List ℕ × List ℕ
+header_slice bs h = (slice_bytes bs h.name, slice_bytes bs h.value)
+
+abbrev pub header_slices : List ℕ → List Header → List (List ℕ × List ℕ)
+header_slices bs hs = map (header_slice bs) hs
+
+abbrev pub headers_ranges_valid : ℕ → List Header → Type 0
+headers_ranges_valid _ [] = ⊤
+headers_ranges_valid limit (h ∷ rest) =
+  range_valid limit h.name × range_valid limit h.value × headers_ranges_valid limit rest
+
+-- ---------------------------------------------------------------------------
+-- CRLF CRLF scanner predicate (RFC 9112 Section 2.1 / 2.2)
+-- ---------------------------------------------------------------------------
+
+-- True iff the byte list contains the 4-byte sequence CRLF CRLF (13, 10, 13, 10).
+abbrev pub has_crlf_crlf : List ℕ → Bool
+has_crlf_crlf [] = false
+has_crlf_crlf [ _ ] = false
+has_crlf_crlf [ _, _ ] = false
+has_crlf_crlf [ _, _, _ ] = false
+has_crlf_crlf (a ∷ b ∷ c ∷ d ∷ rest) =
+  cond (eqb a 13 && eqb b 10 && eqb c 13 && eqb d 10)
+    true
+    (has_crlf_crlf (b ∷ c ∷ d ∷ rest))
+
+-- True iff the byte list contains the 2-byte sequence CRLF (13, 10).
+abbrev pub has_crlf : List ℕ → Bool
+has_crlf [] = false
+has_crlf [ _ ] = false
+has_crlf (a ∷ b ∷ rest) =
+  cond (eqb a 13 && eqb b 10) true (has_crlf (b ∷ rest))
+
+-- ---------------------------------------------------------------------------
+-- Start lines and field lines (RFC 9112 Sections 2.3, 3, 4, 5)
+-- ---------------------------------------------------------------------------
+
+abbrev pub eq_version : Version → Version → Bool
+eq_version Http10 Http10 = true
+eq_version Http11 Http11 = true
+eq_version _ _ = false
+
+-- RFC 9112 Section 2.3: HTTP-version = "HTTP/1.0" / "HTTP/1.1"
+abbrev pub version_bytes : Version → List ℕ
+version_bytes Http10 = [ 72, 84, 84, 80, 47, 49, 46, 48 ]
+version_bytes Http11 = [ 72, 84, 84, 80, 47, 49, 46, 49 ]
+
+-- RFC 9112 Section 3: request-line = method SP request-target SP HTTP-version
+abbrev pub ValidRequestLine : List ℕ → List ℕ → List ℕ → Version → Type 0
+ValidRequestLine line method target ver =
+  (is_token method ≡ true)
+  × (is_request_target target ≡ true)
+  × (line ≡ method ++ [ 32 ] ++ target ++ [ 32 ] ++ version_bytes ver)
+
+-- RFC 9112 Section 4: status-code = 3DIGIT
+abbrev pub status_code_bytes : ℕ → List ℕ
+status_code_bytes code =
+  [ 48 + (code / 100) % 10, 48 + (code / 10) % 10, 48 + code % 10 ]
+
+-- RFC 9112 Section 4: status-line = HTTP-version SP status-code [ SP [ reason-phrase ] ]
+abbrev pub ValidStatusLine : List ℕ → Version → ℕ → List ℕ → Type 0
+ValidStatusLine line ver code reason =
+  (code < 1000)
+  × (all_bytes is_field_byte reason ≡ true)
+  × ((line ≡ version_bytes ver ++ [ 32 ] ++ status_code_bytes code ++ [ 32 ] ++ reason)
+     ⊎ ((reason ≡ []) × (line ≡ version_bytes ver ++ [ 32 ] ++ status_code_bytes code)))
+
+-- RFC 9112 Section 5.1 & 5.2: field-line = field-name ":" OWS field-value OWS
+-- (No SP/HTAB before colon, no obs-fold, non-empty token name, no CTLs in value.)
+abbrev pub ValidFieldLine : List ℕ → List ℕ → List ℕ → Type 0
+ValidFieldLine line name value =
+  (is_token name ≡ true)
+  × (is_trimmed_field_value value ≡ true)
+  × ((lws : List ℕ) × (rws : List ℕ)
+     × (all_bytes is_ows lws ≡ true)
+     × (all_bytes is_ows rws ≡ true)
+     × (line ≡ name ++ [ 58 ] ++ lws ++ value ++ rws))
+
+-- RFC 9112 Section 2.1 & 5: *( field-line CRLF ) CRLF
+abbrev pub ValidFieldLines : List ℕ → List (List ℕ × List ℕ) → Type 0
+ValidFieldLines bs [] = bs ≡ [ 13, 10 ]
+ValidFieldLines bs ((name, val) ∷ rest) =
+  (line : List ℕ) × (tail : List ℕ)
+  × (bs ≡ line ++ [ 13, 10 ] ++ tail)
+  × ValidFieldLine line name val
+  × ValidFieldLines tail rest
+
+-- ---------------------------------------------------------------------------
+-- Framing decision (RFC 9112 Sections 3.2, 6.1, 6.2, 6.3)
+-- ---------------------------------------------------------------------------
+
+abbrev pub name_host : List ℕ
+name_host = [ 104, 111, 115, 116 ]
+
+abbrev pub name_content_length : List ℕ
+name_content_length = [ 99, 111, 110, 116, 101, 110, 116, 45, 108, 101, 110, 103, 116, 104 ]
+
+abbrev pub name_transfer_encoding : List ℕ
+name_transfer_encoding = [ 116, 114, 97, 110, 115, 102, 101, 114, 45, 101, 110, 99, 111, 100, 105, 110, 103 ]
+
+abbrev pub val_chunked : List ℕ
+val_chunked = [ 99, 104, 117, 110, 107, 101, 100 ]
+
+abbrev pub count_header : List ℕ → List (List ℕ × List ℕ) → ℕ
+count_header _ [] = 0
+count_header target ((n, _) ∷ rest) =
+  cond (eq_ci n target) (suc (count_header target rest)) (count_header target rest)
+
+abbrev pub header_values : List ℕ → List (List ℕ × List ℕ) → List (List ℕ)
+header_values _ [] = []
+header_values target ((n, v) ∷ rest) =
+  cond (eq_ci n target) (v ∷ header_values target rest) (header_values target rest)
+
+-- RFC 9110 Section 8.6: Content-Length = 1*DIGIT, bounded by u64 (< 2^64).
+abbrev pub parse_dec_acc : ℕ → List ℕ → Option ℕ
+parse_dec_acc acc [] = Some acc
+parse_dec_acc acc (b ∷ rest) =
+  cond (is_digit b)
+    (cond (ltb (acc * 10 + (b - 48)) (2 ^ 64))
+      (parse_dec_acc (acc * 10 + (b - 48)) rest)
+      None)
+    None
+
+abbrev pub parse_content_length : List ℕ → Option ℕ
+parse_content_length [] = None
+parse_content_length (b ∷ rest) = parse_dec_acc 0 (b ∷ rest)
+
+-- RFC 9112 Section 6.3 item 1: 1xx, 204, and 304 responses carry no message body.
+abbrev pub is_bodiless_status : ℕ → Bool
+is_bodiless_status code = (leb 100 code && leb code 199) || eqb code 204 || eqb code 304
+
+-- RFC 9112 Sections 3.2, 6.1, 6.3: request framing decision.
+-- Strict gateway policy (Section 6.3 item 5): duplicate Content-Length headers and
+-- comma-separated Content-Length lists are refused.
+abbrev pub decide_request_framing : Version → List (List ℕ × List ℕ) → Option Framing
+decide_request_framing ver hs =
+  let hosts = count_header name_host hs in
+  let cls = header_values name_content_length hs in
+  let tes = header_values name_transfer_encoding hs in
+  cond (eq_version ver Http11 && not (eqb hosts 1))
+    None
+    (elim tes [
+      [] ↦ elim cls [
+        [] ↦ Some NoBody
+      | [ cl ] ↦ elim (parse_content_length cl) [
+          None ↦ None
+        | Some n ↦ Some (Length n)
+        ]
+      | _ ∷ _ ∷ _ ↦ None
+      ]
+    | [ te ] ↦
+        cond (eq_version ver Http11 && eqb (length cls) 0 && eq_ci te val_chunked)
+          (Some Chunked)
+          None
+    | _ ∷ _ ∷ _ ↦ None
+    ])
+
+-- RFC 9112 Sections 6.1, 6.3: response framing decision (Host is not required).
+abbrev pub decide_response_framing : Version → ℕ → List (List ℕ × List ℕ) → Option Framing
+decide_response_framing ver status hs =
+  let cls = header_values name_content_length hs in
+  let tes = header_values name_transfer_encoding hs in
+  elim tes [
+    [] ↦ elim cls [
+      [] ↦ Some NoBody
+    | [ cl ] ↦ elim (parse_content_length cl) [
+        None ↦ None
+      | Some n ↦ cond (is_bodiless_status status) (Some NoBody) (Some (Length n))
+      ]
+    | _ ∷ _ ∷ _ ↦ None
+    ]
+  | [ te ] ↦
+      cond (eq_version ver Http11 && eqb (length cls) 0 && eq_ci te val_chunked)
+        (cond (is_bodiless_status status) (Some NoBody) (Some Chunked))
+        None
+  | _ ∷ _ ∷ _ ↦ None
+  ]
+
+-- ---------------------------------------------------------------------------
+-- Complete head acceptance predicates (RFC 9112 Sections 2.1, 3, 4, 5, 6.3)
+-- ---------------------------------------------------------------------------
+
+abbrev pub ValidRequestHead :
+    List ℕ → Limits → List ℕ → List ℕ → Version → List (List ℕ × List ℕ) → Framing → Type 0
+ValidRequestHead head limits method target ver hs framing =
+  (length head ≤ limits.head_bytes)
+  × (length hs ≤ limits.headers)
+  × ((line : List ℕ) × (tail : List ℕ)
+     × (head ≡ line ++ [ 13, 10 ] ++ tail)
+     × ValidRequestLine line method target ver
+     × ValidFieldLines tail hs
+     × (decide_request_framing ver hs ≡ Some framing))
+
+abbrev pub ValidResponseHead :
+    List ℕ → Limits → Version → ℕ → List ℕ → List (List ℕ × List ℕ) → Framing → Type 0
+ValidResponseHead head limits ver status reason hs framing =
+  (length head ≤ limits.head_bytes)
+  × (length hs ≤ limits.headers)
+  × ((line : List ℕ) × (tail : List ℕ)
+     × (head ≡ line ++ [ 13, 10 ] ++ tail)
+     × ValidStatusLine line ver status reason
+     × ValidFieldLines tail hs
+     × (decide_response_framing ver status hs ≡ Some framing))
+
+-- ---------------------------------------------------------------------------
+-- Chunked transfer coding grammar (RFC 9112 Section 7.1, 7.1.1, 7.1.2)
+-- ---------------------------------------------------------------------------
+
+abbrev pub parse_hex_acc : ℕ → List ℕ → Option ℕ
+parse_hex_acc acc [] = Some acc
+parse_hex_acc acc (b ∷ rest) =
+  elim (hex_val b) [
+    None ↦ None
+  | Some d ↦
+      cond (ltb (acc * 16 + d) (2 ^ 64))
+        (parse_hex_acc (acc * 16 + d) rest)
+        None
+  ]
+
+abbrev pub parse_chunk_size : List ℕ → Option ℕ
+parse_chunk_size [] = None
+parse_chunk_size (b ∷ rest) = parse_hex_acc 0 (b ∷ rest)
+
+-- RFC 9112 Section 7.1.1: optional chunk-ext begins with BWS ";" and printable bytes.
+abbrev pub ValidChunkExt : List ℕ → Type 0
+ValidChunkExt ext =
+  (ext ≡ [])
+  ⊎ ((bws : List ℕ) × (rest : List ℕ)
+     × (all_bytes is_ows bws ≡ true)
+     × (all_bytes is_field_byte rest ≡ true)
+     × (ext ≡ bws ++ [ 59 ] ++ rest))
+
+-- RFC 9112 Section 7.1: chunk-header = chunk-size [ chunk-ext ] CRLF
+abbrev pub ValidChunkHeader : List ℕ → ℕ → Type 0
+ValidChunkHeader line size =
+  (digits : List ℕ) × (ext : List ℕ)
+  × (parse_chunk_size digits ≡ Some size)
+  × ValidChunkExt ext
+  × (line ≡ digits ++ ext ++ [ 13, 10 ])
+
+-- RFC 9112 Section 7.1.2: trailer-section CRLF = *( field-line CRLF ) CRLF
+abbrev pub ValidTrailerSection : List ℕ → Limits → List (List ℕ × List ℕ) → Type 0
+ValidTrailerSection bs limits hs =
+  (length bs ≤ limits.head_bytes)
+  × (length hs ≤ limits.headers)
+  × ValidFieldLines bs hs

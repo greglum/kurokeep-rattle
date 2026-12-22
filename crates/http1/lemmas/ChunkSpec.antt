@@ -1,0 +1,245 @@
+-- Helper lemmas for RFC 9112 Section 7.1 chunk-header parsing and extension refusal.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    is_nil, swap_permutes, take_next
+from native.List use
+    drop-append_of_le, drop-drop, drop_left, elements, get_elem?, get_elem?-eq-get_or,
+    get_elem?-eq-none, get_or, length-append, length-drop, length-take, lengths, replicate, set,
+    take-add, take-append, take-append-drop, take-append_of_le, take-take, take_left
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.http1.specs.Rfc9112 use
+    ValidChunkExt, ValidChunkHeader, all_bytes, has_crlf, hex_val, is_field_byte, is_hexdig, is_ows,
+    parse_chunk_size, parse_hex_acc
+from Rattle.http1.specs.Lemmas.Scanning use
+    all_bytes_append, all_bytes_at_true, all_bytes_imp, chunk_ext_is_line, hexdig_ne, is_line_byte,
+    parse_chunk_size_digits, split_delim2_unique
+
+-- ---------------------------------------------------------------------------
+-- parse_hex_acc snoc and overflow laws
+-- ---------------------------------------------------------------------------
+
+pub parse_hex_acc_append : (acc : ℕ) (xs ys : List ℕ) (s : ℕ)
+    → parse_hex_acc acc xs ≡ Some s
+    → parse_hex_acc acc (xs ++ ys) ≡ parse_hex_acc s ys
+parse_hex_acc_append acc [] ys s hs =
+  let h : acc ≡ s = cc only hs in
+  ap (λ k. parse_hex_acc k ys) h
+parse_hex_acc_append acc (b ∷ xs) ys s h =
+  go (hex_val b) refl h (λ acc' h'. parse_hex_acc_append acc' xs ys s h')
+  where
+    go : (hv : Option ℕ) → hex_val b ≡ hv
+      → elim (hex_val b) [
+          None ↦ None
+        | Some d ↦ cond (ltb (acc * 16 + d) (2 ^ 64)) (parse_hex_acc (acc * 16 + d) xs) None
+        ] ≡ Some s
+      → ((acc' : ℕ) → parse_hex_acc acc' xs ≡ Some s → parse_hex_acc acc' (xs ++ ys) ≡ parse_hex_acc s ys)
+      → elim (hex_val b) [
+          None ↦ None
+        | Some d ↦ cond (ltb (acc * 16 + d) (2 ^ 64)) (parse_hex_acc (acc * 16 + d) (xs ++ ys)) None
+        ] ≡ parse_hex_acc s ys
+    go None eh he _ =
+      let h0 : None ≡ Some s = subst (λ r. elim r [
+          None ↦ None
+        | Some d ↦ cond (ltb (acc * 16 + d) (2 ^ 64)) (parse_hex_acc (acc * 16 + d) xs) None
+        ] ≡ Some s) eh he in
+      absurd (cc only h0)
+    go (Some d) eh he rec =
+      let hsub : cond (ltb (acc * 16 + d) (2 ^ 64)) (parse_hex_acc (acc * 16 + d) xs) None ≡ Some s =
+        subst (λ r. elim r [
+          None ↦ None
+        | Some d' ↦ cond (ltb (acc * 16 + d') (2 ^ 64)) (parse_hex_acc (acc * 16 + d') xs) None
+        ] ≡ Some s) eh he in
+      let hlt : ltb (acc * 16 + d) (2 ^ 64) ≡ true =
+        elim (ltb (acc * 16 + d) (2 ^ 64)) as (λ f. cond f (parse_hex_acc (acc * 16 + d) xs) None ≡ Some s → f ≡ true) [
+          false ↦ λ hc. absurd (cc only hc)
+        | true ↦ λ _. refl
+        ] hsub in
+      let hnext : parse_hex_acc (acc * 16 + d) xs ≡ Some s = grind only (hlt, hsub) in
+      let ih = rec (acc * 16 + d) hnext in
+      subst (λ r. elim r [
+          None ↦ None
+        | Some d' ↦ cond (ltb (acc * 16 + d') (2 ^ 64)) (parse_hex_acc (acc * 16 + d') (xs ++ ys)) None
+        ] ≡ parse_hex_acc s ys) (sym eh) (grind only (hlt, ih))
+
+pub parse_hex_acc_snoc : (acc : ℕ) (xs : List ℕ) (s b d : ℕ)
+    → parse_hex_acc acc xs ≡ Some s
+    → hex_val b ≡ Some d
+    → s * 16 + d < 2 ^ 64
+    → parse_hex_acc acc (xs ++ [ b ]) ≡ Some (s * 16 + d)
+parse_hex_acc_snoc acc xs s b d hs hd hlt =
+  parse_hex_acc_append acc xs [ b ] s hs
+    ∙ subst (λ r. elim r [
+          None ↦ None
+        | Some d' ↦ cond (ltb (s * 16 + d') (2 ^ 64)) (Some (s * 16 + d')) None
+        ] ≡ Some (s * 16 + d)) (sym hd) (grind only hlt)
+
+pub parse_hex_acc_overflow : (xs ys : List ℕ) (s b d : ℕ)
+    → parse_hex_acc 0 xs ≡ Some s
+    → hex_val b ≡ Some d
+    → 1152921504606846975 < s
+    → parse_hex_acc 0 (xs ++ b ∷ ys) ≡ None
+parse_hex_acc_overflow xs ys s b d hs hd hov =
+  parse_hex_acc_append 0 xs (b ∷ ys) s hs
+    ∙ subst (λ r. elim r [
+          None ↦ None
+        | Some d' ↦ cond (ltb (s * 16 + d') (2 ^ 64)) (parse_hex_acc (s * 16 + d') ys) None
+        ] ≡ None) (sym hd) (grind only hov)
+
+-- ---------------------------------------------------------------------------
+-- has_crlf helpers for Incomplete branches
+-- ---------------------------------------------------------------------------
+
+pub all_line_no_crlf : (xs : List ℕ) → all_bytes is_line_byte xs ≡ true → has_crlf xs ≡ false
+all_line_no_crlf [] _ = refl
+all_line_no_crlf [ _ ] _ = refl
+all_line_no_crlf (a ∷ b ∷ rest) h =
+  let ha : a ≢ 13 = grind only h in
+  let ih = all_line_no_crlf (b ∷ rest) (grind only h) in
+  grind only (ha, ih)
+
+pub has_crlf_snoc_13 : (xs : List ℕ) → all_bytes is_line_byte xs ≡ true → has_crlf (xs ++ [ 13 ]) ≡ false
+has_crlf_snoc_13 [] _ = refl
+has_crlf_snoc_13 (a ∷ rest) h =
+  let ha : a ≢ 13 = grind only h in
+  let ih = has_crlf_snoc_13 rest (grind only h) in
+  go rest ha ih
+  where
+    go : (ys : List ℕ) → a ≢ 13 → has_crlf (ys ++ [ 13 ]) ≡ false → has_crlf (a ∷ (ys ++ [ 13 ])) ≡ false
+    go [] ha' _ = grind only ha'
+    go (_ ∷ _) ha' ih' = grind only (ha', ih')
+
+-- ---------------------------------------------------------------------------
+-- Structural extraction from ValidChunkHeader (take n (bs ++ ext)) size
+-- ---------------------------------------------------------------------------
+
+-- Every byte in `digits` is HEXDIG, and the byte right after `digits` (if any) is NOT HEXDIG.
+pub chunk_after_digits_not_hex : (ext_part : List ℕ) → ValidChunkExt ext_part
+    → (b : ℕ) → get_elem? (ext_part ++ [ 13, 10 ]) 0 ≡ Some b → is_hexdig b ≡ false
+chunk_after_digits_not_hex _ (inl he) b hat =
+  let h13 : b ≡ 13 = sym (cc only (subst (λ xs. get_elem? (xs ++ [ 13, 10 ]) 0 ≡ Some b) he hat)) in
+  grind only h13
+chunk_after_digits_not_hex ext_part (inr (bws, rest, hbws, _, he)) b hat =
+  let hat' : get_elem? (bws ++ [ 59 ] ++ rest ++ [ 13, 10 ]) 0 ≡ Some b =
+    subst (λ xs. get_elem? xs 0 ≡ Some b) (grind only (append_assoc, he)) hat in
+  elim bws as (λ xs. all_bytes is_ows xs ≡ true → get_elem? (xs ++ [ 59 ] ++ rest ++ [ 13, 10 ]) 0 ≡ Some b → is_hexdig b ≡ false) [
+    [] ↦ λ _ h. let h59 : 59 ≡ b = cc only h in grind only h59
+  | x ∷ _ ↦ λ hws h. let hxb : x ≡ b = cc only h in grind only (hws, hxb)
+  ] hbws hat'
+
+-- In any ValidChunkHeader on `take n (bs ++ ext)`:
+-- - Every byte at index k < length digits is HEXDIG.
+-- - Byte at index `length digits` is NOT HEXDIG (it's CR, OWS, or ';').
+-- - `n = length digits + length ext_part + 2`, with `take n (bs ++ ext)` having CR at n-2, LF at n-1,
+--   and NO CR or LF before n-2.
+pub chunk_header_len_ge_digits : (h : List ℕ) (size : ℕ) (d e : List ℕ)
+    → parse_chunk_size d ≡ Some size → ValidChunkExt e → h ≡ d ++ e ++ [ 13, 10 ]
+    → (1 ≤ length d)
+      × (length h ≡ length d + length e + 2)
+      × (all_bytes is_hexdig d ≡ true)
+      × (all_bytes is_line_byte (d ++ e) ≡ true)
+chunk_header_len_ge_digits h size d e hs he heq =
+  let hd = parse_chunk_size_digits d size hs in
+  let hpos : 1 ≤ length d =
+    elim d as (λ xs. parse_chunk_size xs ≡ Some size → 1 ≤ length xs) [
+      [] ↦ λ hc. absurd (cc only hc)
+    | _ ∷ _ ↦ λ _. omega
+    ] hs in
+  let hlen : length h ≡ length d + length e + 2 =
+    ap length heq ∙ grind only (length-append) in
+  let hline : all_bytes is_line_byte (d ++ e) ≡ true =
+    grind only (all_bytes_append, all_bytes_imp is_hexdig is_line_byte (λ b hb. grind only hb) d hd, chunk_ext_is_line e he) in
+  (hpos, hlen, hd, hline)
+
+-- Key lemma: if `take i bs` are all HEXDIG (`i ≤ length bs`), and `bs[i]` is NOT HEXDIG,
+-- then in any `ValidChunkHeader (take n (bs ++ ext)) size`, `length digits ≡ i` and `digits ≡ take i bs`!
+pub chunk_digits_eq_prefix : (bs ext : List ℕ) (i n size : ℕ) (d e : List ℕ)
+    → i < length bs → n ≤ length (bs ++ ext)
+    → all_bytes is_hexdig (take i bs) ≡ true
+    → ((b : ℕ) → get_elem? bs i ≡ Some b → is_hexdig b ≡ false)
+    → parse_chunk_size d ≡ Some size → ValidChunkExt e
+    → take n (bs ++ ext) ≡ d ++ e ++ [ 13, 10 ]
+    → (length d ≡ i) × (d ≡ take i bs)
+chunk_digits_eq_prefix bs ext i n size d e hi hn hpre hnot hs he heq =
+  let info = chunk_header_len_ge_digits (take n (bs ++ ext)) size d e hs he heq in
+  let hlen_tk : length (take n (bs ++ ext)) ≡ n = grind only (length-take, hn) in
+  let ld = length d in
+  let cmp : (ld < i) ⊎ (ld ≡ i) ⊎ (i < ld) = omega in
+  elim cmp [
+    inl hlt ↦
+      let hat_ld : get_elem? (take n (bs ++ ext)) ld ≡ get_elem? (e ++ [ 13, 10 ]) 0 =
+        ap (λ xs. get_elem? xs ld) (heq ∙ append_assoc d e [ 13, 10 ])
+          ∙ at_back d (e ++ [ 13, 10 ]) ld 0 (omega) in
+      let hld_lt_n : ld < n = omega (hlen_tk, info.1) in
+      let h_some = has_some bs ld (omega (hlt, hi)) in
+      let hat_bs : get_elem? (take n (bs ++ ext)) ld ≡ Some h_some.0 =
+        at_take (bs ++ ext) n ld hld_lt_n ∙ at_front bs ext ld (omega (hlt, hi)) ∙ h_some.1 in
+      let h_is_hex : is_hexdig h_some.0 ≡ true =
+        all_bytes_at_true is_hexdig (take i bs) ld h_some.0 hpre (at_take bs i ld hlt ∙ h_some.1) in
+      let h_not_hex : is_hexdig h_some.0 ≡ false =
+        chunk_after_digits_not_hex e he h_some.0 (sym hat_ld ∙ hat_bs) in
+      absurd (cc only (sym h_is_hex ∙ h_not_hex))
+  | inr (inl heql) ↦
+      let hd_eq : d ≡ take i bs =
+        sym (take_left d (e ++ [ 13, 10 ]))
+          ∙ ap (take ld) (sym (append_assoc d e [ 13, 10 ]) ∙ sym heq)
+          ∙ take-take ld n (bs ++ ext)
+          ∙ ap (λ k. take k (bs ++ ext)) (grind only (hlen_tk, info.1))
+          ∙ ap (λ k. take k (bs ++ ext)) heql
+          ∙ take-append_of_le i bs ext (omega hi) in
+      (heql, hd_eq)
+  | inr (inr hgt) ↦
+      let hi_lt_n : i < n = omega (hgt, hlen_tk, info.1) in
+      let h_some = has_some bs i hi in
+      let hat_d : get_elem? d i ≡ Some h_some.0 =
+        sym (at_front d (e ++ [ 13, 10 ]) i hgt)
+          ∙ ap (λ xs. get_elem? xs i) (sym (append_assoc d e [ 13, 10 ]) ∙ sym heq)
+          ∙ at_take (bs ++ ext) n i hi_lt_n
+          ∙ at_front bs ext i hi
+          ∙ h_some.1 in
+      let h_is_hex : is_hexdig h_some.0 ≡ true = all_bytes_at_true is_hexdig d i h_some.0 info.2 hat_d in
+      let h_not_hex : is_hexdig h_some.0 ≡ false = hnot h_some.0 h_some.1 in
+      absurd (cc only (sym h_is_hex ∙ h_not_hex))
+  ]
+
+-- Overflow case: if `take (i + 1) bs` are all HEXDIG, then `i + 1 ≤ length d` and `d ≡ take (i + 1) bs ++ drop (i + 1) d`.
+pub chunk_digits_ge_hex_prefix : (bs ext : List ℕ) (i n size : ℕ) (d e : List ℕ)
+    → i < length bs → n ≤ length (bs ++ ext)
+    → all_bytes is_hexdig (take (i + 1) bs) ≡ true
+    → parse_chunk_size d ≡ Some size → ValidChunkExt e
+    → take n (bs ++ ext) ≡ d ++ e ++ [ 13, 10 ]
+    → (i + 1 ≤ length d) × (take (i + 1) d ≡ take (i + 1) bs)
+chunk_digits_ge_hex_prefix bs ext i n size d e hi hn hpre hs he heq =
+  let info = chunk_header_len_ge_digits (take n (bs ++ ext)) size d e hs he heq in
+  let hlen_tk : length (take n (bs ++ ext)) ≡ n = grind only (length-take, hn) in
+  let ld = length d in
+  let cmp : (ld < i + 1) ⊎ (i + 1 ≤ ld) = omega in
+  elim cmp [
+    inl hlt ↦
+      let hat_ld : get_elem? (take n (bs ++ ext)) ld ≡ get_elem? (e ++ [ 13, 10 ]) 0 =
+        ap (λ xs. get_elem? xs ld) (heq ∙ append_assoc d e [ 13, 10 ])
+          ∙ at_back d (e ++ [ 13, 10 ]) ld 0 (omega) in
+      let h_some = has_some bs ld (omega (hlt, hi)) in
+      let hat_bs : get_elem? (take n (bs ++ ext)) ld ≡ Some h_some.0 =
+        at_take (bs ++ ext) n ld (omega (hlen_tk, info.1)) ∙ at_front bs ext ld (omega (hlt, hi)) ∙ h_some.1 in
+      let h_is_hex : is_hexdig h_some.0 ≡ true =
+        all_bytes_at_true is_hexdig (take (i + 1) bs) ld h_some.0 hpre (at_take bs (i + 1) ld hlt ∙ h_some.1) in
+      let h_not_hex : is_hexdig h_some.0 ≡ false =
+        chunk_after_digits_not_hex e he h_some.0 (sym hat_ld ∙ hat_bs) in
+      absurd (cc only (sym h_is_hex ∙ h_not_hex))
+  | inr hge ↦
+      let htd : take (i + 1) d ≡ take (i + 1) bs =
+        sym (take-append_of_le (i + 1) d (e ++ [ 13, 10 ]) hge)
+          ∙ ap (take (i + 1)) (sym (append_assoc d e [ 13, 10 ]) ∙ sym heq)
+          ∙ take-take (i + 1) n (bs ++ ext)
+          ∙ ap (λ k. take k (bs ++ ext)) (grind only (hge, hlen_tk, info.1))
+          ∙ take-append_of_le (i + 1) bs ext (omega hi) in
+      (hge, htd)
+  ]

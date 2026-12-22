@@ -1,0 +1,169 @@
+//! RFC 9112 Section 5 field-line and header-section parsing.
+
+use crate::{lines, tokens, ByteRange, HeadError, Header};
+
+ghost { from native.List use get_elem? };
+ghost { from Rattle.http1.specs.Lemmas.HeadersSpec use ValidFieldLinesPrefix };
+
+/// Skip leading OWS (`SP` / `HTAB`) in `bytes[start..end]`.
+#[total]
+pub fn skip_leading_ows(bytes: &[u8], start: usize, end: usize) -> usize
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures {
+        (start ≤ result)
+        × (result ≤ end)
+        × (specs.all_bytes specs.is_ows (take (result - start) (drop start bytes.now)) ≡ true)
+        × ((result ≡ end)
+           ⊎ ((b : ℕ) × (get_elem? bytes.now result ≡ Some b) × (specs.is_ows b ≡ false)))
+    }
+{
+    let mut i: usize = start;
+    'scan: while i < end {
+        if !tokens::is_ows(bytes[i]) {
+            return i;
+        }
+        i += 1;
+    }
+    end
+}
+
+/// Trim trailing OWS (`SP` / `HTAB`) in `bytes[start..end]`, returning the new end index.
+#[total]
+pub fn trim_trailing_ows(bytes: &[u8], start: usize, end: usize) -> usize
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures {
+        (start ≤ result)
+        × (result ≤ end)
+        × (specs.all_bytes specs.is_ows (take (end - result) (drop result bytes.now)) ≡ true)
+        × ((result ≡ start)
+           ⊎ ((b : ℕ) × (get_elem? bytes.now (result - 1) ≡ Some b) × (specs.is_ows b ≡ false)))
+    }
+{
+    let mut j: usize = end;
+    'scan: while j > start {
+        if !tokens::is_ows(bytes[j - 1]) {
+            return j;
+        }
+        j -= 1;
+    }
+    start
+}
+
+/// True when `bytes[start..end]` contains any OWS (`SP` / `HTAB`).
+#[total]
+fn has_ows_range(bytes: &[u8], start: usize, end: usize) -> bool
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures {
+        result ≡ not (specs.all_bytes (λ b. not (specs.is_ows b)) (take (end - start) (drop start bytes.now)))
+    }
+{
+    let mut i: usize = start;
+    'scan: while i < end {
+        if tokens::is_ows(bytes[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Parse one RFC 9112 Section 5.1 / 5.2 field-line (`field-name ":" OWS field-value OWS`).
+#[total]
+pub fn parse_field_line(bytes: &[u8], start: usize, end: usize) -> Result<Header, HeadError>
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures ok {
+        (h : types.Header) → result ≡ Ok h →
+            (start ≤ h.name.start) × (h.name.start ≤ h.name.end) × (h.name.end ≤ end)
+            × (start ≤ h.value.start) × (h.value.start ≤ h.value.end) × (h.value.end ≤ end)
+            × specs.ValidFieldLine
+                (take (end - start) (drop start bytes.now))
+                (specs.slice_bytes bytes.now h.name)
+                (specs.slice_bytes bytes.now h.value)
+    }
+    ensures err {
+        (e : types.HeadError) → result ≡ Err e →
+            (n : List ℕ) → (v : List ℕ)
+                → specs.ValidFieldLine (take (end - start) (drop start bytes.now)) n v
+                → ⊥
+    }
+{
+    if start == end {
+        return Err(HeadError::InvalidHeaderName);
+    }
+    if tokens::is_ows(bytes[start]) {
+        return Err(HeadError::ObsFold);
+    }
+    let colon = match lines::find_byte(bytes, start, end, 58) {
+        Some(i) => i,
+        None => return Err(HeadError::MissingColon),
+    };
+    if colon == start {
+        return Err(HeadError::InvalidHeaderName);
+    }
+    if has_ows_range(bytes, start, colon) {
+        return Err(HeadError::WhitespaceBeforeColon);
+    }
+    if !tokens::is_token_range(bytes, start, colon) {
+        return Err(HeadError::InvalidHeaderName);
+    }
+    if !tokens::all_field_bytes_range(bytes, colon + 1, end) {
+        return Err(HeadError::InvalidHeaderValue);
+    }
+    let val_start = skip_leading_ows(bytes, colon + 1, end);
+    let val_end = trim_trailing_ows(bytes, val_start, end);
+    Ok(Header {
+        name: ByteRange { start, end: colon },
+        value: ByteRange { start: val_start, end: val_end },
+    })
+}
+
+/// Parse a header or trailer section `*( field-line CRLF ) CRLF` from `bytes[start..end]`.
+#[total]
+pub fn parse_headers(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    max_headers: usize,
+) -> Result<Vec<Header>, HeadError>
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures ok {
+        (hs : List types.Header) → result ≡ Ok hs →
+            (length hs ≤ max_headers)
+            × specs.headers_ranges_valid end hs
+            × specs.ValidFieldLines
+                (take (end - start) (drop start bytes.now))
+                (specs.header_slices bytes.now hs)
+    }
+    ensures err {
+        (e : types.HeadError) → result ≡ Err e →
+            (hs : List (List ℕ × List ℕ))
+                → length hs ≤ max_headers
+                → specs.ValidFieldLines (take (end - start) (drop start bytes.now)) hs
+                → ⊥
+    }
+{
+    let mut headers: Vec<Header> = Vec::new();
+    let mut pos: usize = start;
+    'lines: while pos < end {
+        let line_end = match lines::find_crlf(bytes, pos, end) {
+            Some(i) => i,
+            None => return Err(HeadError::BareLf),
+        };
+        if line_end == pos {
+            if line_end + 2 == end {
+                return Ok(headers);
+            }
+            return Err(HeadError::InvalidHeaderName);
+        }
+        if headers.len() >= max_headers {
+            return Err(HeadError::TooManyHeaders);
+        }
+        let header = match parse_field_line(bytes, pos, line_end) {
+            Ok(h) => h,
+            Err(e) => return Err(e),
+        };
+        headers.push(header);
+        pos = line_end + 2;
+    }
+    Err(HeadError::BareLf)
+}

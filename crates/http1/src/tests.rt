@@ -1,0 +1,439 @@
+//! Tests covering all RFC 9112 smuggling and chunked vectors plus ordinary requests and responses.
+
+use super::*;
+
+fn default_limits() -> Limits {
+    Limits {
+        head_bytes: 8192,
+        headers: 64,
+    }
+}
+
+fn assert_req_invalid(wire: &[u8], expected: HeadError) {
+    match parse_request_head(wire, default_limits()) {
+        HeadResult::Invalid(err) => assert!(err == expected),
+        HeadResult::Incomplete => assert!(false),
+        HeadResult::Complete { .. } => assert!(false),
+    }
+}
+
+fn assert_bytes_eq(a: &[u8], b: &[u8]) {
+    assert!(a.len() == b.len());
+    let mut i: usize = 0;
+    while i < a.len() {
+        assert!(a[i] == b[i]);
+        i += 1;
+    }
+}
+
+/// Decode a complete chunked body using `parse_chunk_header`, `parse_chunk_crlf`, and `parse_trailer_section`.
+fn decode_chunked_all(wire: &[u8]) -> Option<Vec<u8>> {
+    let mut body: Vec<u8> = Vec::new();
+    let mut pos: usize = 0;
+    let limits = default_limits();
+    while pos <= wire.len() {
+        let rest = &wire[pos..wire.len()];
+        match parse_chunk_header(rest) {
+            ChunkResult::Chunk { size, header_length } => {
+                if header_length > rest.len() {
+                    return None;
+                }
+                pos = pos + header_length;
+                if size == 0 {
+                    let rem = &wire[pos..wire.len()];
+                    match parse_trailer_section(rem, limits) {
+                        TrailerResult::Complete { headers: _, trailer_length } => {
+                            if trailer_length == rem.len() {
+                                return Some(body);
+                            }
+                            return None;
+                        }
+                        TrailerResult::Incomplete => return None,
+                        TrailerResult::Invalid(_) => return None,
+                    }
+                }
+                if size > (wire.len() - pos) as u64 {
+                    return None;
+                }
+                let count = size as usize;
+                let mut k: usize = 0;
+                while k < count {
+                    body.push(wire[pos + k]);
+                    k += 1;
+                }
+                pos = pos + count;
+                let after = &wire[pos..wire.len()];
+                match parse_chunk_crlf(after) {
+                    ChunkCrlfResult::Complete => {
+                        if 2 > after.len() {
+                            return None;
+                        }
+                        pos = pos + 2;
+                    }
+                    ChunkCrlfResult::Incomplete => return None,
+                    ChunkCrlfResult::Invalid(_) => return None,
+                }
+            }
+            ChunkResult::Incomplete => return None,
+            ChunkResult::Invalid(_) => return None,
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// vectors/http1/smuggling.json: accepted baselines (3 cases)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn smuggling_accept_baselines() {
+    // rfc9112-accept-simple-get (accept)
+    let get_wire = b"GET /v1/models HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    match parse_request_head(get_wire, default_limits()) {
+        HeadResult::Complete { method, target, version, headers, head_length, framing } => {
+            assert!(head_length == get_wire.len());
+            assert!(version == Version::Http11);
+            assert!(framing == Framing::NoBody);
+            assert!(headers.len() == 1);
+            assert_bytes_eq(slice_range(get_wire, method), b"GET");
+            assert_bytes_eq(slice_range(get_wire, target), b"/v1/models");
+            assert!(header_name_eq_ignore_ascii_case(slice_range(get_wire, headers[0].name), b"host"));
+            assert_bytes_eq(slice_range(get_wire, headers[0].value), b"example.com");
+        }
+        HeadResult::Incomplete => assert!(false),
+        HeadResult::Invalid(_) => assert!(false),
+    }
+
+    // rfc9112-accept-post-content-length (accept)
+    let post_cl = b"POST /v1/chat HTTP/1.1\r\nHost: example.com\r\nContent-Length: 2\r\n\r\n{}";
+    match parse_request_head(post_cl, default_limits()) {
+        HeadResult::Complete { method, target, version, headers, head_length, framing } => {
+            assert!(head_length == post_cl.len() - 2);
+            assert!(version == Version::Http11);
+            assert!(framing == Framing::Length(2));
+            assert!(headers.len() == 2);
+            assert_bytes_eq(slice_range(post_cl, method), b"POST");
+            assert_bytes_eq(slice_range(post_cl, target), b"/v1/chat");
+        }
+        HeadResult::Incomplete => assert!(false),
+        HeadResult::Invalid(_) => assert!(false),
+    }
+
+    // rfc9112-accept-post-chunked (accept)
+    let post_chunked = b"POST /v1/chat HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n";
+    match parse_request_head(post_chunked, default_limits()) {
+        HeadResult::Complete { method, target, version, headers, head_length, framing } => {
+            assert!(head_length == 73);
+            assert!(version == Version::Http11);
+            assert!(framing == Framing::Chunked);
+            assert!(headers.len() == 2);
+            assert_bytes_eq(slice_range(post_chunked, method), b"POST");
+            assert_bytes_eq(slice_range(post_chunked, target), b"/v1/chat");
+        }
+        HeadResult::Incomplete => assert!(false),
+        HeadResult::Invalid(_) => assert!(false),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// vectors/http1/smuggling.json: rejected smuggling shapes (18 cases)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn smuggling_reject_content_length_and_te() {
+    // rfc9112-reject-dup-cl-conflicting (reject)
+    assert_req_invalid(
+        b"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello",
+        HeadError::DuplicateContentLength,
+    );
+    // rfc9112-reject-dup-cl-identical (reject)
+    assert_req_invalid(
+        b"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello",
+        HeadError::DuplicateContentLength,
+    );
+    // rfc9112-reject-dup-cl-comma-list (reject)
+    assert_req_invalid(
+        b"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5, 5\r\n\r\nhello",
+        HeadError::InvalidContentLength,
+    );
+    // rfc9112-reject-cl-then-te (reject)
+    assert_req_invalid(
+        b"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        HeadError::ConflictingFraming,
+    );
+    // rfc9112-reject-te-then-cl (reject)
+    assert_req_invalid(
+        b"POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n",
+        HeadError::ConflictingFraming,
+    );
+    // rfc9112-reject-te-non-final-chunked (reject)
+    assert_req_invalid(
+        b"POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked, gzip\r\n\r\n0\r\n\r\n",
+        HeadError::InvalidTransferEncoding,
+    );
+    // rfc9112-reject-te-double-chunked (reject)
+    assert_req_invalid(
+        b"POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n",
+        HeadError::InvalidTransferEncoding,
+    );
+    // rfc9112-reject-cl-signed (reject)
+    assert_req_invalid(
+        b"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: +5\r\n\r\nhello",
+        HeadError::InvalidContentLength,
+    );
+    // rfc9112-reject-cl-negative (reject)
+    assert_req_invalid(
+        b"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: -5\r\n\r\nhello",
+        HeadError::InvalidContentLength,
+    );
+}
+
+#[test]
+fn smuggling_reject_lines_and_headers() {
+    // rfc9112-reject-obs-fold-sp (reject)
+    assert_req_invalid(
+        b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Header: first\r\n second\r\n\r\n",
+        HeadError::ObsFold,
+    );
+    // rfc9112-reject-obs-fold-htab (reject)
+    assert_req_invalid(
+        b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Header: first\r\n\tsecond\r\n\r\n",
+        HeadError::ObsFold,
+    );
+    // rfc9112-reject-bare-lf-request-line (reject)
+    assert_req_invalid(
+        b"GET / HTTP/1.1\nHost: example.com\r\n\r\n",
+        HeadError::BareLf,
+    );
+    // rfc9112-reject-bare-lf-header (reject)
+    assert_req_invalid(
+        b"GET / HTTP/1.1\r\nHost: example.com\nX-Test: 1\r\n\r\n",
+        HeadError::BareLf,
+    );
+    // rfc9112-reject-bare-lf-terminator (reject)
+    assert_req_invalid(
+        b"GET / HTTP/1.1\r\nHost: example.com\r\n\n",
+        HeadError::BareLf,
+    );
+    // rfc9112-reject-bare-cr-in-header (reject)
+    assert_req_invalid(
+        b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Test: a\rb\r\n\r\n",
+        HeadError::BareCr,
+    );
+    // rfc9112-reject-sp-before-colon (reject)
+    assert_req_invalid(
+        b"GET / HTTP/1.1\r\nHost : example.com\r\n\r\n",
+        HeadError::WhitespaceBeforeColon,
+    );
+    // rfc9112-reject-htab-before-colon (reject)
+    assert_req_invalid(
+        b"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length\t: 0\r\n\r\n",
+        HeadError::WhitespaceBeforeColon,
+    );
+    // rfc9112-reject-te-sp-before-colon (reject)
+    assert_req_invalid(
+        b"POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding : chunked\r\n\r\n0\r\n\r\n",
+        HeadError::WhitespaceBeforeColon,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Additional RFC 9112 head rules, Host, limits, HTTP/1.0, incomplete, responses
+// ---------------------------------------------------------------------------
+
+#[test]
+fn extra_head_rules_and_limits() {
+    // RFC 9112 Section 3.2: Missing Host on HTTP/1.1 refused
+    assert_req_invalid(b"GET / HTTP/1.1\r\n\r\n", HeadError::MissingHost);
+    // RFC 9112 Section 3.2: Duplicate Host on HTTP/1.1 refused
+    assert_req_invalid(
+        b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+        HeadError::DuplicateHost,
+    );
+    // RFC 9112 Section 3.2: HTTP/1.0 without Host is accepted
+    match parse_request_head(b"GET / HTTP/1.0\r\n\r\n", default_limits()) {
+        HeadResult::Complete { version, framing, .. } => {
+            assert!(version == Version::Http10);
+            assert!(framing == Framing::NoBody);
+        }
+        HeadResult::Incomplete => assert!(false),
+        HeadResult::Invalid(_) => assert!(false),
+    }
+    // RFC 9112 Section 6.1: Transfer-Encoding on HTTP/1.0 refused
+    assert_req_invalid(
+        b"POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n",
+        HeadError::TransferEncodingInHttp10,
+    );
+    // RFC 9110 Section 5.6.2: Empty and non-token header names refused
+    assert_req_invalid(b"GET / HTTP/1.1\r\nHost: a\r\n: val\r\n\r\n", HeadError::InvalidHeaderName);
+    assert_req_invalid(b"GET / HTTP/1.1\r\nHost: a\r\nBad(Name): val\r\n\r\n", HeadError::InvalidHeaderName);
+    // RFC 9110 Section 5.5: Control char in header value refused
+    assert_req_invalid(b"GET / HTTP/1.1\r\nHost: a\r\nX-Ctl: a\x01b\r\n\r\n", HeadError::InvalidHeaderValue);
+    // RFC 9110 Section 8.6: Overflowing Content-Length (> u64::MAX) refused
+    assert_req_invalid(
+        b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 18446744073709551616\r\n\r\n",
+        HeadError::InvalidContentLength,
+    );
+    // RFC 9112 Section 3.2: Request-target with space or control char refused
+    assert_req_invalid(b"GET /a b HTTP/1.1\r\nHost: a\r\n\r\n", HeadError::InvalidTarget);
+    assert_req_invalid(b"GET /a\x01b HTTP/1.1\r\nHost: a\r\n\r\n", HeadError::InvalidTarget);
+    // RFC 9112 Section 2.3: Unsupported HTTP version refused
+    assert_req_invalid(b"GET / HTTP/2.0\r\nHost: a\r\n\r\n", HeadError::InvalidVersion);
+
+    // Crate Limits contract: head_bytes and headers bounds
+    let tight_bytes = Limits { head_bytes: 16, headers: 10 };
+    match parse_request_head(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n", tight_bytes) {
+        HeadResult::Invalid(err) => assert!(err == HeadError::HeadTooLarge),
+        HeadResult::Incomplete => assert!(false),
+        HeadResult::Complete { .. } => assert!(false),
+    }
+    let tight_headers = Limits { head_bytes: 1024, headers: 1 };
+    match parse_request_head(b"GET / HTTP/1.1\r\nHost: a\r\nX-Extra: 1\r\n\r\n", tight_headers) {
+        HeadResult::Invalid(err) => assert!(err == HeadError::TooManyHeaders),
+        HeadResult::Incomplete => assert!(false),
+        HeadResult::Complete { .. } => assert!(false),
+    }
+
+    // RFC 9112 Section 2.1: Incomplete input (including trailing CR)
+    match parse_request_head(b"GET / HTTP/1.1\r\nHost: a\r\n\r", default_limits()) {
+        HeadResult::Incomplete => {}
+        HeadResult::Invalid(_) => assert!(false),
+        HeadResult::Complete { .. } => assert!(false),
+    }
+
+    // range_in_bounds helper matches slice_range precondition
+    let sample = b"hello";
+    assert!(range_in_bounds(sample, ByteRange { start: 1, end: 4 }));
+    assert!(!range_in_bounds(sample, ByteRange { start: 4, end: 2 }));
+    assert!(!range_in_bounds(sample, ByteRange { start: 0, end: 6 }));
+}
+
+#[test]
+fn response_heads_valid_and_invalid() {
+    // RFC 9112 Section 4 & Section 6.3: 200 OK with Content-Length
+    let ok_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+    match parse_response_head(ok_cl, default_limits()) {
+        ResponseHeadResult::Complete { version, status, reason, headers, head_length, framing } => {
+            assert!(version == Version::Http11);
+            assert!(status == 200);
+            assert_bytes_eq(slice_range(ok_cl, reason), b"OK");
+            assert!(headers.len() == 1);
+            assert!(head_length == ok_cl.len() - 5);
+            assert!(framing == Framing::Length(5));
+        }
+        ResponseHeadResult::Incomplete => assert!(false),
+        ResponseHeadResult::Invalid(_) => assert!(false),
+    }
+
+    // RFC 9112 Section 4 & Section 6.3: 200 OK with Transfer-Encoding: chunked
+    let ok_chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    match parse_response_head(ok_chunked, default_limits()) {
+        ResponseHeadResult::Complete { status, framing, .. } => {
+            assert!(status == 200);
+            assert!(framing == Framing::Chunked);
+        }
+        ResponseHeadResult::Incomplete => assert!(false),
+        ResponseHeadResult::Invalid(_) => assert!(false),
+    }
+
+    // RFC 9112 Section 6.3 item 1: 204 No Content has NoBody framing
+    let no_content = b"HTTP/1.1 204 No Content\r\n\r\n";
+    match parse_response_head(no_content, default_limits()) {
+        ResponseHeadResult::Complete { status, framing, .. } => {
+            assert!(status == 204);
+            assert!(framing == Framing::NoBody);
+        }
+        ResponseHeadResult::Incomplete => assert!(false),
+        ResponseHeadResult::Invalid(_) => assert!(false),
+    }
+
+    // RFC 9112 Section 6.3 item 3: Smuggling shape (CL + TE) refused on responses
+    match parse_response_head(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+        default_limits(),
+    ) {
+        ResponseHeadResult::Invalid(err) => assert!(err == HeadError::ConflictingFraming),
+        ResponseHeadResult::Incomplete => assert!(false),
+        ResponseHeadResult::Complete { .. } => assert!(false),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// vectors/http1/chunked.json: all 16 cases (7 accept, 9 reject)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn chunked_vectors_accept() {
+    // rfc9112-sec7.1-empty-body (accept)
+    match decode_chunked_all(b"0\r\n\r\n") {
+        Some(body) => assert_bytes_eq(&body, b""),
+        None => assert!(false),
+    }
+    // rfc9112-sec7.1-single-chunk (accept)
+    match decode_chunked_all(b"5\r\nhello\r\n0\r\n\r\n") {
+        Some(body) => assert_bytes_eq(&body, b"hello"),
+        None => assert!(false),
+    }
+    // rfc9112-sec7.1-multi-chunk (accept)
+    match decode_chunked_all(b"4\r\nWiki\r\n5\r\npedia\r\nE\r\n in\r\n\r\nchunks.\r\n0\r\n\r\n") {
+        Some(body) => assert_bytes_eq(&body, b"Wikipedia in\r\n\r\nchunks."),
+        None => assert!(false),
+    }
+    // rfc9112-sec7.1-lowercase-hex-size (accept)
+    match decode_chunked_all(b"a\r\n0123456789\r\n0\r\n\r\n") {
+        Some(body) => assert_bytes_eq(&body, b"0123456789"),
+        None => assert!(false),
+    }
+    // rfc9112-sec7.1-leading-zero-size (accept)
+    match decode_chunked_all(b"0005\r\nhello\r\n0000\r\n\r\n") {
+        Some(body) => assert_bytes_eq(&body, b"hello"),
+        None => assert!(false),
+    }
+    // rfc9112-sec7.1.1-chunk-extension (accept)
+    match decode_chunked_all(b"5;ext=val;foo=\"bar\"\r\nhello\r\n0;last=1\r\n\r\n") {
+        Some(body) => assert_bytes_eq(&body, b"hello"),
+        None => assert!(false),
+    }
+    // rfc9112-sec7.1.2-trailer-section (accept)
+    match decode_chunked_all(b"5\r\nhello\r\n0\r\nX-Checksum: abcdef\r\n\r\n") {
+        Some(body) => assert_bytes_eq(&body, b"hello"),
+        None => assert!(false),
+    }
+}
+
+#[test]
+fn chunked_vectors_reject() {
+    // rfc9112-sec7.1-reject-bare-lf-size (reject)
+    assert!(parse_chunk_header(b"5\nhello\r\n0\r\n\r\n") == ChunkResult::Invalid(ChunkError::BareLf));
+    assert!(decode_chunked_all(b"5\nhello\r\n0\r\n\r\n").is_none());
+
+    // rfc9112-sec7.1-reject-bare-lf-data (reject)
+    assert!(parse_chunk_crlf(b"\n0\r\n\r\n") == ChunkCrlfResult::Invalid(ChunkError::BareLf));
+    assert!(decode_chunked_all(b"5\r\nhello\n0\r\n\r\n").is_none());
+
+    // rfc9112-sec7.1-reject-missing-final-crlf (reject)
+    assert!(decode_chunked_all(b"5\r\nhello\r\n0\r\n").is_none());
+
+    // rfc9112-sec7.1-reject-truncated-chunk (reject)
+    assert!(decode_chunked_all(b"6\r\nhello\r\n0\r\n\r\n").is_none());
+
+    // rfc9112-sec7.1-reject-non-hex-size (reject)
+    assert!(parse_chunk_header(b"5g\r\nhello\r\n0\r\n\r\n") == ChunkResult::Invalid(ChunkError::InvalidSize));
+    assert!(decode_chunked_all(b"5g\r\nhello\r\n0\r\n\r\n").is_none());
+
+    // rfc9112-sec7.1-reject-leading-space-size (reject)
+    assert!(parse_chunk_header(b" 5\r\nhello\r\n0\r\n\r\n") == ChunkResult::Invalid(ChunkError::InvalidSize));
+    assert!(decode_chunked_all(b" 5\r\nhello\r\n0\r\n\r\n").is_none());
+
+    // rfc9112-sec7.1-reject-signed-size (reject)
+    assert!(parse_chunk_header(b"+5\r\nhello\r\n0\r\n\r\n") == ChunkResult::Invalid(ChunkError::InvalidSize));
+    assert!(decode_chunked_all(b"+5\r\nhello\r\n0\r\n\r\n").is_none());
+
+    // rfc9112-sec7.1-reject-hex-prefix-size (reject)
+    assert!(parse_chunk_header(b"0x5\r\nhello\r\n0\r\n\r\n") == ChunkResult::Invalid(ChunkError::InvalidSize));
+    assert!(decode_chunked_all(b"0x5\r\nhello\r\n0\r\n\r\n").is_none());
+
+    // rfc9112-sec7.1-reject-size-overflow (reject)
+    assert!(parse_chunk_header(b"10000000000000000\r\nhello\r\n0\r\n\r\n") == ChunkResult::Invalid(ChunkError::SizeOverflow));
+    assert!(decode_chunked_all(b"10000000000000000\r\nhello\r\n0\r\n\r\n").is_none());
+}

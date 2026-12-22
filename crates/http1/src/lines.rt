@@ -1,0 +1,290 @@
+//! RFC 9112 line framing, CRLF boundary scanning, request-line and status-line parsing.
+
+use crate::{tokens, ByteRange, HeadError, Version};
+
+ghost { from native.List use get_elem? };
+ghost { from Rattle.http1.specs.Lemmas.Scanning use is_line_byte };
+ghost { from Rattle.http1.specs.Lemmas.HeadScan use WellFramedHead };
+
+/// Result of scanning for the terminating `CRLF CRLF` of a message head.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum HeadEnd {
+    ScanIncomplete,
+    ScanInvalid(HeadError),
+    ScanFound(usize),
+}
+
+/// Scan `bytes` up to `max_bytes` for the terminating `CRLF CRLF`, refusing bare CR or LF.
+#[total]
+pub fn find_head_end(bytes: &[u8], max_bytes: usize) -> HeadEnd
+    ensures found {
+        (head_len : ℕ) → result ≡ types.ScanFound head_len →
+            (4 ≤ head_len)
+            × (head_len ≤ max_bytes)
+            × (head_len ≤ length bytes.now)
+            × (specs.has_crlf_crlf (take head_len bytes.now) ≡ true)
+            × ((k : ℕ) → k < head_len → specs.has_crlf_crlf (take k bytes.now) ≡ false)
+            × (get_elem? bytes.now (head_len - 4) ≡ Some 13)
+            × (get_elem? bytes.now (head_len - 3) ≡ Some 10)
+            × (get_elem? bytes.now (head_len - 2) ≡ Some 13)
+            × (get_elem? bytes.now (head_len - 1) ≡ Some 10)
+            × ((k : ℕ) → k < head_len → get_elem? bytes.now k ≡ Some 10
+                → (0 < k) × (get_elem? bytes.now (k - 1) ≡ Some 13))
+            × ((k : ℕ) → k < head_len → get_elem? bytes.now k ≡ Some 13
+                → (k + 1 < head_len) × (get_elem? bytes.now (k + 1) ≡ Some 10))
+    }
+    ensures invalid {
+        (err : types.HeadError) → result ≡ types.ScanInvalid err →
+            (ext : List ℕ) (n : ℕ) → n ≤ max_bytes → n ≤ length (bytes.now ++ ext)
+                → WellFramedHead (take n (bytes.now ++ ext)) → ⊥
+    }
+    ensures incomplete {
+        result ≡ types.ScanIncomplete →
+            (length bytes.now < max_bytes) × (specs.has_crlf_crlf bytes.now ≡ false)
+    }
+{
+    let len = bytes.len();
+    let bound = if len < max_bytes { len } else { max_bytes };
+    let mut i: usize = 0;
+    let mut prev_crlf: bool = false;
+    'scan: while i < bound {
+        let b = bytes[i];
+        if b == 10 {
+            return HeadEnd::ScanInvalid(HeadError::BareLf);
+        }
+        if b == 13 {
+            if i + 1 == len {
+                if len >= max_bytes {
+                    return HeadEnd::ScanInvalid(HeadError::HeadTooLarge);
+                }
+                return HeadEnd::ScanIncomplete;
+            }
+            if bytes[i + 1] != 10 {
+                return HeadEnd::ScanInvalid(HeadError::BareCr);
+            }
+            if i + 1 >= bound {
+                return HeadEnd::ScanInvalid(HeadError::HeadTooLarge);
+            }
+            if prev_crlf {
+                return HeadEnd::ScanFound(i + 2);
+            }
+            prev_crlf = true;
+            i += 2;
+        } else {
+            prev_crlf = false;
+            i += 1;
+        }
+    }
+    if len >= max_bytes {
+        HeadEnd::ScanInvalid(HeadError::HeadTooLarge)
+    } else {
+        HeadEnd::ScanIncomplete
+    }
+}
+
+/// Find the first `CRLF` in `bytes[start..end]`, ensuring no bare CR or LF precedes it.
+#[total]
+pub fn find_crlf(bytes: &[u8], start: usize, end: usize) -> Option<usize>
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures found {
+        (i : ℕ) → result ≡ Some i →
+            (start ≤ i)
+            × (i + 2 ≤ end)
+            × (get_elem? bytes.now i ≡ Some 13)
+            × (get_elem? bytes.now (i + 1) ≡ Some 10)
+            × (specs.all_bytes is_line_byte (take (i - start) (drop start bytes.now)) ≡ true)
+    }
+    ensures missing {
+        result ≡ None →
+            (line : List ℕ) → (tail : List ℕ)
+                → specs.all_bytes is_line_byte line ≡ true
+                → take (end - start) (drop start bytes.now) ≡ line ++ [ 13, 10 ] ++ tail
+                → ⊥
+    }
+{
+    let mut i: usize = start;
+    'scan: while i < end {
+        let b = bytes[i];
+        if b == 10 {
+            return None;
+        }
+        if b == 13 {
+            if i + 1 < end && bytes[i + 1] == 10 {
+                return Some(i);
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Find the first occurrence of `needle` in `bytes[start..end]`.
+#[total]
+pub fn find_byte(bytes: &[u8], start: usize, end: usize, needle: u8) -> Option<usize>
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures found {
+        (i : ℕ) → result ≡ Some i →
+            (start ≤ i)
+            × (i < end)
+            × (get_elem? bytes.now i ≡ Some needle)
+            × (specs.all_bytes (λ b. not (eqb b needle)) (take (i - start) (drop start bytes.now)) ≡ true)
+    }
+    ensures missing {
+        result ≡ None →
+            specs.all_bytes (λ b. not (eqb b needle)) (take (end - start) (drop start bytes.now)) ≡ true
+    }
+{
+    let mut i: usize = start;
+    'scan: while i < end {
+        if bytes[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parse `HTTP/1.0` or `HTTP/1.1` from `bytes[start..end]` (RFC 9112 Section 2.3).
+#[total]
+pub fn parse_version(bytes: &[u8], start: usize, end: usize) -> Option<Version>
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures some {
+        (v : types.Version) → result ≡ Some v →
+            take (end - start) (drop start bytes.now) ≡ specs.version_bytes v
+    }
+    ensures none {
+        result ≡ None →
+            (v : types.Version) → take (end - start) (drop start bytes.now) ≢ specs.version_bytes v
+    }
+{
+    if end - start != 8 {
+        return None;
+    }
+    if bytes[start] == 72
+        && bytes[start + 1] == 84
+        && bytes[start + 2] == 84
+        && bytes[start + 3] == 80
+        && bytes[start + 4] == 47
+        && bytes[start + 5] == 49
+        && bytes[start + 6] == 46
+    {
+        let minor = bytes[start + 7];
+        if minor == 48 {
+            return Some(Version::Http10);
+        }
+        if minor == 49 {
+            return Some(Version::Http11);
+        }
+    }
+    None
+}
+
+/// Parse `request-line = method SP request-target SP HTTP-version` (RFC 9112 Section 3).
+#[total]
+pub fn parse_request_line(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+) -> Result<(ByteRange, ByteRange, Version), HeadError>
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures ok {
+        (m : types.ByteRange) → (t : types.ByteRange) → (v : types.Version)
+            → result ≡ Ok (m, t, v) →
+                (start ≤ m.start) × (m.start ≤ m.end) × (m.end ≤ end)
+                × (start ≤ t.start) × (t.start ≤ t.end) × (t.end ≤ end)
+                × specs.ValidRequestLine
+                    (take (end - start) (drop start bytes.now))
+                    (specs.slice_bytes bytes.now m)
+                    (specs.slice_bytes bytes.now t)
+                    v
+    }
+    ensures err {
+        (e : types.HeadError) → result ≡ Err e →
+            (m : List ℕ) → (t : List ℕ) → (v : types.Version)
+                → specs.ValidRequestLine (take (end - start) (drop start bytes.now)) m t v
+                → ⊥
+    }
+{
+    let sp1 = match find_byte(bytes, start, end, 32) {
+        Some(i) => i,
+        None => return Err(HeadError::InvalidRequestLine),
+    };
+    if !tokens::is_token_range(bytes, start, sp1) {
+        return Err(HeadError::InvalidMethod);
+    }
+    let sp2 = match find_byte(bytes, sp1 + 1, end, 32) {
+        Some(i) => i,
+        None => return Err(HeadError::InvalidRequestLine),
+    };
+    if !tokens::is_target_range(bytes, sp1 + 1, sp2) {
+        return Err(HeadError::InvalidTarget);
+    }
+    if let Some(_) = find_byte(bytes, sp2 + 1, end, 32) {
+        return Err(HeadError::InvalidTarget);
+    }
+    let version = match parse_version(bytes, sp2 + 1, end) {
+        Some(v) => v,
+        None => return Err(HeadError::InvalidVersion),
+    };
+    let method = ByteRange { start, end: sp1 };
+    let target = ByteRange { start: sp1 + 1, end: sp2 };
+    Ok((method, target, version))
+}
+
+/// Parse `status-line = HTTP-version SP status-code [ SP [ reason-phrase ] ]` (RFC 9112 Section 4).
+#[total]
+pub fn parse_status_line(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+) -> Result<(Version, u16, ByteRange), HeadError>
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures ok {
+        (v : types.Version) → (code : ℕ) → (reason : types.ByteRange)
+            → result ≡ Ok (v, code, reason) →
+                (start ≤ reason.start) × (reason.start ≤ reason.end) × (reason.end ≤ end)
+                × specs.ValidStatusLine
+                    (take (end - start) (drop start bytes.now))
+                    v
+                    code
+                    (specs.slice_bytes bytes.now reason)
+    }
+    ensures err {
+        (e : types.HeadError) → result ≡ Err e →
+            (v : types.Version) → (code : ℕ) → (reason : List ℕ)
+                → specs.ValidStatusLine (take (end - start) (drop start bytes.now)) v code reason
+                → ⊥
+    }
+{
+    let len = end - start;
+    if len < 12 {
+        return Err(HeadError::InvalidStatusLine);
+    }
+    let version = match parse_version(bytes, start, start + 8) {
+        Some(v) => v,
+        None => return Err(HeadError::InvalidVersion),
+    };
+    if bytes[start + 8] != 32 {
+        return Err(HeadError::InvalidStatusLine);
+    }
+    let d0 = bytes[start + 9];
+    let d1 = bytes[start + 10];
+    let d2 = bytes[start + 11];
+    if !tokens::is_digit(d0) || !tokens::is_digit(d1) || !tokens::is_digit(d2) {
+        return Err(HeadError::InvalidStatusLine);
+    }
+    let code: u16 = ((d0 - 48) as u16) * 100 + ((d1 - 48) as u16) * 10 + ((d2 - 48) as u16);
+    if len == 12 {
+        let reason = ByteRange { start: end, end };
+        return Ok((version, code, reason));
+    }
+    if bytes[start + 12] != 32 {
+        return Err(HeadError::InvalidStatusLine);
+    }
+    if !tokens::all_field_bytes_range(bytes, start + 13, end) {
+        return Err(HeadError::InvalidStatusLine);
+    }
+    let reason = ByteRange { start: start + 13, end };
+    Ok((version, code, reason))
+}

@@ -1,0 +1,445 @@
+-- Reusable list, delimiter-splitting, and CRLF-scanning lemmas for HTTP/1.1.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_drop, at_front, at_set, at_set_other, at_set_same, at_take, drop_next,
+    has_some, swap_permutes, take_next
+from native.List use
+    drop-append_of_le, drop-drop, drop_left, elements, get_elem?, get_elem?-eq-get_or,
+    get_elem?-eq-none, get_or, length-append, length-drop, length-take, lengths, replicate, set,
+    take-add, take-append-drop, take-append_of_le, take-take, take_left
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.http1.specs.Rfc9112 use
+    ValidChunkExt, ValidChunkHeader, ValidFieldLine, ValidFieldLines, ValidRequestLine, ValidStatusLine,
+    all_bytes, ascii_lower, eq_ci, has_crlf, has_crlf_crlf, hex_val, is_digit, is_field_byte,
+    is_hexdig, is_obs_text, is_ows, is_request_target, is_tchar, is_token, is_trimmed_field_value,
+    is_vchar, last_not_ows, parse_chunk_size, parse_hex_acc, status_code_bytes, version_bytes
+from Rattle.http1.types use Http10, Http11, Version
+
+-- ---------------------------------------------------------------------------
+-- Basic byte-predicate exclusions
+-- ---------------------------------------------------------------------------
+
+pub tchar_ne : (b : ℕ) → is_tchar b ≡ true → (b ≢ 32) × (b ≢ 9) × (b ≢ 58) × (b ≢ 13) × (b ≢ 10)
+tchar_ne b h = (grind only h, grind only h, grind only h, grind only h, grind only h)
+
+pub vchar_ne : (b : ℕ) → is_vchar b ≡ true → (b ≢ 32) × (b ≢ 9) × (b ≢ 13) × (b ≢ 10)
+vchar_ne b h = (grind only h, grind only h, grind only h, grind only h)
+
+pub field_byte_no_crlf : (b : ℕ) → is_field_byte b ≡ true → (b ≢ 13) × (b ≢ 10)
+field_byte_no_crlf b h = (grind only h, grind only h)
+
+pub ows_no_crlf : (b : ℕ) → is_ows b ≡ true → (b ≢ 13) × (b ≢ 10) × (b ≢ 59)
+ows_no_crlf b h = (grind only h, grind only h, grind only h)
+
+pub hexdig_ne : (b : ℕ) → is_hexdig b ≡ true → (b ≢ 32) × (b ≢ 9) × (b ≢ 59) × (b ≢ 13) × (b ≢ 10)
+hexdig_ne b h = (grind only h, grind only h, grind only h, grind only h, grind only h)
+
+-- ---------------------------------------------------------------------------
+-- all_bytes laws
+-- ---------------------------------------------------------------------------
+
+pub all_bytes_append : (p : ℕ → Bool) (xs ys : List ℕ)
+    → all_bytes p (xs ++ ys) ≡ (all_bytes p xs && all_bytes p ys)
+all_bytes_append _ [] _ = refl
+all_bytes_append p (x ∷ xs) ys = grind only (all_bytes_append p xs ys)
+
+pub all_bytes_head_not : (p : ℕ → Bool) (x : ℕ) (xs : List ℕ) (d : ℕ)
+    → all_bytes p (x ∷ xs) ≡ true
+    → ((b : ℕ) → p b ≡ true → b ≢ d)
+    → x ≢ d
+all_bytes_head_not p x _ d hall hne = hne x (grind only hall)
+
+-- Unique splitting at a delimiter byte `d` that never satisfies `p`.
+pub split_delim_unique : (p : ℕ → Bool) (d : ℕ)
+    → ((b : ℕ) → p b ≡ true → b ≢ d)
+    → (a1 b1 a2 b2 : List ℕ)
+    → all_bytes p a1 ≡ true
+    → all_bytes p a2 ≡ true
+    → a1 ++ (d ∷ b1) ≡ a2 ++ (d ∷ b2)
+    → (a1 ≡ a2) × (b1 ≡ b2)
+split_delim_unique _ _ _ [] b1 [] b2 _ _ eq = (refl, cc only eq)
+split_delim_unique p d hne [] _ (y ∷ _) _ _ ha2 eq =
+  let hdy : d ≡ y = cc only eq in
+  absurd (hne y (grind only ha2) (sym hdy))
+split_delim_unique p d hne (x ∷ _) _ [] _ ha1 _ eq =
+  let hxd : x ≡ d = cc only eq in
+  absurd (hne x (grind only ha1) hxd)
+split_delim_unique p d hne (x ∷ xs) b1 (y ∷ ys) b2 ha1 ha2 eq =
+  let hxy : x ≡ y = cc only eq in
+  let hrest : xs ++ (d ∷ b1) ≡ ys ++ (d ∷ b2) = cc only eq in
+  let ih = split_delim_unique p d hne xs b1 ys b2 (grind only ha1) (grind only ha2) hrest in
+  (rw (hxy, ih.0) refl, ih.1)
+
+-- Same for a 2-byte delimiter [d1, d2] when `p` excludes `d1`.
+pub split_delim2_unique : (p : ℕ → Bool) (d1 d2 : ℕ)
+    → ((b : ℕ) → p b ≡ true → b ≢ d1)
+    → (a1 b1 a2 b2 : List ℕ)
+    → all_bytes p a1 ≡ true
+    → all_bytes p a2 ≡ true
+    → a1 ++ [ d1, d2 ] ++ b1 ≡ a2 ++ [ d1, d2 ] ++ b2
+    → (a1 ≡ a2) × (b1 ≡ b2)
+split_delim2_unique p d1 d2 hne a1 b1 a2 b2 ha1 ha2 eq =
+  let eq' : a1 ++ (d1 ∷ (d2 ∷ b1)) ≡ a2 ++ (d1 ∷ (d2 ∷ b2)) =
+    rw (← append_assoc a1 [ d1, d2 ] b1, ← append_assoc a2 [ d1, d2 ] b2) eq in
+  let res = split_delim_unique p d1 hne a1 (d2 ∷ b1) a2 (d2 ∷ b2) ha1 ha2 eq' in
+  (res.0, cc only res.1)
+
+-- Cancellation on equal prefixes.
+pub append_cancel_left : {A : Type 0} → (p s1 s2 : List A) → p ++ s1 ≡ p ++ s2 → s1 ≡ s2
+append_cancel_left [] _ _ eq = eq
+append_cancel_left (_ ∷ p) s1 s2 eq = append_cancel_left p s1 s2 (cc only eq)
+
+-- Cancellation on equal suffixes.
+pub append_cancel_right : {A : Type 0} → (s1 s2 q : List A) → s1 ++ q ≡ s2 ++ q → s1 ≡ s2
+append_cancel_right s1 s2 q eq =
+  let hlen : length s1 ≡ length s2 =
+    grind only (length-append s1 q, length-append s2 q, ap length eq) in
+  let t1 : take (length s1) (s1 ++ q) ≡ s1 = take_left s1 q in
+  let t2 : take (length s1) (s2 ++ q) ≡ s2 = ap (λ k. take k (s2 ++ q)) hlen ∙ take_left s2 q in
+  sym t1 ∙ ap (take (length s1)) eq ∙ t2
+
+-- Token / target / version / field-line implies all_bytes no CR/LF.
+pub token_all_tchar : (xs : List ℕ) → is_token xs ≡ true → all_bytes is_tchar xs ≡ true
+token_all_tchar [] h = absurd (cc only h)
+token_all_tchar (_ ∷ _) h = h
+
+pub target_all_vchar : (xs : List ℕ) → is_request_target xs ≡ true → all_bytes is_vchar xs ≡ true
+target_all_vchar [] h = absurd (cc only h)
+target_all_vchar (_ ∷ _) h = h
+
+pub all_bytes_imp : (p q : ℕ → Bool) → ((b : ℕ) → p b ≡ true → q b ≡ true)
+    → (xs : List ℕ) → all_bytes p xs ≡ true → all_bytes q xs ≡ true
+all_bytes_imp _ _ _ [] _ = refl
+all_bytes_imp p q himp (x ∷ xs) h =
+  let hx = himp x (grind only h) in
+  let hxs = all_bytes_imp p q himp xs (grind only h) in
+  grind only (hx, hxs)
+
+abbrev pub is_line_byte : ℕ → Bool
+is_line_byte b = not (eqb b 13) && not (eqb b 10)
+
+pub version_bytes_line : (v : Version) → all_bytes is_line_byte (version_bytes v) ≡ true
+version_bytes_line Http10 = refl
+version_bytes_line Http11 = refl
+
+pub version_bytes_inj : (v1 v2 : Version) → version_bytes v1 ≡ version_bytes v2 → v1 ≡ v2
+version_bytes_inj Http10 Http10 _ = refl
+version_bytes_inj Http10 Http11 eq = absurd (cc only eq)
+version_bytes_inj Http11 Http10 eq = absurd (cc only eq)
+version_bytes_inj Http11 Http11 _ = refl
+
+pub status_code_bytes_inj : (c1 c2 : ℕ) → c1 < 1000 → c2 < 1000
+    → status_code_bytes c1 ≡ status_code_bytes c2 → c1 ≡ c2
+status_code_bytes_inj c1 c2 h1 h2 eq =
+  let e0 : 48 + (c1 / 100) % 10 ≡ 48 + (c2 / 100) % 10 = cc only eq in
+  let e1 : 48 + (c1 / 10) % 10 ≡ 48 + (c2 / 10) % 10 = cc only eq in
+  let e2 : 48 + c1 % 10 ≡ 48 + c2 % 10 = cc only eq in
+  omega (h1, h2, e0, e1, e2)
+
+pub status_code_bytes_line : (c : ℕ) → all_bytes is_line_byte (status_code_bytes c) ≡ true
+status_code_bytes_line c = grind
+
+pub request_line_is_line : (line m t : List ℕ) (v : Version)
+    → ValidRequestLine line m t v → all_bytes is_line_byte line ≡ true
+request_line_is_line line m t v (hm, ht, heq) =
+  let hm_l = all_bytes_imp is_tchar is_line_byte (λ b hb. grind only hb) m (token_all_tchar m hm) in
+  let ht_l = all_bytes_imp is_vchar is_line_byte (λ b hb. grind only hb) t (target_all_vchar t ht) in
+  let hv_l = version_bytes_line v in
+  rw heq (grind only (all_bytes_append, hm_l, ht_l, hv_l))
+
+pub status_line_is_line : (line : List ℕ) (v : Version) (c : ℕ) (r : List ℕ)
+    → ValidStatusLine line v c r → all_bytes is_line_byte line ≡ true
+status_line_is_line line v c r (_, hr, hfmt) =
+  let hv_l = version_bytes_line v in
+  let hc_l = status_code_bytes_line c in
+  let hr_l = all_bytes_imp is_field_byte is_line_byte (λ b hb. grind only hb) r hr in
+  elim hfmt [
+    inl heq ↦ rw heq (grind only (all_bytes_append, hv_l, hc_l, hr_l))
+  | inr (_, heq) ↦ rw heq (grind only (all_bytes_append, hv_l, hc_l))
+  ]
+
+pub field_line_is_line : (line n v : List ℕ)
+    → ValidFieldLine line n v → all_bytes is_line_byte line ≡ true
+field_line_is_line line n v (hn, hv, (lws, rws, hlws, hrws, heq)) =
+  let hn_l = all_bytes_imp is_tchar is_line_byte (λ b hb. grind only hb) n (token_all_tchar n hn) in
+  let hl_l = all_bytes_imp is_ows is_line_byte (λ b hb. grind only hb) lws hlws in
+  let hr_l = all_bytes_imp is_ows is_line_byte (λ b hb. grind only hb) rws hrws in
+  let hv_fb : all_bytes is_field_byte v ≡ true =
+    elim v as (λ xs. is_trimmed_field_value xs ≡ true → all_bytes is_field_byte xs ≡ true) [
+      [] ↦ λ _. refl
+    | b ∷ rest ↦ λ h. grind only h
+    ] hv in
+  let hv_l = all_bytes_imp is_field_byte is_line_byte (λ b hb. grind only hb) v hv_fb in
+  rw heq (grind only (all_bytes_append, hn_l, hl_l, hv_l, hr_l))
+
+-- A valid field line is non-empty and its first byte is not 13 (CR).
+pub field_line_head_ne_cr : (line n v : List ℕ)
+    → ValidFieldLine line n v → (b : ℕ) × (rest : List ℕ) × (line ≡ b ∷ rest) × (b ≢ 13)
+field_line_head_ne_cr line [] _ (hn, _, _) = absurd (cc only hn)
+field_line_head_ne_cr line (x ∷ xs) v (hn, _, (lws, rws, _, _, heq)) =
+  let heq' : line ≡ x ∷ (xs ++ [ 58 ] ++ lws ++ v ++ rws) =
+    grind only (append_assoc, heq) in
+  (x, xs ++ [ 58 ] ++ lws ++ v ++ rws, heq', grind only hn)
+
+-- Trimmed value uniqueness when wrapped in OWS on both sides.
+pub last_not_ows_append_ows : (b : ℕ) (xs rws : List ℕ)
+    → last_not_ows b xs ≡ true
+    → all_bytes is_ows rws ≡ true
+    → (xs' : List ℕ) → (rws' : List ℕ)
+    → last_not_ows b xs' ≡ true
+    → all_bytes is_ows rws' ≡ true
+    → xs ++ rws ≡ xs' ++ rws'
+    → xs ≡ xs'
+last_not_ows_append_ows b [] rws hb hrws [] rws' _ _ _ = refl
+last_not_ows_append_ows b [] rws hb hrws (y ∷ ys) rws' hl' hrws' eq =
+  let h_all_ows : all_bytes is_ows ((y ∷ ys) ++ rws') ≡ true = grind only (eq, hrws) in
+  let h_yys_ows : all_bytes is_ows (y ∷ ys) ≡ true = grind only (all_bytes_append is_ows (y ∷ ys) rws', h_all_ows) in
+  absurd (no_non_ows_in_all_ows y ys h_yys_ows hl')
+  where
+    no_non_ows_in_all_ows : (c : ℕ) (zs : List ℕ) → all_bytes is_ows (c ∷ zs) ≡ true → last_not_ows c zs ≡ true → ⊥
+    no_non_ows_in_all_ows c [] ha hl = grind only (ha, hl)
+    no_non_ows_in_all_ows c (d ∷ ds) ha hl = no_non_ows_in_all_ows d ds (grind only ha) hl
+last_not_ows_append_ows b (x ∷ xs) rws hl hrws [] rws' _ hrws' eq =
+  let h_all_ows : all_bytes is_ows ((x ∷ xs) ++ rws) ≡ true = grind only (eq, hrws') in
+  let h_xxs_ows : all_bytes is_ows (x ∷ xs) ≡ true = grind only (all_bytes_append is_ows (x ∷ xs) rws, h_all_ows) in
+  absurd (no_non_ows x xs h_xxs_ows hl)
+  where
+    no_non_ows : (c : ℕ) (zs : List ℕ) → all_bytes is_ows (c ∷ zs) ≡ true → last_not_ows c zs ≡ true → ⊥
+    no_non_ows c [] ha hl' = grind only (ha, hl')
+    no_non_ows c (d ∷ ds) ha hl' = no_non_ows d ds (grind only ha) hl'
+last_not_ows_append_ows _ (x ∷ xs) rws hl hrws (y ∷ ys) rws' hl' hrws' eq =
+  let hxy : x ≡ y = cc only eq in
+  let htail : xs ++ rws ≡ ys ++ rws' = cc only eq in
+  let hl'' : last_not_ows x ys ≡ true = grind only (hxy, hl') in
+  let ih = last_not_ows_append_ows x xs rws hl hrws ys rws' hl'' hrws' htail in
+  rw (hxy, ih) refl
+
+pub trim_ows_unique : (l1 v1 r1 l2 v2 r2 : List ℕ)
+    → all_bytes is_ows l1 ≡ true → is_trimmed_field_value v1 ≡ true → all_bytes is_ows r1 ≡ true
+    → all_bytes is_ows l2 ≡ true → is_trimmed_field_value v2 ≡ true → all_bytes is_ows r2 ≡ true
+    → l1 ++ v1 ++ r1 ≡ l2 ++ v2 ++ r2
+    → v1 ≡ v2
+trim_ows_unique [] [] r1 [] [] _ _ _ _ _ _ _ _ = refl
+trim_ows_unique [] [] r1 [] (y ∷ _) _ _ _ hr1 _ hv2 _ eq =
+  let h : is_ows y ≡ true =
+    elim r1 as (λ xs. all_bytes is_ows xs ≡ true → xs ≡ y ∷ _ → is_ows y ≡ true) [
+      [] ↦ λ _ e. absurd (cc only e)
+    | z ∷ _ ↦ λ h' e. let hzy : z ≡ y = cc only e in rw (sym hzy) (grind only h')
+    ] hr1 eq in
+  absurd (grind only (hv2, h))
+trim_ows_unique [] [] r1 (a ∷ l2) v2 r2 hl1 hv1 hr1 hl2 hv2 hr2 eq =
+  elim r1 as (λ xs. all_bytes is_ows xs ≡ true → xs ≡ a ∷ (l2 ++ v2 ++ r2) → [] ≡ v2) [
+    [] ↦ λ _ e. absurd (cc only e)
+  | _ ∷ r1' ↦ λ hr1' e. trim_ows_unique [] [] r1' l2 v2 r2 refl refl (grind only hr1') (grind only hl2) hv2 hr2 (cc only e)
+  ] hr1 eq
+trim_ows_unique [] (x ∷ xs) r1 [] [] r2 _ hv1 _ _ _ hr2 eq =
+  let h : is_ows x ≡ true =
+    elim r2 as (λ ys. all_bytes is_ows ys ≡ true → x ∷ (xs ++ r1) ≡ ys → is_ows x ≡ true) [
+      [] ↦ λ _ e. absurd (cc only e)
+    | z ∷ _ ↦ λ h' e. let hxz : x ≡ z = cc only e in rw hxz (grind only h')
+    ] hr2 eq in
+  absurd (grind only (hv1, h))
+trim_ows_unique [] (x ∷ xs) r1 [] (y ∷ ys) r2 _ hv1 hr1 _ hv2 hr2 eq =
+  let hxy : x ≡ y = cc only eq in
+  let htail : xs ++ r1 ≡ ys ++ r2 = cc only eq in
+  let hl1 : last_not_ows x xs ≡ true = grind only hv1 in
+  let hl2 : last_not_ows x ys ≡ true = grind only (hxy, hv2) in
+  let hxs = last_not_ows_append_ows x xs r1 hl1 hr1 ys r2 hl2 hr2 htail in
+  rw (hxy, hxs) refl
+trim_ows_unique [] (x ∷ _) _ (a ∷ _) _ _ _ hv1 _ hl2 _ _ eq =
+  let hxa : x ≡ a = cc only eq in
+  absurd (grind only (hv1, hl2, hxa))
+trim_ows_unique (a ∷ l1) v1 r1 [] [] r2 hl1 hv1 hr1 hl2 hv2 hr2 eq =
+  elim r2 as (λ ys. all_bytes is_ows ys ≡ true → a ∷ (l1 ++ v1 ++ r1) ≡ ys → v1 ≡ []) [
+    [] ↦ λ _ e. absurd (cc only e)
+  | _ ∷ r2' ↦ λ hr2' e. trim_ows_unique l1 v1 r1 [] [] r2' (grind only hl1) hv1 hr1 refl refl (grind only hr2') (cc only e)
+  ] hr2 eq
+trim_ows_unique (a ∷ _) _ _ [] (y ∷ _) _ hl1 _ _ _ hv2 _ eq =
+  let hay : a ≡ y = cc only eq in
+  absurd (grind only (hl1, hv2, hay))
+trim_ows_unique (a ∷ l1) v1 r1 (b ∷ l2) v2 r2 hl1 hv1 hr1 hl2 hv2 hr2 eq =
+  trim_ows_unique l1 v1 r1 l2 v2 r2 (grind only hl1) hv1 hr1 (grind only hl2) hv2 hr2 (cc only eq)
+
+-- Hex chunk-size digit lists contain only HEXDIG bytes.
+pub parse_hex_acc_digits : (acc : ℕ) (xs : List ℕ) (n : ℕ)
+    → parse_hex_acc acc xs ≡ Some n → all_bytes is_hexdig xs ≡ true
+parse_hex_acc_digits _ [] _ _ = refl
+parse_hex_acc_digits acc (b ∷ rest) n h =
+  go (hex_val b) refl h (λ acc' hnext. parse_hex_acc_digits acc' rest n hnext)
+  where
+    go : (hv : Option ℕ) → hex_val b ≡ hv
+      → elim (hex_val b) [
+          None ↦ None
+        | Some d ↦ cond (ltb (acc * 16 + d) (2 ^ 64)) (parse_hex_acc (acc * 16 + d) rest) None
+        ] ≡ Some n
+      → ((acc' : ℕ) → parse_hex_acc acc' rest ≡ Some n → all_bytes is_hexdig rest ≡ true)
+      → is_hexdig b && all_bytes is_hexdig rest ≡ true
+    go None eh he _ =
+      let h0 : None ≡ Some n = subst (λ r. elim r [
+          None ↦ None
+        | Some d ↦ cond (ltb (acc * 16 + d) (2 ^ 64)) (parse_hex_acc (acc * 16 + d) rest) None
+        ] ≡ Some n) eh he in
+      absurd (cc only h0)
+    go (Some d) eh he rec =
+      let hsub : cond (ltb (acc * 16 + d) (2 ^ 64)) (parse_hex_acc (acc * 16 + d) rest) None ≡ Some n =
+        subst (λ r. elim r [
+          None ↦ None
+        | Some d' ↦ cond (ltb (acc * 16 + d') (2 ^ 64)) (parse_hex_acc (acc * 16 + d') rest) None
+        ] ≡ Some n) eh he in
+      let hhd : is_hexdig b ≡ true = grind only eh in
+      let hlt : ltb (acc * 16 + d) (2 ^ 64) ≡ true =
+        elim (ltb (acc * 16 + d) (2 ^ 64)) as (λ f. cond f (parse_hex_acc (acc * 16 + d) rest) None ≡ Some n → f ≡ true) [
+          false ↦ λ hc. absurd (cc only hc)
+        | true ↦ λ _. refl
+        ] hsub in
+      let hnext : parse_hex_acc (acc * 16 + d) rest ≡ Some n = grind only (hlt, hsub) in
+      let hrest = rec (acc * 16 + d) hnext in
+      grind only (hhd, hrest)
+
+pub parse_chunk_size_digits : (xs : List ℕ) (n : ℕ)
+    → parse_chunk_size xs ≡ Some n → all_bytes is_hexdig xs ≡ true
+parse_chunk_size_digits [] _ h = absurd (cc only h)
+parse_chunk_size_digits (b ∷ rest) n h = parse_hex_acc_digits 0 (b ∷ rest) n h
+
+pub chunk_ext_is_line : (ext : List ℕ) → ValidChunkExt ext → all_bytes is_line_byte ext ≡ true
+chunk_ext_is_line _ (inl heq) = rw heq refl
+chunk_ext_is_line ext (inr (bws, rest, hbws, hrest, heq)) =
+  let hb = all_bytes_imp is_ows is_line_byte (λ b h. grind only h) bws hbws in
+  let hr = all_bytes_imp is_field_byte is_line_byte (λ b h. grind only h) rest hrest in
+  rw heq (grind only (all_bytes_append, hb, hr))
+
+-- Prefix monotonicity of has_crlf_crlf and has_crlf.
+pub has_crlf_crlf_append : (xs ys : List ℕ)
+    → has_crlf_crlf xs ≡ true → has_crlf_crlf (xs ++ ys) ≡ true
+has_crlf_crlf_append [] _ h = absurd (cc only h)
+has_crlf_crlf_append [ _ ] _ h = absurd (cc only h)
+has_crlf_crlf_append [ _, _ ] _ h = absurd (cc only h)
+has_crlf_crlf_append [ _, _, _ ] _ h = absurd (cc only h)
+has_crlf_crlf_append (a ∷ b ∷ c ∷ d ∷ rest) ys h =
+  let ih = has_crlf_crlf_append (b ∷ c ∷ d ∷ rest) ys in
+  elim (eqb a 13 && eqb b 10 && eqb c 13 && eqb d 10)
+    as (λ f. cond f true (has_crlf_crlf (b ∷ c ∷ d ∷ rest)) ≡ true
+          → cond f true (has_crlf_crlf (b ∷ c ∷ d ∷ (rest ++ ys))) ≡ true) [
+      true ↦ λ _. refl
+    | false ↦ λ hr. ih hr
+    ] h
+
+pub has_crlf_append : (xs ys : List ℕ) → has_crlf xs ≡ true → has_crlf (xs ++ ys) ≡ true
+has_crlf_append [] _ h = absurd (cc only h)
+has_crlf_append [ _ ] _ h = absurd (cc only h)
+has_crlf_append (a ∷ b ∷ rest) ys h =
+  let ih = has_crlf_append (b ∷ rest) ys in
+  elim (eqb a 13 && eqb b 10)
+    as (λ f. cond f true (has_crlf (b ∷ rest)) ≡ true
+          → cond f true (has_crlf (b ∷ (rest ++ ys))) ≡ true) [
+      true ↦ λ _. refl
+    | false ↦ λ hr. ih hr
+    ] h
+
+-- ---------------------------------------------------------------------------
+-- Slice stepping helpers for index-based scanning loops
+-- ---------------------------------------------------------------------------
+
+pub take_drop_step : {A : Type 0} → (bs : List A) (i end : ℕ) {x : A}
+    → i < end
+    → get_elem? bs i ≡ Some x
+    → take (end - i) (drop i bs) ≡ x ∷ take (end - (i + 1)) (drop (i + 1) bs)
+take_drop_step bs i end {x} hlt hat =
+  let hdrop : drop i bs ≡ x ∷ drop (i + 1) bs = drop_next bs i hat in
+  let hsub : end - i ≡ suc (end - (i + 1)) = omega hlt in
+  ap (λ k. take k (drop i bs)) hsub ∙ ap (take (suc (end - (i + 1)))) hdrop
+
+pub take_drop_empty : {A : Type 0} → (bs : List A) (i end : ℕ)
+    → end ≤ i → take (end - i) (drop i bs) ≡ []
+take_drop_empty bs i end hle =
+  let hz : end - i ≡ 0 = omega hle in
+  ap (λ k. take k (drop i bs)) hz
+
+pub eq_ci_len_ne : (a b : List ℕ) → length a ≢ length b → eq_ci a b ≡ false
+eq_ci_len_ne [] [] hne = absurd (hne refl)
+eq_ci_len_ne [] (_ ∷ _) _ = refl
+eq_ci_len_ne (_ ∷ _) [] _ = refl
+eq_ci_len_ne (_ ∷ xs) (_ ∷ ys) hne =
+  let ih = eq_ci_len_ne xs ys (λ h. hne (ap suc h)) in
+  grind only ih
+
+pub is_token_eq_all : (xs : List ℕ) → 0 < length xs → is_token xs ≡ all_bytes is_tchar xs
+is_token_eq_all [] h = absurd (omega h)
+is_token_eq_all (_ ∷ _) _ = refl
+
+pub is_target_eq_all : (xs : List ℕ) → 0 < length xs → is_request_target xs ≡ all_bytes is_vchar xs
+is_target_eq_all [] h = absurd (omega h)
+is_target_eq_all (_ ∷ _) _ = refl
+
+pub take_drop_concat : {A : Type 0} → (bs : List A) (a b c : ℕ)
+    → a ≤ b → b ≤ c
+    → take (c - a) (drop a bs) ≡ take (b - a) (drop a bs) ++ take (c - b) (drop b bs)
+take_drop_concat bs a b c hab hbc =
+  let h1 : c - a ≡ (b - a) + (c - b) = omega (hab, hbc) in
+  let h2 : a + (b - a) ≡ b = omega hab in
+  ap (λ k. take k (drop a bs)) h1
+    ∙ take-add (b - a) (c - b) (drop a bs)
+    ∙ ap (λ xs. take (b - a) (drop a bs) ++ take (c - b) xs)
+        (drop-drop (b - a) a bs ∙ ap (λ k. drop k bs) h2)
+
+pub take_drop_snoc : {A : Type 0} → (bs : List A) (start i : ℕ) {x : A}
+    → start ≤ i
+    → get_elem? bs i ≡ Some x
+    → take ((i + 1) - start) (drop start bs) ≡ take (i - start) (drop start bs) ++ [ x ]
+take_drop_snoc bs start i {x} hle hat =
+  let h1 = take_drop_concat bs start i (i + 1) hle (omega) in
+  let h2 : take ((i + 1) - i) (drop i bs) ≡ [ x ] =
+    take_drop_step bs i (i + 1) (omega) hat ∙ ap (λ xs. x ∷ xs) (take_drop_empty bs (i + 1) (i + 1) (omega)) in
+  h1 ∙ ap (λ xs. take (i - start) (drop start bs) ++ xs) h2
+
+pub slice_split_at_byte : {A : Type 0} → (bs : List A) (start i end : ℕ) {x : A}
+    → start ≤ i → i < end → get_elem? bs i ≡ Some x
+    → take (end - start) (drop start bs)
+      ≡ take (i - start) (drop start bs) ++ [ x ] ++ take (end - (i + 1)) (drop (i + 1) bs)
+slice_split_at_byte bs start i end {x} hle hlt hat =
+  let h1 = take_drop_concat bs start i end hle (omega hlt) in
+  let h2 = take_drop_step bs i end hlt hat in
+  h1 ∙ ap (λ xs. take (i - start) (drop start bs) ++ xs) h2 ∙ grind only append_assoc
+
+pub slice_split_at_crlf : (bs : List ℕ) (start i end : ℕ)
+    → start ≤ i → i + 2 ≤ end
+    → get_elem? bs i ≡ Some 13 → get_elem? bs (i + 1) ≡ Some 10
+    → take (end - start) (drop start bs)
+      ≡ take (i - start) (drop start bs) ++ [ 13, 10 ] ++ take (end - (i + 2)) (drop (i + 2) bs)
+slice_split_at_crlf bs start i end hle h2 h13 h10 =
+  let s1 = slice_split_at_byte bs start i end hle (omega h2) h13 in
+  let s2 = slice_split_at_byte bs (i + 1) (i + 1) end (omega) (omega h2) h10 in
+  let hnil : take ((i + 1) - (i + 1)) (drop (i + 1) bs) ≡ [] = take_drop_empty bs (i + 1) (i + 1) (omega) in
+  let hadd : (i + 1) + 1 ≡ i + 2 = omega in
+  let s2' : take (end - (i + 1)) (drop (i + 1) bs) ≡ [ 10 ] ++ take (end - (i + 2)) (drop (i + 2) bs) =
+    s2 ∙ ap (λ xs. xs ++ [ 10 ] ++ take (end - ((i + 1) + 1)) (drop ((i + 1) + 1) bs)) hnil
+      ∙ ap (λ k. [ 10 ] ++ take (end - k) (drop k bs)) hadd in
+  s1 ∙ grind only (append_assoc, s2')
+
+pub all_bytes_at_true : (p : ℕ → Bool) (xs : List ℕ) (k x : ℕ)
+    → all_bytes p xs ≡ true → get_elem? xs k ≡ Some x → p x ≡ true
+all_bytes_at_true _ [] _ _ _ hat = absurd (cc only hat)
+all_bytes_at_true p (a ∷ _) zero x hall hat =
+  let hax : a ≡ x = cc only hat in
+  grind only (hall, hax)
+all_bytes_at_true p (_ ∷ xs) (suc k) x hall hat = all_bytes_at_true p xs k x (grind only hall) hat
+
+pub get_elem_take_drop : {A : Type 0} → (bs : List A) (start i end : ℕ)
+    → start ≤ i → i < end → end ≤ length bs
+    → get_elem? (take (end - start) (drop start bs)) (i - start) ≡ get_elem? bs i
+get_elem_take_drop bs start i end hle hlt _ =
+  let h1 = at_take (drop start bs) (end - start) (i - start) (omega (hle, hlt)) in
+  let h2 = drop-drop (i - start) start bs in
+  let h3 : start + (i - start) ≡ i = omega hle in
+  let step : get_elem? (drop start bs) (i - start) ≡ get_elem? bs i =
+    sym (at_drop (drop start bs) (i - start))
+      ∙ ap (λ xs. get_elem? xs 0) (h2 ∙ ap (λ k. drop k bs) h3)
+      ∙ at_drop bs i in
+  h1 ∙ step

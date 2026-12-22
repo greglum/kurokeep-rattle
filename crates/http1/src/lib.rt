@@ -1,0 +1,366 @@
+//! Pure, proved HTTP/1.1 message parser core (RFC 9110 and RFC 9112).
+
+#![targets("x86_64-linux")]
+
+mod chunks;
+mod framing;
+mod headers;
+mod lines;
+mod tokens;
+
+/// Resource bounds enforced while parsing a message head or trailer section.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct Limits {
+    pub head_bytes: usize,
+    pub headers: usize,
+}
+
+/// Supported HTTP/1.x protocol versions (RFC 9112 Section 2.3).
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Version {
+    Http10,
+    Http11,
+}
+
+/// Unambiguous body framing determined from a message head (RFC 9112 Section 6.3).
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Framing {
+    NoBody,
+    Length(u64),
+    Chunked,
+}
+
+/// Half-open byte range `[start, end)` within the input buffer.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct ByteRange {
+    pub start: usize,
+    pub end: usize,
+}
+
+/// A parsed header field as byte ranges into the input buffer (value is OWS-trimmed).
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct Header {
+    pub name: ByteRange,
+    pub value: ByteRange,
+}
+
+/// Specific reason an HTTP/1.1 head or trailer section was refused.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum HeadError {
+    BareLf,
+    BareCr,
+    HeadTooLarge,
+    TooManyHeaders,
+    InvalidMethod,
+    InvalidTarget,
+    InvalidVersion,
+    InvalidRequestLine,
+    InvalidStatusLine,
+    ObsFold,
+    WhitespaceBeforeColon,
+    MissingColon,
+    InvalidHeaderName,
+    InvalidHeaderValue,
+    InvalidContentLength,
+    DuplicateContentLength,
+    ConflictingFraming,
+    InvalidTransferEncoding,
+    TransferEncodingInHttp10,
+    MissingHost,
+    DuplicateHost,
+}
+
+/// Result of parsing an HTTP/1.1 request head.
+#[derive(Drop)]
+pub enum HeadResult {
+    Incomplete,
+    Invalid(HeadError),
+    Complete {
+        method: ByteRange,
+        target: ByteRange,
+        version: Version,
+        headers: Vec<Header>,
+        head_length: usize,
+        framing: Framing,
+    },
+}
+
+/// Result of parsing an HTTP/1.1 response head.
+#[derive(Drop)]
+pub enum ResponseHeadResult {
+    Incomplete,
+    Invalid(HeadError),
+    Complete {
+        version: Version,
+        status: u16,
+        reason: ByteRange,
+        headers: Vec<Header>,
+        head_length: usize,
+        framing: Framing,
+    },
+}
+
+/// Specific reason a chunked-encoding header or CRLF terminator was refused.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum ChunkError {
+    BareLf,
+    BareCr,
+    InvalidSize,
+    SizeOverflow,
+    InvalidExtension,
+    MissingCrlf,
+}
+
+/// Result of parsing one `chunk-size [chunk-ext] CRLF` line (RFC 9112 Section 7.1).
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum ChunkResult {
+    Incomplete,
+    Invalid(ChunkError),
+    Chunk {
+        size: u64,
+        header_length: usize,
+    },
+}
+
+/// Result of parsing the CRLF terminator following a chunk's data bytes.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum ChunkCrlfResult {
+    Incomplete,
+    Invalid(ChunkError),
+    Complete,
+}
+
+/// Result of parsing the trailer section and final CRLF after a zero-length last-chunk.
+#[derive(Drop)]
+pub enum TrailerResult {
+    Incomplete,
+    Invalid(HeadError),
+    Complete {
+        headers: Vec<Header>,
+        trailer_length: usize,
+    },
+}
+
+/// Runtime bounds check matching `slice_range`'s precondition.
+#[total]
+pub fn range_in_bounds(bytes: &[u8], range: ByteRange) -> bool
+    ensures { result ≡ true ↔ ((range.start ≤ range.end) × (range.end ≤ length bytes.now)) }
+{
+    range.start <= range.end && range.end <= bytes.len()
+}
+
+/// Borrow the byte slice referenced by a validated `ByteRange`.
+#[total]
+pub fn slice_range<'a>(bytes: &'a [u8], range: ByteRange) -> &'a [u8]
+    requires { (range.start ≤ range.end) × (range.end ≤ length bytes.now) }
+    ensures { result.now ≡ specs.slice_bytes bytes.now range }
+{
+    &bytes[range.start..range.end]
+}
+
+/// ASCII case-insensitive equality for header names and transfer-coding tokens.
+#[total]
+pub fn header_name_eq_ignore_ascii_case(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ specs.eq_ci a.now b.now }
+{
+    tokens::eq_ignore_ascii_case(a, b)
+}
+
+/// Parse an HTTP/1.1 request head (RFC 9110 and RFC 9112 Sections 2.2, 3, 5, and 6.3).
+#[total]
+pub fn parse_request_head(bytes: &[u8], limits: Limits) -> HeadResult
+    ensures complete {
+        (method : types.ByteRange) → (target : types.ByteRange) → (version : types.Version)
+            → (headers : List types.Header) → (head_length : ℕ) → (framing : types.Framing)
+            → result ≡ types.HeadResult.Complete method target version headers head_length framing →
+                (head_length ≤ length bytes.now)
+                × specs.range_valid head_length method
+                × specs.range_valid head_length target
+                × specs.headers_ranges_valid head_length headers
+                × specs.ValidRequestHead
+                    (take head_length bytes.now)
+                    limits
+                    (specs.slice_bytes bytes.now method)
+                    (specs.slice_bytes bytes.now target)
+                    version
+                    (specs.header_slices bytes.now headers)
+                    framing
+    }
+    ensures invalid {
+        (err : types.HeadError) → result ≡ types.HeadResult.Invalid err →
+            (ext : List ℕ) → (n : ℕ) → (m : List ℕ) → (t : List ℕ) → (v : types.Version)
+                → (hs : List (List ℕ × List ℕ)) → (f : types.Framing)
+                → n ≤ length (bytes.now ++ ext)
+                → specs.ValidRequestHead (take n (bytes.now ++ ext)) limits m t v hs f
+                → ⊥
+    }
+    ensures incomplete {
+        result ≡ types.HeadResult.Incomplete →
+            (length bytes.now ≤ limits.head_bytes) × (specs.has_crlf_crlf bytes.now ≡ false)
+    }
+{
+    let head_length = match lines::find_head_end(bytes, limits.head_bytes) {
+        lines::HeadEnd::ScanIncomplete => return HeadResult::Incomplete,
+        lines::HeadEnd::ScanInvalid(e) => return HeadResult::Invalid(e),
+        lines::HeadEnd::ScanFound(n) => n,
+    };
+    let line_end = match lines::find_crlf(bytes, 0, head_length) {
+        Some(i) => i,
+        None => return HeadResult::Invalid(HeadError::BareLf),
+    };
+    let (method, target, version) = match lines::parse_request_line(bytes, 0, line_end) {
+        Ok(parts) => parts,
+        Err(e) => return HeadResult::Invalid(e),
+    };
+    let headers = match headers::parse_headers(bytes, line_end + 2, head_length, limits.headers) {
+        Ok(hs) => hs,
+        Err(e) => return HeadResult::Invalid(e),
+    };
+    let framing = match framing::decide_request_framing(bytes, version, &headers) {
+        Ok(f) => f,
+        Err(e) => return HeadResult::Invalid(e),
+    };
+    HeadResult::Complete {
+        method,
+        target,
+        version,
+        headers,
+        head_length,
+        framing,
+    }
+}
+
+/// Parse an HTTP/1.1 response head (RFC 9110 and RFC 9112 Sections 2.2, 4, 5, and 6.3).
+#[total]
+pub fn parse_response_head(bytes: &[u8], limits: Limits) -> ResponseHeadResult
+    ensures complete {
+        (version : types.Version) → (status : ℕ) → (reason : types.ByteRange)
+            → (headers : List types.Header) → (head_length : ℕ) → (framing : types.Framing)
+            → result ≡ types.ResponseHeadResult.Complete version status reason headers head_length framing →
+                (head_length ≤ length bytes.now)
+                × specs.range_valid head_length reason
+                × specs.headers_ranges_valid head_length headers
+                × specs.ValidResponseHead
+                    (take head_length bytes.now)
+                    limits
+                    version
+                    status
+                    (specs.slice_bytes bytes.now reason)
+                    (specs.header_slices bytes.now headers)
+                    framing
+    }
+    ensures invalid {
+        (err : types.HeadError) → result ≡ types.ResponseHeadResult.Invalid err →
+            (ext : List ℕ) → (n : ℕ) → (v : types.Version) → (s : ℕ) → (r : List ℕ)
+                → (hs : List (List ℕ × List ℕ)) → (f : types.Framing)
+                → n ≤ length (bytes.now ++ ext)
+                → specs.ValidResponseHead (take n (bytes.now ++ ext)) limits v s r hs f
+                → ⊥
+    }
+    ensures incomplete {
+        result ≡ types.ResponseHeadResult.Incomplete →
+            (length bytes.now ≤ limits.head_bytes) × (specs.has_crlf_crlf bytes.now ≡ false)
+    }
+{
+    let head_length = match lines::find_head_end(bytes, limits.head_bytes) {
+        lines::HeadEnd::ScanIncomplete => return ResponseHeadResult::Incomplete,
+        lines::HeadEnd::ScanInvalid(e) => return ResponseHeadResult::Invalid(e),
+        lines::HeadEnd::ScanFound(n) => n,
+    };
+    let line_end = match lines::find_crlf(bytes, 0, head_length) {
+        Some(i) => i,
+        None => return ResponseHeadResult::Invalid(HeadError::BareLf),
+    };
+    let (version, status, reason) = match lines::parse_status_line(bytes, 0, line_end) {
+        Ok(parts) => parts,
+        Err(e) => return ResponseHeadResult::Invalid(e),
+    };
+    let headers = match headers::parse_headers(bytes, line_end + 2, head_length, limits.headers) {
+        Ok(hs) => hs,
+        Err(e) => return ResponseHeadResult::Invalid(e),
+    };
+    let framing = match framing::decide_response_framing(bytes, version, status, &headers) {
+        Ok(f) => f,
+        Err(e) => return ResponseHeadResult::Invalid(e),
+    };
+    ResponseHeadResult::Complete {
+        version,
+        status,
+        reason,
+        headers,
+        head_length,
+        framing,
+    }
+}
+
+/// Parse one `chunk-size [ chunk-ext ] CRLF` line (RFC 9112 Section 7.1).
+#[total]
+pub fn parse_chunk_header(bytes: &[u8]) -> ChunkResult
+    ensures chunk {
+        (size : ℕ) → (header_length : ℕ) → result ≡ types.ChunkResult.Chunk size header_length →
+            (header_length ≤ length bytes.now)
+            × specs.ValidChunkHeader (take header_length bytes.now) size
+    }
+    ensures invalid {
+        (err : types.ChunkError) → result ≡ types.ChunkResult.Invalid err →
+            (ext : List ℕ) → (n : ℕ) → (size : ℕ)
+                → n ≤ length (bytes.now ++ ext)
+                → specs.ValidChunkHeader (take n (bytes.now ++ ext)) size
+                → ⊥
+    }
+    ensures incomplete {
+        result ≡ types.ChunkResult.Incomplete → specs.has_crlf bytes.now ≡ false
+    }
+{
+    chunks::parse_chunk_header(bytes)
+}
+
+/// Parse the mandatory `CRLF` following a chunk's data payload (RFC 9112 Section 7.1).
+#[total]
+pub fn parse_chunk_crlf(bytes: &[u8]) -> ChunkCrlfResult
+    ensures complete {
+        result ≡ types.ChunkCrlfResult.Complete →
+            (2 ≤ length bytes.now) × (take 2 bytes.now ≡ [ 13, 10 ])
+    }
+    ensures invalid {
+        (err : types.ChunkError) → result ≡ types.ChunkCrlfResult.Invalid err →
+            (ext : List ℕ) → take 2 (bytes.now ++ ext) ≢ [ 13, 10 ]
+    }
+    ensures incomplete {
+        result ≡ types.ChunkCrlfResult.Incomplete →
+            (length bytes.now < 2) × (specs.has_crlf bytes.now ≡ false)
+    }
+{
+    chunks::parse_chunk_crlf(bytes)
+}
+
+/// Parse the trailer section and final `CRLF` following a zero-length last-chunk (RFC 9112 Section 7.1.2).
+#[total]
+pub fn parse_trailer_section(bytes: &[u8], limits: Limits) -> TrailerResult
+    ensures complete {
+        (headers : List types.Header) → (trailer_length : ℕ)
+            → result ≡ types.TrailerResult.Complete headers trailer_length →
+                (trailer_length ≤ length bytes.now)
+                × specs.headers_ranges_valid trailer_length headers
+                × specs.ValidTrailerSection
+                    (take trailer_length bytes.now)
+                    limits
+                    (specs.header_slices bytes.now headers)
+    }
+    ensures invalid {
+        (err : types.HeadError) → result ≡ types.TrailerResult.Invalid err →
+            (ext : List ℕ) → (n : ℕ) → (hs : List (List ℕ × List ℕ))
+                → n ≤ length (bytes.now ++ ext)
+                → specs.ValidTrailerSection (take n (bytes.now ++ ext)) limits hs
+                → ⊥
+    }
+    ensures incomplete {
+        result ≡ types.TrailerResult.Incomplete →
+            (length bytes.now < limits.head_bytes) × (specs.has_crlf_crlf bytes.now ≡ false)
+    }
+{
+    chunks::parse_trailer_section(bytes, limits)
+}
+
+#[cfg(test)]
+mod tests;

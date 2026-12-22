@@ -1,0 +1,204 @@
+//! RFC 9112 Section 7.1 chunked transfer-coding header, CRLF terminator, and trailer section parsers.
+
+use crate::{headers, lines, tokens, ChunkCrlfResult, ChunkError, ChunkResult, HeadError, Limits, TrailerResult};
+
+ghost { from native.List use get_elem? };
+
+/// Parse one `chunk-size [ chunk-ext ] CRLF` line (RFC 9112 Section 7.1 & 7.1.1).
+#[total]
+pub fn parse_chunk_header(bytes: &[u8]) -> ChunkResult
+    ensures chunk {
+        (size : ℕ) → (header_length : ℕ) → result ≡ types.ChunkResult.Chunk size header_length →
+            (header_length ≤ length bytes.now)
+            × specs.ValidChunkHeader (take header_length bytes.now) size
+    }
+    ensures invalid {
+        (err : types.ChunkError) → result ≡ types.ChunkResult.Invalid err →
+            (ext : List ℕ) → (n : ℕ) → (size : ℕ)
+                → n ≤ length (bytes.now ++ ext)
+                → specs.ValidChunkHeader (take n (bytes.now ++ ext)) size
+                → ⊥
+    }
+    ensures incomplete {
+        result ≡ types.ChunkResult.Incomplete → specs.has_crlf bytes.now ≡ false
+    }
+{
+    let len = bytes.len();
+    let mut i: usize = 0;
+    let mut size: u64 = 0;
+    'hex: while i < len {
+        match tokens::hex_val(bytes[i]) {
+            Some(d) => {
+                if size > 0x0FFF_FFFF_FFFF_FFFF {
+                    return ChunkResult::Invalid(ChunkError::SizeOverflow);
+                }
+                size = size * 16 + (d as u64);
+                i += 1;
+            }
+            None => break,
+        }
+    }
+    if i == len {
+        return ChunkResult::Incomplete;
+    }
+    if i == 0 {
+        let b = bytes[0];
+        if b == 10 {
+            return ChunkResult::Invalid(ChunkError::BareLf);
+        }
+        if b == 13 {
+            return ChunkResult::Invalid(ChunkError::BareCr);
+        }
+        return ChunkResult::Invalid(ChunkError::InvalidSize);
+    }
+    let b = bytes[i];
+    if b == 13 {
+        if i + 1 == len {
+            return ChunkResult::Incomplete;
+        }
+        if bytes[i + 1] == 10 {
+            return ChunkResult::Chunk {
+                size,
+                header_length: i + 2,
+            };
+        }
+        return ChunkResult::Invalid(ChunkError::BareCr);
+    }
+    if b == 10 {
+        return ChunkResult::Invalid(ChunkError::BareLf);
+    }
+    let bws_end = headers::skip_leading_ows(bytes, i, len);
+    if bws_end == len {
+        return ChunkResult::Incomplete;
+    }
+    if bytes[bws_end] != 59 {
+        if bytes[bws_end] == 10 {
+            return ChunkResult::Invalid(ChunkError::BareLf);
+        }
+        if bytes[bws_end] == 13 {
+            return ChunkResult::Invalid(ChunkError::InvalidExtension);
+        }
+        return ChunkResult::Invalid(ChunkError::InvalidSize);
+    }
+    let mut j: usize = bws_end + 1;
+    'ext: while j < len {
+        let c = bytes[j];
+        if c == 13 {
+            if j + 1 == len {
+                return ChunkResult::Incomplete;
+            }
+            if bytes[j + 1] == 10 {
+                return ChunkResult::Chunk {
+                    size,
+                    header_length: j + 2,
+                };
+            }
+            return ChunkResult::Invalid(ChunkError::BareCr);
+        }
+        if c == 10 {
+            return ChunkResult::Invalid(ChunkError::BareLf);
+        }
+        if !tokens::is_field_byte(c) {
+            return ChunkResult::Invalid(ChunkError::InvalidExtension);
+        }
+        j += 1;
+    }
+    ChunkResult::Incomplete
+}
+
+/// Parse the mandatory `CRLF` terminating a chunk's data payload (RFC 9112 Section 7.1).
+#[total]
+pub fn parse_chunk_crlf(bytes: &[u8]) -> ChunkCrlfResult
+    ensures complete {
+        result ≡ types.ChunkCrlfResult.Complete →
+            (2 ≤ length bytes.now) × (take 2 bytes.now ≡ [ 13, 10 ])
+    }
+    ensures invalid {
+        (err : types.ChunkError) → result ≡ types.ChunkCrlfResult.Invalid err →
+            (ext : List ℕ) → take 2 (bytes.now ++ ext) ≢ [ 13, 10 ]
+    }
+    ensures incomplete {
+        result ≡ types.ChunkCrlfResult.Incomplete →
+            (length bytes.now < 2) × (specs.has_crlf bytes.now ≡ false)
+    }
+{
+    let len = bytes.len();
+    if len == 0 {
+        return ChunkCrlfResult::Incomplete;
+    }
+    if bytes[0] == 10 {
+        return ChunkCrlfResult::Invalid(ChunkError::BareLf);
+    }
+    if bytes[0] != 13 {
+        return ChunkCrlfResult::Invalid(ChunkError::MissingCrlf);
+    }
+    if len == 1 {
+        return ChunkCrlfResult::Incomplete;
+    }
+    if bytes[1] == 10 {
+        ChunkCrlfResult::Complete
+    } else {
+        ChunkCrlfResult::Invalid(ChunkError::BareCr)
+    }
+}
+
+/// Parse the trailer section and final `CRLF` following a zero-length last-chunk (RFC 9112 Section 7.1.2).
+#[total]
+pub fn parse_trailer_section(bytes: &[u8], limits: Limits) -> TrailerResult
+    ensures complete {
+        (headers : List types.Header) → (trailer_length : ℕ)
+            → result ≡ types.TrailerResult.Complete headers trailer_length →
+                (trailer_length ≤ length bytes.now)
+                × specs.headers_ranges_valid trailer_length headers
+                × specs.ValidTrailerSection
+                    (take trailer_length bytes.now)
+                    limits
+                    (specs.header_slices bytes.now headers)
+    }
+    ensures invalid {
+        (err : types.HeadError) → result ≡ types.TrailerResult.Invalid err →
+            (ext : List ℕ) → (n : ℕ) → (hs : List (List ℕ × List ℕ))
+                → n ≤ length (bytes.now ++ ext)
+                → specs.ValidTrailerSection (take n (bytes.now ++ ext)) limits hs
+                → ⊥
+    }
+    ensures incomplete {
+        result ≡ types.TrailerResult.Incomplete →
+            (length bytes.now < limits.head_bytes) × (specs.has_crlf_crlf bytes.now ≡ false)
+    }
+{
+    if limits.head_bytes < 2 {
+        return TrailerResult::Invalid(HeadError::HeadTooLarge);
+    }
+    let len = bytes.len();
+    if len == 0 {
+        return TrailerResult::Incomplete;
+    }
+    if bytes[0] == 10 {
+        return TrailerResult::Invalid(HeadError::BareLf);
+    }
+    if bytes[0] == 13 {
+        if len == 1 {
+            return TrailerResult::Incomplete;
+        }
+        if bytes[1] == 10 {
+            return TrailerResult::Complete {
+                headers: Vec::new(),
+                trailer_length: 2,
+            };
+        }
+        return TrailerResult::Invalid(HeadError::BareCr);
+    }
+    let trailer_length = match lines::find_head_end(bytes, limits.head_bytes) {
+        lines::HeadEnd::ScanIncomplete => return TrailerResult::Incomplete,
+        lines::HeadEnd::ScanInvalid(e) => return TrailerResult::Invalid(e),
+        lines::HeadEnd::ScanFound(n) => n,
+    };
+    match headers::parse_headers(bytes, 0, trailer_length, limits.headers) {
+        Ok(hs) => TrailerResult::Complete {
+            headers: hs,
+            trailer_length,
+        },
+        Err(e) => TrailerResult::Invalid(e),
+    }
+}
