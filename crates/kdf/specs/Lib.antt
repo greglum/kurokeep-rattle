@@ -1,0 +1,133 @@
+pub mod Lemmas
+
+-- HMAC-SHA-256 (RFC 2104), HKDF-SHA-256 (RFC 5869), PBKDF2 with HMAC-SHA-256 (RFC 8018) and
+-- HKDF-Expand-Label (RFC 8446), over mathematical values.
+--
+-- A byte is a natural number below 256. A key, a text and an output are lists of bytes.
+-- The hash function H is SHA-256, as the sha256 crate specifies it. Its block size B is
+-- 64 bytes and its output size L is 32 bytes.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.sha256.specs use fed, sha256
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- RFC 2104, section 2
+
+-- Each byte of a string, xored with one byte. On a string of B bytes this is the xor with
+-- that byte repeated B times, which is how the RFC writes ipad and opad.
+abbrev pub xor_each : ℕ → List ℕ → List ℕ
+xor_each _ [] = []
+xor_each pad (byte ∷ rest) = bit_xor byte pad ∷ xor_each pad rest
+
+-- A string of at most B bytes, with zeros appended to make B bytes.
+abbrev pub zero_padded : List ℕ → List ℕ
+zero_padded short = short ++ replicate (64 - length short) 0
+
+-- Step 1. The key as a string of B bytes. A key longer than B bytes is hashed first.
+abbrev pub block_key : List ℕ → List ℕ
+block_key key = zero_padded (cond (ltb 64 (length key)) (sha256 key) key)
+
+-- Step 2. K xor ipad, where ipad is the byte 0x36 repeated B times.
+abbrev pub inner_key : List ℕ → List ℕ
+inner_key key = xor_each 0x36 (block_key key)
+
+-- Step 5. K xor opad, where opad is the byte 0x5c repeated B times.
+abbrev pub outer_key : List ℕ → List ℕ
+outer_key key = xor_each 0x5c (block_key key)
+
+-- Steps 3, 4, 6 and 7. H(K xor opad, H(K xor ipad, text)).
+unfoldable pub hmac : (key text : List ℕ) → List ℕ
+hmac key text = sha256 (outer_key key ++ sha256 (inner_key key ++ text))
+
+-- ---- A text fed in pieces
+
+-- What a computation holds once it has the key and has been fed `text`: the inner hash,
+-- fed K xor ipad and then the text, and the outer hash, fed K xor opad.
+abbrev pub keyed : (key text : List ℕ) → (List ℕ × List ℕ × ℕ) × (List ℕ × List ℕ × ℕ)
+keyed key text = (fed (inner_key key ++ text), fed (outer_key key))
+
+-- ---- RFC 5869: HKDF
+
+-- Section 2.2. PRK = HMAC-Hash(salt, IKM). A salt that is not provided is HashLen zeros, and
+-- HMAC gives the same for an empty salt, since it appends zeros to its key.
+unfoldable pub hkdf_extract : (salt ikm : List ℕ) → List ℕ
+hkdf_extract salt ikm = hmac salt ikm
+
+-- Section 2.3. T(0) is the empty string, and T(n) = HMAC-Hash(PRK, T(n - 1) | info | n),
+-- where `n` is one byte.
+unfoldable pub hkdf_t : (prk info : List ℕ) → ℕ → List ℕ
+hkdf_t _ _ zero = []
+hkdf_t prk info (suc n) = hmac prk (hkdf_t prk info n ++ info ++ [ suc n ])
+
+-- T(1) | T(2) | ... | T(n).
+unfoldable pub hkdf_blocks : (prk info : List ℕ) → ℕ → List ℕ
+hkdf_blocks _ _ zero = []
+hkdf_blocks prk info (suc n) = hkdf_blocks prk info n ++ hkdf_t prk info (suc n)
+
+-- Section 2.3. OKM is the first L bytes of T(1) | ... | T(N), where N = ceil(L / HashLen).
+-- The RFC asks for L at most 255 * HashLen.
+unfoldable pub hkdf_expand : (prk info : List ℕ) (size : ℕ) → List ℕ
+hkdf_expand prk info size = take size (hkdf_blocks prk info ((size + 31) / 32))
+
+-- ---- RFC 8446, section 7.1: HKDF-Expand-Label
+
+-- The ASCII bytes of "tls13 ".
+abbrev pub tls13_prefix : List ℕ
+tls13_prefix = [ 0x74, 0x6c, 0x73, 0x31, 0x33, 0x20 ]
+
+-- The HkdfLabel structure: the length as 2 bytes, the highest first; then "tls13 " and the
+-- label, after 1 byte that counts them; then the context, after 1 byte that counts it.
+unfoldable pub hkdf_label : (label context : List ℕ) (size : ℕ) → List ℕ
+hkdf_label label context size =
+    big_endian 2 size ++ [ 6 + length label ] ++ tls13_prefix ++ label ++ [ length context ] ++ context
+
+-- HKDF-Expand-Label(Secret, Label, Context, Length) = HKDF-Expand(Secret, HkdfLabel, Length).
+unfoldable pub hkdf_expand_label : (secret label context : List ℕ) (size : ℕ) → List ℕ
+hkdf_expand_label secret label context size = hkdf_expand secret (hkdf_label label context size) size
+
+-- ---- RFC 8018, section 5.2: PBKDF2, with HMAC-SHA-256 as the pseudorandom function
+
+-- The xor of two strings, byte by byte.
+abbrev pub xor_bytes : List ℕ → List ℕ → List ℕ
+xor_bytes [] _ = []
+xor_bytes (_ ∷ _) [] = []
+xor_bytes (x ∷ xs) (y ∷ ys) = bit_xor x y ∷ xor_bytes xs ys
+
+-- U_1 = PRF(P, S | INT(i)) and U_j = PRF(P, U_(j - 1)), where INT(i) is the block index `i`
+-- as 4 bytes, the highest first. Here `j` counts from 0: this is U_(j + 1).
+unfoldable pub pbkdf2_u : (password salt : List ℕ) (i : ℕ) → ℕ → List ℕ
+pbkdf2_u password salt i zero = hmac password (salt ++ big_endian 4 i)
+pbkdf2_u password salt i (suc j) = hmac password (pbkdf2_u password salt i j)
+
+-- U_1 xor U_2 xor ... xor U_(j + 1).
+unfoldable pub pbkdf2_xor : (password salt : List ℕ) (i : ℕ) → ℕ → List ℕ
+pbkdf2_xor password salt i zero = pbkdf2_u password salt i zero
+pbkdf2_xor password salt i (suc j) =
+    xor_bytes (pbkdf2_xor password salt i j) (pbkdf2_u password salt i (suc j))
+
+-- F(P, S, c, i) = U_1 xor U_2 xor ... xor U_c, for an iteration count `c` of at least 1.
+abbrev pub pbkdf2_f : (password salt : List ℕ) (c i : ℕ) → List ℕ
+pbkdf2_f password salt c i = pbkdf2_xor password salt i (c - 1)
+
+-- T_1 | T_2 | ... | T_n, where T_i = F(P, S, c, i).
+unfoldable pub pbkdf2_blocks : (password salt : List ℕ) (c : ℕ) → ℕ → List ℕ
+pbkdf2_blocks _ _ _ zero = []
+pbkdf2_blocks password salt c (suc n) = pbkdf2_blocks password salt c n ++ pbkdf2_f password salt c (suc n)
+
+-- DK is the first dkLen bytes of T_1 | ... | T_l, where l = ceil(dkLen / hLen).
+-- The RFC asks for dkLen at most (2 ^ 32 - 1) * hLen. Past that, `big_endian 4` keeps the low 4 bytes
+-- of the block index, so the index wraps, and this is no longer the PBKDF2 of RFC 8018.
+unfoldable pub pbkdf2 : (password salt : List ℕ) (c size : ℕ) → List ℕ
+pbkdf2 password salt c size = take size (pbkdf2_blocks password salt c ((size + 31) / 32))

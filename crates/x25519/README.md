@@ -9,13 +9,12 @@ The X25519 key exchange of RFC 7748, for TLS 1.3.
   little-endian bytes of the number below p = 2^255 - 19. The specification puts a `u` of p or more into
   the ladder as it is, like the RFC's pseudocode. The proof shows that reducing it first gives the same result.
 - `public_key(scalar)` returns `specs.x25519 scalar specs.base_point`, whose `u` is 9.
-- `is_zero_fixed(bytes)` returns `true` exactly when all 32 bytes are 0.
 
 All are total: they cannot panic and they terminate, for every input.
 
 **A caller has to check the result.** For a point of low order, `x25519` returns 32 zeros, as the RFC
 defines. TLS 1.3 requires the handshake to stop then (RFC 8446, section 7.4.2):
-call `is_zero_fixed` on the shared secret.
+call `ct::is_zero`, from the `ct` crate, on the shared secret.
 
 ## The definitions
 
@@ -36,15 +35,13 @@ Only `reduce`, at the end, gives the number below p.
 ## Checked
 
 - `bazel build //crates/x25519:all` exits 0 with no axioms. No goal is open.
-- `bazel test //crates/x25519:x25519_test` passes 28 tests:
+- `bazel test //crates/x25519:x25519_test` passes 27 tests:
   - RFC 7748 section 5.2: both vectors, and 1 and 1,000 iterations. All tests together take about
     4 seconds, so the 1,000 iterations are always run.
   - RFC 7748 section 6.1: both public keys and both shared secrets.
   - 19 Wycheproof cases. Nine are low-order inputs that give zeros. Others have a `u` above p, the top bit of
     `u` set, or both.
-  - `is_zero_fixed` on zeros, and with only the first or only the last byte set.
 - The build refuses each of these broken bodies:
-  - `is_zero_fixed` with `^=` in place of `|=`;
   - `x25519` with its two arguments swapped;
   - `public_key` with the 9 in the last byte;
   - a scalar without bit 254 set;

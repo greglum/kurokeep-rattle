@@ -14,7 +14,6 @@ text, so the two are exact inverses.
   for every other byte. Uppercase is refused.
 - `decode(text)` returns exactly `specs.decode text`: the bytes, or `None` if the length is odd
   or any byte is not a lowercase digit.
-- `equal_fixed(left, right)` returns `true` exactly when the two byte strings are equal.
 
 All are total: they cannot panic and they terminate. The definitions are in
 [specs/Lib.antt](specs/Lib.antt). The loop invariants are in
@@ -37,17 +36,12 @@ All are total: they cannot panic and they terminate. The definitions are in
   both ways (`vectors/encoding/base16.json`), `digit` and `value` at the ends of their ranges, and the
   refusals: odd length, uppercase, and bytes next to the digit ranges.
 - The build refuses each of these broken bodies: `digit` in uppercase; `encode` or `decode` with
-  the halves swapped; `value` that accepts `g`; `decode` that ignores a last odd digit;
-  `equal_fixed` that keeps only the last difference, skips the first byte, or compares the
-  lengths with `<=`.
+  the halves swapped; `value` that accepts `g`; `decode` that ignores a last odd digit.
 
 ## Not proved
 
-- **Timing of `equal_fixed`.** It works on any bytes, not only hexadecimal text. Its loop runs over the whole of the shorter string, with no early
-  exit and no branch on the bytes. That is a property of how it is written, checked by reading it.
-  The contract covers only the answer, and the compiled code was not inspected. The lengths are
-  not hidden.
-- **Timing of `value`, `decode`, `digit` and `encode`.** They branch on the bytes, `value`
+- **Timing.** `value`, `decode`, `digit` and `encode` branch on the bytes, `value`
   returns early, and `decode` stops at the first bad digit. Do not use them where the time must not depend on a secret.
+  To compare secrets, use the `ct` crate.
 
 This crate is the template for the others: copy its layout.

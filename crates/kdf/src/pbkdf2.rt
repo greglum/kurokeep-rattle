@@ -1,0 +1,83 @@
+//! PBKDF2 with HMAC-SHA-256 (RFC 8018, section 5.2).
+//!
+//! The only branch on the password is on its length, which is public.
+
+use crate::hmac::{append, block_key, xor_each};
+use sha256::Sha256;
+
+ghost { from Rattle.sha256.specs use sha256 as sha256_of };
+
+/// H(K xor opad, H(K xor ipad, text)), given K xor ipad and K xor opad.
+#[total]
+fn two_hashes(inner_key: &[u8], outer_key: &[u8], text: &[u8]) -> [u8; 32]
+    ensures { result ≡ sha256_of (outer_key.now ++ sha256_of (inner_key.now ++ text.now)) }
+{
+    let mut inner = Sha256::new();
+    inner.update(inner_key);
+    inner.update(text);
+    let mut outer = Sha256::new();
+    outer.update(outer_key);
+    outer.update(&inner.finish());
+    outer.finish()
+}
+
+/// The xor of two strings of 32 bytes, byte by byte.
+#[total]
+fn xor32(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32]
+    ensures { result ≡ specs.xor_bytes left.now right.now }
+{
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = left[i] ^ right[i];
+    }
+    out
+}
+
+/// The function F: block number `index` of the derived key, counting from 1.
+#[total]
+fn derive_block(password: &[u8], salt: &[u8], iterations: u32, index: usize) -> [u8; 32]
+    requires { 1 ≤ iterations }
+    ensures { result ≡ specs.pbkdf2_f password.now salt.now iterations index }
+{
+    let block = block_key(password);
+    let inner_key = xor_each(0x36, &block);
+    let outer_key = xor_each(0x5c, &block);
+    // U_1 = PRF(P, S | INT(i)). The index's low 4 bytes are the last 4 of its 8.
+    let mut first = Vec::new();
+    append(&mut first, salt);
+    append(&mut first, &index.to_be_bytes()[4..]);
+    let mut u = two_hashes(&inner_key, &outer_key, &first);
+    let mut t = u;
+    for j in 0..iterations - 1 {
+        u = two_hashes(&inner_key, &outer_key, &u);
+        t = xor32(&t, &u);
+    }
+    t
+}
+
+/// Whether RFC 8018 defines a key for these: at least 1 iteration, and at most (2^32 - 1) * 32 bytes.
+#[total]
+pub fn pbkdf2_fits(iterations: u32, size: usize) -> bool
+    ensures { (result ≡ true) ↔ ((1 ≤ iterations) × (size ≤ (2 ^ 32 - 1) * 32)) }
+{
+    (1 <= iterations) & (size <= 0xffff_ffff * 32)
+}
+
+/// A key of `size` bytes derived from a password and a salt, with `iterations` of at least 1.
+///
+/// RFC 8018 stops at (2^32 - 1) * 32 bytes, since the number of a block has 4 bytes. For a larger
+/// `size` that number wraps, and the result is not PBKDF2. `pbkdf2_fits` tells the two apart.
+#[total]
+pub fn pbkdf2(password: &[u8], salt: &[u8], iterations: u32, size: usize) -> Vec<u8>
+    requires { 1 ≤ iterations }
+    ensures { result ≡ specs.pbkdf2 password.now salt.now iterations size }
+    ensures sized { length result ≡ size }
+{
+    let blocks = size / 32 + if size % 32 == 0 { 0 } else { 1 };
+    let mut key = Vec::new();
+    for n in 0..blocks {
+        append(&mut key, &derive_block(password, salt, iterations, n + 1));
+    }
+    key.truncate(size);
+    key
+}

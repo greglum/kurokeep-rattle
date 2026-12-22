@@ -1,0 +1,119 @@
+//! HMAC-SHA-256 (RFC 2104, section 2).
+//!
+//! The only branch on the key is on its length, which is public.
+
+use sha256::Sha256;
+use std::marker::Model;
+
+/// Appends bytes.
+#[total]
+pub(crate) fn append(out: &mut Vec<u8>, bytes: &[u8])
+    ensures { out.new ≡ out.old ++ bytes.now }
+{
+    for &byte in bytes {
+        out.push(byte);
+    }
+}
+
+/// A string of at most 64 bytes, with zeros appended to make 64 bytes.
+#[total]
+fn zero_padded(short: &[u8]) -> Vec<u8>
+    requires { length short.now ≤ 64 }
+    ensures { result ≡ specs.zero_padded short.now }
+{
+    let mut block = Vec::new();
+    append(&mut block, short);
+    let zeros = 64 - short.len();
+    for i in 0..zeros {
+        block.push(0);
+    }
+    block
+}
+
+/// Step 1: the key as a block of 64 bytes. A longer key is hashed first.
+#[total]
+pub(crate) fn block_key(key: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.block_key key.now }
+{
+    if key.len() > 64 {
+        zero_padded(&sha256::digest(key))
+    } else {
+        zero_padded(key)
+    }
+}
+
+/// Each byte xored with `pad`.
+#[total]
+pub(crate) fn xor_each(pad: u8, block: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.xor_each pad block.now }
+{
+    let mut out = Vec::new();
+    for &byte in block {
+        out.push(byte ^ pad);
+    }
+    out
+}
+
+/// An HMAC-SHA-256 computation that has its key and takes its text in pieces.
+#[derive(Drop)]
+pub struct Hmac {
+    inner: Sha256,
+    outer: Sha256,
+}
+
+impl Model for Hmac {
+    ghost Value = { (List ℕ × List ℕ × ℕ) × (List ℕ × List ℕ × ℕ) };
+    ghost Hmac = { λ inner outer. (inner, outer) };
+}
+
+impl Hmac {
+    /// A computation with this key that has been fed nothing.
+    #[total]
+    pub fn new(key: &[u8]) -> Hmac
+        ensures { result ≡ specs.keyed key.now [] }
+    {
+        let block = block_key(key);
+        let mut inner = Sha256::new();
+        inner.update(&xor_each(0x36, &block));
+        let mut outer = Sha256::new();
+        outer.update(&xor_each(0x5c, &block));
+        Hmac { inner, outer }
+    }
+
+    /// Feeds the next bytes of the text.
+    #[total]
+    pub fn update(&mut self, bytes: &[u8])
+        ensures { (k m : List ℕ) → self.old ≡ specs.keyed k m → self.new ≡ specs.keyed k (m ++ bytes.now) }
+    {
+        self.inner.update(bytes);
+    }
+
+    /// The HMAC of everything fed, under the key.
+    #[total]
+    pub fn finish(self) -> [u8; 32]
+        ensures { (k m : List ℕ) → self ≡ specs.keyed k m → result ≡ specs.hmac k m }
+    {
+        let Hmac { inner, mut outer } = self;
+        outer.update(&inner.finish());
+        outer.finish()
+    }
+}
+
+/// The HMAC-SHA-256 of a message under a key.
+#[total]
+pub fn hmac(key: &[u8], message: &[u8]) -> [u8; 32]
+    ensures { result ≡ specs.hmac key.now message.now }
+{
+    let mut mac = Hmac::new(key);
+    mac.update(message);
+    mac.finish()
+}
+
+/// Whether `tag` is the HMAC-SHA-256 of the message under the key. The comparison reads the
+/// whole of both strings, whatever the bytes are.
+#[total]
+pub fn verify(key: &[u8], message: &[u8], tag: &[u8]) -> bool
+    ensures { (result ≡ true) ↔ (tag.now ≡ specs.hmac key.now message.now) }
+{
+    ct::equal(tag, &hmac(key, message))
+}

@@ -49,7 +49,7 @@ other than those named:
   numbers, so it needs neither a branch nor a mask.
 - `seal` and `open` copy the associated data and the ciphertext once, to lay out what the tag covers.
   The room for that copy is reserved once.
-- `open` compares the tags with `hex::equal_fixed`, which always reads all 16 bytes.
+- `open` compares the tags with `ct::equal`, which always reads all 16 bytes.
 
 ## Checked
 

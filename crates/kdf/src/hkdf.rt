@@ -1,0 +1,80 @@
+//! HKDF-SHA-256 (RFC 5869) and the HKDF-Expand-Label of TLS 1.3 (RFC 8446, section 7.1).
+//!
+//! Nothing here branches on a key byte or uses one as an index.
+
+use crate::hmac::{append, hmac, Hmac};
+
+/// Section 2.2: a pseudorandom key from a salt and input keying material.
+/// An empty salt gives what a salt of 32 zeros gives.
+#[total]
+pub fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32]
+    ensures { result ≡ specs.hkdf_extract salt.now ikm.now }
+{
+    hmac(salt, ikm)
+}
+
+/// Whether `hkdf_expand` can make this many bytes: section 2.3 allows at most 255 * 32.
+#[total]
+pub fn hkdf_expand_fits(size: usize) -> bool
+    ensures { (result ≡ true) ↔ (size ≤ 255 * 32) }
+{
+    size <= 255 * 32
+}
+
+/// Section 2.3: `size` bytes of output keying material from a pseudorandom key.
+#[total]
+pub fn hkdf_expand(prk: &[u8], info: &[u8], size: usize) -> Vec<u8>
+    requires { size ≤ 255 * 32 }
+    ensures { result ≡ specs.hkdf_expand prk.now info.now size }
+    ensures sized { length result ≡ size }
+{
+    let blocks = (size + 31) / 32;
+    let mut okm = Vec::new();
+    // T(n - 1) is the first `used` bytes of `t`: none for T(0), and all 32 after that.
+    let mut t = [0u8; 32];
+    let mut used = 0;
+    for n in 0..blocks {
+        let mut mac = Hmac::new(prk);
+        mac.update(&t[..used]);
+        mac.update(info);
+        mac.update(&[(n + 1) as u8]);
+        t = mac.finish();
+        used = 32;
+        append(&mut okm, &t);
+    }
+    okm.truncate(size);
+    okm
+}
+
+/// Whether `hkdf_expand_label` takes these: a label of 1 to 249 bytes and a context of at most 255,
+/// so that their lengths fit in the HkdfLabel structure, and a size that `hkdf_expand` can make.
+#[total]
+pub fn hkdf_expand_label_fits(label: &[u8], context: &[u8], size: u16) -> bool
+    ensures {
+        (result ≡ true)
+            ↔ ((1 ≤ length label.now) × (length label.now ≤ 249) × (length context.now ≤ 255)
+                × (size ≤ 255 * 32))
+    }
+{
+    (1 <= label.len()) & (label.len() <= 249) & (context.len() <= 255) & (size <= 255 * 32)
+}
+
+/// RFC 8446, section 7.1: HKDF-Expand with the HkdfLabel structure as its info.
+/// The label is given without its "tls13 " prefix.
+#[total]
+pub fn hkdf_expand_label(secret: &[u8], label: &[u8], context: &[u8], size: u16) -> Vec<u8>
+    requires label { (1 ≤ length label.now) × (length label.now ≤ 249) }
+    requires context { length context.now ≤ 255 }
+    requires size { size ≤ 255 * 32 }
+    ensures { result ≡ specs.hkdf_expand_label secret.now label.now context.now size }
+    ensures sized { length result ≡ size }
+{
+    let mut info = Vec::new();
+    append(&mut info, &size.to_be_bytes());
+    info.push((6 + label.len()) as u8);
+    append(&mut info, &[0x74, 0x6c, 0x73, 0x31, 0x33, 0x20]);
+    append(&mut info, label);
+    info.push(context.len() as u8);
+    append(&mut info, context);
+    hkdf_expand(secret, &info, size as usize)
+}
