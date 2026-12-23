@@ -1,0 +1,231 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Keyed ⦃this_target : ThisTarget⦄ where
+
+-- HMAC over any hash function: the key block, and the two hashes put together as RFC 2104, section 2, says.
+-- And the blocks T(1), T(2), ... of HKDF, as RFC 5869, section 2.3, says. A goal here is about a generic
+-- function, so it takes `generics`: the block size B, the digest size L and the hash function H.
+
+from Rattle.kdf.crate.needs use
+    keyed-expand-index-requires-goal, keyed-expand-loop-n-init-goal, keyed-expand-loop-n-preserved-goal,
+    keyed-expand-returns-goal, keyed-mac-returns-goal, keyed-nested-returns-goal,
+    keyed-xor_each-loop-i-preserved-goal, keyed-xor_each-returns-goal, keyed-zero_padded-loop-i-init-goal,
+    keyed-zero_padded-loop-i-preserved-goal, keyed-zero_padded-returns-goal
+from Rattle.kdf.specs use
+    hkdf_blocks_with, hkdf_t_with, hmac_with, inner_key, outer_key, xor_each as spec_xor_each
+from RattleLanguage.Target use address_space
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use take_at, take_written
+from native.List use
+    drop-drop, drop-replicate, drop-set_of_lt, get_elem?, replicate, set, take-append-drop, take-length,
+    take_of_length-le
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+-- ---- The key block
+
+-- Writing the first of the bytes that are left leaves one zero fewer.
+zeros_left : (size : ℕ) (block : List ℕ) (i byte : ℕ) → drop i block ≡ replicate (size - i) 0
+    → drop (suc i) (set block i byte) ≡ replicate (size - suc i) 0
+zeros_left size block i byte zeros =
+    let up : i + 1 ≡ suc i = omega in
+    let less : size - i - 1 ≡ size - suc i = omega in
+    drop-set_of_lt (suc i) block i byte omega
+      ∙ sym (ap (λ k. drop k block) up)
+      ∙ sym (drop-drop 1 i block)
+      ∙ ap (drop 1) zeros
+      ∙ drop-replicate {A = ℕ} 1 (size - i) 0
+      ∙ ap (λ n. replicate {A = ℕ} n 0) less
+
+-- Before the loop nothing is copied, and all the bytes are zeros.
+pub keyed-zero_padded-loop-i-init {𝓁} : keyed-zero_padded-loop-i-init-goal {𝓁}
+keyed-zero_padded-loop-i-init generics known =
+    let all : generics.B ≡ generics.B - 0 = omega in
+    (refl, ap (λ k. replicate {A = ℕ} k 0) all)
+
+-- One more byte is copied, over the first of the zeros that are left.
+pub keyed-zero_padded-loop-i-preserved {𝓁} : keyed-zero_padded-loop-i-preserved-goal {𝓁}
+keyed-zero_padded-loop-i-preserved generics known =
+    let size = generics.B in
+    let i = known.loop-i.i in
+    let short = known.args.short.now in
+    let block = known.loop-i.block in
+    let byte = known.element-short.value in
+    let next : (i + 1) % address_space known.target ≡ suc i =
+        grind only (known.wide_words.address_space, known.loop-i-test.is, known.len.ensures.value,
+            known.ranges.short-length) in
+    let inside : i < length block =
+        omega (known.ranges-loop-i.block-length, known.loop-i-test.is, known.requires) in
+    let copied : take (suc i) (set block i byte) ≡ take (suc i) short =
+        take_written block i byte inside
+          ∙ ap (λ l. l ++ [ byte ]) known.loop-i.invariant.0
+          ∙ sym (take_at short i known.element-short.is) in
+    let left : drop (suc i) (set block i byte) ≡ replicate (size - suc i) 0 =
+        zeros_left size block i byte known.loop-i.invariant.1 in
+    (ap (λ k. take k (set block i byte)) next ∙ copied ∙ sym (ap (λ k. take k short) next),
+      ap (λ k. drop k (set block i byte)) next ∙ left
+        ∙ sym (ap (λ k. replicate {A = ℕ} (size - k) 0) next))
+
+pub keyed-zero_padded-returns {𝓁} : keyed-zero_padded-returns-goal {𝓁}
+keyed-zero_padded-returns generics known =
+    let size = generics.B in
+    let i = known.loop-i.i in
+    let short = known.args.short.now in
+    let block = known.loop-i.block in
+    let all : i ≡ length short = omega (known.loop-i.is-between, known.loop-i-test.is) in
+    sym (take-append-drop i block)
+      ∙ ap (λ l. l ++ drop i block) known.loop-i.invariant.0
+      ∙ ap (λ l. take i short ++ l) known.loop-i.invariant.1
+      ∙ ap (λ k. take k short ++ replicate (size - k) 0) all
+      ∙ ap (λ l. l ++ replicate (size - length short) 0) (take-length short)
+
+-- One more byte at the end is one more xored byte.
+xor_each-snoc : (pad : ℕ) (xs : List ℕ) (x : ℕ)
+    → spec_xor_each pad (xs ++ [ x ]) ≡ spec_xor_each pad xs ++ [ bit_xor x pad ]
+xor_each-snoc pad [] x = refl
+xor_each-snoc pad (y ∷ xs) x = ap (λ rest. bit_xor y pad ∷ rest) (xor_each-snoc pad xs x)
+
+pub keyed-xor_each-loop-i-preserved {𝓁} : keyed-xor_each-loop-i-preserved-goal {𝓁}
+keyed-xor_each-loop-i-preserved generics known =
+    let i = known.loop-i.i in
+    let pad = known.args.pad in
+    let block = known.args.block.now in
+    let byte = known.element-block.value in
+    let out = known.loop-i.out in
+    let next : (i + 1) % address_space known.target ≡ suc i =
+        grind only (known.wide_words.address_space, known.loop-i-test.is, known.ranges.generics-B) in
+    let inside : i < length out = omega (known.ranges-loop-i.out-length, known.loop-i-test.is) in
+    ap (λ k. take k (set out i (bit_xor byte pad))) next
+      ∙ take_written out i (bit_xor byte pad) inside
+      ∙ ap (λ l. l ++ [ bit_xor byte pad ]) known.loop-i.invariant
+      ∙ sym (xor_each-snoc pad (take i block) byte)
+      ∙ sym (ap (spec_xor_each pad) (take_at block i known.element-block.is))
+      ∙ sym (ap (λ k. spec_xor_each pad (take k block)) next)
+
+pub keyed-xor_each-returns {𝓁} : keyed-xor_each-returns-goal {𝓁}
+keyed-xor_each-returns generics known =
+    let i = known.loop-i.i in
+    let block = known.args.block.now in
+    let out = known.loop-i.out in
+    let all_out : length out ≤ i =
+        omega (known.ranges-loop-i.out-length, known.loop-i.is-between, known.loop-i-test.is) in
+    let all_block : length block ≤ i =
+        omega (known.ranges.block-length, known.loop-i.is-between, known.loop-i-test.is) in
+    sym (take_of_length-le out {i = i} all_out)
+      ∙ known.loop-i.invariant
+      ∙ ap (spec_xor_each known.args.pad) (take_of_length-le block {i = i} all_block)
+
+-- ---- The two hashes
+
+pub hmac_with-is : (block : ℕ) (hash : List ℕ → List ℕ) (key text : List ℕ)
+    → hmac_with block hash key text ≡ hash (outer_key block hash key ++ hash (inner_key block hash key ++ text))
+unfolding hmac_with
+hmac_with-is block hash key text = refl
+
+-- The inner hash finishes, the outer hash takes its digest and finishes.
+pub keyed-nested-returns {𝓁} : keyed-nested-returns-goal {𝓁}
+keyed-nested-returns generics known a b inner_is outer_is =
+    let H = generics.H-Digest in
+    known.finish-2.ensures.value (b ++ known.finish.result) (known.update.ensures.value b outer_is)
+      ∙ ap (λ d. H.digest_of (b ++ d)) (known.finish.ensures.value a inner_is)
+
+pub keyed-mac-returns {𝓁} : keyed-mac-returns-goal {𝓁}
+keyed-mac-returns generics known =
+    let H = generics.H-Digest in
+    let key = known.args.key.now in
+    let text = known.args.message.now in
+    let inner = inner_key generics.B H.digest_of key in
+    let outer = outer_key generics.B H.digest_of key in
+    known.nested.ensures.value (inner ++ text) outer
+        (known.update.ensures.value inner known.key_states-inner.ensures.inner) known.key_states-inner.ensures.outer
+      ∙ sym (hmac_with-is generics.B H.digest_of key text)
+
+-- ---- The blocks of HKDF
+
+pub hkdf_t-zero : (block : ℕ) (hash : List ℕ → List ℕ) (prk info : List ℕ) → hkdf_t_with block hash prk info 0 ≡ []
+unfolding hkdf_t_with
+hkdf_t-zero block hash prk info = refl
+
+pub hkdf_t-suc : (block : ℕ) (hash : List ℕ → List ℕ) (prk info : List ℕ) (n : ℕ)
+    → hkdf_t_with block hash prk info (suc n)
+      ≡ hmac_with block hash prk (hkdf_t_with block hash prk info n ++ info ++ [ suc n ])
+unfolding hkdf_t_with
+hkdf_t-suc block hash prk info n = refl
+
+pub hkdf_blocks-zero : (block : ℕ) (hash : List ℕ → List ℕ) (prk info : List ℕ)
+    → hkdf_blocks_with block hash prk info 0 ≡ []
+unfolding hkdf_blocks_with
+hkdf_blocks-zero block hash prk info = refl
+
+pub hkdf_blocks-suc : (block : ℕ) (hash : List ℕ → List ℕ) (prk info : List ℕ) (n : ℕ)
+    → hkdf_blocks_with block hash prk info (suc n)
+      ≡ hkdf_blocks_with block hash prk info n ++ hkdf_t_with block hash prk info (suc n)
+unfolding hkdf_blocks_with
+hkdf_blocks-suc block hash prk info n = refl
+
+-- A text that was fed in three pieces after the key block.
+regroup : (key a b c : List ℕ) → ((key ++ a) ++ b) ++ c ≡ key ++ ((a ++ b) ++ c)
+regroup key a b c = ap (λ l. l ++ c) (append_assoc key a b) ∙ append_assoc key (a ++ b) c
+
+pub keyed-expand-loop-n-init {𝓁} : keyed-expand-loop-n-init-goal {𝓁}
+keyed-expand-loop-n-init generics known =
+    let H = generics.H-Digest in
+    let prk = known.args.prk.now in
+    let info = known.args.info.now in
+    (known.new-okm.ensures.value ∙ sym (hkdf_blocks-zero generics.B H.digest_of prk info),
+      sym (hkdf_t-zero generics.B H.digest_of prk info),
+      omega)
+
+pub keyed-expand-index-requires {𝓁} : keyed-expand-index-requires-goal {𝓁}
+keyed-expand-index-requires generics known = omega (known.loop-n.invariant.2, known.ranges-loop-n.t-length)
+
+-- One more block: T(n + 1) is the HMAC of T(n), the info and the byte n + 1.
+pub keyed-expand-loop-n-preserved {𝓁} : keyed-expand-loop-n-preserved-goal {𝓁}
+keyed-expand-loop-n-preserved generics known =
+    let H = generics.H-Digest in
+    let size = generics.B in
+    let n = known.loop-n.n in
+    let prk = known.args.prk.now in
+    let info = known.args.info.now in
+    let inner = inner_key size H.digest_of prk in
+    let outer = outer_key size H.digest_of prk in
+    let last = hkdf_t_with size H.digest_of prk info n in
+    let piece = known.index.result.now in
+    let block = known.nested-t.result in
+    let next : (n + 1) % address_space known.target ≡ suc n =
+        grind only (known.wide_words.address_space, known.loop-n-test.is, known.requires) in
+    let up : n + 1 ≡ suc n = omega in
+    let none_fed = known.fork-text.ensures.value ∙ known.key_states-inner.ensures.inner in
+    let one = known.update.ensures.value inner none_fed in
+    let two = known.update-2.ensures.value (inner ++ piece) one in
+    let three = known.update-3.ensures.value ((inner ++ piece) ++ info) two in
+    let out : block ≡ H.digest_of (outer ++ H.digest_of (((inner ++ piece) ++ info) ++ [ n + 1 ])) =
+        known.nested-t.ensures.value (((inner ++ piece) ++ info) ++ [ n + 1 ]) outer three
+          (known.fork.ensures.value ∙ known.key_states-inner.ensures.outer) in
+    let text : ((inner ++ piece) ++ info) ++ [ n + 1 ] ≡ inner ++ (last ++ info ++ [ suc n ]) =
+        regroup inner piece info [ n + 1 ]
+          ∙ ap (λ l. inner ++ (l ++ info ++ [ n + 1 ])) (known.index.ensures.value ∙ known.loop-n.invariant.1)
+          ∙ ap (λ k. inner ++ (last ++ info ++ [ k ])) up in
+    let block_is : block ≡ hkdf_t_with size H.digest_of prk info (suc n) =
+        out
+          ∙ ap (λ l. H.digest_of (outer ++ H.digest_of l)) text
+          ∙ sym (hmac_with-is size H.digest_of prk (last ++ info ++ [ suc n ]))
+          ∙ sym (hkdf_t-suc size H.digest_of prk info n) in
+    let whole : take generics.L block ≡ block =
+        take_of_length-le block {i = generics.L} (omega known.nested-t.range-length) in
+    (known.append.ensures.value
+        ∙ ap (λ l. l ++ block) known.loop-n.invariant.0
+        ∙ ap (λ l. hkdf_blocks_with size H.digest_of prk info n ++ l) block_is
+        ∙ sym (hkdf_blocks-suc size H.digest_of prk info n)
+        ∙ sym (ap (hkdf_blocks_with size H.digest_of prk info) next),
+      whole ∙ block_is ∙ sym (ap (hkdf_t_with size H.digest_of prk info) next),
+      omega)
+
+pub keyed-expand-returns {𝓁} : keyed-expand-returns-goal {𝓁}
+keyed-expand-returns generics known =
+    let all : known.loop-n.n ≡ known.args.blocks = omega (known.loop-n-test.is, known.loop-n.is-between) in
+    known.loop-n.invariant.0
+      ∙ ap (hkdf_blocks_with generics.B generics.H-Digest.digest_of known.args.prk.now known.args.info.now) all

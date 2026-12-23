@@ -1,0 +1,199 @@
+//! Computed cases for SHA-384 and SHA-512, not published ones. The expected bytes come from the `hmac` and
+//! `hashlib` modules of Python.
+//!
+//! RFC 8448 has five TLS 1.3 traces, and all of them use TLS_AES_128_GCM_SHA256. So no file in `vectors/` has a
+//! key schedule over SHA-384. The first tests here walk through the one of RFC 8446, section 7.1, with no PSK,
+//! with 00 01 .. 1f as the shared secret, and with the SHA-384 digest of the ASCII text
+//! "client hello, server hello" as the transcript hash.
+
+use super::{bytes, extracts384, labels384, mac384_is, mac512_is};
+use crate::{hkdf_expand_label384_fits, hkdf_extract384, hmac384, hmac512, verify384, verify512, Hmac384};
+
+/// 48 zeros.
+const ZEROS: &[u8] = b"000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+
+/// The SHA-384 digest of the empty string.
+const NO_MESSAGES: &[u8] = b"38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b";
+
+/// The transcript hash.
+const TRANSCRIPT: &[u8] = b"0de81437bc79d14e29c3a1fe705515b875d316fabbec796d7714fbf6a2880b44302f9fc8b4b2415b4752425c1bd4aeb1";
+
+// RFC 8446, section 7.1
+#[test]
+fn early_secret() {
+    assert!(extracts384(
+        ZEROS,
+        ZEROS,
+        b"7ee8206f5570023e6dc7519eb1073bc4e791ad37b5c382aa10ba18e2357e716971f9362f2c2fe2a76bfd78dfec4ea9b5",
+    ));
+}
+
+// RFC 8446, section 7.1
+#[test]
+fn derived_secret() {
+    assert!(labels384(
+        b"7ee8206f5570023e6dc7519eb1073bc4e791ad37b5c382aa10ba18e2357e716971f9362f2c2fe2a76bfd78dfec4ea9b5",
+        b"derived",
+        NO_MESSAGES,
+        48,
+        b"1591dac5cbbf0330a4a84de9c753330e92d01f0a88214b4464972fd668049e93e52f2b16fad922fdc0584478428f282b",
+    ));
+}
+
+// RFC 8446, section 7.1
+#[test]
+fn handshake_secret() {
+    assert!(extracts384(
+        b"1591dac5cbbf0330a4a84de9c753330e92d01f0a88214b4464972fd668049e93e52f2b16fad922fdc0584478428f282b",
+        b"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        b"03e67b8797b8868b32c737ad09d2454266b47b828fe83999484501c1d0f12bfefdecf2341ab055c50f8f81a4d91610dd",
+    ));
+}
+
+// RFC 8446, section 7.1
+#[test]
+fn client_handshake_traffic_secret() {
+    assert!(labels384(
+        b"03e67b8797b8868b32c737ad09d2454266b47b828fe83999484501c1d0f12bfefdecf2341ab055c50f8f81a4d91610dd",
+        b"c hs traffic",
+        TRANSCRIPT,
+        48,
+        b"d6dc12e4eb3f0b662736f3d0682036f78c3c2bd3f889466b540603b3365e48f3f7bdcb0f21c56cc00f28335b6c63769c",
+    ));
+}
+
+// RFC 8446, section 7.3
+#[test]
+fn client_key_of_32_bytes() {
+    assert!(labels384(
+        b"d6dc12e4eb3f0b662736f3d0682036f78c3c2bd3f889466b540603b3365e48f3f7bdcb0f21c56cc00f28335b6c63769c",
+        b"key",
+        b"",
+        32,
+        b"a5502cd19d6e0e9eea1dba5cdb8d1c710dd81e757161d7b2fc909ced5884acb8",
+    ));
+}
+
+// RFC 8446, section 7.3
+#[test]
+fn client_iv() {
+    assert!(labels384(
+        b"d6dc12e4eb3f0b662736f3d0682036f78c3c2bd3f889466b540603b3365e48f3f7bdcb0f21c56cc00f28335b6c63769c",
+        b"iv",
+        b"",
+        12,
+        b"f7794298c417c7564637e535",
+    ));
+}
+
+// RFC 8446, section 7.1
+#[test]
+fn client_finished_key() {
+    assert!(labels384(
+        b"d6dc12e4eb3f0b662736f3d0682036f78c3c2bd3f889466b540603b3365e48f3f7bdcb0f21c56cc00f28335b6c63769c",
+        b"finished",
+        b"",
+        48,
+        b"8b05669cca67ba474a0252bd798be37565340a2b6cfc151b30fc23ca2a24ff9cb42c8622f9d0286c0371804ed591f31e",
+    ));
+}
+
+// RFC 8446, section 4.4.4: the MAC of the transcript hash under the finished key
+#[test]
+fn client_verify_data() {
+    assert!(mac384_is(
+        b"8b05669cca67ba474a0252bd798be37565340a2b6cfc151b30fc23ca2a24ff9cb42c8622f9d0286c0371804ed591f31e",
+        TRANSCRIPT,
+        b"ed98ad55e74015714fc10ef553ead0fbb327973268c6ae5f55e5462fefc16bd93d2d6227898289505bd3f09fc5d061cc",
+    ));
+}
+
+// RFC 8446, section 7.1: the label has 7 to 255 bytes with its prefix of 6, and the context 0 to 255
+#[test]
+fn sizes_of_hkdf_expand_label384() {
+    assert!(!hkdf_expand_label384_fits(b"", b"", 48));
+    assert!(hkdf_expand_label384_fits(b"a", b"", 48));
+    assert!(hkdf_expand_label384_fits(&[97; 249], &[0; 255], 12240));
+    assert!(!hkdf_expand_label384_fits(&[97; 250], b"", 48));
+    assert!(!hkdf_expand_label384_fits(b"a", &[0; 256], 48));
+    assert!(!hkdf_expand_label384_fits(b"a", b"", 12241));
+}
+
+// A size of 0 gives the empty string
+#[test]
+fn a_size_of_zero_gives_nothing384() {
+    assert!(labels384(b"", b"a", b"", 0, b""));
+}
+
+// RFC 5869, section 2.2: a salt that is not provided is a string of HashLen zeros
+#[test]
+fn an_empty_salt_is_a_salt_of_48_zeros() {
+    assert!(hkdf_extract384(b"", b"ikm") == hkdf_extract384(&[0; 48], b"ikm"));
+}
+
+// RFC 2104, section 2: a key is hashed first if it has more than 128 bytes, so one of 128 is not
+#[test]
+fn hmac384_with_a_key_of_128_bytes() {
+    let key = b"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f";
+    let tag = b"df8625d942933d4f7bfe1a33d55f42f09d6f0cd2fdf625435d7288ad038c62b544205a2f169d74dad2b49f2a8406d059";
+    assert!(mac384_is(key, b"6d657373616765", tag));
+    assert!(!verify384(&sha512::digest384(&bytes(key)), b"message", &bytes(tag)));
+}
+
+// RFC 2104, section 2: a key is hashed first if it has more than 128 bytes, so one of 128 is not
+#[test]
+fn hmac512_with_a_key_of_128_bytes() {
+    let key = b"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f";
+    let tag = b"09e8b25a533757b91bf999fcbeac8508f1c072880ef4249615cb761e9e70010cd6ba08c16d6e2b02f6cd49aec8f7e08f621177eb36fb0146e235ed8594a143ae";
+    assert!(mac512_is(key, b"6d657373616765", tag));
+    assert!(!verify512(&sha512::digest512(&bytes(key)), b"message", &bytes(tag)));
+}
+
+// RFC 2104, section 2: a key is hashed first if it has more than 128 bytes, so one of 129 is
+#[test]
+fn hmac384_with_a_key_of_129_bytes() {
+    let key = b"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80";
+    let tag = b"a9187b52c38b2eb3fe5ae823a8890121f5a0403569a5ef8de9305ba6e1a15365117be1975214b0b8f50685935a851e80";
+    assert!(mac384_is(key, b"6d657373616765", tag));
+    assert!(verify384(&sha512::digest384(&bytes(key)), b"message", &bytes(tag)));
+}
+
+// RFC 2104, section 2: a key is hashed first if it has more than 128 bytes, so one of 129 is
+#[test]
+fn hmac512_with_a_key_of_129_bytes() {
+    let key = b"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80";
+    let tag = b"3ac604d90d84b2c5d5b85427169299bfb258d1f00803e40723f8fa85b3a13e0267a0d3689fdc97826679015fca6baff752bacc5184845d939ba34a57de1263c7";
+    assert!(mac512_is(key, b"6d657373616765", tag));
+    assert!(verify512(&sha512::digest512(&bytes(key)), b"message", &bytes(tag)));
+}
+
+// All 48 bytes of the tag count, and nothing may follow them
+#[test]
+fn refuses_a_tag384_of_another_length() {
+    let tag = hmac384(b"key", b"message");
+    let mut longer = tag.to_vec();
+    longer.push(0);
+    assert!(verify384(b"key", b"message", &tag));
+    assert!(!verify384(b"key", b"message", &longer));
+    assert!(!verify384(b"key", b"message", &tag[..47]));
+    assert!(!verify384(b"key", b"message", b""));
+}
+
+// All 64 bytes of the tag count, and nothing may follow them
+#[test]
+fn refuses_a_tag512_of_another_length() {
+    let tag = hmac512(b"key", b"message");
+    let mut longer = tag.to_vec();
+    longer.push(0);
+    assert!(verify512(b"key", b"message", &tag));
+    assert!(!verify512(b"key", b"message", &longer));
+    assert!(!verify512(b"key", b"message", &tag[..63]));
+    assert!(!verify512(b"key", b"message", b""));
+}
+
+// A computation that is fed nothing gives the HMAC of the empty string
+#[test]
+fn a_computation384_that_is_fed_nothing() {
+    let tag = Hmac384::new(b"key").finish();
+    assert!(tag.to_vec() == bytes(b"99f44bb4e73c9d0ef26533596c8d8a32a5f8c10a9b997d30d89a7e35ba1ccf200b985f72431202b891fe350da410e43f"));
+}

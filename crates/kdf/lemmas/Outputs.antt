@@ -1,7 +1,12 @@
 -- The lengths of the outputs, and the salt that is not provided.
 
-from Rattle.kdf.specs use hkdf_blocks, hkdf_expand, hkdf_extract, hkdf_t, hmac
+from Rattle.kdf.specs use
+    hkdf_blocks_with, hkdf_expand, hkdf_expand384, hkdf_extract, hkdf_extract384, hkdf_t_with, hmac, hmac384,
+    hmac512, hmac_with
 from Rattle.sha256.specs use blocks, compress, initial, sha256, word_bytes
+from Rattle.sha512.specs use
+    blocks as blocks512, compress as compress512, hash as hash512, initial384, initial512, sha384, sha512,
+    word_bytes as word_bytes512
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -16,7 +21,7 @@ from std.List use Perm, append-nil, append_assoc, map, reverse
 use std.List.Perm
 from std.Path use ap, subst, sym, ◌∙◌
 
--- ---- A digest has 32 bytes
+-- ---- A digest has 32, 48 or 64 bytes
 
 length-blocks : (n : ℕ) (padded : List ℕ) → length (blocks n padded) ≡ 8
 unfolding blocks compress initial
@@ -32,33 +37,85 @@ unfolding sha256
 length-sha256 message =
     length-word_bytes _ ∙ ap (λ n. 4 * n) (length-blocks _ _)
 
--- ---- HMAC and HKDF
+length-blocks512 : (start : List ℕ) → length start ≡ 8
+    → (n : ℕ) (padded : List ℕ) → length (blocks512 start n padded) ≡ 8
+unfolding blocks512 compress512
+length-blocks512 start eight zero padded = eight
+length-blocks512 start eight (suc n) padded = refl
+
+length-word_bytes512 : (words : List ℕ) → length (word_bytes512 words) ≡ 8 * length words
+length-word_bytes512 [] = refl
+length-word_bytes512 (word ∷ rest) = omega (length-word_bytes512 rest)
+
+length-hash512 : (start message : List ℕ) → length start ≡ 8 → length (hash512 start message) ≡ 64
+unfolding hash512
+length-hash512 start message eight =
+    length-word_bytes512 _ ∙ ap (λ n. 8 * n) (length-blocks512 start eight _ _)
+
+pub length-sha512 : (message : List ℕ) → length (sha512 message) ≡ 64
+unfolding initial512
+length-sha512 message = length-hash512 initial512 message refl
+
+pub length-sha384 : (message : List ℕ) → length (sha384 message) ≡ 48
+unfolding initial384
+length-sha384 message =
+    length-take_of_le 48 (hash512 initial384 message) (omega (length-hash512 initial384 message refl))
+
+-- ---- HMAC and HKDF over any hash function whose digests have `out` bytes
+
+pub length-hmac_with : (block out : ℕ) (hash : List ℕ → List ℕ)
+    → ((message : List ℕ) → length (hash message) ≡ out)
+    → (key text : List ℕ) → length (hmac_with block hash key text) ≡ out
+unfolding hmac_with
+length-hmac_with block out hash sized key text = sized _
+
+pub length-hkdf_blocks_with : (block out : ℕ) (hash : List ℕ → List ℕ)
+    → ((message : List ℕ) → length (hash message) ≡ out)
+    → (prk info : List ℕ) (n : ℕ) → length (hkdf_blocks_with block hash prk info n) ≡ out * n
+unfolding hkdf_blocks_with hkdf_t_with
+length-hkdf_blocks_with block out hash sized prk info zero = omega
+length-hkdf_blocks_with block out hash sized prk info (suc n) =
+    let last =
+        length-hmac_with block out hash sized prk (hkdf_t_with block hash prk info n ++ info ++ [ suc n ]) in
+    omega
+      (length-append (hkdf_blocks_with block hash prk info n) (hkdf_t_with block hash prk info (suc n)),
+        length-hkdf_blocks_with block out hash sized prk info n, last)
+
+-- ---- The same for each hash function
 
 pub length-hmac : (key text : List ℕ) → length (hmac key text) ≡ 32
-unfolding hmac
-length-hmac key text = length-sha256 _
+length-hmac key text = length-hmac_with 64 32 sha256 length-sha256 key text
+
+pub length-hmac384 : (key text : List ℕ) → length (hmac384 key text) ≡ 48
+length-hmac384 key text = length-hmac_with 128 48 sha384 length-sha384 key text
+
+pub length-hmac512 : (key text : List ℕ) → length (hmac512 key text) ≡ 64
+length-hmac512 key text = length-hmac_with 128 64 sha512 length-sha512 key text
 
 pub length-hkdf_extract : (salt ikm : List ℕ) → length (hkdf_extract salt ikm) ≡ 32
-unfolding hkdf_extract
 length-hkdf_extract salt ikm = length-hmac salt ikm
+
+pub length-hkdf_extract384 : (salt ikm : List ℕ) → length (hkdf_extract384 salt ikm) ≡ 48
+length-hkdf_extract384 salt ikm = length-hmac384 salt ikm
+
+-- These two hold for every size, also past the 255 * HashLen of RFC 5869, because the definition goes on
+-- making blocks there. Past that limit they say nothing of HKDF: see `hkdf_expand_with` in specs/Lib.antt.
+pub length-hkdf_expand : (prk info : List ℕ) (size : ℕ) → length (hkdf_expand prk info size) ≡ size
+length-hkdf_expand prk info size =
+    length-take_of_le size (hkdf_blocks_with 64 sha256 prk info ((size + 31) / 32))
+      (omega (length-hkdf_blocks_with 64 32 sha256 length-sha256 prk info ((size + 31) / 32)))
+
+pub length-hkdf_expand384 : (prk info : List ℕ) (size : ℕ) → length (hkdf_expand384 prk info size) ≡ size
+length-hkdf_expand384 prk info size =
+    length-take_of_le size (hkdf_blocks_with 128 sha384 prk info ((size + 47) / 48))
+      (omega (length-hkdf_blocks_with 128 48 sha384 length-sha384 prk info ((size + 47) / 48)))
 
 -- RFC 5869, section 2.2: a salt that is not provided is a string of HashLen zeros. It gives what an
 -- empty salt gives.
 pub hkdf_extract-no-salt : (ikm : List ℕ) → hkdf_extract [] ikm ≡ hkdf_extract (replicate 32 0) ikm
-unfolding hkdf_extract hmac replicate
+unfolding hmac_with replicate
 hkdf_extract-no-salt ikm = refl
 
-length-hkdf_blocks : (prk info : List ℕ) (n : ℕ) → length (hkdf_blocks prk info n) ≡ 32 * n
-unfolding hkdf_blocks hkdf_t
-length-hkdf_blocks prk info zero = refl
-length-hkdf_blocks prk info (suc n) =
-    let last = length-hmac prk (hkdf_t prk info n ++ info ++ [ suc n ]) in
-    omega (length-append (hkdf_blocks prk info n) (hkdf_t prk info (suc n)), length-hkdf_blocks prk info n, last)
-
--- This holds for every size, also past the 255 * 32 of RFC 5869, because the definition goes on making
--- blocks of 32 bytes there. Past that limit it says nothing of HKDF: see `hkdf_expand` in specs/Lib.antt.
-pub length-hkdf_expand : (prk info : List ℕ) (size : ℕ) → length (hkdf_expand prk info size) ≡ size
-unfolding hkdf_expand
-length-hkdf_expand prk info size =
-    length-take_of_le size (hkdf_blocks prk info ((size + 31) / 32))
-      (omega (length-hkdf_blocks prk info ((size + 31) / 32)))
+pub hkdf_extract384-no-salt : (ikm : List ℕ) → hkdf_extract384 [] ikm ≡ hkdf_extract384 (replicate 48 0) ikm
+unfolding hmac_with replicate
+hkdf_extract384-no-salt ikm = refl

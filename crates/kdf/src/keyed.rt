@@ -1,0 +1,117 @@
+//! HMAC (RFC 2104, section 2) and the blocks of HKDF-Expand (RFC 5869, section 2.3) over any hash
+//! function `H` with blocks of `B` bytes and digests of `L` bytes. Each is written and proved once here,
+//! and `hmac.rt`, `hkdf.rt` and `sha384.rt` use it for one hash function.
+//!
+//! The time shows two things about the key: whether it has more than `B` bytes, since only then is it
+//! hashed first, and its length, since `block_key` copies or hashes as many bytes as there are. The time
+//! also grows with the length of the message. No branch and no index depends on a byte of either.
+
+use crate::digest::Digest;
+
+/// Appends bytes.
+#[total]
+pub(crate) fn append(out: &mut Vec<u8>, bytes: &[u8])
+    ensures { out.new ≡ out.old ++ bytes.now }
+{
+    for &byte in bytes {
+        out.push(byte);
+    }
+}
+
+/// A string of at most `B` bytes, with zeros appended to make `B` bytes.
+#[total]
+fn zero_padded<const B: usize>(short: &[u8]) -> [u8; B]
+    requires { length short.now ≤ B }
+    ensures { result ≡ specs.zero_padded B short.now }
+{
+    let mut block = [0u8; B];
+    for i in 0..short.len() {
+        block[i] = short[i];
+    }
+    block
+}
+
+/// Step 1: the key as a block of `B` bytes. A longer key is hashed first.
+#[total]
+fn block_key<const B: usize, const L: usize, H: Digest<B, L>>(key: &[u8]) -> [u8; B]
+    ensures { result ≡ specs.block_key B H-Digest.digest_of key.now }
+{
+    if key.len() > B {
+        zero_padded::<B>(&H::digest(key))
+    } else {
+        zero_padded::<B>(key)
+    }
+}
+
+/// Each byte xored with `pad`.
+#[total]
+fn xor_each<const B: usize>(pad: u8, block: &[u8; B]) -> [u8; B]
+    ensures { result ≡ specs.xor_each pad block.now }
+{
+    let mut out = [0u8; B];
+    for i in 0..B {
+        out[i] = block[i] ^ pad;
+    }
+    out
+}
+
+/// Steps 2, 3, 5 and 6, as far as they need only the key: the inner hash, fed K xor ipad, and the outer
+/// hash, fed K xor opad. Each is one full block, so a message that starts from a fork of these two costs
+/// two hashed blocks fewer than one that starts from the key.
+#[total]
+pub(crate) fn key_states<const B: usize, const L: usize, H: Digest<B, L>>(key: &[u8]) -> (H, H)
+    ensures inner { result.0 ≡ H-Digest.fed (specs.inner_key B H-Digest.digest_of key.now) }
+    ensures outer { result.1 ≡ H-Digest.fed (specs.outer_key B H-Digest.digest_of key.now) }
+{
+    let block = block_key::<B, L, H>(key);
+    let mut inner = H::new();
+    inner.update(&xor_each::<B>(0x36, &block));
+    let mut outer = H::new();
+    outer.update(&xor_each::<B>(0x5c, &block));
+    (inner, outer)
+}
+
+/// Steps 4 and 7: the outer hash takes the digest of the inner one, and finishes.
+#[total]
+pub(crate) fn nested<const B: usize, const L: usize, H: Digest<B, L>>(inner: H, mut outer: H) -> [u8; L]
+    ensures {
+        (a b : List ℕ) → inner ≡ H-Digest.fed a → outer ≡ H-Digest.fed b
+            → result ≡ H-Digest.digest_of (b ++ H-Digest.digest_of a)
+    }
+{
+    outer.update(&inner.finish());
+    outer.finish()
+}
+
+/// The HMAC of a message under a key.
+#[total]
+pub(crate) fn mac<const B: usize, const L: usize, H: Digest<B, L>>(key: &[u8], message: &[u8]) -> [u8; L]
+    ensures { result ≡ specs.hmac_with B H-Digest.digest_of key.now message.now }
+{
+    let (mut inner, outer) = key_states::<B, L, H>(key);
+    inner.update(message);
+    nested::<B, L, H>(inner, outer)
+}
+
+/// T(1) | T(2) | ... | T(`blocks`) of HKDF-Expand. The key is hashed once, for all of them.
+#[total]
+pub(crate) fn expand<const B: usize, const L: usize, H: Digest<B, L>>(prk: &[u8], info: &[u8], blocks: usize) -> Vec<u8>
+    requires { blocks ≤ 255 }
+    ensures { result ≡ specs.hkdf_blocks_with B H-Digest.digest_of prk.now info.now blocks }
+{
+    let (inner, outer) = key_states::<B, L, H>(prk);
+    let mut okm = Vec::new();
+    // T(n - 1) is the first `used` bytes of `t`: none for T(0), and all of them after that.
+    let mut t = [0u8; L];
+    let mut used = 0;
+    for n in 0..blocks {
+        let mut text = inner.fork();
+        text.update(&t[..used]);
+        text.update(info);
+        text.update(&[(n + 1) as u8]);
+        t = nested::<B, L, H>(text, outer.fork());
+        used = L;
+        append(&mut okm, &t);
+    }
+    okm
+}

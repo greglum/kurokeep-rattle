@@ -1,11 +1,17 @@
 pub mod Lemmas
 
--- HMAC-SHA-256 (RFC 2104), HKDF-SHA-256 (RFC 5869), PBKDF2 with HMAC-SHA-256 (RFC 8018) and
--- HKDF-Expand-Label (RFC 8446), over mathematical values.
+-- HMAC (RFC 2104) and HKDF (RFC 5869) over any hash function, and then over SHA-256, SHA-384 and
+-- SHA-512; PBKDF2 with HMAC-SHA-256 (RFC 8018); and HKDF-Expand-Label (RFC 8446). All are over
+-- mathematical values.
 --
 -- A byte is a natural number below 256. A key, a text and an output are lists of bytes.
--- The hash function H is SHA-256, as the sha256 crate specifies it. Its block size B is
--- 64 bytes and its output size L is 32 bytes.
+-- The RFCs leave the hash function H open. Here a definition that ends in `_with` takes H as `hash`,
+-- its block size B in bytes as `block`, and its output size (L in RFC 2104, HashLen in RFC 5869) as `out`:
+--
+--             B      L
+--   SHA-256   64     32    as the sha256 crate specifies it
+--   SHA-384   128    48    as the sha512 crate specifies it
+--   SHA-512   128    64    as the sha512 crate specifies it
 
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
@@ -17,11 +23,23 @@ from Rattle.core.specs.Lemmas.Unsafe.Elements use
     swap_permutes, take_next
 from Rattle.core.specs.Numbers.Bits use big_endian
 from Rattle.sha256.specs use fed, sha256
+from Rattle.sha512.specs use fed384, sha384, sha512
 from native.List use
     elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
 from std.List use Perm, append-nil, append_assoc, map, reverse
 use std.List.Perm
 from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The sizes above: a digest fits in a block, as RFC 2104 needs, since a long key is replaced by its digest
+
+pub sha256_fits : 32 ≤ 64
+sha256_fits = omega
+
+pub sha384_fits : 48 ≤ 128
+sha384_fits = omega
+
+pub sha512_fits : 64 ≤ 128
+sha512_fits = omega
 
 -- ---- RFC 2104, section 2
 
@@ -32,58 +50,85 @@ xor_each _ [] = []
 xor_each pad (byte ∷ rest) = bit_xor byte pad ∷ xor_each pad rest
 
 -- A string of at most B bytes, with zeros appended to make B bytes.
-abbrev pub zero_padded : List ℕ → List ℕ
-zero_padded short = short ++ replicate (64 - length short) 0
+abbrev pub zero_padded : (block : ℕ) → List ℕ → List ℕ
+zero_padded block short = short ++ replicate (block - length short) 0
 
 -- Step 1. The key as a string of B bytes. A key longer than B bytes is hashed first.
-abbrev pub block_key : List ℕ → List ℕ
-block_key key = zero_padded (cond (ltb 64 (length key)) (sha256 key) key)
+abbrev pub block_key : (block : ℕ) (hash : List ℕ → List ℕ) (key : List ℕ) → List ℕ
+block_key block hash key = zero_padded block (cond (ltb block (length key)) (hash key) key)
 
 -- Step 2. K xor ipad, where ipad is the byte 0x36 repeated B times.
-abbrev pub inner_key : List ℕ → List ℕ
-inner_key key = xor_each 0x36 (block_key key)
+abbrev pub inner_key : (block : ℕ) (hash : List ℕ → List ℕ) (key : List ℕ) → List ℕ
+inner_key block hash key = xor_each 0x36 (block_key block hash key)
 
 -- Step 5. K xor opad, where opad is the byte 0x5c repeated B times.
-abbrev pub outer_key : List ℕ → List ℕ
-outer_key key = xor_each 0x5c (block_key key)
+abbrev pub outer_key : (block : ℕ) (hash : List ℕ → List ℕ) (key : List ℕ) → List ℕ
+outer_key block hash key = xor_each 0x5c (block_key block hash key)
 
 -- Steps 3, 4, 6 and 7. H(K xor opad, H(K xor ipad, text)).
+unfoldable pub hmac_with : (block : ℕ) (hash : List ℕ → List ℕ) (key text : List ℕ) → List ℕ
+hmac_with block hash key text = hash (outer_key block hash key ++ hash (inner_key block hash key ++ text))
+
 -- SHA-256 is defined below 2 ^ 61 bytes, and the inner hash takes the 64 bytes of K xor ipad first. So this
 -- is HMAC-SHA-256 for a text of fewer than 2 ^ 61 - 64 bytes, and past that the bit length wraps.
-unfoldable pub hmac : (key text : List ℕ) → List ℕ
-hmac key text = sha256 (outer_key key ++ sha256 (inner_key key ++ text))
+abbrev pub hmac : (key text : List ℕ) → List ℕ
+hmac key text = hmac_with 64 sha256 key text
+
+-- SHA-384 and SHA-512 are defined below 2 ^ 125 bytes, so these two are HMAC for a text of fewer than
+-- 2 ^ 125 - 128 bytes.
+abbrev pub hmac384 : (key text : List ℕ) → List ℕ
+hmac384 key text = hmac_with 128 sha384 key text
+
+abbrev pub hmac512 : (key text : List ℕ) → List ℕ
+hmac512 key text = hmac_with 128 sha512 key text
 
 -- ---- A text fed in pieces
 
 -- What a computation holds once it has the key and has been fed `text`: the inner hash,
 -- fed K xor ipad and then the text, and the outer hash, fed K xor opad.
 abbrev pub keyed : (key text : List ℕ) → (List ℕ × List ℕ × ℕ) × (List ℕ × List ℕ × ℕ)
-keyed key text = (fed (inner_key key ++ text), fed (outer_key key))
+keyed key text = (fed (inner_key 64 sha256 key ++ text), fed (outer_key 64 sha256 key))
+
+-- The same for HMAC-SHA-384.
+abbrev pub keyed384 : (key text : List ℕ) → (List ℕ × List ℕ × ℕ) × (List ℕ × List ℕ × ℕ)
+keyed384 key text = (fed384 (inner_key 128 sha384 key ++ text), fed384 (outer_key 128 sha384 key))
 
 -- ---- RFC 5869: HKDF
 
 -- Section 2.2. PRK = HMAC-Hash(salt, IKM). A salt that is not provided is HashLen zeros, and
 -- HMAC gives the same for an empty salt, since it appends zeros to its key.
-unfoldable pub hkdf_extract : (salt ikm : List ℕ) → List ℕ
+abbrev pub hkdf_extract : (salt ikm : List ℕ) → List ℕ
 hkdf_extract salt ikm = hmac salt ikm
+
+abbrev pub hkdf_extract384 : (salt ikm : List ℕ) → List ℕ
+hkdf_extract384 salt ikm = hmac384 salt ikm
 
 -- Section 2.3. T(0) is the empty string, and T(n) = HMAC-Hash(PRK, T(n - 1) | info | n),
 -- where `n` is one byte.
-unfoldable pub hkdf_t : (prk info : List ℕ) → ℕ → List ℕ
-hkdf_t _ _ zero = []
-hkdf_t prk info (suc n) = hmac prk (hkdf_t prk info n ++ info ++ [ suc n ])
+unfoldable pub hkdf_t_with : (block : ℕ) (hash : List ℕ → List ℕ) (prk info : List ℕ) → ℕ → List ℕ
+hkdf_t_with _ _ _ _ zero = []
+hkdf_t_with block hash prk info (suc n) =
+    hmac_with block hash prk (hkdf_t_with block hash prk info n ++ info ++ [ suc n ])
 
 -- T(1) | T(2) | ... | T(n).
-unfoldable pub hkdf_blocks : (prk info : List ℕ) → ℕ → List ℕ
-hkdf_blocks _ _ zero = []
-hkdf_blocks prk info (suc n) = hkdf_blocks prk info n ++ hkdf_t prk info (suc n)
+unfoldable pub hkdf_blocks_with : (block : ℕ) (hash : List ℕ → List ℕ) (prk info : List ℕ) → ℕ → List ℕ
+hkdf_blocks_with _ _ _ _ zero = []
+hkdf_blocks_with block hash prk info (suc n) =
+    hkdf_blocks_with block hash prk info n ++ hkdf_t_with block hash prk info (suc n)
 
 -- Section 2.3. OKM is the first L bytes of T(1) | ... | T(N), where N = ceil(L / HashLen).
 -- The RFC asks for L at most 255 * HashLen, and the code's `requires` does too. Past that this is outside
--- RFC 5869: `n` no longer fits in one byte, and `hkdf_t` would append a number that is no byte.
+-- RFC 5869: `n` no longer fits in one byte, and `hkdf_t_with` would append a number that is no byte.
 -- The RFC also asks for a PRK of at least HashLen bytes. This is defined for any.
-unfoldable pub hkdf_expand : (prk info : List ℕ) (size : ℕ) → List ℕ
-hkdf_expand prk info size = take size (hkdf_blocks prk info ((size + 31) / 32))
+abbrev pub hkdf_expand_with : (block out : ℕ) (hash : List ℕ → List ℕ) (prk info : List ℕ) (size : ℕ) → List ℕ
+hkdf_expand_with block out hash prk info size =
+    take size (hkdf_blocks_with block hash prk info ((size + (out - 1)) / out))
+
+abbrev pub hkdf_expand : (prk info : List ℕ) (size : ℕ) → List ℕ
+hkdf_expand prk info size = hkdf_expand_with 64 32 sha256 prk info size
+
+abbrev pub hkdf_expand384 : (prk info : List ℕ) (size : ℕ) → List ℕ
+hkdf_expand384 prk info size = hkdf_expand_with 128 48 sha384 prk info size
 
 -- ---- RFC 8446, section 7.1: HKDF-Expand-Label
 
@@ -99,9 +144,13 @@ unfoldable pub hkdf_label : (label context : List ℕ) (size : ℕ) → List ℕ
 hkdf_label label context size =
     big_endian 2 size ++ [ 6 + length label ] ++ tls13_prefix ++ label ++ [ length context ] ++ context
 
--- HKDF-Expand-Label(Secret, Label, Context, Length) = HKDF-Expand(Secret, HkdfLabel, Length).
-unfoldable pub hkdf_expand_label : (secret label context : List ℕ) (size : ℕ) → List ℕ
+-- HKDF-Expand-Label(Secret, Label, Context, Length) = HKDF-Expand(Secret, HkdfLabel, Length), where the
+-- hash function is that of the cipher suite.
+abbrev pub hkdf_expand_label : (secret label context : List ℕ) (size : ℕ) → List ℕ
 hkdf_expand_label secret label context size = hkdf_expand secret (hkdf_label label context size) size
+
+abbrev pub hkdf_expand_label384 : (secret label context : List ℕ) (size : ℕ) → List ℕ
+hkdf_expand_label384 secret label context size = hkdf_expand384 secret (hkdf_label label context size) size
 
 -- ---- RFC 8018, section 5.2: PBKDF2, with HMAC-SHA-256 as the pseudorandom function
 

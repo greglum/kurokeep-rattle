@@ -1,28 +1,22 @@
 //! PBKDF2 with HMAC-SHA-256 (RFC 8018, section 5.2).
 //!
 //! A password's length is often a secret. The time shows whether the password has more than 64 bytes,
-//! and grows with its length: only `block_key` reads the password, once per call, and it copies or hashes
-//! as many bytes as there are. Everything after that works on two blocks of 64 bytes, whatever the length
-//! was. The time also shows the salt's length, the iterations and the size. No branch and no index
+//! and grows with its length: only `Hmac::new` reads the password, once per call, and it copies or hashes
+//! as many bytes as there are. Everything after that works on forks of that one computation, whatever the
+//! length was. The time also shows the salt's length, the iterations and the size. No branch and no index
 //! depends on a byte of the password or of the salt.
 
-use crate::hmac::{append, block_key, xor_each};
-use sha256::Sha256;
+use crate::hmac::Hmac;
+use crate::keyed::append;
 
-ghost { from Rattle.sha256.specs use sha256 as sha256_of };
-
-/// H(K xor opad, H(K xor ipad, text)), given K xor ipad and K xor opad.
+/// PRF(P, text), given a computation that has the password as its key and has been fed nothing.
 #[total]
-fn two_hashes(inner_key: &[u8; 64], outer_key: &[u8; 64], text: &[u8]) -> [u8; 32]
-    ensures { result ≡ sha256_of (outer_key.now ++ sha256_of (inner_key.now ++ text.now)) }
+fn prf(password: &Hmac, text: &[u8]) -> [u8; 32]
+    ensures { (p : List ℕ) → password.now ≡ specs.keyed p [] → result ≡ specs.hmac p text.now }
 {
-    let mut inner = Sha256::new();
-    inner.update(inner_key);
-    inner.update(text);
-    let mut outer = Sha256::new();
-    outer.update(outer_key);
-    outer.update(&inner.finish());
-    outer.finish()
+    let mut mac = password.fork();
+    mac.update(text);
+    mac.finish()
 }
 
 /// The xor of two strings of 32 bytes, byte by byte.
@@ -37,24 +31,24 @@ fn xor32(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32]
     out
 }
 
-/// The function F: block number `index` of the derived key, counting from 1. It takes the password
-/// as K xor ipad and K xor opad, which are the same for every block.
+/// The function F: block number `index` of the derived key, counting from 1. It takes the password as
+/// `prf` does, since that computation is the same for every block.
 #[total]
-fn derive_block(inner_key: &[u8; 64], outer_key: &[u8; 64], salt: &[u8], iterations: u32, index: u32) -> [u8; 32]
+fn derive_block(password: &Hmac, salt: &[u8], iterations: u32, index: u32) -> [u8; 32]
     requires { 1 ≤ iterations }
     ensures {
-        (password : List ℕ) → inner_key.now ≡ specs.inner_key password → outer_key.now ≡ specs.outer_key password
-            → result ≡ specs.pbkdf2_f password salt.now iterations index
+        (p : List ℕ) → password.now ≡ specs.keyed p []
+            → result ≡ specs.pbkdf2_f p salt.now iterations index
     }
 {
     // U_1 = PRF(P, S | INT(i)).
     let mut first = Vec::new();
     append(&mut first, salt);
     append(&mut first, &index.to_be_bytes());
-    let mut u = two_hashes(inner_key, outer_key, &first);
+    let mut u = prf(password, &first);
     let mut t = u;
     for j in 0..iterations - 1 {
-        u = two_hashes(inner_key, outer_key, &u);
+        u = prf(password, &u);
         t = xor32(&t, &u);
     }
     t
@@ -81,13 +75,11 @@ pub fn pbkdf2(password: &[u8], salt: &[u8], iterations: u32, size: usize) -> Vec
     ensures { result ≡ specs.pbkdf2 password.now salt.now iterations size }
     ensures sized { length result ≡ size }
 {
-    let block = block_key(password);
-    let inner_key = xor_each(0x36, &block);
-    let outer_key = xor_each(0x5c, &block);
+    let keyed = Hmac::new(password);
     let blocks = ((size + 31) / 32) as u32;
     let mut key = Vec::new();
     for n in 0..blocks {
-        append(&mut key, &derive_block(&inner_key, &outer_key, salt, iterations, n + 1));
+        append(&mut key, &derive_block(&keyed, salt, iterations, n + 1));
     }
     key.truncate(size);
     key

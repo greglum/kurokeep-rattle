@@ -14,6 +14,8 @@ SHA-512 and SHA-384 (FIPS 180-4), proved equal to a specification written from t
   - `Sha512::new()` returns `specs.fed512 []`: nothing fed yet.
   - `update(bytes)` takes `specs.fed512 m` to `specs.fed512 (m ++ bytes)`, for every `m`.
   - `finish()` on `specs.fed512 m` returns `specs.sha512 m`, for every `m`.
+  - `fork(&self)` returns a second computation in the same state. From `specs.fed512 m` one can go on
+    twice, with two different endings, and hash the bytes of `m` once.
 
   `Sha384` says the same with `specs.fed384` and `specs.sha384`. So feeding a message in any pieces
   and finishing gives the digest of the whole message.
@@ -40,7 +42,7 @@ specification, and the proofs go up in layers:
 | `output` | `specs.word_bytes` | the default tactic |
 | `absorb`, `Hasher`, the digests | `specs.Holds`, `specs.fed`, `specs.hash` | [proofs/Stream.antt](proofs/Stream.antt) |
 
-The contracts of the two `update` functions and the two `finish` functions of `Sha512` and `Sha384`
+The contracts of `fork`, of the two `update` functions and of the two `finish` functions of `Sha512` and `Sha384`
 are left to the default tactic, from those of `Hasher`. The loop invariants are in [proofs/Invariants.antt](proofs/Invariants.antt).
 
 `Hasher` is the private streaming computation under `Sha512` and `Sha384`. Its contracts hold for
@@ -60,15 +62,18 @@ proved equal to the standard's ROTR, `(x >> n) ∨ (x << 64 - n)`, for each of t
 - `absorb` copies one byte at a time. It allocates nothing, and it is slower than a version that
   compresses whole blocks straight from the input.
 - Neither `finish` nor the digest functions wipe memory: the buffer and the hash value may stay
-  behind. For SHA-384 that includes the 16 bytes that the digest leaves out.
+  behind. For SHA-384 that includes the 16 bytes that the digest leaves out. `fork` makes a second copy
+  of both. The buffer also keeps the bytes of the last full block until others overwrite them.
 
 ## Checked
 
 - `bazel build //crates/sha512:all` exits 0 with no axioms.
-- `bazel test //crates/sha512:sha512_test` runs 26 tests, 13 for each digest.
+- `bazel test //crates/sha512:sha512_test` runs 28 tests, 14 for each digest.
   - Eleven for each come from `vectors/hash/sha512.json` and `vectors/hash/sha384.json`: the
     FIPS 180-4 one-block and two-block examples, NIST CAVP short messages of 0, 111, 112, 113, 127
     and 128 bytes, a 1000-byte message, and two streamed in uneven pieces (112 and 1005 bytes).
+  - One feeds `abc`, forks, and gets both the one-block and the two-block digest of FIPS 180-4, since
+    both messages start with `abc`.
   - One is a 129-byte message. The vector files have none of that length, so its digest is
     computed by two independent implementations, not published.
   - One calls `compress` directly, on the padded block of `abc`, from the initial hash value. For
@@ -82,6 +87,7 @@ proved equal to the standard's ROTR, `(x >> n) ∨ (x << 64 - n)`, for each of t
   - `Sha512::finish` feeding one more byte first; `Sha384::finish` returning the last 48 bytes.
   - `finish` leaving the high 64 bits of the length field at 0.
   - `digest512` and `digest384` feeding the message twice.
+  - `Sha512::fork` and `Sha384::fork` starting again from the initial hash value.
 
 ## Not proved
 

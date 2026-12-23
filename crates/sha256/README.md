@@ -13,6 +13,8 @@ SHA-256 (FIPS 180-4), proved equal to a specification written from the standard.
   - `Sha256::new()` returns `specs.fed []`: nothing fed yet.
   - `update(bytes)` takes `specs.fed m` to `specs.fed (m ++ bytes)`, for every `m`.
   - `finish()` on `specs.fed m` returns `specs.sha256 m`, for every `m`.
+  - `fork(&self)` returns a second computation in the same state. From `specs.fed m` one can go on twice,
+    with two different endings, and hash the bytes of `m` once.
 
   So feeding a message in any pieces and finishing gives the digest of the whole message.
   `digest` is written this way, and its contract is proved from these three.
@@ -39,6 +41,7 @@ specification, and the proofs go up in layers:
 | `output` | `specs.word_bytes` | the default tactic |
 | `absorb`, `new`, `finish`, `digest` | `specs.Holds`, `specs.fed`, `specs.sha256` | [proofs/Stream.antt](proofs/Stream.antt) |
 | `update` | `specs.fed` | the default tactic, from the contract of `absorb` |
+| `fork` | the state it is given | the default tactic |
 
 The loop invariants are in [proofs/Invariants.antt](proofs/Invariants.antt).
 
@@ -60,22 +63,25 @@ through it: the byte `0x80`, the zero bytes, then the bit length as 8 bytes.
   byte; the branches and indexes depend only on how many bytes were fed.
 - `absorb` copies one byte at a time. It allocates nothing, and it is slower than a version that
   compresses whole blocks straight from the input.
-- `finish` does not wipe the buffer or the hash value, and neither does `digest`. Nothing is promised about what stays in
+- `finish` does not wipe the buffer or the hash value, and neither does `digest`. `fork` makes a second copy of
+  both. The buffer also keeps the bytes of the last full block until others overwrite them. Nothing is promised about what stays in
   memory.
 
 ## Checked
 
 - `bazel build //crates/sha256:all` exits 0 with no axioms.
-- `bazel test //crates/sha256:sha256_test` runs 16 tests.
+- `bazel test //crates/sha256:sha256_test` runs 17 tests.
   - Thirteen take cases from `vectors/hash/sha256.json`. Nine use `digest`: the FIPS 180-4 one-block
     and two-block examples, NIST CAVP short messages of 0, 55, 56, 57, 63 and 64 bytes, and a
     1000-byte message. Four use `Sha256` with the message in pieces, one of them 1005 bytes long.
+  - One feeds `abc`, forks, and gets both the one-block and the two-block digest of FIPS 180-4, since both
+    messages start with `abc`.
   - Two take cases from `vectors/hash/sha256-extra.json`: the one million `a` of FIPS 180-2, in 1000
     pieces, and a 65-byte message. The 65-byte digest is computed, not published.
   - One calls `compress` directly, on the padded block of `abc`, from the initial hash value.
 - Planted bugs, each refused by the build:
   - `compress` storing two words in swapped order; the schedule reading W(t-14) for W(t-15).
-  - `Sha256::new` starting the byte count at 1.
+  - `Sha256::new` starting the byte count at 1; `fork` starting it at 0.
   - `update` not counting the bytes; `absorb` dropping a full block without compressing it,
     compressing one byte early, or leaving the count of waiting bytes at 1 after a full block.
   - `finish` writing one zero byte too many, writing the byte count for the bit count, or

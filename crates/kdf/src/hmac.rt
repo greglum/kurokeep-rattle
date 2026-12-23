@@ -1,59 +1,13 @@
-//! HMAC-SHA-256 (RFC 2104, section 2).
+//! HMAC-SHA-256 and HMAC-SHA-512 (RFC 2104, section 2). HMAC-SHA-384 is in `sha384.rt`.
 //!
-//! The time shows two things about the key: whether it has more than 64 bytes, since only then is it
-//! hashed first, and its length, since `block_key` copies or hashes as many bytes as there are. Whether that
-//! length is a secret depends on the caller: a TLS key's is not, and a password's is. The time also grows
-//! with the length of the message. No branch and no index depends on a byte of the key or the message.
+//! The time shows whether the key has more bytes than a block of the hash function, and the lengths of
+//! the key and the message: see `keyed.rt`. Whether the length of a key is a secret depends on the
+//! caller: a TLS key's is not, and a password's is.
 
+use crate::keyed::{key_states, mac, nested};
 use sha256::Sha256;
+use sha512::Sha512;
 use std::marker::Model;
-
-/// Appends bytes.
-#[total]
-pub(crate) fn append(out: &mut Vec<u8>, bytes: &[u8])
-    ensures { out.new ≡ out.old ++ bytes.now }
-{
-    for &byte in bytes {
-        out.push(byte);
-    }
-}
-
-/// A string of at most 64 bytes, with zeros appended to make 64 bytes.
-#[total]
-fn zero_padded(short: &[u8]) -> [u8; 64]
-    requires { length short.now ≤ 64 }
-    ensures { result ≡ specs.zero_padded short.now }
-{
-    let mut block = [0u8; 64];
-    for i in 0..short.len() {
-        block[i] = short[i];
-    }
-    block
-}
-
-/// Step 1: the key as a block of 64 bytes. A longer key is hashed first.
-#[total]
-pub(crate) fn block_key(key: &[u8]) -> [u8; 64]
-    ensures { result ≡ specs.block_key key.now }
-{
-    if key.len() > 64 {
-        zero_padded(&sha256::digest(key))
-    } else {
-        zero_padded(key)
-    }
-}
-
-/// Each byte xored with `pad`.
-#[total]
-pub(crate) fn xor_each(pad: u8, block: &[u8; 64]) -> [u8; 64]
-    ensures { result ≡ specs.xor_each pad block.now }
-{
-    let mut out = [0u8; 64];
-    for i in 0..64 {
-        out[i] = block[i] ^ pad;
-    }
-    out
-}
 
 /// An HMAC-SHA-256 computation that has its key and takes its text in pieces.
 #[derive(Drop)]
@@ -73,12 +27,19 @@ impl Hmac {
     pub fn new(key: &[u8]) -> Hmac
         ensures { result ≡ specs.keyed key.now [] }
     {
-        let block = block_key(key);
-        let mut inner = Sha256::new();
-        inner.update(&xor_each(0x36, &block));
-        let mut outer = Sha256::new();
-        outer.update(&xor_each(0x5c, &block));
+        let (inner, outer) = key_states::<64, 32, Sha256>(key);
         Hmac { inner, outer }
+    }
+
+    /// A second computation with the same key that has been fed the same bytes. The two go on apart. So
+    /// one computation that has only its key can serve many messages, and the key is hashed once.
+    ///
+    /// Both hold values derived from the key, which are not wiped. Whoever reads them can compute HMACs.
+    #[total]
+    pub fn fork(&self) -> Hmac
+        ensures { result ≡ self.now }
+    {
+        Hmac { inner: self.inner.fork(), outer: self.outer.fork() }
     }
 
     /// Feeds the next bytes of the text.
@@ -94,9 +55,8 @@ impl Hmac {
     pub fn finish(self) -> [u8; 32]
         ensures { (k m : List ℕ) → self ≡ specs.keyed k m → result ≡ specs.hmac k m }
     {
-        let Hmac { inner, mut outer } = self;
-        outer.update(&inner.finish());
-        outer.finish()
+        let Hmac { inner, outer } = self;
+        nested::<64, 32, Sha256>(inner, outer)
     }
 }
 
@@ -108,9 +68,7 @@ impl Hmac {
 pub fn hmac(key: &[u8], message: &[u8]) -> [u8; 32]
     ensures { result ≡ specs.hmac key.now message.now }
 {
-    let mut mac = Hmac::new(key);
-    mac.update(message);
-    mac.finish()
+    mac::<64, 32, Sha256>(key, message)
 }
 
 /// Whether `tag` is the HMAC-SHA-256 of the message under the key. The comparison reads the
@@ -120,4 +78,21 @@ pub fn verify(key: &[u8], message: &[u8], tag: &[u8]) -> bool
     ensures { (result ≡ true) ↔ (tag.now ≡ specs.hmac key.now message.now) }
 {
     ct::equal(tag, &hmac(key, message))
+}
+
+/// The HMAC-SHA-512 of a message under a key. A key of more than 128 bytes is hashed first.
+#[total]
+pub fn hmac512(key: &[u8], message: &[u8]) -> [u8; 64]
+    ensures { result ≡ specs.hmac512 key.now message.now }
+{
+    mac::<128, 64, Sha512>(key, message)
+}
+
+/// Whether `tag` is the HMAC-SHA-512 of the message under the key, all 64 bytes of it. The comparison
+/// is that of [`verify`].
+#[total]
+pub fn verify512(key: &[u8], message: &[u8], tag: &[u8]) -> bool
+    ensures { (result ≡ true) ↔ (tag.now ≡ specs.hmac512 key.now message.now) }
+{
+    ct::equal(tag, &hmac512(key, message))
 }

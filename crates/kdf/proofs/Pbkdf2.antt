@@ -6,12 +6,10 @@ mod Pbkdf2 ⦃this_target : ThisTarget⦄ where
 from Rattle.kdf.crate.needs use
     pbkdf2-derive_block-loop-j-init-goal, pbkdf2-derive_block-loop-j-preserved-goal,
     pbkdf2-derive_block-returns-goal, pbkdf2-pbkdf2-loop-n-init-goal,
-    pbkdf2-pbkdf2-loop-n-preserved-goal, pbkdf2-pbkdf2-returns-goal, pbkdf2-two_hashes-returns-goal,
+    pbkdf2-pbkdf2-loop-n-preserved-goal, pbkdf2-pbkdf2-returns-goal, pbkdf2-prf-returns-goal,
     pbkdf2-xor32-loop-i-preserved-goal
 from Rattle.kdf.specs use
-    block_key, hmac as spec_hmac, inner_key, outer_key, pbkdf2 as spec_pbkdf2, pbkdf2_blocks, pbkdf2_f,
-    pbkdf2_u, pbkdf2_xor, xor_bytes, xor_each as spec_xor_each
-from Rattle.sha256.specs use sha256 as spec_sha256
+    hmac as spec_hmac, pbkdf2 as spec_pbkdf2, pbkdf2_blocks, pbkdf2_f, pbkdf2_u, pbkdf2_xor, xor_bytes
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -57,34 +55,11 @@ pub pbkdf2_blocks-suc : (password salt : List ℕ) (c n : ℕ)
 unfolding pbkdf2_blocks
 pbkdf2_blocks-suc password salt c n = refl
 
--- The two hashes, with the key's two blocks, are the HMAC.
-pub keyed_is : (key ik ok text : List ℕ) → ik ≡ inner_key key → ok ≡ outer_key key
-    → spec_sha256 (ok ++ spec_sha256 (ik ++ text)) ≡ spec_hmac key text
-unfolding spec_hmac
-keyed_is key ik ok text inner outer =
-    ap (λ o. spec_sha256 (o ++ spec_sha256 (ik ++ text))) outer
-      ∙ ap (λ i. spec_sha256 (outer_key key ++ spec_sha256 (i ++ text))) inner
-
--- The two blocks that the code makes from a key are K xor ipad and K xor opad.
-pub pads : (key block ik ok : List ℕ) → block ≡ block_key key
-    → ik ≡ spec_xor_each 54 block → ok ≡ spec_xor_each 92 block
-    → (ik ≡ inner_key key) × (ok ≡ outer_key key)
-pads key block ik ok is_block inner outer =
-    (inner ∙ ap (spec_xor_each 54) is_block, outer ∙ ap (spec_xor_each 92) is_block)
-
-pub pbkdf2-two_hashes-returns {𝓁} : pbkdf2-two_hashes-returns-goal {𝓁}
-pbkdf2-two_hashes-returns known =
-    let ik = known.args.inner_key.now in
-    let ok = known.args.outer_key.now in
+-- A fork of a computation that has only its key, fed a text and finished, gives the HMAC of the text.
+pub pbkdf2-prf-returns {𝓁} : pbkdf2-prf-returns-goal {𝓁}
+pbkdf2-prf-returns known p same =
     let text = known.args.text.now in
-    let a1 = known.update.ensures.value [] known.new-inner.ensures.value in
-    let a2 = known.update-2.ensures.value ik a1 in
-    let digest : known.finish.result ≡ spec_sha256 (ik ++ text) = known.finish.ensures.value (ik ++ text) a2 in
-    let b1 = known.update-3.ensures.value [] known.new-outer.ensures.value in
-    let b2 = known.update-4.ensures.value ok b1 in
-    let out : known.finish-2.result ≡ spec_sha256 (ok ++ known.finish.result) =
-        known.finish-2.ensures.value (ok ++ known.finish.result) b2 in
-    out ∙ ap (λ d. spec_sha256 (ok ++ d)) digest
+    known.finish.ensures.value p text (known.update.ensures.value p [] (known.fork-mac.ensures.value ∙ same))
 
 -- One more pair of bytes at the end is one more xored byte.
 pub xor_bytes-snoc : (xs ys : List ℕ) (x y : ℕ) → length xs ≡ length ys
@@ -123,9 +98,7 @@ pbkdf2-xor32-loop-i-preserved known =
 
 -- U_1 is the HMAC of the salt and the block index.
 pub pbkdf2-derive_block-loop-j-init {𝓁} : pbkdf2-derive_block-loop-j-init-goal {𝓁}
-pbkdf2-derive_block-loop-j-init known password inner outer =
-    let ik = known.args.inner_key.now in
-    let ok = known.args.outer_key.now in
+pbkdf2-derive_block-loop-j-init known password same =
     let salt = known.args.salt.now in
     let index = known.args.index in
     let first : known.deref.result.now ≡ salt ++ big_endian 4 index =
@@ -134,39 +107,37 @@ pbkdf2-derive_block-loop-j-init known password inner outer =
           ∙ ap (λ l. l ++ known.to_be_bytes.result)
               (known.append.ensures.value ∙ ap (λ l. l ++ salt) known.new-first.ensures.value)
           ∙ ap (λ l. salt ++ l) known.to_be_bytes.ensures.value in
-    let u_is : known.two_hashes-u.result ≡ pbkdf2_u password salt index 0 =
-        known.two_hashes-u.ensures.value
-          ∙ ap (λ x. spec_sha256 (ok ++ spec_sha256 (ik ++ x))) first
-          ∙ keyed_is password ik ok (salt ++ big_endian 4 index) inner outer
+    let u_is : known.prf-u.result ≡ pbkdf2_u password salt index 0 =
+        known.prf-u.ensures.value password same
+          ∙ ap (spec_hmac password) first
           ∙ sym (pbkdf2_u-zero password salt index) in
     (u_is, u_is ∙ sym (pbkdf2_xor-zero password salt index))
 
 -- U_(j + 2) is the HMAC of U_(j + 1), and it is xored in.
 pub pbkdf2-derive_block-loop-j-preserved {𝓁} : pbkdf2-derive_block-loop-j-preserved-goal {𝓁}
-pbkdf2-derive_block-loop-j-preserved known password inner outer =
+pbkdf2-derive_block-loop-j-preserved known password same =
     let salt = known.args.salt.now in
     let index = known.args.index in
     let j = known.loop-j.j in
-    let so_far = known.loop-j.invariant password inner outer in
+    let so_far = known.loop-j.invariant password same in
     let next : (j + 1) % 2 ^ 32 ≡ suc j = omega (known.loop-j-test.is, known.ranges-loop-j.j-end) in
-    let u_next : known.two_hashes-u-2.result ≡ pbkdf2_u password salt index (suc j) =
-        known.two_hashes-u-2.ensures.value
-          ∙ keyed_is password known.args.inner_key.now known.args.outer_key.now known.loop-j.u inner outer
+    let u_next : known.prf-u-2.result ≡ pbkdf2_u password salt index (suc j) =
+        known.prf-u-2.ensures.value password same
           ∙ ap (spec_hmac password) so_far.0
           ∙ sym (pbkdf2_u-suc password salt index j) in
     let t_next : known.xor32-t.result ≡ pbkdf2_xor password salt index (suc j) =
         known.xor32-t.ensures.value
-          ∙ ap (λ l. xor_bytes l known.two_hashes-u-2.result) so_far.1
+          ∙ ap (λ l. xor_bytes l known.prf-u-2.result) so_far.1
           ∙ ap (xor_bytes (pbkdf2_xor password salt index j)) u_next
           ∙ sym (pbkdf2_xor-suc password salt index j) in
     (u_next ∙ sym (ap (pbkdf2_u password salt index) next),
       t_next ∙ sym (ap (pbkdf2_xor password salt index) next))
 
 pub pbkdf2-derive_block-returns {𝓁} : pbkdf2-derive_block-returns-goal {𝓁}
-pbkdf2-derive_block-returns known password inner outer =
+pbkdf2-derive_block-returns known password same =
     let all : known.loop-j.j ≡ known.args.iterations - 1 =
         omega (known.loop-j-test.is, known.loop-j.is-between) in
-    (known.loop-j.invariant password inner outer).1
+    (known.loop-j.invariant password same).1
       ∙ ap (pbkdf2_xor password known.args.salt.now known.args.index) all
 
 pub pbkdf2-pbkdf2-loop-n-init {𝓁} : pbkdf2-pbkdf2-loop-n-init-goal {𝓁}
@@ -183,9 +154,6 @@ pbkdf2-pbkdf2-loop-n-preserved known =
     let c = known.args.iterations in
     let n = known.loop-n.n in
     let block = known.derive_block.result in
-    let keys = pads password known.block_key-block.result known.xor_each-inner_key.result
-        known.xor_each-outer_key.result known.block_key-block.ensures.value
-        known.xor_each-inner_key.ensures.value known.xor_each-outer_key.ensures.value in
     let next : (n + 1) % 2 ^ 32 ≡ suc n = omega (known.loop-n-test.is, known.blocks.range) in
     let up : n + 1 ≡ suc n = omega in
     let size : length known.borrow-append.new ≡ 32 * suc n =
@@ -194,7 +162,7 @@ pbkdf2-pbkdf2-loop-n-preserved known =
     (known.append.ensures.value
         ∙ ap (λ l. l ++ block) known.loop-n.invariant.0
         ∙ ap (λ l. pbkdf2_blocks password salt c n ++ l)
-            (known.derive_block.ensures.value password keys.0 keys.1 ∙ ap (pbkdf2_f password salt c) up)
+            (known.derive_block.ensures.value password known.new-keyed.ensures.value ∙ ap (pbkdf2_f password salt c) up)
         ∙ sym (pbkdf2_blocks-suc password salt c n)
         ∙ sym (ap (pbkdf2_blocks password salt c) next),
       size ∙ sym (ap (λ k. 32 * k) next))
