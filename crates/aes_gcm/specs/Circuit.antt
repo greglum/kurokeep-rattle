@@ -1,0 +1,111 @@
+-- How the code computes the S-box. THIS IS NOT PART OF ANY STANDARD: it only names the steps of
+-- the private functions in `src/sbox.rt`. No contract of a public function mentions it, and
+-- `proofs/Lanes.antt` proves that it gives the S-box of `specs/Field.antt`.
+--
+-- A plane is a number that holds one binary digit of each of several bytes, at the lowest place of
+-- that byte. The inverse is computed in a field of pairs over GF(2^4) = GF(2)[z] / (z^4 + z + 1):
+-- the pair (h, l) is h * w + l with w^2 = w + (z^3 + z), so its inverse is
+-- (h / n, (h + l) / n) with n = l * (h + l) + (z^3 + z) * h^2.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next, written_next
+from Rattle.core.specs.Numbers.Bits use big_endian, little_endian, of_big_endian, of_little_endian
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append, lengths, replicate, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Four digits of an element of GF(2^4), the lowest first.
+abbrev pub Nibble : Type 0
+Nibble = ℕ × ℕ × ℕ × ℕ
+
+abbrev pub Planes : Type 0
+Planes = ℕ × ℕ × ℕ × ℕ × ℕ × ℕ × ℕ × ℕ
+
+unfoldable pub add16 : Nibble → Nibble → Nibble
+add16 a b = (bit_xor a.0 b.0, bit_xor a.1 b.1, bit_xor a.2 b.2, bit_xor a.3 b.3)
+
+unfoldable pub mul16 : Nibble → Nibble → Nibble
+mul16 a b =
+    let p4 = bit_xor (bit_xor (bit_and a.1 b.3) (bit_and a.2 b.2)) (bit_and a.3 b.1) in
+    let p5 = bit_xor (bit_and a.2 b.3) (bit_and a.3 b.2) in
+    let p6 = bit_and a.3 b.3 in
+    ( bit_xor (bit_and a.0 b.0) p4,
+      bit_xor (bit_xor (bit_xor (bit_and a.0 b.1) (bit_and a.1 b.0)) p4) p5,
+      bit_xor (bit_xor (bit_xor (bit_xor (bit_and a.0 b.2) (bit_and a.1 b.1)) (bit_and a.2 b.0)) p5) p6,
+      bit_xor (bit_xor (bit_xor (bit_xor (bit_and a.0 b.3) (bit_and a.1 b.2)) (bit_and a.2 b.1)) (bit_and a.3 b.0)) p6 )
+
+-- (z^3 + z) * h^2
+unfoldable pub scaled_square : Nibble → Nibble
+scaled_square h =
+    let s = bit_xor h.0 h.1 in
+    (bit_xor h.2 h.3, s, bit_xor h.1 h.2, bit_xor s h.2)
+
+unfoldable pub inverse16 : Nibble → Nibble
+inverse16 a =
+    let p01 = bit_and a.0 a.1 in
+    let p02 = bit_and a.0 a.2 in
+    let p12 = bit_and a.1 a.2 in
+    let p03 = bit_and a.0 a.3 in
+    let p13 = bit_and a.1 a.3 in
+    let p23 = bit_and a.2 a.3 in
+    let p123 = bit_and p12 a.3 in
+    let s23 = bit_xor a.2 a.3 in
+    let s123 = bit_xor a.1 s23 in
+    let q = bit_xor p01 p02 in
+    ( bit_xor (bit_xor (bit_xor (bit_xor (bit_xor a.0 s123) p02) p12) (bit_and p12 a.0)) p123,
+      bit_xor (bit_xor (bit_xor (bit_xor a.3 q) p12) p13) (bit_and p01 a.3),
+      bit_xor (bit_xor (bit_xor s23 q) p03) (bit_and p02 a.3),
+      bit_xor (bit_xor (bit_xor (bit_xor s123 p03) p13) p23) p123 )
+
+-- From GF(2^8) to the pairs: the four digits of l, then the four of h.
+unfoldable pub enter : Planes → Planes
+enter x =
+    let c = bit_xor x.5 x.7 in
+    let d = bit_xor x.2 c in
+    ( bit_xor x.0 d, bit_xor x.6 d, x.2, bit_xor x.3 x.4,
+      bit_xor x.1 c, bit_xor x.2 x.3, bit_xor (bit_xor (bit_xor x.1 x.4) x.6) x.7, c )
+
+-- Back from the pairs, together with the affine map. `m` is the plane with 1 everywhere.
+unfoldable pub leave : (m : ℕ) → (l h : Nibble) → Planes
+leave m l h =
+    let e = bit_xor l.0 l.1 in
+    let f = bit_xor l.2 l.3 in
+    let g = bit_xor e f in
+    let k = bit_xor h.1 h.3 in
+    let i = bit_xor h.1 h.2 in
+    ( bit_xor (bit_xor g k) m, bit_xor (bit_xor e h.0) m, bit_xor (bit_xor (bit_xor l.0 f) h.2) k,
+      bit_xor g h.2, bit_xor (bit_xor l.0 l.3) h.0, bit_xor (bit_xor (bit_xor l.1 l.2) i) m,
+      bit_xor (bit_xor h.0 i) m, bit_xor l.1 f )
+
+unfoldable pub sub_pair : (m : ℕ) → (l h : Nibble) → Planes
+sub_pair m l h =
+    let s = add16 l h in
+    let n = inverse16 (add16 (mul16 s l) (scaled_square h)) in
+    leave m (mul16 s n) (mul16 h n)
+
+unfoldable pub sub_planes : (m : ℕ) → Planes → Planes
+sub_planes m x =
+    let e = enter x in
+    sub_pair m (e.0, e.1, e.2, e.3) (e.4, e.5, e.6, e.7)
+
+unfoldable pub split : (m x : ℕ) → Planes
+split m x =
+    ( bit_and x m, bit_and (x / 2) m, bit_and (x / 4) m, bit_and (x / 8) m,
+      bit_and (x / 16) m, bit_and (x / 32) m, bit_and (x / 64) m, bit_and (x / 128) m )
+
+unfoldable pub join : (m : ℕ) → Planes → ℕ
+join m y =
+    bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor
+      (bit_and y.0 m) (bit_and y.1 m * 2)) (bit_and y.2 m * 4)) (bit_and y.3 m * 8))
+      (bit_and y.4 m * 16)) (bit_and y.5 m * 32)) (bit_and y.6 m * 64)) (bit_and y.7 m * 128)
+
+-- The S-box on each byte of `x` at once.
+unfoldable pub sub_lanes : (m x : ℕ) → ℕ
+sub_lanes m x = join m (sub_planes m (split m x))

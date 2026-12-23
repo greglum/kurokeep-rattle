@@ -1,0 +1,152 @@
+//! SubBytes (FIPS 197, section 5.1.1) with no table: all 16 bytes at once, by `&`, `^` and shifts.
+//!
+//! A plane holds one binary digit of each of the 16 bytes, at the lowest place of that byte.
+//! `specs/Circuit.antt` says what each step computes, and `sub_bytes` says what it is for.
+
+type Nibble = (u128, u128, u128, u128);
+type Planes = (u128, u128, u128, u128, u128, u128, u128, u128);
+
+#[total]
+fn add16(a: Nibble, b: Nibble) -> Nibble
+    ensures { result ≡ specs.add16 a b }
+{
+    (a.0 ^ b.0, a.1 ^ b.1, a.2 ^ b.2, a.3 ^ b.3)
+}
+
+/// The product in GF(2^4), modulo z^4 + z + 1.
+#[total]
+fn mul16(a: Nibble, b: Nibble) -> Nibble
+    ensures { result ≡ specs.mul16 a b }
+{
+    let p4 = (a.1 & b.3) ^ (a.2 & b.2) ^ (a.3 & b.1);
+    let p5 = (a.2 & b.3) ^ (a.3 & b.2);
+    let p6 = a.3 & b.3;
+    (
+        (a.0 & b.0) ^ p4,
+        (a.0 & b.1) ^ (a.1 & b.0) ^ p4 ^ p5,
+        (a.0 & b.2) ^ (a.1 & b.1) ^ (a.2 & b.0) ^ p5 ^ p6,
+        (a.0 & b.3) ^ (a.1 & b.2) ^ (a.2 & b.1) ^ (a.3 & b.0) ^ p6,
+    )
+}
+
+/// The square, times z^3 + z.
+#[total]
+fn scaled_square(h: Nibble) -> Nibble
+    ensures { result ≡ specs.scaled_square h }
+{
+    let s = h.0 ^ h.1;
+    (h.2 ^ h.3, s, h.1 ^ h.2, s ^ h.2)
+}
+
+/// The inverse in GF(2^4), and 0 for 0.
+#[total]
+fn inverse16(a: Nibble) -> Nibble
+    ensures { result ≡ specs.inverse16 a }
+{
+    let p01 = a.0 & a.1;
+    let p02 = a.0 & a.2;
+    let p12 = a.1 & a.2;
+    let p03 = a.0 & a.3;
+    let p13 = a.1 & a.3;
+    let p23 = a.2 & a.3;
+    let p123 = p12 & a.3;
+    let s23 = a.2 ^ a.3;
+    let s123 = a.1 ^ s23;
+    let q = p01 ^ p02;
+    (
+        a.0 ^ s123 ^ p02 ^ p12 ^ (p12 & a.0) ^ p123,
+        a.3 ^ q ^ p12 ^ p13 ^ (p01 & a.3),
+        s23 ^ q ^ p03 ^ (p02 & a.3),
+        s123 ^ p03 ^ p13 ^ p23 ^ p123,
+    )
+}
+
+/// From GF(2^8) to pairs over GF(2^4).
+#[total]
+fn enter(x: Planes) -> Planes
+    ensures { result ≡ specs.enter x }
+{
+    let c = x.5 ^ x.7;
+    let d = x.2 ^ c;
+    (x.0 ^ d, x.6 ^ d, x.2, x.3 ^ x.4, x.1 ^ c, x.2 ^ x.3, x.1 ^ x.4 ^ x.6 ^ x.7, c)
+}
+
+/// Back from the pairs, and the affine map.
+#[total]
+fn leave(m: u128, l: Nibble, h: Nibble) -> Planes
+    ensures { result ≡ specs.leave m l h }
+{
+    let e = l.0 ^ l.1;
+    let f = l.2 ^ l.3;
+    let g = e ^ f;
+    let k = h.1 ^ h.3;
+    let i = h.1 ^ h.2;
+    (
+        g ^ k ^ m,
+        e ^ h.0 ^ m,
+        l.0 ^ f ^ h.2 ^ k,
+        g ^ h.2,
+        l.0 ^ l.3 ^ h.0,
+        l.1 ^ l.2 ^ i ^ m,
+        h.0 ^ i ^ m,
+        l.1 ^ f,
+    )
+}
+
+#[total]
+fn sub_pair(m: u128, l: Nibble, h: Nibble) -> Planes
+    ensures { result ≡ specs.sub_pair m l h }
+{
+    let s = add16(l, h);
+    let n = inverse16(add16(mul16(s, l), scaled_square(h)));
+    leave(m, mul16(s, n), mul16(h, n))
+}
+
+#[total]
+fn sub_planes(m: u128, x: Planes) -> Planes
+    ensures { result ≡ specs.sub_planes m x }
+{
+    let e = enter(x);
+    sub_pair(m, (e.0, e.1, e.2, e.3), (e.4, e.5, e.6, e.7))
+}
+
+#[total]
+fn split(m: u128, x: u128) -> Planes
+    ensures { result ≡ specs.split m x }
+{
+    (
+        x & m,
+        (x >> 1) & m,
+        (x >> 2) & m,
+        (x >> 3) & m,
+        (x >> 4) & m,
+        (x >> 5) & m,
+        (x >> 6) & m,
+        (x >> 7) & m,
+    )
+}
+
+#[total]
+fn join(m: u128, y: Planes) -> u128
+    requires { m < 2 ^ 121 }
+    ensures { result ≡ specs.join m y }
+{
+    (y.0 & m)
+        ^ ((y.1 & m) << 1)
+        ^ ((y.2 & m) << 2)
+        ^ ((y.3 & m) << 3)
+        ^ ((y.4 & m) << 4)
+        ^ ((y.5 & m) << 5)
+        ^ ((y.6 & m) << 6)
+        ^ ((y.7 & m) << 7)
+}
+
+/// The S-box on each of 16 bytes.
+#[total]
+pub fn sub_bytes(state: &[u8; 16]) -> [u8; 16]
+    ensures { result ≡ specs.sub_bytes state.now }
+{
+    let m = 0x0101_0101_0101_0101_0101_0101_0101_0101;
+    let x = u128::from_le_bytes(*state);
+    join(m, sub_planes(m, split(m, x))).to_le_bytes()
+}

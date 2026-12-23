@@ -1,0 +1,152 @@
+//! Published cases from `vectors/`, and handwritten changes to some of them (`changed`).
+
+mod block128;
+mod block256;
+mod changed;
+mod gcm128a;
+mod gcm128b;
+mod gcm256a;
+mod gcm256b;
+mod wycheproof;
+
+use super::*;
+
+/// The bytes that hexadecimal text stands for.
+fn bytes(text: &[u8]) -> Vec<u8> {
+    hex::decode(text).unwrap()
+}
+
+fn joined(front: &[u8], back: &[u8]) -> Vec<u8> {
+    let mut all = bytes(front);
+    for byte in bytes(back) {
+        all.push(byte);
+    }
+    all
+}
+
+fn encrypts128(key: &[u8], plaintext: &[u8], expect: &[u8]) -> bool {
+    let (key, plaintext) = (bytes(key), bytes(plaintext));
+    aes128_encrypt_block(key[..].as_array().unwrap(), plaintext[..].as_array().unwrap()).to_vec() == bytes(expect)
+}
+
+fn encrypts256(key: &[u8], plaintext: &[u8], expect: &[u8]) -> bool {
+    let (key, plaintext) = (bytes(key), bytes(plaintext));
+    aes256_encrypt_block(key[..].as_array().unwrap(), plaintext[..].as_array().unwrap()).to_vec() == bytes(expect)
+}
+
+/// Whether `plaintext` is sealed as `ciphertext` and `tag`, and these open to `plaintext`.
+fn seals128(key: &[u8], nonce: &[u8], aad: &[u8], plaintext: &[u8], ciphertext: &[u8], tag: &[u8]) -> bool {
+    let (key, nonce, aad, plaintext) = (bytes(key), bytes(nonce), bytes(aad), bytes(plaintext));
+    let (key, nonce) = (key[..].as_array().unwrap(), nonce[..].as_array().unwrap());
+    let expect = joined(ciphertext, tag);
+    if !within_limits(aad.len(), plaintext.len()) || !within_open_limits(aad.len(), expect.len()) {
+        return false;
+    }
+    let opened = match open128(key, nonce, &aad, &expect) {
+        Some(text) => text == plaintext,
+        None => false,
+    };
+    opened && seal128(key, nonce, &aad, &plaintext) == expect
+}
+
+/// Whether what `seal128` makes of `plaintext` begins with `ciphertext` and `tag`, a tag that was cut short.
+fn seals_with_short_tag128(
+    key: &[u8],
+    nonce: &[u8],
+    aad: &[u8],
+    plaintext: &[u8],
+    ciphertext: &[u8],
+    tag: &[u8],
+) -> bool {
+    let (key, nonce, aad, plaintext) = (bytes(key), bytes(nonce), bytes(aad), bytes(plaintext));
+    let (key, nonce) = (key[..].as_array().unwrap(), nonce[..].as_array().unwrap());
+    if !within_limits(aad.len(), plaintext.len()) {
+        return false;
+    }
+    let sealed = seal128(key, nonce, &aad, &plaintext);
+    let expect = joined(ciphertext, tag);
+    expect.len() <= sealed.len() && sealed[0..expect.len()].to_vec() == expect
+}
+
+fn refuses128(key: &[u8], nonce: &[u8], aad: &[u8], ciphertext: &[u8], tag: &[u8]) -> bool {
+    let (key, nonce, aad) = (bytes(key), bytes(nonce), bytes(aad));
+    let (key, nonce) = (key[..].as_array().unwrap(), nonce[..].as_array().unwrap());
+    let sealed = joined(ciphertext, tag);
+    if !within_open_limits(aad.len(), sealed.len()) {
+        return false;
+    }
+    open128(key, nonce, &aad, &sealed).is_none()
+}
+
+/// Whether `plaintext` is sealed as `ciphertext` and `tag`, and these open to `plaintext`.
+fn seals256(key: &[u8], nonce: &[u8], aad: &[u8], plaintext: &[u8], ciphertext: &[u8], tag: &[u8]) -> bool {
+    let (key, nonce, aad, plaintext) = (bytes(key), bytes(nonce), bytes(aad), bytes(plaintext));
+    let (key, nonce) = (key[..].as_array().unwrap(), nonce[..].as_array().unwrap());
+    let expect = joined(ciphertext, tag);
+    if !within_limits(aad.len(), plaintext.len()) || !within_open_limits(aad.len(), expect.len()) {
+        return false;
+    }
+    let opened = match open256(key, nonce, &aad, &expect) {
+        Some(text) => text == plaintext,
+        None => false,
+    };
+    opened && seal256(key, nonce, &aad, &plaintext) == expect
+}
+
+/// Whether what `seal256` makes of `plaintext` begins with `ciphertext` and `tag`, a tag that was cut short.
+fn seals_with_short_tag256(
+    key: &[u8],
+    nonce: &[u8],
+    aad: &[u8],
+    plaintext: &[u8],
+    ciphertext: &[u8],
+    tag: &[u8],
+) -> bool {
+    let (key, nonce, aad, plaintext) = (bytes(key), bytes(nonce), bytes(aad), bytes(plaintext));
+    let (key, nonce) = (key[..].as_array().unwrap(), nonce[..].as_array().unwrap());
+    if !within_limits(aad.len(), plaintext.len()) {
+        return false;
+    }
+    let sealed = seal256(key, nonce, &aad, &plaintext);
+    let expect = joined(ciphertext, tag);
+    expect.len() <= sealed.len() && sealed[0..expect.len()].to_vec() == expect
+}
+
+fn refuses256(key: &[u8], nonce: &[u8], aad: &[u8], ciphertext: &[u8], tag: &[u8]) -> bool {
+    let (key, nonce, aad) = (bytes(key), bytes(nonce), bytes(aad));
+    let (key, nonce) = (key[..].as_array().unwrap(), nonce[..].as_array().unwrap());
+    let sealed = joined(ciphertext, tag);
+    if !within_open_limits(aad.len(), sealed.len()) {
+        return false;
+    }
+    open256(key, nonce, &aad, &sealed).is_none()
+}
+
+/// Whether `ghash` is `expect`, for a text that is whole blocks.
+fn hashes(h: &[u8], text: &[u8], expect: &[u8]) -> bool {
+    let (h, text) = (bytes(h), bytes(text));
+    is_whole_blocks(text.len()) && ghash(h[..].as_array().unwrap(), &text).to_vec() == bytes(expect)
+}
+
+#[test]
+fn ghash_of_one_block() {
+    // GHASH in test case 2 of the GCM specification that McGrew and Viega submitted to NIST. It is not in
+    // `vectors/`.
+    assert!(hashes(
+        b"66e94bd4ef8a2c3b884cfa59ca342b2e",
+        b"0388dace60b6a392f328c2b971b2fe7800000000000000000000000000000080",
+        b"f38cbb1ad69223dcc3457ae5b6b0f885",
+    ));
+}
+
+#[test]
+fn limits() {
+    // handwritten: the last sizes that are allowed, and the first that are not
+    assert!(within_limits(0x1fff_ffff_ffff_ffff, 0xf_ffff_ffe0));
+    assert!(!within_limits(0, 0xf_ffff_ffe1));
+    assert!(!within_limits(0x2000_0000_0000_0000, 0));
+    assert!(within_open_limits(0x1fff_ffff_ffff_ffff, 0xf_ffff_fff0));
+    assert!(!within_open_limits(0, 0xf_ffff_fff1));
+    assert!(!within_open_limits(0x2000_0000_0000_0000, 0));
+    assert!(is_whole_blocks(0) && is_whole_blocks(32) && !is_whole_blocks(24));
+}

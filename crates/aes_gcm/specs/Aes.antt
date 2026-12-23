@@ -1,0 +1,138 @@
+-- AES-128 and AES-256 as FIPS 197 defines them (sections 3.4, 5.1 and 5.2), over mathematical values.
+--
+-- A block and the state are lists of 16 bytes, and a word is a list of 4 bytes. Section 3.4: the byte in
+-- row r and column c of the state is number r + 4 * c of the list, so the list goes column by column.
+
+from Rattle.aes_gcm.specs.Field use gf_mul, sub_bytes, xtimes
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next, written_next
+from Rattle.core.specs.Numbers.Bits use big_endian, little_endian, of_big_endian, of_little_endian
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append, lengths, replicate, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Section 5.1.2: ShiftRows
+
+abbrev pub cell : (state : List ℕ) (r c : ℕ) → ℕ
+cell state r c = get_or state (r + 4 * c) 0
+
+-- s'[r, c] = s[r, (c + r) mod 4]
+abbrev pub shifted : (state : List ℕ) (r c : ℕ) → ℕ
+shifted state r c = cell state r ((c + r) % 4)
+
+unfoldable pub shift_rows : List ℕ → List ℕ
+shift_rows s = [
+    shifted s 0 0, shifted s 1 0, shifted s 2 0, shifted s 3 0,
+    shifted s 0 1, shifted s 1 1, shifted s 2 1, shifted s 3 1,
+    shifted s 0 2, shifted s 1 2, shifted s 2 2, shifted s 3 2,
+    shifted s 0 3, shifted s 1 3, shifted s 2 3, shifted s 3 3
+]
+
+-- ---- Section 5.1.3: MixColumns
+
+abbrev pub xor4 : (a b c d : ℕ) → ℕ
+xor4 a b c d = bit_xor (bit_xor (bit_xor a b) c) d
+
+-- The product of a column with the fixed matrix.
+unfoldable pub mix_column : (s0 s1 s2 s3 : ℕ) → ℕ × ℕ × ℕ × ℕ
+mix_column s0 s1 s2 s3 =
+    ( xor4 (gf_mul 2 s0) (gf_mul 3 s1) s2 s3,
+      xor4 s0 (gf_mul 2 s1) (gf_mul 3 s2) s3,
+      xor4 s0 s1 (gf_mul 2 s2) (gf_mul 3 s3),
+      xor4 (gf_mul 3 s0) s1 s2 (gf_mul 2 s3) )
+
+unfoldable pub mix_columns : List ℕ → List ℕ
+mix_columns s =
+    let a = mix_column (cell s 0 0) (cell s 1 0) (cell s 2 0) (cell s 3 0) in
+    let b = mix_column (cell s 0 1) (cell s 1 1) (cell s 2 1) (cell s 3 1) in
+    let c = mix_column (cell s 0 2) (cell s 1 2) (cell s 2 2) (cell s 3 2) in
+    let d = mix_column (cell s 0 3) (cell s 1 3) (cell s 2 3) (cell s 3 3) in
+    [ a.0, a.1, a.2, a.3, b.0, b.1, b.2, b.3, c.0, c.1, c.2, c.3, d.0, d.1, d.2, d.3 ]
+
+-- ---- Section 5.1.4: AddRoundKey
+
+abbrev pub xor_bytes : List ℕ → List ℕ → List ℕ
+xor_bytes [] _ = []
+xor_bytes (_ ∷ _) [] = []
+xor_bytes (x ∷ xs) (y ∷ ys) = bit_xor x y ∷ xor_bytes xs ys
+
+-- Word number `i` of a key schedule.
+abbrev pub word : List (List ℕ) → ℕ → List ℕ
+word w i = get_or w i []
+
+-- The words 4 * round to 4 * round + 3.
+unfoldable pub round_key : (w : List (List ℕ)) (round : ℕ) → List ℕ
+round_key w round = word w (4 * round) ++ word w (4 * round + 1) ++ word w (4 * round + 2) ++ word w (4 * round + 3)
+
+unfoldable pub add_round_key : (w : List (List ℕ)) (round : ℕ) → List ℕ → List ℕ
+add_round_key w round state = xor_bytes state (round_key w round)
+
+-- ---- Section 5.1: the cipher
+
+-- The state after the first AddRoundKey and `n` whole rounds.
+unfoldable pub rounds : (w : List (List ℕ)) (input : List ℕ) → ℕ → List ℕ
+rounds w input zero = add_round_key w 0 input
+rounds w input (suc n) =
+    add_round_key w (suc n) (mix_columns (shift_rows (sub_bytes (rounds w input n))))
+
+-- `nr` rounds, where the last one has no MixColumns.
+unfoldable pub cipher : (nr : ℕ) (w : List (List ℕ)) (input : List ℕ) → List ℕ
+cipher nr w input = add_round_key w nr (shift_rows (sub_bytes (rounds w input (nr - 1))))
+
+-- ---- Section 5.2: the key schedule
+
+abbrev pub rot_word : List ℕ → List ℕ
+rot_word a = [ get_or a 1 0, get_or a 2 0, get_or a 3 0, get_or a 0 0 ]
+
+-- x^n in GF(2^8)
+unfoldable pub power_of_x : ℕ → ℕ
+power_of_x zero = 1
+power_of_x (suc n) = xtimes (power_of_x n)
+
+-- Table 5: Rcon[j] is the word {x^(j-1), 00, 00, 00}.
+abbrev pub rcon : ℕ → List ℕ
+rcon j = [ power_of_x (j - 1), 0, 0, 0 ]
+
+-- Algorithm 2: what is xored to w[i - Nk] to give w[i], where `i` is the number of words so far.
+unfoldable pub schedule_temp : (nk : ℕ) (w : List (List ℕ)) → List ℕ
+schedule_temp nk w =
+    let i = length w in
+    let temp = word w (i - 1) in
+    cond (eqb (i % nk) 0) (xor_bytes (sub_bytes (rot_word temp)) (rcon (i / nk)))
+      (cond (ltb 6 nk && eqb (i % nk) 4) (sub_bytes temp) temp)
+
+unfoldable pub next_word : (nk : ℕ) (w : List (List ℕ)) → List ℕ
+next_word nk w = xor_bytes (word w (length w - nk)) (schedule_temp nk w)
+
+-- The first `n` words of the key.
+unfoldable pub key_words : (key : List ℕ) → ℕ → List (List ℕ)
+key_words key zero = []
+key_words key (suc n) = key_words key n ++ [ take 4 (drop (4 * n) key) ]
+
+-- The key's `nk` words, and `n` more.
+unfoldable pub expansion : (nk : ℕ) (key : List ℕ) → ℕ → List (List ℕ)
+expansion nk key zero = key_words key nk
+expansion nk key (suc n) = expansion nk key n ++ [ next_word nk (expansion nk key n) ]
+
+-- The number of rounds, Nr = Nk + 6: 10 for AES-128 and 14 for AES-256.
+abbrev pub round_count : (nk : ℕ) → ℕ
+round_count nk = nk + 6
+
+-- All 4 * (Nr + 1) words, for a key of `nk` words.
+unfoldable pub key_expansion : (nk : ℕ) (key : List ℕ) → List (List ℕ)
+key_expansion nk key = expansion nk key (4 * (round_count nk + 1) - nk)
+
+-- ---- Section 5: the two block ciphers
+
+unfoldable pub aes128 : (key input : List ℕ) → List ℕ
+aes128 key input = cipher 10 (key_expansion 4 key) input
+
+unfoldable pub aes256 : (key input : List ℕ) → List ℕ
+aes256 key input = cipher 14 (key_expansion 8 key) input

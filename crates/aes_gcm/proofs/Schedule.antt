@@ -1,0 +1,245 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Schedule ⦃this_target : ThisTarget⦄ where
+
+-- The key schedule (FIPS 197, section 5.2).
+
+from Rattle.aes_gcm.crate.needs use
+    cipher-aes128_key_schedule-returns-clause-size-goal, cipher-aes256_key_schedule-returns-clause-size-goal,
+    cipher-key_expansion-loop-k-init-goal, cipher-key_expansion-loop-k-preserved-goal,
+    cipher-key_expansion-loop-n-init-goal, cipher-key_expansion-loop-n-preserved-goal,
+    cipher-key_expansion-next_word-next-requires-goal, cipher-key_expansion-returns-goal,
+    cipher-next_word-returns-goal, cipher-next_word-returns-then-i-eq0-goal,
+    cipher-next_word-returns-then-i-eq4-goal, cipher-power_of_x-loop-i-init-goal,
+    cipher-power_of_x-loop-i-preserved-goal, cipher-power_of_x-returns-goal
+from Rattle.aes_gcm.crate.proofs.Bytes use length-expansion, read_word
+from Rattle.aes_gcm.crate.proofs.Reads use chunk, place
+from Rattle.aes_gcm.specs.Aes use
+    expansion, key_expansion, key_words, next_word, power_of_x, rcon, rot_word, schedule_temp, word, xor_bytes
+from Rattle.aes_gcm.specs.Field use sub_bytes, xtimes
+from RattleLanguage.Target use address_space
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next, written_next
+from Rattle.core.specs.Numbers.Bits use big_endian, little_endian, of_big_endian, of_little_endian
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append, lengths, replicate, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Powers of x
+
+power-zero : power_of_x 0 ≡ 1
+unfolding power_of_x
+power-zero = refl
+
+power-suc : (n : ℕ) → power_of_x (suc n) ≡ xtimes (power_of_x n)
+unfolding power_of_x
+power-suc n = refl
+
+pub cipher-power_of_x-loop-i-init {𝓁} : cipher-power_of_x-loop-i-init-goal {𝓁}
+cipher-power_of_x-loop-i-init known = sym power-zero
+
+pub cipher-power_of_x-loop-i-preserved {𝓁} : cipher-power_of_x-loop-i-preserved-goal {𝓁}
+cipher-power_of_x-loop-i-preserved known =
+    let i = known.loop-i.i in
+    let next : (i + 1) % address_space known.target ≡ suc i =
+        grind only (known.wide_words.address_space, known.loop-i-test.is, known.ranges.n) in
+    known.double-power.ensures.value ∙ ap xtimes known.loop-i.invariant ∙ sym (power-suc i)
+      ∙ sym (ap power_of_x next)
+
+pub cipher-power_of_x-returns {𝓁} : cipher-power_of_x-returns-goal {𝓁}
+cipher-power_of_x-returns known =
+    let done : known.loop-i.i ≡ known.args.n = omega only (known.loop-i.is-between, known.loop-i-test.is) in
+    known.loop-i.invariant ∙ ap power_of_x done
+
+-- ---- One more word: the three cases of algorithm 2
+
+next-at_zero : (nk : ℕ) (w : List (List ℕ)) (before last : List ℕ)
+    → word w (length w - nk) ≡ before → word w (length w - 1) ≡ last
+    → length w % nk ≡ 0
+    → next_word nk w ≡ xor_bytes before (xor_bytes (sub_bytes (rot_word last)) (rcon (length w / nk)))
+unfolding next_word schedule_temp
+next-at_zero nk w before last before_is last_is zero_is =
+    let test : eqb (length w % nk) 0 ≡ true = ap (λ n. eqb n 0) zero_is in
+    λ i. xor_bytes (before_is i)
+      (cond (test i) (xor_bytes (sub_bytes (rot_word (last_is i))) (rcon (length w / nk)))
+        (cond (ltb 6 nk && eqb (length w % nk) 4) (sub_bytes (last_is i)) (last_is i)))
+
+next-at_four : (nk : ℕ) (w : List (List ℕ)) (before last : List ℕ)
+    → word w (length w - nk) ≡ before → word w (length w - 1) ≡ last
+    → 6 < nk → length w % nk ≡ 4
+    → next_word nk w ≡ xor_bytes before (sub_bytes last)
+unfolding next_word schedule_temp
+next-at_four nk w before last before_is last_is long four_is =
+    let test : eqb (length w % nk) 0 ≡ false = ap (λ n. eqb n 0) four_is in
+    let other : (ltb 6 nk && eqb (length w % nk) 4) ≡ true = grind only (long, four_is) in
+    λ i. xor_bytes (before_is i)
+      (cond (test i) (xor_bytes (sub_bytes (rot_word (last_is i))) (rcon (length w / nk)))
+        (cond (other i) (sub_bytes (last_is i)) (last_is i)))
+
+next-other : (nk : ℕ) (w : List (List ℕ)) (before last : List ℕ)
+    → word w (length w - nk) ≡ before → word w (length w - 1) ≡ last
+    → length w % nk ≢ 0 → (ltb 6 nk && eqb (length w % nk) 4) ≡ false
+    → next_word nk w ≡ xor_bytes before last
+unfolding next_word schedule_temp
+next-other nk w before last before_is last_is not_zero other =
+    let test : eqb (length w % nk) 0 ≡ false = grind only not_zero in
+    λ i. xor_bytes (before_is i)
+      (cond (test i) (xor_bytes (sub_bytes (rot_word (last_is i))) (rcon (length w / nk)))
+        (cond (other i) (sub_bytes (last_is i)) (last_is i)))
+
+-- A word that was read at a place counted from the length.
+counted_back : (w : List (List ℕ)) (len back : ℕ) (v : List ℕ) → len ≡ length w
+    → get_elem? w (len - back) ≡ Some v → word w (length w - back) ≡ v
+counted_back w len back v len_is found =
+    sym (ap (λ n. word w (n - back)) len_is) ∙ read_word w (len - back) v found
+
+pub cipher-next_word-returns-then-i-eq0 {𝓁} : cipher-next_word-returns-then-i-eq0-goal {𝓁}
+cipher-next_word-returns-then-i-eq0 known =
+    let w = known.args.w.now in
+    let nk = known.args.nk in
+    let len = known.len-i.ensures.value in
+    let last = known.element-w.value in
+    let before = known.element-w-2.value in
+    let turned : known.sub_word-turned.result ≡ sub_bytes (rot_word last) =
+        known.sub_word-turned.ensures.value
+          ∙ (λ i. sub_bytes [ place last 1 _ known.element-last.is i, place last 2 _ known.element-last-2.is i,
+              place last 3 _ known.element-last-3.is i, place last 0 _ known.element-last-4.is i ]) in
+    let constant : known.power_of_x.result ≡ power_of_x (length w / nk - 1) =
+        known.power_of_x.ensures.value ∙ ap (λ n. power_of_x (n / nk - 1)) len in
+    let temp : known.xor_word.result ≡ xor_bytes (sub_bytes (rot_word last)) (rcon (length w / nk)) =
+        known.xor_word.ensures.value ∙ (λ i. xor_bytes (turned i) [ constant i, 0, 0, 0 ]) in
+    known.xor_word-then-i-eq0.ensures.value
+      ∙ ap (xor_bytes before) temp
+      ∙ sym (next-at_zero nk w before last (counted_back w _ nk before len known.element-w-2.is)
+          (counted_back w _ 1 last len known.element-w.is) (sym (ap (λ n. n % nk) len) ∙ known.if-i-eq0.is))
+
+pub cipher-next_word-returns-then-i-eq4 {𝓁} : cipher-next_word-returns-then-i-eq4-goal {𝓁}
+cipher-next_word-returns-then-i-eq4 known =
+    let w = known.args.w.now in
+    let nk = known.args.nk in
+    let len = known.len-i.ensures.value in
+    let last = known.element-w.value in
+    let before = known.element-w-2.value in
+    known.xor_word-then-i-eq4.ensures.value
+      ∙ ap (xor_bytes before) known.sub_word.ensures.value
+      ∙ sym (next-at_four nk w before last (counted_back w _ nk before len known.element-w-2.is)
+          (counted_back w _ 1 last len known.element-w.is) known.if-nk-gt6.is
+          (sym (ap (λ n. n % nk) len) ∙ known.if-i-eq4.is))
+
+pub cipher-next_word-returns {𝓁} : cipher-next_word-returns-goal {𝓁}
+cipher-next_word-returns known =
+    let w = known.args.w.now in
+    let nk = known.args.nk in
+    let len = known.len-i.ensures.value in
+    let last = known.element-w.value in
+    let before = known.element-w-2.value in
+    let place_is : known.len-i.result % nk ≡ length w % nk = ap (λ n. n % nk) len in
+    let not_zero : length w % nk ≢ 0 = λ zero_is. known.if-i-eq0.is (place_is ∙ zero_is) in
+    let other : (ltb 6 nk && eqb (length w % nk) 4) ≡ false =
+        elim known.not-then-nk-gt6.branch [
+          inl way ↦ short nk (eqb (length w % nk) 4) way.if-nk-gt6.is
+          | inr way ↦ away (ltb 6 nk) (length w % nk) (λ four_is. way.if-i-eq4.is (place_is ∙ four_is))
+        ] in
+    known.xor_word-2.ensures.value
+      ∙ sym (next-other nk w before last (counted_back w _ nk before len known.element-w-2.is)
+          (counted_back w _ 1 last len known.element-w.is) not_zero other)
+  where
+    short : (nk : ℕ) (b : Bool) → nk ≤ 6 → (ltb 6 nk && b) ≡ false
+    short nk b is = grind only is
+    away : (b : Bool) (n : ℕ) → n ≢ 4 → (b && eqb n 4) ≡ false
+    away true n is = grind only is
+    away false n is = refl
+
+-- ---- The whole schedule
+
+key_words-suc : (key : List ℕ) (n : ℕ) → key_words key (suc n) ≡ key_words key n ++ [ take 4 (drop (4 * n) key) ]
+unfolding key_words
+key_words-suc key n = refl
+
+key_words-zero : (key : List ℕ) → key_words key 0 ≡ []
+unfolding key_words
+key_words-zero key = refl
+
+expansion-zero : (nk : ℕ) (key : List ℕ) → expansion nk key 0 ≡ key_words key nk
+unfolding expansion
+expansion-zero nk key = refl
+
+expansion-suc : (nk : ℕ) (key : List ℕ) (n : ℕ)
+    → expansion nk key (suc n) ≡ expansion nk key n ++ [ next_word nk (expansion nk key n) ]
+unfolding expansion
+expansion-suc nk key n = refl
+
+pub cipher-key_expansion-loop-k-init {𝓁} : cipher-key_expansion-loop-k-init-goal {𝓁}
+cipher-key_expansion-loop-k-init known = known.new-w.ensures.value ∙ sym (key_words-zero known.args.key.now)
+
+pub cipher-key_expansion-loop-k-preserved {𝓁} : cipher-key_expansion-loop-k-preserved-goal {𝓁}
+cipher-key_expansion-loop-k-preserved known =
+    let k = known.loop-k.k in
+    let key = known.args.key.now in
+    let next : (k + 1) % address_space known.target ≡ suc k =
+        grind only (known.wide_words.address_space, known.loop-k-test.is, known.requires.1) in
+    let four_bytes = chunk key (4 * k) _ _ _ _ known.element-key.is known.element-key-2.is known.element-key-3.is
+        known.element-key-4.is in
+    known.push.ensures.value
+      ∙ (λ i. known.loop-k.invariant i ++ [ sym four_bytes i ])
+      ∙ sym (key_words-suc key k)
+      ∙ sym (ap (key_words key) next)
+
+pub cipher-key_expansion-loop-n-init {𝓁} : cipher-key_expansion-loop-n-init-goal {𝓁}
+cipher-key_expansion-loop-n-init known =
+    let key = known.args.key.now in
+    let done : known.loop-k.k ≡ known.args.nk = omega only (known.loop-k.is-between, known.loop-k-test.is) in
+    known.loop-k.invariant ∙ ap (key_words key) done ∙ sym (expansion-zero known.args.nk key)
+
+pub cipher-key_expansion-next_word-next-requires {𝓁} : cipher-key_expansion-next_word-next-requires-goal {𝓁}
+cipher-key_expansion-next_word-next-requires known =
+    let nk = known.args.nk in
+    let words : known.deref.result.now ≡ known.loop-n.w = grind_qf only (known.deref.ensures.value) in
+    let size : length known.deref.result.now ≡ nk + known.loop-n.n =
+        ap length (words ∙ known.loop-n.invariant) ∙ length-expansion nk known.args.key.now known.loop-n.n in
+    (known.requires.0, omega only size)
+
+pub cipher-key_expansion-loop-n-preserved {𝓁} : cipher-key_expansion-loop-n-preserved-goal {𝓁}
+cipher-key_expansion-loop-n-preserved known =
+    let nk = known.args.nk in
+    let key = known.args.key.now in
+    let n = known.loop-n.n in
+    let next : (n + 1) % address_space known.target ≡ suc n =
+        grind only (known.wide_words.address_space, known.loop-n-test.is, known.requires.1) in
+    let words : known.deref.result.now ≡ known.loop-n.w = grind_qf only (known.deref.ensures.value) in
+    let made : known.next_word-next.result ≡ next_word nk (expansion nk key n) =
+        known.next_word-next.ensures.value ∙ ap (next_word nk) (words ∙ known.loop-n.invariant) in
+    known.push-2.ensures.value
+      ∙ (λ i. known.loop-n.invariant i ++ [ made i ])
+      ∙ sym (expansion-suc nk key n)
+      ∙ sym (ap (expansion nk key) next)
+
+pub cipher-key_expansion-returns {𝓁} : cipher-key_expansion-returns-goal {𝓁}
+unfolding key_expansion
+cipher-key_expansion-returns known =
+    let nk = known.args.nk in
+    let done : known.loop-n.n ≡ 4 * (nk + 6 + 1) - nk =
+        omega only (known.loop-n.is-between, known.loop-n-test.is) in
+    known.loop-n.invariant ∙ ap (expansion nk known.args.key.now) done
+
+length-schedule128 : (key : List ℕ) → length (key_expansion 4 key) ≡ 44
+unfolding key_expansion
+length-schedule128 key = length-expansion 4 key 40
+
+length-schedule256 : (key : List ℕ) → length (key_expansion 8 key) ≡ 60
+unfolding key_expansion
+length-schedule256 key = length-expansion 8 key 52
+
+pub cipher-aes128_key_schedule-returns-clause-size {𝓁} : cipher-aes128_key_schedule-returns-clause-size-goal {𝓁}
+cipher-aes128_key_schedule-returns-clause-size known =
+    ap length known.key_expansion.ensures.value ∙ length-schedule128 known.args.key.now
+
+pub cipher-aes256_key_schedule-returns-clause-size {𝓁} : cipher-aes256_key_schedule-returns-clause-size-goal {𝓁}
+cipher-aes256_key_schedule-returns-clause-size known =
+    ap length known.key_expansion.ensures.value ∙ length-schedule256 known.args.key.now

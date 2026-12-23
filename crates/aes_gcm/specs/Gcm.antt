@@ -1,0 +1,136 @@
+-- AES-GCM as NIST SP 800-38D defines it, for 96-bit IVs and 128-bit tags, over mathematical values.
+--
+-- `ciph` is the block cipher under a key, CIPH_K: a function from a block of 16 bytes to another.
+-- The definitions are SP 800-38D only where that is defined (section 5.2.1.1): a plaintext of at most
+-- 2^39 - 256 bits, which is 2^36 - 32 bytes, associated data of at most 2^64 - 1 bits, so fewer than
+-- 2^61 bytes, and here an IV of 12 bytes. They give a result outside of that too, which means nothing.
+
+from Rattle.aes_gcm.specs.Aes use aes128, aes256
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next, written_next
+from Rattle.core.specs.Numbers.Bits use big_endian, little_endian, of_big_endian, of_little_endian
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append, lengths, replicate, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Section 6.3: multiplication of blocks
+
+-- A block x_0 x_1 .. x_127, whose first bit is the leftmost, is the number with those binary digits.
+-- So x_i is the digit of 2^(127 - i), LSB_1 is the number modulo 2, and >> 1 is division by 2.
+
+-- R = 11100001 || 0^120
+abbrev pub R : ℕ
+R = 0xe1 * 2 ^ 120
+
+-- Algorithm 1: (Z_i, V_i).
+unfoldable pub product_steps : (x y : ℕ) → ℕ → ℕ × ℕ
+product_steps x y zero = (0, y)
+product_steps x y (suc i) =
+    let s = product_steps x y i in
+    ( cond (eqb (x / 2 ^ (127 - i) % 2) 1) (bit_xor s.0 s.1) s.0,
+      cond (eqb (s.1 % 2) 1) (bit_xor (s.1 / 2) R) (s.1 / 2) )
+
+unfoldable pub block_product : (x y : ℕ) → ℕ
+block_product x y = (product_steps x y 128).0
+
+-- ---- Section 6.4: GHASH, for a text of whole blocks
+
+-- Block number `i` of a text, counting from 0.
+abbrev pub block_number : (text : List ℕ) (i : ℕ) → ℕ
+block_number text i = of_big_endian (take 16 (drop (16 * i) text))
+
+-- Algorithm 2: Y_n = (Y_(n-1) + X_n) * H, with Y_0 = 0.
+unfoldable pub hash_steps : (h : ℕ) (text : List ℕ) → ℕ → ℕ
+hash_steps h text zero = 0
+hash_steps h text (suc n) = block_product (bit_xor (hash_steps h text n) (block_number text n)) h
+
+unfoldable pub ghash : (h text : List ℕ) → List ℕ
+ghash h text = big_endian 16 (hash_steps (of_big_endian h) text (length text / 16))
+
+-- ---- Section 6.2 and 6.5: GCTR
+
+-- inc_32: the last 32 bits, plus 1 modulo 2^32.
+unfoldable pub inc32 : List ℕ → List ℕ
+inc32 block = take 12 block ++ big_endian 4 ((of_big_endian (drop 12 block) + 1) % 2 ^ 32)
+
+-- Algorithm 3: CB_1 = ICB, and CB_i = inc_32(CB_(i-1)). Here they are counted from 0.
+unfoldable pub counter_block : (icb : List ℕ) → ℕ → List ℕ
+counter_block icb zero = icb
+counter_block icb (suc n) = inc32 (counter_block icb n)
+
+-- Byte `i` of CIPH(CB_1) || CIPH(CB_2) || ..
+unfoldable pub key_stream : (ciph : List ℕ → List ℕ) (icb : List ℕ) (i : ℕ) → ℕ
+key_stream ciph icb i = get_or (ciph (counter_block icb (i / 16))) (i % 16) 0
+
+-- Each byte of a text, xored with the byte of the stream at its place. The first one is at `i`.
+abbrev pub xor_stream : (stream : ℕ → ℕ) (i : ℕ) (text : List ℕ) → List ℕ
+xor_stream _ _ [] = []
+xor_stream stream i (x ∷ rest) = bit_xor x (stream i) ∷ xor_stream stream (suc i) rest
+
+unfoldable pub gctr : (ciph : List ℕ → List ℕ) (icb text : List ℕ) → List ℕ
+gctr ciph icb text = xor_stream (key_stream ciph icb) 0 text
+
+-- ---- Section 7.1: authenticated encryption
+
+-- J_0 = IV || 0^31 || 1, for an IV of 96 bits.
+abbrev pub initial_counter : (iv : List ℕ) → List ℕ
+initial_counter iv = iv ++ [ 0, 0, 0, 1 ]
+
+-- The fewest zeros that bring `n` bytes to a multiple of 16: 0^v and 0^u.
+abbrev pub padding : ℕ → List ℕ
+padding n = replicate ((16 - n % 16) % 16) 0
+
+-- A || 0^v || C || 0^u || [len(A)]_64 || [len(C)]_64, where the lengths count bits.
+unfoldable pub mac_data : (aad ciphertext : List ℕ) → List ℕ
+mac_data aad ciphertext =
+    aad ++ padding (length aad) ++ ciphertext ++ padding (length ciphertext)
+        ++ big_endian 8 (8 * length aad) ++ big_endian 8 (8 * length ciphertext)
+
+-- T = GCTR(J_0, S) with S = GHASH_H(..) and H = CIPH(0^128).
+unfoldable pub tag : (ciph : List ℕ → List ℕ) (iv aad ciphertext : List ℕ) → List ℕ
+tag ciph iv aad ciphertext =
+    gctr ciph (initial_counter iv) (ghash (ciph (replicate 16 0)) (mac_data aad ciphertext))
+
+-- C = GCTR(inc_32(J_0), P). This is its own inverse.
+unfoldable pub encrypt : (ciph : List ℕ → List ℕ) (iv text : List ℕ) → List ℕ
+encrypt ciph iv text = gctr ciph (inc32 (initial_counter iv)) text
+
+-- Algorithm 4. The ciphertext and then the tag, as RFC 5116 (section 5.1) and TLS 1.3 put them.
+unfoldable pub seal : (ciph : List ℕ → List ℕ) (iv aad plaintext : List ℕ) → List ℕ
+seal ciph iv aad plaintext =
+    let ciphertext = encrypt ciph iv plaintext in
+    ciphertext ++ tag ciph iv aad ciphertext
+
+-- ---- Section 7.2: authenticated decryption
+
+-- Whether two lists of bytes are the same.
+abbrev pub same_bytes : List ℕ → List ℕ → Bool
+same_bytes [] [] = true
+same_bytes [] (_ ∷ _) = false
+same_bytes (_ ∷ _) [] = false
+same_bytes (x ∷ xs) (y ∷ ys) = eqb x y && same_bytes xs ys
+
+-- Algorithm 5: the last 16 bytes are the tag that came. FAIL is `None`.
+-- (The code calls this `open`, which is a reserved word here.)
+unfoldable pub unseal : (ciph : List ℕ → List ℕ) (iv aad sealed : List ℕ) → Option (List ℕ)
+unseal ciph iv aad sealed =
+    let ciphertext = take (length sealed - 16) sealed in
+    let received = drop (length sealed - 16) sealed in
+    cond (leb 16 (length sealed) && same_bytes received (tag ciph iv aad ciphertext))
+      (Some (encrypt ciph iv ciphertext))
+      None
+
+-- ---- The limits of section 5.2.1.1, in bytes
+
+abbrev pub max_text : ℕ
+max_text = 2 ^ 36 - 32
+
+abbrev pub aad_end : ℕ
+aad_end = 2 ^ 61

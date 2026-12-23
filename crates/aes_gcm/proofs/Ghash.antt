@@ -1,0 +1,133 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Ghash ⦃this_target : ThisTarget⦄ where
+
+-- GHASH (SP 800-38D, sections 6.3 and 6.4).
+
+from Rattle.aes_gcm.crate.needs use
+    ghash-block_product-loop-i-init-goal, ghash-block_product-loop-i-preserved-goal,
+    ghash-block_product-returns-goal, ghash-ghash-loop-n-init-goal, ghash-ghash-loop-n-preserved-goal,
+    ghash-ghash-returns-goal, ghash-load_block-returns-goal, ghash-low_bit-returns-goal, ghash-select-returns-goal
+from Rattle.aes_gcm.crate.proofs.Blocks use masked, xor_cond
+from Rattle.aes_gcm.specs.Gcm use R, block_number, block_product, ghash, hash_steps, product_steps
+from RattleLanguage.Target use address_space
+from native.Bits use bit_and-two-pow-sub-one
+from native.List use drop-take
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next, written_next
+from Rattle.core.specs.Numbers.Bits use big_endian, little_endian, of_big_endian, of_little_endian
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append, lengths, replicate, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub ghash-select-returns {𝓁} : ghash-select-returns-goal {𝓁}
+ghash-select-returns known =
+    ap (λ m. bit_and m known.args.value) known.wrapping_sub.ensures.value
+      ∙ masked known.args.bit known.args.value known.requires known.ranges.value
+
+pub ghash-low_bit-returns {𝓁} : ghash-low_bit-returns-goal {𝓁}
+ghash-low_bit-returns known = bit_and-two-pow-sub-one 1 known.args.x
+
+-- ---- The product
+
+steps-zero : (x y : ℕ) → product_steps x y 0 ≡ (0, y)
+unfolding product_steps
+steps-zero x y = refl
+
+steps-suc : (x y i : ℕ) → product_steps x y (suc i)
+    ≡ ( cond (eqb (x / 2 ^ (127 - i) % 2) 1) (bit_xor (product_steps x y i).0 (product_steps x y i).1)
+          (product_steps x y i).0,
+        cond (eqb ((product_steps x y i).1 % 2) 1) (bit_xor ((product_steps x y i).1 / 2) R)
+          ((product_steps x y i).1 / 2) )
+unfolding product_steps
+steps-suc x y i = refl
+
+-- One step on numbers that are the ones so far.
+one_step : (x y i z v a b : ℕ)
+    → z ≡ (product_steps x y i).0 → v ≡ (product_steps x y i).1
+    → a ≡ cond (eqb (x / 2 ^ (127 - i) % 2) 1) v 0
+    → b ≡ cond (eqb (v % 2) 1) R 0
+    → (bit_xor z a ≡ (product_steps x y (suc i)).0) × (bit_xor (v / 2) b ≡ (product_steps x y (suc i)).1)
+one_step x y i z v a b z_is v_is a_is b_is =
+    (ap (bit_xor z) a_is
+        ∙ xor_cond (eqb (x / 2 ^ (127 - i) % 2) 1) z v
+        ∙ (λ j. cond (eqb (x / 2 ^ (127 - i) % 2) 1) (bit_xor (z_is j) (v_is j)) (z_is j))
+        ∙ sym (ap (λ s. s.0) (steps-suc x y i)),
+      ap (bit_xor (v / 2)) b_is
+        ∙ xor_cond (eqb (v % 2) 1) (v / 2) R
+        ∙ ap (λ n. cond (eqb (n % 2) 1) (bit_xor (n / 2) R) (n / 2)) v_is
+        ∙ sym (ap (λ s. s.1) (steps-suc x y i)))
+
+pub ghash-block_product-loop-i-init {𝓁} : ghash-block_product-loop-i-init-goal {𝓁}
+ghash-block_product-loop-i-init known =
+    (sym (ap (λ s. s.0) (steps-zero known.args.x known.args.y)), sym (ap (λ s. s.1) (steps-zero known.args.x known.args.y)))
+
+pub ghash-block_product-loop-i-preserved {𝓁} : ghash-block_product-loop-i-preserved-goal {𝓁}
+ghash-block_product-loop-i-preserved known =
+    let x = known.args.x in
+    let y = known.args.y in
+    let i = known.loop-i.i in
+    let next : (i + 1) % 2 ^ 32 ≡ suc i = omega only known.loop-i-test.is in
+    let both = one_step x y i known.loop-i.z known.loop-i.v known.select.result known.select-2.result
+        known.loop-i.invariant.0 known.loop-i.invariant.1
+        (known.select.ensures.value ∙ ap (λ b. cond (eqb b 1) known.loop-i.v 0) known.low_bit.ensures.value)
+        (known.select-2.ensures.value ∙ ap (λ b. cond (eqb b 1) R 0) known.low_bit-2.ensures.value) in
+    (known.z.is ∙ both.0 ∙ sym (ap (λ n. (product_steps x y n).0) next),
+      known.v.is ∙ both.1 ∙ sym (ap (λ n. (product_steps x y n).1) next))
+
+pub ghash-block_product-returns {𝓁} : ghash-block_product-returns-goal {𝓁}
+unfolding block_product
+ghash-block_product-returns known =
+    let done : known.loop-i.i ≡ 128 = omega only (known.loop-i.is-between, known.loop-i-test.is) in
+    known.loop-i.invariant.0 ∙ ap (λ n. (product_steps known.args.x known.args.y n).0) done
+
+-- ---- Blocks
+
+pub ghash-load_block-returns {𝓁} : ghash-load_block-returns-goal {𝓁}
+ghash-load_block-returns known =
+    let k = 16 * known.args.i in
+    let text = known.args.text.now in
+    let cut : drop k (take (k + 16) text) ≡ take (k + 16 - k) (drop k text) = drop-take k (k + 16) text in
+    let width : k + 16 - k ≡ 16 = omega in
+    grind (cut, width, known.index.ensures.value, known.as_array.ensures.value, known.unwrap.ensures.value,
+        known.from_be_bytes.ensures.value.0)
+
+hash-zero : (h : ℕ) (text : List ℕ) → hash_steps h text 0 ≡ 0
+unfolding hash_steps
+hash-zero h text = refl
+
+hash-suc : (h : ℕ) (text : List ℕ) (n : ℕ)
+    → hash_steps h text (suc n) ≡ block_product (bit_xor (hash_steps h text n) (block_number text n)) h
+unfolding hash_steps
+hash-suc h text n = refl
+
+pub ghash-ghash-loop-n-init {𝓁} : ghash-ghash-loop-n-init-goal {𝓁}
+ghash-ghash-loop-n-init known = sym (hash-zero (of_big_endian known.args.h.now) known.args.text.now)
+
+pub ghash-ghash-loop-n-preserved {𝓁} : ghash-ghash-loop-n-preserved-goal {𝓁}
+ghash-ghash-loop-n-preserved known =
+    let h = of_big_endian known.args.h.now in
+    let text = known.args.text.now in
+    let n = known.loop-n.n in
+    let next : (n + 1) % address_space known.target ≡ suc n =
+        grind only (known.wide_words.address_space, known.loop-n-test.is, known.len.ensures.value, known.ranges.text-length) in
+    known.block_product-y.ensures.value
+      ∙ (λ j. block_product (bit_xor (known.loop-n.invariant j) (known.load_block.ensures.value j))
+          (known.from_be_bytes-key.ensures.value.0 j))
+      ∙ sym (hash-suc h text n)
+      ∙ sym (ap (hash_steps h text) next)
+
+pub ghash-ghash-returns {𝓁} : ghash-ghash-returns-goal {𝓁}
+unfolding ghash
+ghash-ghash-returns known =
+    let h = of_big_endian known.args.h.now in
+    let text = known.args.text.now in
+    let done : known.loop-n.n ≡ length text / 16 =
+        grind only (known.loop-n.is-between, known.loop-n-test.is, known.len.ensures.value) in
+    known.to_be_bytes.ensures.value ∙ ap (big_endian 16) (known.loop-n.invariant ∙ ap (hash_steps h text) done)

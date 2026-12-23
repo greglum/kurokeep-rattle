@@ -1,0 +1,191 @@
+//! AES-GCM: NIST SP 800-38D, sections 6.5, 7.1 and 7.2, with 96-bit nonces and 128-bit tags.
+//!
+//! The only branch that depends on a secret is the one on the answer of the whole comparison of
+//! tags, which the caller sees anyway.
+
+use crate::cipher::{aes128_key_schedule, aes256_key_schedule, cipher};
+use crate::ghash::ghash;
+
+/// The nonce, and then `counter` as 4 bytes, the highest first.
+#[total]
+fn counter_block(iv: &[u8; 12], counter: u32) -> [u8; 16]
+    ensures { result ≡ iv.now ++ specs.big_endian 4 counter }
+{
+    let c = counter.to_be_bytes();
+    [
+        iv[0], iv[1], iv[2], iv[3], iv[4], iv[5], iv[6], iv[7], iv[8], iv[9], iv[10], iv[11],
+        c[0], c[1], c[2], c[3],
+    ]
+}
+
+/// Section 6.5, in place. `first` is the counter of the first block, and the last one's has to fit
+/// in 32 bits.
+#[total]
+fn gctr(nr: usize, w: &[[u8; 4]], iv: &[u8; 12], first: u32, text: &mut [u8])
+    requires key { 1 ≤ nr × nr ≤ 14 × length w.now ≡ 4 * (nr + 1) }
+    requires size { length text.old ≤ 16 * (2 ^ 32 - first) }
+    ensures { text.new ≡ specs.gctr (specs.cipher nr w.now) (iv.now ++ specs.big_endian 4 first) text.old }
+{
+    let mut stream = [0; 16];
+    for i in 0..text.len() {
+        if i % 16 == 0 {
+            stream = cipher(nr, w, &counter_block(iv, first + (i / 16) as u32));
+        }
+        text[i] ^= stream[i % 16];
+    }
+}
+
+#[total]
+fn append(out: &mut Vec<u8>, bytes: &[u8])
+    ensures { out.new ≡ out.old ++ bytes.now }
+{
+    for &byte in bytes {
+        out.push(byte);
+    }
+}
+
+/// Appends the zeros that bring `count` bytes to a multiple of 16.
+#[total]
+fn pad(out: &mut Vec<u8>, count: usize)
+    ensures { out.new ≡ out.old ++ specs.padding count }
+{
+    let zeros = (16 - count % 16) % 16;
+    for i in 0..zeros {
+        out.push(0);
+    }
+}
+
+/// What the tag is computed from.
+#[total]
+fn mac_data(aad: &[u8], ciphertext: &[u8]) -> Vec<u8>
+    requires { length aad.now < 2 ^ 61 × length ciphertext.now < 2 ^ 61 }
+    ensures { result ≡ specs.mac_data aad.now ciphertext.now }
+{
+    // Room for both, at most 15 zeros after each, and the two lengths. It is only a hint.
+    let room = aad.len().wrapping_add(ciphertext.len()).wrapping_add(48);
+    let mut out = Vec::with_capacity(room);
+    append(&mut out, aad);
+    pad(&mut out, aad.len());
+    append(&mut out, ciphertext);
+    pad(&mut out, ciphertext.len());
+    append(&mut out, &(8 * aad.len() as u64).to_be_bytes());
+    append(&mut out, &(8 * ciphertext.len() as u64).to_be_bytes());
+    out
+}
+
+#[total]
+fn tag(nr: usize, w: &[[u8; 4]], iv: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> [u8; 16]
+    requires key { 1 ≤ nr × nr ≤ 14 × length w.now ≡ 4 * (nr + 1) }
+    requires size { length aad.now < 2 ^ 61 × length ciphertext.now < 2 ^ 61 }
+    ensures { result ≡ specs.tag (specs.cipher nr w.now) iv.now aad.now ciphertext.now }
+{
+    let h = cipher(nr, w, &[0; 16]);
+    let mut out = ghash(&h, &mac_data(aad, ciphertext));
+    gctr(nr, w, iv, 1, &mut out);
+    out
+}
+
+/// Whether two texts are the same. Every byte of the shorter one is read, whatever they hold.
+#[total]
+fn same(left: &[u8], right: &[u8]) -> bool
+    ensures { (result ≡ true) ↔ (left.now ≡ right.now) }
+{
+    let shorter = if left.len() < right.len() { left.len() } else { right.len() };
+    let mut difference: u8 = 0;
+    for i in 0..shorter {
+        difference |= left[i] ^ right[i];
+    }
+    (left.len() == right.len()) & (difference == 0)
+}
+
+/// Section 7.1 for any key schedule.
+#[total]
+fn seal_with(nr: usize, w: &[[u8; 4]], iv: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Vec<u8>
+    requires key { 1 ≤ nr × nr ≤ 14 × length w.now ≡ 4 * (nr + 1) }
+    requires size { length plaintext.now ≤ specs.max_text × length aad.now < specs.aad_end }
+    ensures { result ≡ specs.seal (specs.cipher nr w.now) iv.now aad.now plaintext.now }
+{
+    let mut out = Vec::new();
+    append(&mut out, plaintext);
+    gctr(nr, w, iv, 2, &mut out);
+    let tag = tag(nr, w, iv, aad, &out);
+    append(&mut out, &tag);
+    out
+}
+
+/// Section 7.2 for any key schedule.
+#[total]
+fn open_with(nr: usize, w: &[[u8; 4]], iv: &[u8; 12], aad: &[u8], sealed: &[u8]) -> Option<Vec<u8>>
+    requires key { 1 ≤ nr × nr ≤ 14 × length w.now ≡ 4 * (nr + 1) }
+    requires size { length sealed.now ≤ specs.max_text + 16 × length aad.now < specs.aad_end }
+    ensures { result ≡ specs.unseal (specs.cipher nr w.now) iv.now aad.now sealed.now }
+{
+    if sealed.len() < 16 {
+        return None;
+    }
+    let size = sealed.len() - 16;
+    let ciphertext = &sealed[0..size];
+    let received = &sealed[size..sealed.len()];
+    if !same(received, &tag(nr, w, iv, aad, ciphertext)) {
+        return None;
+    }
+    let mut out = Vec::new();
+    append(&mut out, ciphertext);
+    gctr(nr, w, iv, 2, &mut out);
+    Some(out)
+}
+
+/// Whether associated data of `aad` bytes and a plaintext of `plaintext` bytes are within the limits
+/// of SP 800-38D (section 5.2.1.1), so that `seal128` and `seal256` can be called.
+#[total]
+pub fn within_limits(aad: usize, plaintext: usize) -> bool
+    ensures { (result ≡ true) ↔ (plaintext ≤ specs.max_text × aad < specs.aad_end) }
+{
+    (plaintext <= 0xf_ffff_ffe0) & (aad < 0x2000_0000_0000_0000)
+}
+
+/// Whether associated data of `aad` bytes and a sealed text of `sealed` bytes, its tag included, are
+/// within the same limits, so that `open128` and `open256` can be called.
+#[total]
+pub fn within_open_limits(aad: usize, sealed: usize) -> bool
+    ensures { (result ≡ true) ↔ (sealed ≤ specs.max_text + 16 × aad < specs.aad_end) }
+{
+    (sealed <= 0xf_ffff_fff0) & (aad < 0x2000_0000_0000_0000)
+}
+
+/// AES-128-GCM: encrypts `plaintext` and authenticates it with `aad`. The result is the ciphertext
+/// and then its tag of 16 bytes. A key and a nonce must never be used together twice.
+#[total]
+pub fn seal128(key: &[u8; 16], nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Vec<u8>
+    requires { length plaintext.now ≤ specs.max_text × length aad.now < specs.aad_end }
+    ensures { result ≡ specs.seal (specs.aes128 key.now) nonce.now aad.now plaintext.now }
+{
+    seal_with(10, &aes128_key_schedule(key), nonce, aad, plaintext)
+}
+
+/// AES-128-GCM: checks the tag at the end of `sealed`, and only then decrypts what is before it.
+#[total]
+pub fn open128(key: &[u8; 16], nonce: &[u8; 12], aad: &[u8], sealed: &[u8]) -> Option<Vec<u8>>
+    requires { length sealed.now ≤ specs.max_text + 16 × length aad.now < specs.aad_end }
+    ensures { result ≡ specs.unseal (specs.aes128 key.now) nonce.now aad.now sealed.now }
+{
+    open_with(10, &aes128_key_schedule(key), nonce, aad, sealed)
+}
+
+/// AES-256-GCM: like `seal128`, with a key of 32 bytes.
+#[total]
+pub fn seal256(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Vec<u8>
+    requires { length plaintext.now ≤ specs.max_text × length aad.now < specs.aad_end }
+    ensures { result ≡ specs.seal (specs.aes256 key.now) nonce.now aad.now plaintext.now }
+{
+    seal_with(14, &aes256_key_schedule(key), nonce, aad, plaintext)
+}
+
+/// AES-256-GCM: like `open128`, with a key of 32 bytes.
+#[total]
+pub fn open256(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], sealed: &[u8]) -> Option<Vec<u8>>
+    requires { length sealed.now ≤ specs.max_text + 16 × length aad.now < specs.aad_end }
+    ensures { result ≡ specs.unseal (specs.aes256 key.now) nonce.now aad.now sealed.now }
+{
+    open_with(14, &aes256_key_schedule(key), nonce, aad, sealed)
+}

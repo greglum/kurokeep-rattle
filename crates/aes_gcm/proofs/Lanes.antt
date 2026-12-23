@@ -1,0 +1,285 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Lanes ⦃this_target : ThisTarget⦄ where
+
+-- The circuit of `specs/Circuit.antt` computes the S-box on each byte of a number.
+--
+-- The circuit is made of xor and and, so a map on numbers that keeps those two goes through it.
+-- Taking the lowest byte is such a map, and so is taking the others. So the circuit works on each
+-- byte alone, and on one byte it is checked for all 256.
+
+from Rattle.aes_gcm.specs.Circuit use
+    Nibble, Planes, add16, enter, inverse16, join, leave, mul16, scaled_square, split, sub_lanes, sub_pair,
+    sub_planes
+from Rattle.aes_gcm.specs.Field use affine, affine_digit, gf_mul, gf_sum, inverse, sbox, sub_bytes
+from Rattle.aes_gcm.specs.Lemmas.Table use all_below, all_below-holds, equal_if
+from native.Bits use
+    bit_and-div-two-pow, bit_and-le_right, bit_and-mod-two-pow, bit_and-two-pow-sub-one,
+    bit_xor-div-two-pow, bit_xor-mod-two-pow
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next, written_next
+from Rattle.core.specs.Numbers.Bits use big_endian, little_endian, of_big_endian, of_little_endian
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append, lengths, replicate, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Maps that keep xor and and
+
+abbrev Keeps : (ℕ → ℕ) → Type 0
+Keeps h =
+    ((a b : ℕ) → h (bit_xor a b) ≡ bit_xor (h a) (h b)) × ((a b : ℕ) → h (bit_and a b) ≡ bit_and (h a) (h b))
+
+low : ℕ → ℕ
+low n = n % 256
+
+high : ℕ → ℕ
+high n = n / 256
+
+low-keeps : Keeps low
+unfolding low
+low-keeps = (λ a b. bit_xor-mod-two-pow 8 a b, λ a b. bit_and-mod-two-pow 8 a b)
+
+high-keeps : Keeps high
+unfolding high
+high-keeps = (λ a b. bit_xor-div-two-pow 8 a b, λ a b. bit_and-div-two-pow 8 a b)
+
+each4 : (ℕ → ℕ) → Nibble → Nibble
+each4 h a = (h a.0, h a.1, h a.2, h a.3)
+
+each8 : (ℕ → ℕ) → Planes → Planes
+each8 h x = (h x.0, h x.1, h x.2, h x.3, h x.4, h x.5, h x.6, h x.7)
+
+add16-each : (h : ℕ → ℕ) → Keeps h → (a b : Nibble) → each4 h (add16 a b) ≡ add16 (each4 h a) (each4 h b)
+unfolding each4 add16
+add16-each h keeps a b = simp (keeps.0, keeps.1)
+
+mul16-each : (h : ℕ → ℕ) → Keeps h → (a b : Nibble) → each4 h (mul16 a b) ≡ mul16 (each4 h a) (each4 h b)
+unfolding each4 mul16
+mul16-each h keeps a b = simp (keeps.0, keeps.1)
+
+scaled_square-each : (h : ℕ → ℕ) → Keeps h → (a : Nibble) → each4 h (scaled_square a) ≡ scaled_square (each4 h a)
+unfolding each4 scaled_square
+scaled_square-each h keeps a = simp (keeps.0, keeps.1)
+
+inverse16-each : (h : ℕ → ℕ) → Keeps h → (a : Nibble) → each4 h (inverse16 a) ≡ inverse16 (each4 h a)
+unfolding each4 inverse16
+inverse16-each h keeps a = simp (keeps.0, keeps.1)
+
+enter-each : (h : ℕ → ℕ) → Keeps h → (x : Planes) → each8 h (enter x) ≡ enter (each8 h x)
+unfolding each8 enter
+enter-each h keeps x = simp (keeps.0, keeps.1)
+
+leave-each : (h : ℕ → ℕ) → Keeps h → (m : ℕ) (a b : Nibble)
+    → each8 h (leave m a b) ≡ leave (h m) (each4 h a) (each4 h b)
+unfolding each4 each8 leave
+leave-each h keeps m a b = simp (keeps.0, keeps.1)
+
+sub_pair-each : (h : ℕ → ℕ) → Keeps h → (m : ℕ) (l u : Nibble)
+    → each8 h (sub_pair m l u) ≡ sub_pair (h m) (each4 h l) (each4 h u)
+unfolding sub_pair
+sub_pair-each h keeps m l u =
+    let s = add16 l u in
+    let norm = add16 (mul16 s l) (scaled_square u) in
+    let n = inverse16 norm in
+    cc only (leave-each h keeps m (mul16 s n) (mul16 u n), mul16-each h keeps s n, mul16-each h keeps u n,
+        inverse16-each h keeps norm, add16-each h keeps (mul16 s l) (scaled_square u), mul16-each h keeps s l,
+        scaled_square-each h keeps u, add16-each h keeps l u)
+
+front : Planes → Nibble
+front e = (e.0, e.1, e.2, e.3)
+
+back : Planes → Nibble
+back e = (e.4, e.5, e.6, e.7)
+
+front-each : (h : ℕ → ℕ) (e : Planes) → each4 h (front e) ≡ front (each8 h e)
+unfolding front each4 each8
+front-each h e = refl
+
+back-each : (h : ℕ → ℕ) (e : Planes) → each4 h (back e) ≡ back (each8 h e)
+unfolding back each4 each8
+back-each h e = refl
+
+sub_planes_is : (m : ℕ) (x : Planes) → sub_planes m x ≡ sub_pair m (front (enter x)) (back (enter x))
+unfolding sub_planes front back
+sub_planes_is m x = refl
+
+sub_planes-each : (h : ℕ → ℕ) → Keeps h → (m : ℕ) (x : Planes)
+    → each8 h (sub_planes m x) ≡ sub_planes (h m) (each8 h x)
+sub_planes-each h keeps m x =
+    let e = enter x in
+    cc only (sub_planes_is m x, sub_planes_is (h m) (each8 h x), sub_pair-each h keeps m (front e) (back e),
+        front-each h e, back-each h e, enter-each h keeps x)
+
+-- ---- Into planes and back
+
+odd_and : (n : ℕ) → bit_and n 1 ≡ n % 2
+odd_and n = bit_and-two-pow-sub-one 1 n
+
+-- Place `d` of the lowest byte.
+plane-low : (n k m : ℕ) → m % 256 ≡ 1 → n % 256 % 2 ≡ k % 2 → bit_and n m % 256 ≡ bit_and k (m % 256)
+plane-low n k m one same =
+    bit_and-mod-two-pow 8 n m
+      ∙ ap (bit_and (n % 256)) one
+      ∙ odd_and (n % 256) ∙ same ∙ sym (odd_and k)
+      ∙ sym (ap (bit_and k) one)
+
+split-low : (m x : ℕ) → m % 256 ≡ 1 → each8 low (split m x) ≡ split (m % 256) (x % 256)
+unfolding each8 low split
+split-low m x one = λ i. (
+    plane-low x (x % 256) m one omega i,
+    plane-low (x / 2) (x % 256 / 2) m one omega i,
+    plane-low (x / 4) (x % 256 / 4) m one omega i,
+    plane-low (x / 8) (x % 256 / 8) m one omega i,
+    plane-low (x / 16) (x % 256 / 16) m one omega i,
+    plane-low (x / 32) (x % 256 / 32) m one omega i,
+    plane-low (x / 64) (x % 256 / 64) m one omega i,
+    plane-low (x / 128) (x % 256 / 128) m one omega i )
+
+plane-high : (n k m : ℕ) → n / 256 ≡ k → bit_and n m / 256 ≡ bit_and k (m / 256)
+plane-high n k m same = bit_and-div-two-pow 8 n m ∙ ap (λ t. bit_and t (m / 256)) same
+
+split-high : (m x : ℕ) → each8 high (split m x) ≡ split (m / 256) (x / 256)
+unfolding each8 high split
+split-high m x = λ i. (
+    plane-high x (x / 256) m refl i,
+    plane-high (x / 2) (x / 256 / 2) m omega i,
+    plane-high (x / 4) (x / 256 / 4) m omega i,
+    plane-high (x / 8) (x / 256 / 8) m omega i,
+    plane-high (x / 16) (x / 256 / 16) m omega i,
+    plane-high (x / 32) (x / 256 / 32) m omega i,
+    plane-high (x / 64) (x / 256 / 64) m omega i,
+    plane-high (x / 128) (x / 256 / 128) m omega i )
+
+xor8 : Planes → ℕ
+xor8 t =
+    bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor (bit_xor t.0 t.1) t.2) t.3) t.4) t.5) t.6) t.7
+
+xor8-each : (h : ℕ → ℕ) → Keeps h → (t : Planes) → h (xor8 t) ≡ xor8 (each8 h t)
+unfolding xor8 each8
+xor8-each h keeps t = simp (keeps.0, keeps.1)
+
+terms : (m : ℕ) → Planes → Planes
+terms m y =
+    ( bit_and y.0 m, bit_and y.1 m * 2, bit_and y.2 m * 4, bit_and y.3 m * 8,
+      bit_and y.4 m * 16, bit_and y.5 m * 32, bit_and y.6 m * 64, bit_and y.7 m * 128 )
+
+join_is : (m : ℕ) (y : Planes) → join m y ≡ xor8 (terms m y)
+unfolding join xor8 terms
+join_is m y = refl
+
+-- In a plane the lowest byte is 0 or 1, so a shift by less than 8 keeps it in its byte.
+small : (p m : ℕ) → m % 256 ≡ 1 → bit_and p m % 256 ≤ 1
+small p m one =
+    let step : bit_and p m % 256 ≡ bit_and (p % 256) (m % 256) = bit_and-mod-two-pow 8 p m in
+    let bound : bit_and (p % 256) (m % 256) ≤ m % 256 = bit_and-le_right (p % 256) (m % 256) in
+    omega only (step, bound, one)
+
+term-low : (p m d : ℕ) → m % 256 ≡ 1 → ((c : ℕ) → c % 256 ≤ 1 → c * d % 256 ≡ c % 256 * d)
+    → bit_and p m * d % 256 ≡ bit_and (p % 256) (m % 256) * d
+term-low p m d one shifted =
+    shifted (bit_and p m) (small p m one) ∙ ap (λ c. c * d) (bit_and-mod-two-pow 8 p m)
+
+term-high : (p m d : ℕ) → m % 256 ≡ 1 → ((c : ℕ) → c % 256 ≤ 1 → c * d / 256 ≡ c / 256 * d)
+    → bit_and p m * d / 256 ≡ bit_and (p / 256) (m / 256) * d
+term-high p m d one shifted =
+    shifted (bit_and p m) (small p m one) ∙ ap (λ c. c * d) (bit_and-div-two-pow 8 p m)
+
+terms-low : (m : ℕ) (y : Planes) → m % 256 ≡ 1 → each8 low (terms m y) ≡ terms (m % 256) (each8 low y)
+unfolding each8 low terms
+terms-low m y one = λ i. (
+    bit_and-mod-two-pow 8 y.0 m i,
+    term-low y.1 m 2 one (λ c is. omega) i,
+    term-low y.2 m 4 one (λ c is. omega) i,
+    term-low y.3 m 8 one (λ c is. omega) i,
+    term-low y.4 m 16 one (λ c is. omega) i,
+    term-low y.5 m 32 one (λ c is. omega) i,
+    term-low y.6 m 64 one (λ c is. omega) i,
+    term-low y.7 m 128 one (λ c is. omega) i )
+
+terms-high : (m : ℕ) (y : Planes) → m % 256 ≡ 1 → each8 high (terms m y) ≡ terms (m / 256) (each8 high y)
+unfolding each8 high terms
+terms-high m y one = λ i. (
+    bit_and-div-two-pow 8 y.0 m i,
+    term-high y.1 m 2 one (λ c is. omega) i,
+    term-high y.2 m 4 one (λ c is. omega) i,
+    term-high y.3 m 8 one (λ c is. omega) i,
+    term-high y.4 m 16 one (λ c is. omega) i,
+    term-high y.5 m 32 one (λ c is. omega) i,
+    term-high y.6 m 64 one (λ c is. omega) i,
+    term-high y.7 m 128 one (λ c is. omega) i )
+
+-- ---- The circuit on the lowest byte, and on the others
+
+sub_lanes_is : (m x : ℕ) → sub_lanes m x ≡ xor8 (terms m (sub_planes m (split m x)))
+unfolding sub_lanes
+sub_lanes_is m x = join_is m (sub_planes m (split m x))
+
+low_is : (n : ℕ) → low n ≡ n % 256
+unfolding low
+low_is n = refl
+
+high_is : (n : ℕ) → high n ≡ n / 256
+unfolding high
+high_is n = refl
+
+sub_lanes-low : (m x : ℕ) → m % 256 ≡ 1 → sub_lanes m x % 256 ≡ sub_lanes (m % 256) (x % 256)
+sub_lanes-low m x one =
+    let y = sub_planes m (split m x) in
+    cc only (low_is (sub_lanes m x), low_is m, sub_lanes_is m x, sub_lanes_is (m % 256) (x % 256),
+        xor8-each low low-keeps (terms m y), terms-low m y one, sub_planes-each low low-keeps m (split m x),
+        split-low m x one)
+
+sub_lanes-high : (m x : ℕ) → m % 256 ≡ 1 → sub_lanes m x / 256 ≡ sub_lanes (m / 256) (x / 256)
+sub_lanes-high m x one =
+    let y = sub_planes m (split m x) in
+    cc only (high_is (sub_lanes m x), high_is m, sub_lanes_is m x, sub_lanes_is (m / 256) (x / 256),
+        xor8-each high high-keeps (terms m y), terms-high m y one, sub_planes-each high high-keeps m (split m x),
+        split-high m x)
+
+-- ---- One byte: all 256 of them
+
+right : ℕ → Bool
+right b = eqb (sub_lanes 1 b) (sbox b)
+
+right-all : all_below 256 right ≡ true
+unfolding right sub_lanes join sub_planes sub_pair leave enter inverse16 scaled_square mul16 add16 split
+    sbox affine affine_digit inverse gf_mul gf_sum
+right-all = refl
+
+one_lane : (b : ℕ) → b < 256 → sub_lanes 1 b ≡ sbox b
+unfolding right
+one_lane b byte = equal_if (sub_lanes 1 b) (sbox b) (all_below-holds 256 right right-all b byte)
+
+-- ---- Any number of bytes
+
+-- The plane with 1 in each of `n` bytes.
+abbrev pub ones : ℕ → ℕ
+ones zero = 0
+ones (suc n) = 1 + 256 * ones n
+
+pub lanes : (xs : List ℕ) → ((k b : ℕ) → get_elem? xs k ≡ Some b → b < 256)
+    → little_endian (length xs) (sub_lanes (ones (length xs)) (of_little_endian xs)) ≡ sub_bytes xs
+lanes [] bytes = refl
+lanes (b ∷ xs) bytes =
+    let m = ones (length xs) in
+    let x = of_little_endian xs in
+    let byte : b < 256 = bytes 0 b refl in
+    let m_low : (1 + 256 * m) % 256 ≡ 1 = omega in
+    let m_high : (1 + 256 * m) / 256 ≡ m = omega in
+    let x_low : (b + 256 * x) % 256 ≡ b = omega only byte in
+    let x_high : (b + 256 * x) / 256 ≡ x = omega only byte in
+    let first : sub_lanes (1 + 256 * m) (b + 256 * x) % 256 ≡ sbox b =
+        sub_lanes-low (1 + 256 * m) (b + 256 * x) m_low
+          ∙ ap (λ n. sub_lanes n ((b + 256 * x) % 256)) m_low ∙ ap (sub_lanes 1) x_low ∙ one_lane b byte in
+    let others : sub_lanes (1 + 256 * m) (b + 256 * x) / 256 ≡ sub_lanes m x =
+        sub_lanes-high (1 + 256 * m) (b + 256 * x) m_low
+          ∙ ap (λ n. sub_lanes n ((b + 256 * x) / 256)) m_high ∙ ap (sub_lanes m) x_high in
+    ap (λ h. h ∷ little_endian (length xs) (sub_lanes (1 + 256 * m) (b + 256 * x) / 256)) first
+      ∙ ap (λ n. sbox b ∷ little_endian (length xs) n) others
+      ∙ ap (λ l. sbox b ∷ l) (lanes xs (λ k v found. bytes (suc k) v found))

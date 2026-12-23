@@ -1,0 +1,164 @@
+-- What `unseal` makes of what `seal` made, and of anything else. These hold for any function in the
+-- place of the block cipher, and for all lists, with no condition on lengths other than those named.
+
+from Rattle.aes_gcm.specs.Gcm use
+    encrypt, gctr, ghash, hash_steps, inc32, initial_counter, key_stream, mac_data, same_bytes, seal, tag,
+    unseal, xor_stream
+from native.Bits use bit_xor_cancel_right
+from native.List use drop_left, take-append-drop, take_left
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next, written_next
+from Rattle.core.specs.Numbers.Bits use big_endian, little_endian, of_big_endian, of_little_endian
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append, lengths, replicate, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The key stream
+
+-- A text keeps its length.
+pub length-xor_stream : (stream : ℕ → ℕ) (k : ℕ) (xs : List ℕ) → length (xor_stream stream k xs) ≡ length xs
+length-xor_stream _ _ [] = refl
+length-xor_stream stream k (x ∷ xs) = ap suc (length-xor_stream stream (suc k) xs)
+
+pub length-gctr : (ciph : List ℕ → List ℕ) (icb text : List ℕ) → length (gctr ciph icb text) ≡ length text
+unfolding gctr
+length-gctr ciph icb text = length-xor_stream (key_stream ciph icb) 0 text
+
+-- The same stream twice gives the text back.
+pub xor_stream-twice : (stream : ℕ → ℕ) (k : ℕ) (xs : List ℕ)
+    → xor_stream stream k (xor_stream stream k xs) ≡ xs
+xor_stream-twice _ _ [] = refl
+xor_stream-twice stream k (x ∷ xs) =
+    rw (bit_xor_cancel_right x (stream k), xor_stream-twice stream (suc k) xs) refl
+
+-- Encrypting twice gives the text back.
+pub encrypt-twice : (ciph : List ℕ → List ℕ) (iv text : List ℕ) → encrypt ciph iv (encrypt ciph iv text) ≡ text
+unfolding encrypt gctr
+encrypt-twice ciph iv text = xor_stream-twice (key_stream ciph (inc32 (initial_counter iv))) 0 text
+
+-- ---- The tag has 16 bytes
+
+pub length-big_endian : (k n : ℕ) → length (big_endian k n) ≡ k
+length-big_endian zero _ = refl
+length-big_endian (suc k) n = ap suc (length-big_endian k n)
+
+pub length-ghash : (h text : List ℕ) → length (ghash h text) ≡ 16
+unfolding ghash
+length-ghash h text = length-big_endian 16 (hash_steps (of_big_endian h) text (length text / 16))
+
+pub length-tag : (ciph : List ℕ → List ℕ) (iv aad ciphertext : List ℕ) → length (tag ciph iv aad ciphertext) ≡ 16
+unfolding tag
+length-tag ciph iv aad ciphertext =
+    let s = ghash (ciph (replicate 16 0)) (mac_data aad ciphertext) in
+    length-gctr ciph (initial_counter iv) s ∙ length-ghash (ciph (replicate 16 0)) (mac_data aad ciphertext)
+
+-- ---- Comparing
+
+-- `same_bytes` says `true` of equal lists, and of no others.
+pub same_bytes-itself : (xs : List ℕ) → same_bytes xs xs ≡ true
+same_bytes-itself [] = refl
+same_bytes-itself (x ∷ xs) = grind only (same_bytes-itself xs)
+
+pub same_bytes-equal : (xs ys : List ℕ) → same_bytes xs ys ≡ true → xs ≡ ys
+same_bytes-equal [] [] _ = refl
+same_bytes-equal [] (_ ∷ _) same = absurd cc
+same_bytes-equal (_ ∷ _) [] same = absurd cc
+same_bytes-equal (x ∷ xs) (y ∷ ys) same =
+    let first : x ≡ y = grind only same in
+    let others : same_bytes xs ys ≡ true = grind only same in
+    ap (λ a. a ∷ xs) first ∙ ap (λ l. y ∷ l) (same_bytes-equal xs ys others)
+
+-- ---- Opening
+
+seal_is : (ciph : List ℕ → List ℕ) (iv aad plaintext : List ℕ)
+    → seal ciph iv aad plaintext ≡ encrypt ciph iv plaintext ++ tag ciph iv aad (encrypt ciph iv plaintext)
+unfolding seal
+seal_is ciph iv aad plaintext = refl
+
+-- What `unseal` gives for a ciphertext and the 16 bytes after it.
+pub unseal-parts : (ciph : List ℕ → List ℕ) (iv aad ciphertext received : List ℕ) → length received ≡ 16
+    → unseal ciph iv aad (ciphertext ++ received)
+      ≡ cond (same_bytes received (tag ciph iv aad ciphertext)) (Some (encrypt ciph iv ciphertext)) None
+unfolding unseal
+unseal-parts ciph iv aad ciphertext received size =
+    let sealed = ciphertext ++ received in
+    let total : length sealed ≡ length ciphertext + 16 = length-append ciphertext received ∙ ap (λ n. length ciphertext + n) size in
+    let place : length sealed - 16 ≡ length ciphertext = omega only total in
+    let front : take (length sealed - 16) sealed ≡ ciphertext =
+        ap (λ n. take n sealed) place ∙ take_left ciphertext received in
+    let back : drop (length sealed - 16) sealed ≡ received =
+        ap (λ n. drop n sealed) place ∙ drop_left ciphertext received in
+    let long : leb 16 (length sealed) ≡ true = grind only total in
+    ap (λ c. cond (leb 16 (length sealed) && same_bytes (drop (length sealed - 16) sealed) (tag ciph iv aad c))
+          (Some (encrypt ciph iv c)) None) front
+      ∙ ap (λ r. cond (leb 16 (length sealed) && same_bytes r (tag ciph iv aad ciphertext))
+          (Some (encrypt ciph iv ciphertext)) None) back
+      ∙ ap (λ b. cond (b && same_bytes received (tag ciph iv aad ciphertext))
+          (Some (encrypt ciph iv ciphertext)) None) long
+
+-- Opening what was sealed gives the plaintext back.
+pub unseal-seal : (ciph : List ℕ → List ℕ) (iv aad plaintext : List ℕ)
+    → unseal ciph iv aad (seal ciph iv aad plaintext) ≡ Some plaintext
+unseal-seal ciph iv aad plaintext =
+    let ciphertext = encrypt ciph iv plaintext in
+    let made = tag ciph iv aad ciphertext in
+    ap (unseal ciph iv aad) (seal_is ciph iv aad plaintext)
+      ∙ unseal-parts ciph iv aad ciphertext made (length-tag ciph iv aad ciphertext)
+      ∙ ap (λ b. cond b (Some (encrypt ciph iv ciphertext)) None) (same_bytes-itself made)
+      ∙ ap Some (encrypt-twice ciph iv plaintext)
+
+-- If the tag that came isn't the one of the ciphertext, then nothing is opened.
+pub unseal-refuses : (ciph : List ℕ → List ℕ) (iv aad ciphertext received : List ℕ) → length received ≡ 16
+    → received ≢ tag ciph iv aad ciphertext
+    → unseal ciph iv aad (ciphertext ++ received) ≡ None
+unseal-refuses ciph iv aad ciphertext received size differs =
+    unseal-parts ciph iv aad ciphertext received size
+      ∙ decided (same_bytes received (tag ciph iv aad ciphertext)) refl
+  where
+    decided : (b : Bool) → same_bytes received (tag ciph iv aad ciphertext) ≡ b
+        → cond b (Some (encrypt ciph iv ciphertext)) None ≡ None
+    decided true is = absurd (differs (same_bytes-equal received (tag ciph iv aad ciphertext) is))
+    decided false _ = refl
+
+-- Fewer than 16 bytes are refused.
+pub unseal-short : (ciph : List ℕ → List ℕ) (iv aad sealed : List ℕ) → length sealed < 16
+    → unseal ciph iv aad sealed ≡ None
+unfolding unseal
+unseal-short ciph iv aad sealed short =
+    let no : leb 16 (length sealed) ≡ false = grind only short in
+    ap (λ b. cond (b && same_bytes (drop (length sealed - 16) sealed) (tag ciph iv aad (take (length sealed - 16) sealed)))
+      (Some (encrypt ciph iv (take (length sealed - 16) sealed))) None) no
+
+-- Whatever opens is exactly what `seal` makes of the result: no other text opens to it.
+pub unseal-sealed : (ciph : List ℕ → List ℕ) (iv aad sealed plaintext : List ℕ)
+    → unseal ciph iv aad sealed ≡ Some plaintext
+    → sealed ≡ seal ciph iv aad plaintext
+unfolding unseal
+unseal-sealed ciph iv aad sealed plaintext opened =
+    let ciphertext = take (length sealed - 16) sealed in
+    let received = drop (length sealed - 16) sealed in
+    let test = leb 16 (length sealed) && same_bytes received (tag ciph iv aad ciphertext) in
+    let (passed, text) = opens test (encrypt ciph iv ciphertext) opened in
+    let equal : same_bytes received (tag ciph iv aad ciphertext) ≡ true =
+        second (leb 16 (length sealed)) _ passed in
+    let tags : received ≡ tag ciph iv aad ciphertext = same_bytes-equal received _ equal in
+    let back : ciphertext ≡ encrypt ciph iv plaintext =
+        sym (encrypt-twice ciph iv ciphertext) ∙ ap (encrypt ciph iv) text in
+    sym (take-append-drop (length sealed - 16) sealed)
+      ∙ ap (λ r. ciphertext ++ r) tags
+      ∙ ap (λ c. c ++ tag ciph iv aad c) back
+      ∙ sym (seal_is ciph iv aad plaintext)
+  where
+    opens : (b : Bool) (found : List ℕ) → cond b (Some found) None ≡ Some plaintext → (b ≡ true) × (found ≡ plaintext)
+    opens true found is = (refl, cc only is)
+    opens false found is = absurd (cc only is)
+    second : (a b : Bool) → (a && b) ≡ true → b ≡ true
+    second true b is = is
+    second false b is = absurd (cc only is)
