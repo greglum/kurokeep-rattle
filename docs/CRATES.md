@@ -45,8 +45,8 @@ its 5 traces.
 
 | State | Crates |
 | --- | --- |
-| Reviewed, fixes applied | `hex`, `utf8`, `base64`, `sha256`, `chacha20poly1305`, `ct`, `kdf`, `x25519`, `sha512` |
-| Fixes applied, second review running | `http1`, `json` |
+| Reviewed, fixes applied | `hex`, `utf8`, `base64`, `sha256`, `chacha20poly1305`, `ct`, `kdf`, `x25519`, `sha512`, `json` (second review clean) |
+| Second review found open items | `http1` |
 | Reviewed, fixes open | `ed25519` |
 | Not yet reviewed | `p256`, `vecrun` |
 

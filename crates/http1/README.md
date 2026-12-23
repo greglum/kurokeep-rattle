@@ -43,6 +43,10 @@ The parsers have three answers in common:
 Callers can map these errors to a status, since each is proved to be given for its own cause and no
 other, and to be given whenever a head that is otherwise well formed has that cause:
 
+**Known gaps, being fixed:** the contract for `TooManyHeaders` is weaker than this sentence (its cause
+is not tied to the start of the field section), `decode_chunk_step` proves nothing about which error it
+gives, and nothing proves that a full buffer with no end of head gives `HeadTooLarge`.
+
 | Error | Cause |
 | --- | --- |
 | `HeadTooLarge` | no end of the head in the first `head_bytes` bytes |
