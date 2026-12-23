@@ -4,8 +4,9 @@
 from Rattle.pgwire.types use
     Action, Awaiting, BetweenStatements, Bind, BindDone, Broken, Close, CloseDone, Columns, Completed,
     Continue, DescribePortal, DescribeStatement, Described, Done, EmptyQuery, Execute, ExtendedEnding,
-    ExtendedFailed, ExtendedReady, ExtendedState, Failure, InRows, Kind, NoRows, Notice, Notification,
-    Parameter, Parameters, Parse, ParseDone, QueryFailed, ReadyForNext, Request, Row, Sent, SimpleEnding,
+    ExtendedFailed, ExtendedReady, ExtendedState, Failure, IdleAction, IdleBroken, IdleFailed, IdleReadOn,
+    IdleReady, IdleState, InRows, Kind, NoRows, Notice, Notification, Parameter, Parameters, Parse,
+    ParseDone, QueryFailed, ReadyForNext, Request, Row, RowsSeen, Sent, SessionEnded, SimpleEnding,
     SimpleFailed, SimpleReady, SimpleState, Suspended, Sync
 from RattleGenerated.Prelude use Bool, List, None, Option, Some, cond, false, true, ℕ, ◌+◌
 from native.List use get_elem?
@@ -64,7 +65,7 @@ answer Bind i BindDone = next_request i
 answer Close i CloseDone = next_request i
 answer DescribeStatement i Parameters = Some (Described i, Continue)
 answer DescribePortal i kind = columns_answer i kind
-answer Execute i Row = Some (Awaiting i, Continue)
+answer Execute i Row = Some (RowsSeen i, Continue)
 answer Execute i Completed = next_request i
 answer Execute i EmptyQuery = next_request i
 answer Execute i Suspended = next_request i
@@ -80,11 +81,24 @@ abbrev pub described : Option Request → ℕ → Kind → Option (ExtendedState
 described (Some DescribeStatement) i kind = columns_answer i kind
 described _ _ _ = None
 
+-- The answers to an Execute after its first row. An EmptyQueryResponse isn't among them, since it stands for a
+-- text without a statement, which has no rows.
+abbrev pub rows_answer : ℕ → Kind → Option (ExtendedState × Action)
+rows_answer i Row = Some (RowsSeen i, Continue)
+rows_answer i Completed = next_request i
+rows_answer i Suspended = next_request i
+rows_answer _ _ = None
+
+abbrev pub rows_seen : Option Request → ℕ → Kind → Option (ExtendedState × Action)
+rows_seen (Some Execute) i kind = rows_answer i kind
+rows_seen _ _ _ = None
+
 -- What the state alone allows. The requests are answered in the order that they were sent. After an
 -- ErrorResponse the server skips the rest, up to the Sync, and answers that.
 abbrev pub in_state : List Request → ExtendedState → Kind → Option (ExtendedState × Action)
 in_state requests (Awaiting i) kind = answer_at (get_elem? requests i) i kind
 in_state requests (Described i) kind = described (get_elem? requests i) i kind
+in_state requests (RowsSeen i) kind = rows_seen (get_elem? requests i) i kind
 in_state _ ExtendedEnding ReadyForNext = Some (ExtendedReady, Done)
 in_state _ _ _ = None
 
@@ -109,3 +123,21 @@ extended_or_broken None = (ExtendedFailed, Broken)
 
 abbrev pub extended_step : List Request → ExtendedState → Kind → ExtendedState × Action
 extended_step requests now kind = extended_or_broken (extended_legal requests now kind)
+
+-- ---- Between queries
+
+-- While no query is running, the server may send what comes at any time, and the session stays ready. With an
+-- ErrorResponse it ends the session.
+abbrev pub idle_legal : IdleState → Kind → Option (IdleState × IdleAction)
+idle_legal IdleReady Notice = Some (IdleReady, IdleReadOn)
+idle_legal IdleReady Parameter = Some (IdleReady, IdleReadOn)
+idle_legal IdleReady Notification = Some (IdleReady, IdleReadOn)
+idle_legal IdleReady Failure = Some (IdleFailed, SessionEnded)
+idle_legal _ _ = None
+
+abbrev pub idle_or_broken : Option (IdleState × IdleAction) → IdleState × IdleAction
+idle_or_broken (Some step) = step
+idle_or_broken None = (IdleFailed, IdleBroken)
+
+abbrev pub idle_step : IdleState → Kind → IdleState × IdleAction
+idle_step now kind = idle_or_broken (idle_legal now kind)

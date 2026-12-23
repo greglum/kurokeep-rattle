@@ -1,8 +1,9 @@
 -- Where a message ends, from its type byte and its length alone.
 
 from Rattle.pgwire.types use
-    Frame, LengthTooSmall, Limits, More, Refused, TooLarge, UnknownType, Unsupported, Whole
-from RattleGenerated.Prelude use Bool, List, [], cond, eqb, length, ltb, ℕ, ◌*◌, ◌+◌, ◌||◌, ◌∷◌
+    Frame, LengthTooSmall, Limits, More, Refused, TooLarge, UnknownType, Unsupported, Whole, WrongLength
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, length, ltb, min, not, ℕ, ◌*◌, ◌+◌, ◌||◌, ◌∷◌
 
 -- G, H, W, d, c and V: the COPY messages and FunctionCallResponse, which this client never asks for.
 abbrev pub is_unsupported : ℕ → Bool
@@ -16,19 +17,37 @@ is_backend_type kind =
     || eqb kind 67 || eqb kind 73 || eqb kind 69 || eqb kind 78 || eqb kind 49 || eqb kind 50
     || eqb kind 51 || eqb kind 110 || eqb kind 116 || eqb kind 115 || eqb kind 65 || eqb kind 118
 
+-- The length field is an Int32, which is signed, so nothing above 2147483647 is a length. That holds whatever
+-- the caller's limits are.
 abbrev pub limit_for : Limits → ℕ → ℕ
-limit_for limits kind = cond (eqb kind 68) limits.data_row limits.other
+limit_for limits kind = min (cond (eqb kind 68) limits.data_row limits.other) 2147483647
+
+-- The types whose messages all have one length: BackendKeyData (K), ReadyForQuery (Z), and those without a body,
+-- which are EmptyQueryResponse (I), ParseComplete (1), BindComplete (2), CloseComplete (3), NoData (n) and
+-- PortalSuspended (s). The secret key of a BackendKeyData has 4 bytes in each protocol version before 3.2, and
+-- StartupMessage asks for 3.0. The authentication requests have lengths of their own too, but share one type.
+abbrev pub fixed_length : ℕ → Option ℕ
+fixed_length kind =
+  cond (eqb kind 75) (Some 12)
+    (cond (eqb kind 90) (Some 5)
+      (cond (eqb kind 73 || eqb kind 49 || eqb kind 50 || eqb kind 51 || eqb kind 110 || eqb kind 115) (Some 4)
+        None))
+
+abbrev pub is_wrong : (fixed : Option ℕ) (size : ℕ) → Bool
+is_wrong None _ = false
+is_wrong (Some n) size = not (eqb size n)
 
 -- `size` is the length field, and `after` is what the input has after it.
-abbrev pub after_length : (limit size : ℕ) (after : List ℕ) → Frame
-after_length limit size after =
+abbrev pub after_length : (fixed : Option ℕ) (limit size : ℕ) (after : List ℕ) → Frame
+after_length fixed limit size after =
   cond (ltb size 4) (Refused LengthTooSmall)
     (cond (ltb limit size) (Refused TooLarge)
-      (cond (ltb (4 + length after) size) More (Whole (1 + size))))
+      (cond (is_wrong fixed size) (Refused WrongLength)
+        (cond (ltb (4 + length after) size) More (Whole (1 + size)))))
 
 abbrev pub after_type : Limits → ℕ → List ℕ → Frame
 after_type limits kind (a ∷ b ∷ c ∷ d ∷ after) =
-  after_length (limit_for limits kind) (16777216 * a + 65536 * b + 256 * c + d) after
+  after_length (fixed_length kind) (limit_for limits kind) (16777216 * a + 65536 * b + 256 * c + d) after
 after_type _ _ _ = More
 
 -- A type byte that is no good is refused at once, and a length that is no good as soon as its four bytes

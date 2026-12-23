@@ -13,6 +13,7 @@ mod decode;
 mod extended;
 mod frames;
 mod frontend;
+mod idle;
 mod kinds;
 mod lists;
 mod reading;
@@ -29,6 +30,7 @@ pub use frontend::{
     FLUSH, SSL_REQUEST, SYNC, TERMINATE, password, query, sasl_initial_response, sasl_response,
     startup,
 };
+pub use idle::idle_step;
 pub use kinds::kind_of;
 pub use simple::simple_step;
 pub use startup::startup_step;
@@ -43,6 +45,7 @@ pub struct Span {
 }
 
 /// The largest value that the length field of a message may have. It counts itself, but not the type byte.
+/// The field is an Int32, which is signed, so a limit above 2147483647 works as that number.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct Limits {
     /// For a DataRow.
@@ -63,8 +66,10 @@ pub enum Error {
     Unsupported(u8),
     /// The length field is below 4, although it counts its own four bytes.
     LengthTooSmall,
-    /// The length field is above the limit.
+    /// The length field is above the limit, or above 2147483647, which no Int32 is.
     TooLarge,
+    /// The length field isn't the one that every message of this type has, such as 5 for a ReadyForQuery.
+    WrongLength,
     /// The message is all there, and its body isn't one that its type allows.
     Malformed,
 }
@@ -145,7 +150,8 @@ pub enum Message {
     PortalSuspended,
     /// The process that notified, the channel and the payload.
     NotificationResponse(u32, Span, Span),
-    /// The newest minor version that the server knows, and the options that it doesn't.
+    /// The newest protocol version that the server supports, and the options that it doesn't know. The version
+    /// is the full number of 32 bits, such as 196610 for 3.2, and not only the minor part.
     NegotiateProtocolVersion(u32, Vec<Span>),
 }
 
@@ -238,6 +244,8 @@ pub enum StartupState {
     SaslFinished,
     /// The server let us in, and is still telling us about itself.
     LoggedIn,
+    /// The same, and its BackendKeyData came. There is only one.
+    KeyKnown,
     StartupReady,
     StartupFailed,
 }
@@ -296,6 +304,8 @@ pub enum ExtendedState {
     Awaiting(usize),
     /// The request with this index is a DescribeStatement, and its ParameterDescription came.
     Described(usize),
+    /// The request with this index is an Execute, and at least one of its rows came.
+    RowsSeen(usize),
     /// Something failed, so the server skips everything up to the Sync.
     ExtendedEnding,
     ExtendedReady,
@@ -313,6 +323,25 @@ pub enum Action {
     Done,
     /// The message doesn't belong here. Close the connection.
     Broken,
+}
+
+/// Where a session is while no query is running. Start with `IdleReady`, after each ReadyForQuery.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum IdleState {
+    /// The next query can be sent.
+    IdleReady,
+    IdleFailed,
+}
+
+/// What to do after a message that came while no query was running.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum IdleAction {
+    /// Take from the message what is wanted. The next query can still be sent.
+    IdleReadOn,
+    /// The message is an ErrorResponse, with which the server ends the session. Close the connection.
+    SessionEnded,
+    /// The message doesn't belong here. Close the connection.
+    IdleBroken,
 }
 
 #[cfg(test)]

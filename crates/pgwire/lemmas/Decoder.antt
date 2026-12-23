@@ -4,11 +4,13 @@ from Prim.Native.Nat use suc, zero
 from Rattle.pgwire.specs.Decoding use
     ColumnWithin, Decodes, FieldWithin, Inside, NoMessage, ValueWithin, Within, part, view, view_column,
     view_field, view_value
-from Rattle.pgwire.specs.Framing use after_length, after_type, frame_of, is_backend_type, limit_for
+from Rattle.pgwire.specs.Framing use
+    after_length, after_type, fixed_length, frame_of, is_backend_type, is_wrong, limit_for
 from Rattle.pgwire.specs.Frontend use framed
 from Rattle.pgwire.specs.Lemmas.Bodies use body_reads
 from Rattle.pgwire.specs.Lemmas.Frames use
-    after_length_is, after_length_more, after_length_whole, frame_written, types_ok, whole_shape
+    after_length_is, after_length_more, after_length_whole, frame_written, types_ok, whole_shape,
+    written_fixed
 from Rattle.pgwire.specs.Lemmas.Steps use Bytes, bytes_rest, bytes_take, less, most, no_less
 from Rattle.pgwire.specs.Lemmas.Written use body_writes
 from Rattle.pgwire.specs.Messages use
@@ -25,9 +27,9 @@ from Rattle.pgwire.types use
     LengthTooSmall, Limits, Message, More, NegotiateProtocolVersion, NoData, NoticeResponse,
     NotificationResponse, ParameterDescription, ParameterStatus, ParseComplete, PortalSuspended,
     ReadyForQuery, Refused, RowDescription, Span, TooLarge, UnknownType, Unsupported,
-    UnsupportedAuthentication, Whole
+    UnsupportedAuthentication, Whole, WrongLength
 from RattleGenerated.Prelude use
-    List, None, Option, Some, [], cond, drop, inl, inr, length, ltb, refl, take, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌,
+    List, None, Option, Some, [], cond, drop, false, inl, inr, length, ltb, refl, take, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌,
     ◌-◌, ◌/◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
 from native.List use get_elem?, length-append, length-take_of_le, take_left
 from std.List use map
@@ -68,8 +70,8 @@ complete_is limits input size first m small framed starts parsed =
 pub more_is : (limits : Limits) (input : List ℕ) → frame_of limits input ≡ More → NoMessage input
 more_is limits input h m rest valid is =
     let short =
-      after_length_more (limit_for limits (type_byte m)) (4 + length (body m)) (body m ++ rest)
-        (sym (frame_written limits m rest) ∙ ap (frame_of limits) (sym is) ∙ h) in
+      (after_length_more (fixed_length (type_byte m)) (limit_for limits (type_byte m)) (4 + length (body m))
+        (body m ++ rest) (sym (frame_written limits m rest) ∙ ap (frame_of limits) (sym is) ∙ h)).2 in
     let size = length-append (body m) rest in
     omega only (short, size)
 
@@ -78,7 +80,8 @@ pub written_whole : (limits : Limits) (input : List ℕ) (size : ℕ) (m : Backe
     → frame_of limits input ≡ Whole size → input ≡ encode m ++ rest → take size input ≡ encode m
 written_whole limits input size m rest framed is =
     let (_, _, _, end) =
-      after_length_is (limit_for limits (type_byte m)) (4 + length (body m)) size (body m ++ rest)
+      after_length_is (fixed_length (type_byte m)) (limit_for limits (type_byte m)) (4 + length (body m)) size
+        (body m ++ rest)
         (sym (frame_written limits m rest) ∙ ap (frame_of limits) (sym is) ∙ framed) in
     let last : size ≡ length (encode m) = omega only end in
     (λ i. take (last i) (is i)) ∙ take_left (encode m) rest
@@ -104,7 +107,7 @@ encode_injective a b va vb same =
       sym (body_writes a va) ∙ (λ i. parse_body (kinds i) (drop 5 (same i))) ∙ body_writes b vb in
     cc only both
 
--- The message fits the limit for its type.
+-- The message fits the limit for its type, and its length fits in an Int32.
 abbrev pub Fits : Limits → Backend → Type 0
 Fits limits m = 4 + length (body m) ≤ limit_for limits (type_byte m)
 
@@ -113,8 +116,8 @@ pub frame_fits : (limits : Limits) (m : Backend) (rest : List ℕ) → Fits limi
 frame_fits limits m rest fits =
     let size = length-append (body m) rest in
     frame_written limits m rest
-      ∙ after_length_whole (limit_for limits (type_byte m)) (4 + length (body m)) (body m ++ rest)
-        omega fits (omega only size)
+      ∙ after_length_whole (fixed_length (type_byte m)) (limit_for limits (type_byte m)) (4 + length (body m))
+        (body m ++ rest) omega fits (written_fixed m) (omega only size)
       ∙ ap (λ n. Whole n) omega
 
 -- Round trip. A valid message that fits the limit is decoded as itself, whatever follows it, and takes as
@@ -139,23 +142,26 @@ round_trip limits m rest (Invalid error) valid fits (inr (_, _, nothing)) = absu
 -- ---- Part of a message
 
 prefix_type : (limits : Limits) (kind n : ℕ) (l more rest : List ℕ) → l ++ more ≡ int32 n ++ rest
-    → 4 ≤ n → n ≤ limit_for limits kind → length l < n → after_type limits kind l ≡ More
-prefix_type limits kind n [] more rest is least most short = refl
-prefix_type limits kind n (a ∷ []) more rest is least most short = refl
-prefix_type limits kind n (a ∷ b ∷ []) more rest is least most short = refl
-prefix_type limits kind n (a ∷ b ∷ c ∷ []) more rest is least most short = refl
-prefix_type limits kind n (a ∷ b ∷ c ∷ d ∷ l) more rest is least most short =
+    → 4 ≤ n → n ≤ limit_for limits kind → is_wrong (fixed_length kind) n ≡ false → length l < n → after_type limits kind l ≡ More
+prefix_type limits kind n [] more rest is least most right short = refl
+prefix_type limits kind n (a ∷ []) more rest is least most right short = refl
+prefix_type limits kind n (a ∷ b ∷ []) more rest is least most right short = refl
+prefix_type limits kind n (a ∷ b ∷ c ∷ []) more rest is least most right short = refl
+prefix_type limits kind n (a ∷ b ∷ c ∷ d ∷ l) more rest is least most right short =
     let e0 : a ≡ n / 16777216 = cc only is in
     let e1 : b ≡ n / 65536 % 256 = cc only is in
     let e2 : c ≡ n / 256 % 256 = cc only is in
     let e3 : d ≡ n % 256 = cc only is in
     let size : 16777216 * a + 65536 * b + 256 * c + d ≡ n = omega only (e0, e1, e2, e3) in
-    ap (λ s. after_length (limit_for limits kind) s l) size
+    ap (λ s. after_length (fixed_length kind) (limit_for limits kind) s l) size
       ∙ ap (λ t. cond t (Refused LengthTooSmall)
           (cond (ltb (limit_for limits kind) n) (Refused TooLarge)
-              (cond (ltb (4 + length l) n) More (Whole (1 + n))))) (no_less n 4 least)
-      ∙ ap (λ t. cond t (Refused TooLarge) (cond (ltb (4 + length l) n) More (Whole (1 + n))))
-          (no_less (limit_for limits kind) n most)
+            (cond (is_wrong (fixed_length kind) n) (Refused WrongLength)
+              (cond (ltb (4 + length l) n) More (Whole (1 + n)))))) (no_less n 4 least)
+      ∙ ap (λ t. cond t (Refused TooLarge)
+          (cond (is_wrong (fixed_length kind) n) (Refused WrongLength)
+            (cond (ltb (4 + length l) n) More (Whole (1 + n))))) (no_less (limit_for limits kind) n most)
+      ∙ ap (λ t. cond t (Refused WrongLength) (cond (ltb (4 + length l) n) More (Whole (1 + n)))) right
       ∙ ap (λ t. cond t More (Whole (1 + n))) (less (4 + length l) n (omega only short))
 
 -- Any part of a message that fits the limit, up to its last byte, is waited for.
@@ -170,7 +176,8 @@ prefix_waits limits m (kind ∷ l) (x ∷ more) fits is left =
     let split = length-append l (x ∷ more) in
     let short : length l < 4 + length (body m) = omega only (sizes, split) in
     let (supported, known) = types_ok m in
-    let waits = prefix_type limits (type_byte m) (4 + length (body m)) l (x ∷ more) (body m) after omega fits short in
+    let waits = prefix_type limits (type_byte m) (4 + length (body m)) l (x ∷ more) (body m) after omega fits
+      (written_fixed m) short in
     ap (λ k. frame_of limits (k ∷ l)) same
       ∙ ap (λ t. cond t (Refused (Unsupported (type_byte m)))
           (cond (is_backend_type (type_byte m)) (after_type limits (type_byte m) l)

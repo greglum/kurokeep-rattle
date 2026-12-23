@@ -3,12 +3,14 @@
 from Rattle.pgwire.specs.Lemmas.Steps use choose
 from Rattle.pgwire.specs.Queries use
     answer, answer_at, described, extended_legal, extended_or_broken, extended_step, in_state,
-    is_any_time, is_failure, is_over, simple_legal, simple_or_broken, simple_step
+    idle_legal, idle_or_broken, idle_step, is_any_time, is_failure, is_over, rows_answer, rows_seen,
+    simple_legal, simple_or_broken, simple_step
 from Rattle.pgwire.specs.Startup use or_broken, startup_legal, startup_step
 from Rattle.pgwire.types use
-    Action, Asked, AuthSaslFinal, Awaiting, Broken, Continue, Described, Done, ExtendedEnding,
-    ExtendedFailed, ExtendedReady, ExtendedState, Failure, Kind, LoggedIn, Policy, QueryFailed,
-    ReadyForNext, Request, RequireSasl, SaslAnswered, SaslStarted, SimpleFailed, SimpleReady, SimpleState,
+    Action, Asked, AuthSaslFinal, Awaiting, Broken, Continue, Described, Done, EmptyQuery, ExtendedEnding,
+    ExtendedFailed, ExtendedReady, ExtendedState, Failure, IdleAction, IdleBroken, IdleFailed, IdleReadOn,
+    IdleReady, IdleState, KeyData, KeyKnown, Kind, LoggedIn, Policy, QueryFailed, ReadyForNext, Request,
+    RequireSasl, RowsSeen, SaslAnswered, SaslStarted, SimpleFailed, SimpleReady, SimpleState,
     StartupBroken, StartupDone, StartupFailed, StartupReady, StartupState
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], cond, false, inl, inr, refl, true, ℕ, ⊤, ◌||◌, ◌∷◌, ◌≡◌, ◌⊎◌
@@ -19,11 +21,13 @@ from std.Path use ap, sym, ◌∙◌
 
 -- The start-up is done, and its state is ready, only on a ReadyForQuery after an AuthenticationOk.
 pub startup_done_on_ready : (policy : Policy) (now : StartupState) (kind : Kind)
-    → (startup_step policy now kind).1 ≡ StartupDone → (now ≡ LoggedIn) × (kind ≡ ReadyForNext)
+    → (startup_step policy now kind).1 ≡ StartupDone
+    → ((now ≡ LoggedIn) ⊎ (now ≡ KeyKnown)) × (kind ≡ ReadyForNext)
 startup_done_on_ready policy now kind h = grind_qf
 
 pub startup_ready_on_ready : (policy : Policy) (now : StartupState) (kind : Kind)
-    → (startup_step policy now kind).0 ≡ StartupReady → (now ≡ LoggedIn) × (kind ≡ ReadyForNext)
+    → (startup_step policy now kind).0 ≡ StartupReady
+    → ((now ≡ LoggedIn) ⊎ (now ≡ KeyKnown)) × (kind ≡ ReadyForNext)
 startup_ready_on_ready policy now kind h = grind_qf
 
 -- Whatever the table doesn't allow breaks the start-up, and nothing gets it going again.
@@ -34,6 +38,15 @@ startup_unexpected policy now kind h = ap or_broken h
 pub startup_stays_failed : (policy : Policy) (kind : Kind)
     → startup_step policy StartupFailed kind ≡ (StartupFailed, StartupBroken)
 startup_stays_failed policy kind = refl
+
+-- After a BackendKeyData, which leads to `KeyKnown`, a second one is refused. Nothing leads back from there.
+pub one_key : (policy : Policy) → startup_step policy KeyKnown KeyData ≡ (StartupFailed, StartupBroken)
+one_key policy = refl
+
+pub key_stays_known : (policy : Policy) (kind : Kind)
+    → ((startup_step policy KeyKnown kind).0 ≡ KeyKnown) ⊎ ((startup_step policy KeyKnown kind).0 ≡ StartupReady)
+      ⊎ ((startup_step policy KeyKnown kind).0 ≡ StartupFailed)
+key_stays_known policy kind = grind_qf
 
 -- The state after some messages.
 abbrev pub startup_run : Policy → StartupState → List Kind → StartupState
@@ -119,9 +132,13 @@ at_goes (Some request) i kind = answer_goes request i kind
 described_goes : (r : Option Request) (i : ℕ) (kind : Kind) → Goes kind (described r i kind)
 described_goes r i kind = grind_qf
 
+rows_goes : (r : Option Request) (i : ℕ) (kind : Kind) → Goes kind (rows_seen r i kind)
+rows_goes r i kind = grind_qf
+
 state_goes : (requests : List Request) (now : ExtendedState) (kind : Kind) → Goes kind (in_state requests now kind)
 state_goes requests (Awaiting i) kind = at_goes (get_elem? requests i) i kind
 state_goes requests (Described i) kind = described_goes (get_elem? requests i) i kind
+state_goes requests (RowsSeen i) kind = rows_goes (get_elem? requests i) i kind
 state_goes requests ExtendedEnding kind = grind_qf
 state_goes requests ExtendedReady kind = tt
 state_goes requests ExtendedFailed kind = tt
@@ -171,3 +188,25 @@ pub failure_ends : (requests : List Request) (now : ExtendedState) → is_over n
     → extended_step requests now Failure ≡ (ExtendedEnding, QueryFailed)
 failure_ends requests now going =
     ap (λ t. extended_or_broken (cond t None (Some (ExtendedEnding, QueryFailed)))) going
+
+rows_not_empty : (r : Option Request) (i : ℕ) → rows_seen r i EmptyQuery ≡ None
+rows_not_empty r i = grind_qf
+
+-- Once a row came for an Execute, an EmptyQueryResponse is refused.
+pub no_empty_after_rows : (requests : List Request) (i : ℕ)
+    → extended_step requests (RowsSeen i) EmptyQuery ≡ (ExtendedFailed, Broken)
+no_empty_after_rows requests i = ap extended_or_broken (rows_not_empty (get_elem? requests i) i)
+
+-- ---- Between queries
+
+-- The session stays ready only on a message that may come at any time.
+pub idle_ready_on_news : (now : IdleState) (kind : Kind)
+    → (idle_step now kind).0 ≡ IdleReady → (now ≡ IdleReady) × (is_any_time kind ≡ true)
+idle_ready_on_news now kind h = grind_qf
+
+pub idle_unexpected : (now : IdleState) (kind : Kind)
+    → idle_legal now kind ≡ None → idle_step now kind ≡ (IdleFailed, IdleBroken)
+idle_unexpected now kind h = ap idle_or_broken h
+
+pub idle_stays_failed : (kind : Kind) → idle_step IdleFailed kind ≡ (IdleFailed, IdleBroken)
+idle_stays_failed kind = refl

@@ -1,0 +1,118 @@
+//! What the header alone decides: lengths that can't be good, and counts at their ends.
+
+use super::*;
+
+#[test]
+fn fixed_lengths() {
+    // "Message Formats": these messages have one length each, and any other is refused before the body comes
+    // BackendKeyData
+    assert!(waits_to_the_end(b"K\x00\x00\x00\x0c\x00\x00\x00\x01\x00\x00\x00\x02"));
+    assert!(refused(b"K\x00\x00\x00\x0d", Error::WrongLength));
+    assert!(refused(b"K\x00\x00\x00\x0b", Error::WrongLength));
+    assert!(refused(b"K\x00\x00\x00\x0d\x00\x00\x00\x01\x00\x00\x00\x02\x00", Error::WrongLength));
+    // ReadyForQuery
+    assert!(waits_to_the_end(b"Z\x00\x00\x00\x05I"));
+    assert!(refused(b"Z\x00\x00\x00\x06", Error::WrongLength));
+    assert!(refused(b"Z\x00\x00\x00\x04", Error::WrongLength));
+    assert!(refused(b"Z\x00\x00\x00\x06I\x00", Error::WrongLength));
+    // EmptyQueryResponse
+    assert!(waits_to_the_end(b"I\x00\x00\x00\x04"));
+    assert!(refused(b"I\x00\x00\x00\x05", Error::WrongLength));
+    assert!(refused(b"I\x00\x00\x00\x03", Error::LengthTooSmall));
+    assert!(refused(b"I\x00\x00\x00\x05\x00", Error::WrongLength));
+    // ParseComplete
+    assert!(waits_to_the_end(b"1\x00\x00\x00\x04"));
+    assert!(refused(b"1\x00\x00\x00\x05", Error::WrongLength));
+    assert!(refused(b"1\x00\x00\x00\x03", Error::LengthTooSmall));
+    assert!(refused(b"1\x00\x00\x00\x05\x00", Error::WrongLength));
+    // BindComplete
+    assert!(waits_to_the_end(b"2\x00\x00\x00\x04"));
+    assert!(refused(b"2\x00\x00\x00\x05", Error::WrongLength));
+    assert!(refused(b"2\x00\x00\x00\x03", Error::LengthTooSmall));
+    assert!(refused(b"2\x00\x00\x00\x05\x00", Error::WrongLength));
+    // CloseComplete
+    assert!(waits_to_the_end(b"3\x00\x00\x00\x04"));
+    assert!(refused(b"3\x00\x00\x00\x05", Error::WrongLength));
+    assert!(refused(b"3\x00\x00\x00\x03", Error::LengthTooSmall));
+    assert!(refused(b"3\x00\x00\x00\x05\x00", Error::WrongLength));
+    // NoData
+    assert!(waits_to_the_end(b"n\x00\x00\x00\x04"));
+    assert!(refused(b"n\x00\x00\x00\x05", Error::WrongLength));
+    assert!(refused(b"n\x00\x00\x00\x03", Error::LengthTooSmall));
+    assert!(refused(b"n\x00\x00\x00\x05\x00", Error::WrongLength));
+    // PortalSuspended
+    assert!(waits_to_the_end(b"s\x00\x00\x00\x04"));
+    assert!(refused(b"s\x00\x00\x00\x05", Error::WrongLength));
+    assert!(refused(b"s\x00\x00\x00\x03", Error::LengthTooSmall));
+    assert!(refused(b"s\x00\x00\x00\x05\x00", Error::WrongLength));
+    // the other types wait for a body of the same length
+    assert!(waits(b"C\x00\x00\x00d"));
+    // the limit is looked at first
+    assert!(refused_within(b"Z\x00\x00\x00d", Limits { data_row: 50, other: 50 }, Error::TooLarge));
+}
+
+#[test]
+fn lengths_above_int32() {
+    // "Message Data Types": Int32 is signed, so 2147483647 is the greatest length whatever the limits are
+    let huge = Limits { data_row: 18446744073709551615, other: 18446744073709551615 };
+    assert!(waits_within(b"D\x7f\xff\xff\xff", huge));
+    assert!(refused_within(b"D\x80\x00\x00\x00", huge, Error::TooLarge));
+    assert!(refused_within(b"D\xff\xff\xff\xff", huge, Error::TooLarge));
+    assert!(waits_within(b"C\x7f\xff\xff\xff", huge));
+    assert!(refused_within(b"C\x80\x00\x00\x00", huge, Error::TooLarge));
+    assert!(refused_within(b"C\xff\xff\xff\xff", huge, Error::TooLarge));
+    assert!(waits_within(b"T\x7f\xff\xff\xff", huge));
+    assert!(refused_within(b"T\x80\x00\x00\x00", huge, Error::TooLarge));
+    assert!(refused_within(b"T\xff\xff\xff\xff", huge, Error::TooLarge));
+    assert!(waits_within(b"E\x7f\xff\xff\xff", huge));
+    assert!(refused_within(b"E\x80\x00\x00\x00", huge, Error::TooLarge));
+    assert!(refused_within(b"E\xff\xff\xff\xff", huge, Error::TooLarge));
+    assert!(refused_within(b"Z\x80\x00\x00\x00", huge, Error::TooLarge));
+}
+
+/// A message with this many equal items after an Int16 that counts them.
+fn counted(kind: u8, count: usize, item: &[u8]) -> Vec<u8> {
+    let mut items: Vec<u8> = Vec::new();
+    for _ in 0..count {
+        for &byte in item {
+            items.push(byte);
+        }
+    }
+    let size = 6 + items.len();
+    let mut out: Vec<u8> = Vec::new();
+    out.push(kind);
+    out.push((size / 16777216 % 256) as u8);
+    out.push((size / 65536 % 256) as u8);
+    out.push((size / 256 % 256) as u8);
+    out.push((size % 256) as u8);
+    out.push((count / 256 % 256) as u8);
+    out.push((count % 256) as u8);
+    for &byte in &items {
+        out.push(byte);
+    }
+    out
+}
+
+/// How many types a ParameterDescription has, if it is one.
+fn described(input: &[u8]) -> Option<usize> {
+    match whole(input) {
+        Some(Message::ParameterDescription(types)) => Some(types.len()),
+        _ => None,
+    }
+}
+
+#[test]
+fn counts_at_their_ends() {
+    // ParameterDescription: as many types as Parse and Bind can send parameters
+    let int4 = b"\x00\x00\x00\x17";
+    assert!(described(&counted(b't', 32767, int4)) == Some(32767));
+    assert!(described(&counted(b't', 32768, int4)) == Some(32768));
+    assert!(described(&counted(b't', 65535, int4)) == Some(65535));
+    // DataRow and RowDescription: from 32768 on the count is negative, though all items are there
+    let null = b"\xff\xff\xff\xff";
+    assert!(kind(&counted(b'D', 32767, null)) == Some(Kind::Row));
+    assert!(refused(&counted(b'D', 32768, null), Error::Malformed));
+    let column = b"a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00";
+    assert!(kind(&counted(b'T', 32767, column)) == Some(Kind::Columns));
+    assert!(refused(&counted(b'T', 32768, column), Error::Malformed));
+}

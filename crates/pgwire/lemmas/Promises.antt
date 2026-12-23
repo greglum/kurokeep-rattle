@@ -1,47 +1,55 @@
 -- What the contract of `decode_backend` means for a caller. Each fact needs nothing but the contract.
 
-from Rattle.pgwire.specs.Decoding use Decodes, view
+from Rattle.pgwire.specs.Decoding use Decodes, NoMessage, view
 from Rattle.pgwire.specs.Framing use
-    after_length, after_type, frame_of, is_backend_type, is_unsupported, limit_for
+    after_length, after_type, fixed_length, frame_of, is_backend_type, is_unsupported, is_wrong, limit_for
 from Rattle.pgwire.specs.Frontend use framed
 from Rattle.pgwire.specs.Lemmas.Decoder use encode_injective, view_cut
-from Rattle.pgwire.specs.Lemmas.Frames use after_length_more
-from Rattle.pgwire.specs.Lemmas.Steps use choose, not_less, past
-from Rattle.pgwire.specs.Messages use encode
+from Rattle.pgwire.specs.Lemmas.Frames use after_length_more, frame_written, written_fixed
+from Rattle.pgwire.specs.Lemmas.Steps use choose, differs, less, no_less, past
+from Rattle.pgwire.specs.Messages use body, encode, type_byte
 from Rattle.pgwire.types use
     Complete, Decoded, Error, Incomplete, Invalid, LengthTooSmall, Limits, Message, More, Refused,
-    TooLarge, UnknownType, Unsupported, Whole
+    TooLarge, UnknownType, Unsupported, Whole, WrongLength
 from RattleGenerated.Prelude use
-    List, Some, [], cond, drop, inl, inr, length, ltb, refl, take, ℕ, ⊤, ◌*◌, ◌++◌, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌,
-    ◌≤◌, ◌⊎◌
+    List, None, Option, Some, [], cond, drop, eqb, false, inl, inr, length, ltb, not, refl, take, true, ℕ,
+    ⊤, ◌*◌, ◌++◌, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 from native.List use get_elem?, take-append-drop
+from native.Nat use min-le_right
 from std.Path use ap, sym, ◌∙◌
 
--- ---- A message is asked for only as far as the limit goes
+-- ---- A message is asked for only as far as the limit and its type go
 
-more_size : (limit size : ℕ) (l : List ℕ) → after_length limit size l ≡ More → 5 + length l ≤ limit
-more_size limit size l h =
-    let (_, h1) = past (ltb size 4) (Refused LengthTooSmall)
-        (cond (ltb limit size) (Refused TooLarge) (cond (ltb (4 + length l) size) More (Whole (1 + size)))) More
-            (λ e. cc only e) h in
-    let (small, _) = past (ltb limit size) (Refused TooLarge)
-        (cond (ltb (4 + length l) size) More (Whole (1 + size))) More (λ e. cc only e) h1 in
-    omega only (after_length_more limit size l h, not_less limit size small)
+-- At most the one length of the type, if it has one.
+abbrev pub UpTo : Option ℕ → ℕ → Type 0
+UpTo None _ = ⊤
+UpTo (Some n) size = size ≤ n
+
+up_to : (fixed : Option ℕ) (size have : ℕ) → is_wrong fixed size ≡ false → have ≤ size → UpTo fixed have
+up_to None size have right h = tt
+up_to (Some n) size have right h = grind
 
 type_waits : (limits : Limits) (kind : ℕ) (l : List ℕ) → after_type limits kind l ≡ More
-    → (length (kind ∷ l) < 5) ⊎ (length (kind ∷ l) ≤ limit_for limits kind)
+    → (length (kind ∷ l) < 5)
+      ⊎ ((length (kind ∷ l) ≤ limit_for limits kind) × UpTo (fixed_length kind) (length (kind ∷ l)))
 type_waits limits kind [] h = inl omega
 type_waits limits kind (a ∷ []) h = inl omega
 type_waits limits kind (a ∷ b ∷ []) h = inl omega
 type_waits limits kind (a ∷ b ∷ c ∷ []) h = inl omega
 type_waits limits kind (a ∷ b ∷ c ∷ d ∷ l) h =
-    let size = more_size (limit_for limits kind) (16777216 * a + 65536 * b + 256 * c + d) l h in
-    inr (omega only size)
+    let size = 16777216 * a + 65536 * b + 256 * c + d in
+    let (most, right, short) = after_length_more (fixed_length kind) (limit_for limits kind) size l h in
+    let have : length (kind ∷ a ∷ b ∷ c ∷ d ∷ l) ≤ 16777216 * a + 65536 * b + 256 * c + d = omega only short in
+    inr (omega only (have, most),
+      up_to (fixed_length kind) size (length (kind ∷ a ∷ b ∷ c ∷ d ∷ l)) right have)
 
--- While the decoder asks for more, the input is shorter than a header or within the limit for its type. So
--- an input that is longer than the limit is always answered with `Complete` or `Invalid`.
+-- While the decoder asks for more, the input is shorter than a header, or within the limit for its type and
+-- within the one length of its type if it has one. So an input that is longer is always answered with `Complete`
+-- or `Invalid`.
 pub waits_for_little : (limits : Limits) (input : List ℕ) → Decodes limits input Incomplete
-    → (length input < 5) ⊎ ((kind : ℕ) × (get_elem? input 0 ≡ Some kind) × (length input ≤ limit_for limits kind))
+    → (length input < 5)
+      ⊎ ((kind : ℕ) × (get_elem? input 0 ≡ Some kind) × (length input ≤ limit_for limits kind)
+        × UpTo (fixed_length kind) (length input))
 waits_for_little limits [] h = inl omega
 waits_for_little limits (kind ∷ l) (h, _) =
     let (_, h1) = past (is_unsupported kind) (Refused (Unsupported kind))
@@ -49,9 +57,78 @@ waits_for_little limits (kind ∷ l) (h, _) =
             in
     elim (choose (is_backend_type kind) (after_type limits kind l) (Refused (UnknownType kind)) More h1) [
       inl (_, waits) ↦ elim (type_waits limits kind l waits)
-          [ inl short ↦ inl short | inr within ↦ inr (kind, refl, within) ]
+          [ inl short ↦ inl short | inr (within, fixed) ↦ inr (kind, refl, within, fixed) ]
       | inr (_, bad) ↦ absurd (cc only bad)
     ]
+
+-- No limit goes above the greatest Int32, whatever the caller asks for.
+pub limit_is_int32 : (limits : Limits) (kind : ℕ) → limit_for limits kind ≤ 2147483647
+limit_is_int32 limits kind = min-le_right (cond (eqb kind 68) limits.data_row limits.other) 2147483647
+
+-- ---- A length that is no good is refused on the header alone
+
+-- A known type leaves only the length to look at.
+known_type : (limits : Limits) (kind : ℕ) (l : List ℕ) → is_unsupported kind ≡ false → is_backend_type kind ≡ true
+    → frame_of limits (kind ∷ l) ≡ after_type limits kind l
+known_type limits kind l supported known =
+    ap (λ t. cond t (Refused (Unsupported kind))
+        (cond (is_backend_type kind) (after_type limits kind l) (Refused (UnknownType kind)))) supported
+      ∙ ap (λ t. cond t (after_type limits kind l) (Refused (UnknownType kind))) known
+
+-- A length field above 2147483647 is refused whatever the limits are, and whatever comes after it.
+pub above_int32_refused : (limits : Limits) (kind a b c d : ℕ) (after : List ℕ)
+    → is_unsupported kind ≡ false → is_backend_type kind ≡ true
+    → 2147483647 < 16777216 * a + 65536 * b + 256 * c + d
+    → frame_of limits (kind ∷ a ∷ b ∷ c ∷ d ∷ after) ≡ Refused TooLarge
+above_int32_refused limits kind a b c d after supported known above =
+    let size = 16777216 * a + 65536 * b + 256 * c + d in
+    let limit = limit_for limits kind in
+    let rest = cond (is_wrong (fixed_length kind) size) (Refused WrongLength)
+        (cond (ltb (4 + length after) size) More (Whole (1 + size))) in
+    known_type limits kind (a ∷ b ∷ c ∷ d ∷ after) supported known
+      ∙ ap (λ t. cond t (Refused LengthTooSmall) (cond (ltb limit size) (Refused TooLarge) rest))
+          (no_less size 4 (omega only above))
+      ∙ ap (λ t. cond t (Refused TooLarge) rest)
+          (less limit size (omega only (above, limit_is_int32 limits kind)))
+
+-- So is a length within the limit that isn't the one length of its type.
+pub wrong_length_refused : (limits : Limits) (kind n a b c d : ℕ) (after : List ℕ)
+    → is_unsupported kind ≡ false → is_backend_type kind ≡ true → fixed_length kind ≡ Some n
+    → 4 ≤ 16777216 * a + 65536 * b + 256 * c + d → 16777216 * a + 65536 * b + 256 * c + d ≤ limit_for limits kind
+    → 16777216 * a + 65536 * b + 256 * c + d ≢ n
+    → frame_of limits (kind ∷ a ∷ b ∷ c ∷ d ∷ after) ≡ Refused WrongLength
+wrong_length_refused limits kind n a b c d after supported known fixed least most other =
+    let size = 16777216 * a + 65536 * b + 256 * c + d in
+    let limit = limit_for limits kind in
+    let rest = cond (ltb (4 + length after) size) More (Whole (1 + size)) in
+    known_type limits kind (a ∷ b ∷ c ∷ d ∷ after) supported known
+      ∙ ap (λ t. cond t (Refused LengthTooSmall)
+          (cond (ltb limit size) (Refused TooLarge)
+            (cond (is_wrong (fixed_length kind) size) (Refused WrongLength) rest))) (no_less size 4 least)
+      ∙ ap (λ t. cond t (Refused TooLarge) (cond (is_wrong (fixed_length kind) size) (Refused WrongLength) rest))
+          (no_less limit size most)
+      ∙ ap (λ f. cond (is_wrong f size) (Refused WrongLength) rest) fixed
+      ∙ ap (λ t. cond (not t) (Refused WrongLength) rest) (differs size n other)
+
+never_wrong : (fixed : Option ℕ) (limit size : ℕ) (l : List ℕ) → is_wrong fixed size ≡ false
+    → after_length fixed limit size l ≡ Refused WrongLength → ⊥
+never_wrong fixed limit size l right h =
+    let (_, h1) = past (ltb size 4) (Refused LengthTooSmall) _ (Refused WrongLength) (λ e. cc only e) h in
+    let (_, h2) = past (ltb limit size) (Refused TooLarge) _ (Refused WrongLength) (λ e. cc only e) h1 in
+    elim (choose (is_wrong fixed size) (Refused WrongLength) _ (Refused WrongLength) h2) [
+      inl (wrong, _) ↦ cc only (sym right ∙ wrong)
+      | inr (_, h3) ↦ elim (choose (ltb (4 + length l) size) More (Whole (1 + size)) (Refused WrongLength) h3) [
+        inl (_, bad) ↦ cc only bad
+        | inr (_, bad) ↦ cc only bad
+      ]
+    ]
+
+-- Nothing good is lost: no message that can be written is refused for a wrong length.
+pub wrong_length_no_message : (limits : Limits) (input : List ℕ) → frame_of limits input ≡ Refused WrongLength
+    → NoMessage input
+wrong_length_no_message limits input h m rest valid is =
+    never_wrong (fixed_length (type_byte m)) (limit_for limits (type_byte m)) (4 + length (body m)) (body m ++ rest)
+      (written_fixed m) (sym (frame_written limits m rest) ∙ ap (frame_of limits) (sym is) ∙ h)
 
 -- ---- There is one answer
 

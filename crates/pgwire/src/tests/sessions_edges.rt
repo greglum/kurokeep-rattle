@@ -1,0 +1,167 @@
+//! The state machines away from the usual course: news in every state, messages that are missing or come twice, and
+//! what comes after the end.
+
+use super::sessions::{extended, log_in, simple};
+use super::*;
+
+const SCRAM: [Kind; 4] = [Kind::AuthSasl, Kind::AuthSaslContinue, Kind::AuthSaslFinal, Kind::AuthOk];
+
+#[test]
+fn notices_during_start_up() {
+    // "Asynchronous Operations": a NoticeResponse can come at any time, and changes nothing
+    let policy = Policy::RequireSasl;
+    let read_on = StartupAction::ReadOn;
+    let kind = Kind::Notice;
+    assert!(startup_step(policy, StartupState::Asked, kind) == (StartupState::Asked, read_on));
+    assert!(startup_step(policy, StartupState::PasswordSent, kind) == (StartupState::PasswordSent, read_on));
+    assert!(startup_step(policy, StartupState::SaslStarted, kind) == (StartupState::SaslStarted, read_on));
+    assert!(startup_step(policy, StartupState::SaslAnswered, kind) == (StartupState::SaslAnswered, read_on));
+    assert!(startup_step(policy, StartupState::SaslFinished, kind) == (StartupState::SaslFinished, read_on));
+    assert!(startup_step(policy, StartupState::LoggedIn, kind) == (StartupState::LoggedIn, read_on));
+    assert!(startup_step(policy, StartupState::KeyKnown, kind) == (StartupState::KeyKnown, read_on));
+    // but for the two states at the end
+    let broken = (StartupState::StartupFailed, StartupAction::StartupBroken);
+    assert!(startup_step(policy, StartupState::StartupReady, kind) == broken);
+    assert!(startup_step(policy, StartupState::StartupFailed, kind) == broken);
+}
+
+#[test]
+fn end_of_start_up() {
+    // "Start-up": after AuthenticationOk
+    let broken = (StartupState::StartupFailed, StartupAction::StartupBroken);
+    let done = (StartupState::StartupReady, StartupAction::StartupDone);
+    let policy = Policy::RequireSasl;
+    assert!(log_in(policy, &SCRAM) == (StartupState::LoggedIn, StartupAction::ReadOn));
+    // no BackendKeyData, and no ParameterStatus either
+    assert!(startup_step(policy, StartupState::LoggedIn, Kind::ReadyForNext) == done);
+    // a BackendKeyData among the settings, and a second one
+    let one = [Kind::AuthOk, Kind::Parameter, Kind::KeyData, Kind::Parameter, Kind::ReadyForNext];
+    assert!(log_in(Policy::AllowAny, &one) == done);
+    assert!(log_in(Policy::AllowAny, &[Kind::AuthOk, Kind::KeyData, Kind::KeyData]) == broken);
+    let two = [Kind::AuthOk, Kind::KeyData, Kind::Notice, Kind::Parameter, Kind::KeyData];
+    assert!(log_in(Policy::AllowAny, &two) == broken);
+    // an ErrorResponse after the login, such as for a database that doesn't exist
+    let refused = (StartupState::StartupFailed, StartupAction::ServerRefused);
+    assert!(startup_step(policy, StartupState::LoggedIn, Kind::Failure) == refused);
+    assert!(startup_step(policy, StartupState::KeyKnown, Kind::Failure) == refused);
+    // nothing belongs to the start-up once it is over
+    assert!(startup_step(policy, StartupState::StartupReady, Kind::ReadyForNext) == broken);
+    assert!(startup_step(policy, StartupState::StartupReady, Kind::Parameter) == broken);
+    assert!(startup_step(policy, StartupState::StartupReady, Kind::Failure) == broken);
+}
+
+#[test]
+fn sasl_out_of_order() {
+    // "SASL Authentication": one AuthenticationSASLContinue, then one AuthenticationSASLFinal
+    let broken = (StartupState::StartupFailed, StartupAction::StartupBroken);
+    let policy = Policy::RequireSasl;
+    // the continue is skipped, comes twice, or comes without a start
+    assert!(log_in(policy, &[Kind::AuthSasl, Kind::AuthSaslFinal]) == broken);
+    assert!(log_in(policy, &[Kind::AuthSasl, Kind::AuthSaslContinue, Kind::AuthSaslContinue]) == broken);
+    assert!(log_in(policy, &[Kind::AuthSaslContinue]) == broken);
+    // the list of mechanisms twice, and the last message twice
+    assert!(log_in(policy, &[Kind::AuthSasl, Kind::AuthSasl]) == broken);
+    assert!(startup_step(policy, StartupState::SaslFinished, Kind::AuthSaslFinal) == broken);
+    // ready without the AuthenticationOk
+    assert!(startup_step(policy, StartupState::SaslFinished, Kind::ReadyForNext) == broken);
+}
+
+#[test]
+fn version_negotiation() {
+    // NegotiateProtocolVersion: this client asks for 3.0 and no options, so it has no reason to come
+    let broken = (StartupState::StartupFailed, StartupAction::StartupBroken);
+    assert!(log_in(Policy::RequireSasl, &[Kind::Negotiate]) == broken);
+    assert!(log_in(Policy::AllowAny, &[Kind::Negotiate]) == broken);
+    assert!(log_in(Policy::AllowAny, &[Kind::AuthOk, Kind::Negotiate]) == broken);
+}
+
+#[test]
+fn execute_without_a_statement() {
+    // "Extended Query": an Execute of an empty text answers with an EmptyQueryResponse, and has no rows
+    let requests = [Request::Execute, Request::Sync];
+    let broken = (ExtendedState::ExtendedFailed, Action::Broken);
+    assert!(extended(&requests, &[Kind::EmptyQuery]) == (ExtendedState::Awaiting(1), Action::Continue));
+    assert!(extended(&requests, &[Kind::EmptyQuery, Kind::ReadyForNext]) == (ExtendedState::ExtendedReady, Action::Done));
+    assert!(extended(&requests, &[Kind::Row, Kind::EmptyQuery]) == broken);
+    assert!(extended(&requests, &[Kind::Row, Kind::Notice, Kind::Row, Kind::EmptyQuery]) == broken);
+    // the rows of one Execute say nothing of the next one
+    let twice = [Request::Execute, Request::Execute, Request::Sync];
+    assert!(extended(&twice, &[Kind::Row, Kind::Completed]) == (ExtendedState::Awaiting(1), Action::Continue));
+    assert!(extended(&twice, &[Kind::Row, Kind::Completed, Kind::EmptyQuery]) == (ExtendedState::Awaiting(2), Action::Continue));
+    // rows go on through news, and end in an error or in a new answer
+    assert!(extended(&requests, &[Kind::Row, Kind::Parameter]) == (ExtendedState::RowsSeen(0), Action::Continue));
+    assert!(extended(&requests, &[Kind::Row, Kind::Failure]) == (ExtendedState::ExtendedEnding, Action::QueryFailed));
+    assert!(extended(&requests, &[Kind::Row, Kind::ReadyForNext]) == broken);
+    // a state that no list of requests leads to
+    assert!(extended_step(&requests, ExtendedState::RowsSeen(1), Kind::Row) == broken);
+    assert!(extended_step(&requests, ExtendedState::RowsSeen(2), Kind::Row) == broken);
+}
+
+#[test]
+fn sync_that_fails() {
+    // "Extended Query": the commit at a Sync can fail, which gives an ErrorResponse and then the ReadyForQuery
+    let requests = [Request::Execute, Request::Sync];
+    let ending = (ExtendedState::ExtendedEnding, Action::QueryFailed);
+    assert!(extended(&requests, &[Kind::Completed, Kind::Failure]) == ending);
+    assert!(extended(&requests, &[Kind::Completed, Kind::Failure, Kind::Failure]) == ending);
+    let all = [Kind::Completed, Kind::Failure, Kind::ReadyForNext];
+    assert!(extended(&requests, &all) == (ExtendedState::ExtendedReady, Action::Done));
+}
+
+#[test]
+fn describe_a_statement() {
+    // "Extended Query": a ParameterDescription, and then a RowDescription or a NoData
+    let requests = [Request::DescribeStatement, Request::Sync];
+    let broken = (ExtendedState::ExtendedFailed, Action::Broken);
+    let next = (ExtendedState::Awaiting(1), Action::Continue);
+    assert!(extended(&requests, &[Kind::Parameters, Kind::Columns]) == next);
+    assert!(extended(&requests, &[Kind::Parameters, Kind::NoRows]) == next);
+    assert!(extended(&requests, &[Kind::Parameters, Kind::Notice]) == (ExtendedState::Described(0), Action::Continue));
+    assert!(extended(&requests, &[Kind::Parameters, Kind::Failure]) == (ExtendedState::ExtendedEnding, Action::QueryFailed));
+    // the first answer is missing or comes twice, and the second one is missing
+    assert!(extended(&requests, &[Kind::Columns]) == broken);
+    assert!(extended(&requests, &[Kind::NoRows]) == broken);
+    assert!(extended(&requests, &[Kind::Parameters, Kind::Parameters]) == broken);
+    assert!(extended(&requests, &[Kind::Parameters, Kind::ReadyForNext]) == broken);
+    // a portal has no ParameterDescription
+    assert!(extended(&[Request::DescribePortal, Request::Sync], &[Kind::Parameters]) == broken);
+}
+
+#[test]
+fn after_the_end() {
+    // the machines are done at the ReadyForQuery, and take nothing after it
+    let broken = (SimpleState::SimpleFailed, Action::Broken);
+    assert!(simple_step(SimpleState::SimpleReady, Kind::ReadyForNext) == broken);
+    assert!(simple_step(SimpleState::SimpleReady, Kind::Failure) == broken);
+    assert!(simple(&[Kind::EmptyQuery, Kind::ReadyForNext, Kind::Parameter]) == broken);
+    let broken = (ExtendedState::ExtendedFailed, Action::Broken);
+    let requests = [Request::Sync];
+    assert!(extended(&requests, &[Kind::ReadyForNext, Kind::ReadyForNext]) == broken);
+    assert!(extended(&requests, &[Kind::ReadyForNext, Kind::Notice]) == broken);
+    assert!(extended(&requests, &[Kind::ReadyForNext, Kind::Failure]) == broken);
+}
+
+#[test]
+fn between_queries() {
+    // "Asynchronous Operations": NoticeResponse, ParameterStatus and NotificationResponse come at any time
+    let ready = (IdleState::IdleReady, IdleAction::IdleReadOn);
+    assert!(idle_step(IdleState::IdleReady, Kind::Notice) == ready);
+    assert!(idle_step(IdleState::IdleReady, Kind::Parameter) == ready);
+    assert!(idle_step(IdleState::IdleReady, Kind::Notification) == ready);
+    // an ErrorResponse, such as when the server is shut down
+    assert!(idle_step(IdleState::IdleReady, Kind::Failure) == (IdleState::IdleFailed, IdleAction::SessionEnded));
+    // everything else is an answer to a question that nobody asked
+    let broken = (IdleState::IdleFailed, IdleAction::IdleBroken);
+    let others = [
+        Kind::AuthOk, Kind::AuthCleartext, Kind::AuthMd5, Kind::AuthSasl, Kind::AuthSaslContinue,
+        Kind::AuthSaslFinal, Kind::AuthOther, Kind::KeyData, Kind::ReadyForNext, Kind::Columns, Kind::Row,
+        Kind::Completed, Kind::EmptyQuery, Kind::ParseDone, Kind::BindDone, Kind::CloseDone, Kind::NoRows,
+        Kind::Parameters, Kind::Suspended, Kind::Negotiate,
+    ];
+    for &kind in &others {
+        assert!(idle_step(IdleState::IdleReady, kind) == broken);
+    }
+    // nothing gets it going again
+    assert!(idle_step(IdleState::IdleFailed, Kind::Notice) == broken);
+    assert!(idle_step(IdleState::IdleFailed, Kind::Failure) == broken);
+}

@@ -18,10 +18,11 @@ fn denied(result: Result<Vec<u8>, EncodeError>, error: EncodeError) -> bool {
 
 #[test]
 fn start_of_a_session() {
-    // StartupMessage: the version 196608, then names and values, then a zero byte
+    // StartupMessage: the version 196608, then names and values, then a zero byte. client_encoding and
+    // bytea_output are fixed.
     assert!(written(
         startup(b"ada", b"shop", b"app"),
-        b"\x00\x00\x00J\x00\x03\x00\x00user\x00ada\x00database\x00shop\x00application_name\x00app\x00client_encoding\x00UTF8\x00\x00",
+        b"\x00\x00\x00[\x00\x03\x00\x00user\x00ada\x00database\x00shop\x00application_name\x00app\x00client_encoding\x00UTF8\x00bytea_output\x00hex\x00\x00",
     ));
     assert!(denied(startup(b"a\x00a", b"shop", b"app"), EncodeError::NulInString));
     assert!(denied(startup(b"ada", b"shop\x00", b"app"), EncodeError::NulInString));
@@ -74,11 +75,14 @@ fn statements() {
     assert!(written(close(Target::Statement, b"s1"), b"C\x00\x00\x00\x08Ss1\x00"));
     assert!(written(close(Target::Portal, b"p"), b"C\x00\x00\x00\x07Pp\x00"));
     assert!(denied(close(Target::Portal, b"\x00"), EncodeError::NulInString));
+    assert!(denied(describe(Target::Statement, b"s\x001"), EncodeError::NulInString));
+    assert!(denied(describe(Target::Portal, b"\x00"), EncodeError::NulInString));
     // Execute: all rows, and at most 100
     assert!(written(execute(b"", 0), b"E\x00\x00\x00\x09\x00\x00\x00\x00\x00"));
     assert!(written(execute(b"p", 100), b"E\x00\x00\x00\x0ap\x00\x00\x00\x00d"));
     assert!(written(execute(b"p", 2147483647), b"E\x00\x00\x00\x0ap\x00\x7f\xff\xff\xff"));
     assert!(denied(execute(b"p", 2147483648), EncodeError::TooMany));
+    assert!(denied(execute(b"p\x00", 0), EncodeError::NulInString));
 }
 
 #[test]
@@ -101,6 +105,13 @@ fn bind_values() {
     ));
     // two formats for three values say nothing
     assert!(denied(bind(b"", b"", &[Format::Text, Format::Text], &params, &[]), EncodeError::FormatCount));
+    // nor do four, nor two for one value or for none
+    let four = [Format::Text, Format::Text, Format::Text, Format::Text];
+    assert!(denied(bind(b"", b"", &four, &params, &[]), EncodeError::FormatCount));
+    assert!(denied(bind(b"", b"", &four[..2], &params[..1], &[]), EncodeError::FormatCount));
+    assert!(denied(bind(b"", b"", &four[..2], &[], &[]), EncodeError::FormatCount));
+    // one format without a value is allowed: it is for all of them
+    assert!(bind(b"", b"", &four[..1], &[], &[]).is_ok());
     assert!(denied(bind(b"p\x00", b"", &[], &params, &[]), EncodeError::NulInString));
     assert!(denied(bind(b"", b"\x00", &[], &params, &[]), EncodeError::NulInString));
 }
@@ -120,4 +131,27 @@ fn too_many_parameters() {
     values.push(None);
     assert!(denied(parse(b"", b"", &types), EncodeError::TooMany));
     assert!(denied(bind(b"", b"", &[], &values, &[]), EncodeError::TooMany));
+}
+
+#[test]
+fn too_many_result_formats() {
+    // Bind: the count of result formats is an Int16 as well
+    let mut results: Vec<Format> = Vec::new();
+    for _ in 0..65535usize {
+        results.push(Format::Binary);
+    }
+    assert!(bind(b"", b"", &[], &[], &results).is_ok());
+    results.push(Format::Binary);
+    assert!(denied(bind(b"", b"", &[], &[], &results), EncodeError::TooMany));
+}
+
+#[test]
+fn too_long() {
+    // the length field is an Int32, which counts its own 4 bytes: 2147483643 bytes are the most for a body.
+    // These are zeros that the system hands out without memory behind them, and no encoder here reads them.
+    let bytes = vec![0u8; 2147483644];
+    assert!(denied(sasl_response(&bytes), EncodeError::TooLong));
+    assert!(denied(sasl_initial_response(b"X", Some(&bytes)), EncodeError::TooLong));
+    let params: [Option<&[u8]>; 2] = [None, Some(&bytes)];
+    assert!(denied(bind(b"", b"", &[], &params, &[]), EncodeError::TooLong));
 }

@@ -1,7 +1,7 @@
 -- Where the frame of a written message ends, and what a frame that is all there looks like.
 
 from Rattle.pgwire.specs.Framing use
-    after_length, after_type, frame_of, is_backend_type, is_unsupported, limit_for
+    after_length, after_type, fixed_length, frame_of, is_backend_type, is_unsupported, is_wrong, limit_for
 from Rattle.pgwire.specs.Lemmas.Numbers use int32_digits
 from Rattle.pgwire.specs.Lemmas.Steps use Bytes, bytes_tail, choose, is_less, most, no_less, not_less, past
 from Rattle.pgwire.specs.Messages use
@@ -12,9 +12,9 @@ from Rattle.pgwire.specs.Messages use
     parameter_status, parse_complete, portal_suspended, ready_for_query, row_description, type_byte
 from Rattle.pgwire.specs.Wire use int32
 from Rattle.pgwire.types use
-    LengthTooSmall, Limits, More, Refused, TooLarge, UnknownType, Unsupported, Whole
+    LengthTooSmall, Limits, More, Refused, TooLarge, UnknownType, Unsupported, Whole, WrongLength
 from RattleGenerated.Prelude use
-    List, [], cond, false, inl, inr, length, ltb, refl, true, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌/◌, ◌<◌, ◌∷◌, ◌≡◌,
+    List, Option, [], cond, false, inl, inr, length, ltb, refl, true, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌/◌, ◌<◌, ◌∷◌, ◌≡◌,
     ◌≤◌
 from std.Path use ap, ◌∙◌
 
@@ -46,6 +46,33 @@ types_ok portal_suspended = (refl, refl)
 types_ok (notification_response _ _ _) = (refl, refl)
 types_ok (negotiate_version _ _) = (refl, refl)
 
+-- Every message whose type has one length has that length.
+pub written_fixed : (m : Backend) → is_wrong (fixed_length (type_byte m)) (4 + length (body m)) ≡ false
+written_fixed authentication_ok = refl
+written_fixed authentication_cleartext = refl
+written_fixed (authentication_md5 _) = refl
+written_fixed (authentication_sasl _) = refl
+written_fixed (authentication_continue _) = refl
+written_fixed (authentication_final _) = refl
+written_fixed (authentication_other _ _) = refl
+written_fixed (parameter_status _ _) = refl
+written_fixed (backend_key_data _ _) = refl
+written_fixed (ready_for_query _) = refl
+written_fixed (row_description _) = refl
+written_fixed (data_row _) = refl
+written_fixed (command_complete _) = refl
+written_fixed empty_query_response = refl
+written_fixed (error_response _) = refl
+written_fixed (notice_response _) = refl
+written_fixed parse_complete = refl
+written_fixed bind_complete = refl
+written_fixed close_complete = refl
+written_fixed no_data = refl
+written_fixed (parameter_description _) = refl
+written_fixed portal_suspended = refl
+written_fixed (notification_response _ _ _) = refl
+written_fixed (negotiate_version _ _) = refl
+
 -- The four bytes of a number give the number back, whatever its size.
 digits : (n : ℕ) → 16777216 * (n / 16777216) + 65536 * (n / 65536 % 256) + 256 * (n / 256 % 256) + n % 256 ≡ n
 digits n = omega
@@ -53,7 +80,8 @@ digits n = omega
 -- The header of a written message says its length, whatever comes after the message.
 pub frame_written : (limits : Limits) (m : Backend) (rest : List ℕ)
     → frame_of limits (encode m ++ rest)
-      ≡ after_length (limit_for limits (type_byte m)) (4 + length (body m)) (body m ++ rest)
+      ≡ after_length (fixed_length (type_byte m)) (limit_for limits (type_byte m)) (4 + length (body m))
+          (body m ++ rest)
 frame_written limits m rest =
     let kind = type_byte m in
     let (supported, known) = types_ok m in
@@ -61,35 +89,43 @@ frame_written limits m rest =
     ap (λ t. cond t (Refused (Unsupported kind))
         (cond (is_backend_type kind) (after_type limits kind input) (Refused (UnknownType kind)))) supported
       ∙ ap (λ t. cond t (after_type limits kind input) (Refused (UnknownType kind))) known
-      ∙ ap (λ size. after_length (limit_for limits kind) size (body m ++ rest)) (digits (4 + length (body m)))
+      ∙ ap (λ size. after_length (fixed_length kind) (limit_for limits kind) size (body m ++ rest))
+          (digits (4 + length (body m)))
 
-pub after_length_whole : (limit size : ℕ) (l : List ℕ) → 4 ≤ size → size ≤ limit → size ≤ 4 + length l
-    → after_length limit size l ≡ Whole (1 + size)
-after_length_whole limit size l least most all =
+pub after_length_whole : (fixed : Option ℕ) (limit size : ℕ) (l : List ℕ) → 4 ≤ size → size ≤ limit
+    → is_wrong fixed size ≡ false → size ≤ 4 + length l → after_length fixed limit size l ≡ Whole (1 + size)
+after_length_whole fixed limit size l least most right all =
     ap (λ t. cond t (Refused LengthTooSmall)
-        (cond (ltb limit size) (Refused TooLarge) (cond (ltb (4 + length l) size) More (Whole (1 + size)))))
+        (cond (ltb limit size) (Refused TooLarge)
+          (cond (is_wrong fixed size) (Refused WrongLength) (cond (ltb (4 + length l) size) More (Whole (1 + size))))))
             (no_less size 4 least)
-      ∙ ap (λ t. cond t (Refused TooLarge) (cond (ltb (4 + length l) size) More (Whole (1 + size))))
-          (no_less limit size most)
+      ∙ ap (λ t. cond t (Refused TooLarge)
+          (cond (is_wrong fixed size) (Refused WrongLength) (cond (ltb (4 + length l) size) More (Whole (1 + size)))))
+            (no_less limit size most)
+      ∙ ap (λ t. cond t (Refused WrongLength) (cond (ltb (4 + length l) size) More (Whole (1 + size)))) right
       ∙ ap (λ t. cond t More (Whole (1 + size))) (no_less (4 + length l) size all)
 
 -- A length that ends in `More` or in `Whole` passed the tests before.
-pub after_length_more : (limit size : ℕ) (l : List ℕ) → after_length limit size l ≡ More → 4 + length l < size
-after_length_more limit size l h =
+pub after_length_more : (fixed : Option ℕ) (limit size : ℕ) (l : List ℕ) → after_length fixed limit size l ≡ More
+    → (size ≤ limit) × (is_wrong fixed size ≡ false) × (4 + length l < size)
+after_length_more fixed limit size l h =
     let (_, h1) = past (ltb size 4) (Refused LengthTooSmall) _ More (λ e. cc only e) h in
-    let (_, h2) = past (ltb limit size) (Refused TooLarge) _ More (λ e. cc only e) h1 in
-    elim (choose (ltb (4 + length l) size) More (Whole (1 + size)) More h2) [
-      inl (test, _) ↦ is_less (4 + length l) size test
+    let (t1, h2) = past (ltb limit size) (Refused TooLarge) _ More (λ e. cc only e) h1 in
+    let (t2, h3) = past (is_wrong fixed size) (Refused WrongLength) _ More (λ e. cc only e) h2 in
+    elim (choose (ltb (4 + length l) size) More (Whole (1 + size)) More h3) [
+      inl (test, _) ↦ (not_less limit size t1, t2, is_less (4 + length l) size test)
       | inr (_, bad) ↦ absurd (cc only bad)
     ]
 
-pub after_length_is : (limit size end : ℕ) (l : List ℕ) → after_length limit size l ≡ Whole end
+pub after_length_is : (fixed : Option ℕ) (limit size end : ℕ) (l : List ℕ)
+    → after_length fixed limit size l ≡ Whole end
     → (4 ≤ size) × (size ≤ limit) × (size ≤ 4 + length l) × (1 + size ≡ end)
-after_length_is limit size end l h =
+after_length_is fixed limit size end l h =
     let (t0, h1) = past (ltb size 4) (Refused LengthTooSmall) _ (Whole end) (λ e. cc only e) h in
     let (t1, h2) = past (ltb limit size) (Refused TooLarge) _ (Whole end) (λ e. cc only e) h1 in
-    let (t2, h3) = past (ltb (4 + length l) size) More (Whole (1 + size)) (Whole end) (λ e. cc only e) h2 in
-    (not_less size 4 t0, not_less limit size t1, not_less (4 + length l) size t2, cc only h3)
+    let (_, h3) = past (is_wrong fixed size) (Refused WrongLength) _ (Whole end) (λ e. cc only e) h2 in
+    let (t2, h4) = past (ltb (4 + length l) size) More (Whole (1 + size)) (Whole end) (λ e. cc only e) h3 in
+    (not_less size 4 t0, not_less limit size t1, not_less (4 + length l) size t2, cc only h4)
 
 -- What an input looks like when its frame is all there.
 abbrev pub Shape : Limits → List ℕ → ℕ → Type 0
@@ -101,8 +137,8 @@ type_shape : (limits : Limits) (kind : ℕ) (l : List ℕ) (end : ℕ) → Bytes
     → after_type limits kind l ≡ Whole end → Shape limits (kind ∷ l) end
 type_shape limits kind (a ∷ b ∷ c ∷ d ∷ l) end small known h =
     let (_, split) = int32_digits a b c d (small 0 a refl) (small 1 b refl) (small 2 c refl) (small 3 d refl) in
-    let (least, most, all, is) = after_length_is (limit_for limits kind) (16777216 * a + 65536 * b + 256 * c + d) end
-        l h in
+    let (least, most, all, is) = after_length_is (fixed_length kind) (limit_for limits kind)
+        (16777216 * a + 65536 * b + 256 * c + d) end l h in
     (kind, 16777216 * a + 65536 * b + 256 * c + d, l, ap (λ front. kind ∷ (front ++ l)) split, known, least, most,
         all, is)
 type_shape limits kind _ end small known h = absurd (cc only h)
