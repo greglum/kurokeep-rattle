@@ -4,35 +4,24 @@ from RattleGenerated.Prelude use
     Bool, None, Option, Some, [], cond, false, refl, true, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌, inl, inr
 from std.Path use ap, sym, ◌∙◌
 from Rattle.mcp.specs.Client use
-    after_send, after_start, answered_id, client_answered, client_failed, is_the_id, may_send, may_start, usable
+    after_send, after_start, answered_id, client_answered, client_failed, is_news, is_the_id, may_send, may_start, received_as,
+    sent_as, usable
 from Rattle.mcp.specs.Lemmas.Ids use same_id_equal
-from Rattle.mcp.specs.Outstanding use plain_id, same_id
+from Rattle.mcp.specs.Lifecycle use route
+from Rattle.mcp.specs.Outstanding use may_send_id, plain_id, same_id
 from Rattle.mcp.types use
     Accepted, Cancelled, ClientState, Closed, Discover, Failure, Id, Idle, Initialize, InitializeResult, Initialized,
-    Kind, Limits, Method, Number, Open, Ping, Progress, PromptsGet, PromptsList, ResourcesList, ResourcesRead,
-    Response, ToolsCall, ToolsList, ToolsListChanged, Unknown, Waiting
+    Kind, Limits, Method, Notification, Number, Open, Ping, Progress, PromptsGet, PromptsList, ResourcesList, ResourcesRead,
+    Request, Response, SentId, Serve, ToolsCall, ToolsList, ToolsListChanged, Unknown, Waiting
 
 -- ---- Sending
 
--- Before the upstream is open, only `initialize` (with `client_start`), `ping` and, once its answer is
--- accepted, `notifications/initialized` may be sent.
-pub idle_sends : (method : Method) → may_send Idle method ≡ true → method ≡ Ping
-idle_sends Initialize h = absurd (cc only h)
-idle_sends Ping _ = refl
-idle_sends ToolsList h = absurd (cc only h)
-idle_sends ToolsCall h = absurd (cc only h)
-idle_sends PromptsList h = absurd (cc only h)
-idle_sends PromptsGet h = absurd (cc only h)
-idle_sends ResourcesList h = absurd (cc only h)
-idle_sends ResourcesRead h = absurd (cc only h)
-idle_sends Discover h = absurd (cc only h)
-idle_sends Initialized h = absurd (cc only h)
-idle_sends Cancelled h = absurd (cc only h)
-idle_sends Progress h = absurd (cc only h)
-idle_sends ToolsListChanged h = absurd (cc only h)
-idle_sends Unknown h = absurd (cc only h)
+-- Before the upstream is open, only `initialize` (with `client_start`), then `ping` and, once the answer to
+-- `initialize` is accepted, `notifications/initialized` may be sent.
+pub idle_sends_nothing : (method : Method) → may_send Idle method ≡ false
+idle_sends_nothing _ = refl
 
-pub waiting_sends : (id : Id) (method : Method) → may_send (Waiting id) method ≡ true → method ≡ Ping
+pub waiting_sends : (sent : SentId) (method : Method) → may_send (Waiting sent) method ≡ true → method ≡ Ping
 waiting_sends _ Initialize h = absurd (cc only h)
 waiting_sends _ Ping _ = refl
 waiting_sends _ ToolsList h = absurd (cc only h)
@@ -88,58 +77,58 @@ open_by_sending Accepted Unknown h = absurd (cc only h)
 
 -- `initialize` is sent from Idle, and the state keeps its id.
 pub start_keeps_id : (limits : Limits) (state : ClientState) (id : Id) → may_start limits state id ≡ true
-    → (state ≡ Idle) × (after_start limits state id ≡ Waiting id)
-start_keeps_id limits Idle id h = (refl, ap (λ b. cond b (Waiting id) Idle) h)
+    → (state ≡ Idle) × (after_start limits state id ≡ Waiting (sent_as id)) × (may_send_id limits id ≡ true)
+start_keeps_id limits Idle id h = (refl, ap (λ b. cond b (Waiting (sent_as id)) Idle) h, h)
 start_keeps_id _ (Waiting _) _ h = absurd (cc only h)
 start_keeps_id _ Accepted _ h = absurd (cc only h)
 start_keeps_id _ Open _ h = absurd (cc only h)
 start_keeps_id _ Closed _ h = absurd (cc only h)
 
 -- Nothing that is sent ends the wait.
-pub sending_waits : (id : Id) (method : Method) → after_send (Waiting id) method ≡ Waiting id
+pub sending_waits : (sent : SentId) (method : Method) → after_send (Waiting sent) method ≡ Waiting sent
 sending_waits _ _ = refl
 
 -- ---- Only the answer to `initialize` ends the wait
 
 -- A response to any other request changes nothing, with a result or with an error.
-pub other_response_waits : (sent other : Id) (result : Option InitializeResult)
-    → same_id sent (plain_id other) ≡ false
+pub other_response_waits : (sent : SentId) (other : Id) (result : Option InitializeResult)
+    → same_id sent.id (plain_id other) ≡ false
     → client_answered (Waiting sent) (Response other) result ≡ (Waiting sent, false)
 other_response_waits sent other result h = grind only h
 
-pub other_failure_waits : (sent other : Id) (code : _) (text : _) (result : Option InitializeResult)
-    → same_id sent (plain_id other) ≡ false
+pub other_failure_waits : (sent : SentId) (other : Id) (code : _) (text : _) (result : Option InitializeResult)
+    → same_id sent.id (plain_id other) ≡ false
     → client_answered (Waiting sent) (Failure (Some other) code text) result ≡ (Waiting sent, false)
 other_failure_waits sent other code text result h = grind only h
 
 -- For example: `initialize` has the id 1, and a ping with the id 2 is answered first.
 pub ping_answered_first :
-    client_answered (Waiting (Number [ 0x31 ])) (Response (Number [ 0x32 ])) None
-      ≡ (Waiting (Number [ 0x31 ]), false)
+    client_answered (Waiting (sent_as (Number [ 0x31 ]))) (Response (Number [ 0x32 ])) None
+      ≡ (Waiting (sent_as (Number [ 0x31 ])), false)
 ping_answered_first = refl
 
 -- A message that ends the wait has the id of the initialize request.
-pub ended_by_its_answer : (sent : Id) (kind : Kind) (result : Option InitializeResult)
+pub ended_by_its_answer : (sent : SentId) (kind : Kind) (result : Option InitializeResult)
     → (client_answered (Waiting sent) kind result).0 ≢ Waiting sent
-    → (id : Id) × (answered_id kind ≡ Some id) × (sent ≡ plain_id id)
+    → (id : Id) × (answered_id kind ≡ Some id) × (sent.id ≡ plain_id id)
 ended_by_its_answer sent kind result moved = found (answered_id kind) refl
   where
-    judge : (id : Id) → answered_id kind ≡ Some id → (b : Bool) → same_id sent (plain_id id) ≡ b
-        → (id : Id) × (answered_id kind ≡ Some id) × (sent ≡ plain_id id)
-    judge id a true m = (id, a, same_id_equal sent (plain_id id) m)
+    judge : (id : Id) → answered_id kind ≡ Some id → (b : Bool) → same_id sent.id (plain_id id) ≡ b
+        → (id : Id) × (answered_id kind ≡ Some id) × (sent.id ≡ plain_id id)
+    judge id a true m = (id, a, same_id_equal sent.id (plain_id id) m)
     judge id a false m = absurd (moved (grind only (a, m)))
     found : (o : Option Id) → answered_id kind ≡ o
-        → (id : Id) × (answered_id kind ≡ Some id) × (sent ≡ plain_id id)
+        → (id : Id) × (answered_id kind ≡ Some id) × (sent.id ≡ plain_id id)
     found None a = absurd (moved (grind only a))
-    found (Some id) a = judge id a (same_id sent (plain_id id)) refl
+    found (Some id) a = judge id a (same_id sent.id (plain_id id)) refl
 
 -- Its answer always ends it.
-pub its_answer_ends : (sent id : Id) (result : Option InitializeResult) → same_id sent (plain_id id) ≡ true
+pub its_answer_ends : (sent : SentId) (id : Id) (result : Option InitializeResult) → same_id sent.id (plain_id id) ≡ true
     → client_answered (Waiting sent) (Response id) result ≡ cond (usable result) (Accepted, true) (Closed, false)
 its_answer_ends sent id result h = ap (λ b. cond b (cond (usable result) (Accepted, true) (Closed, false)) (Waiting sent, false)) h
 
 -- The loss of another request does not end it either.
-pub other_loss_waits : (sent other : Id) → same_id sent (plain_id other) ≡ false
+pub other_loss_waits : (sent : SentId) (other : Id) → same_id sent.id (plain_id other) ≡ false
     → client_failed (Waiting sent) other ≡ Waiting sent
 other_loss_waits sent other h = grind only h
 
@@ -150,9 +139,9 @@ answer_never_opens Open _ _ _ = refl
 answer_never_opens Idle _ _ h = absurd (cc only h)
 answer_never_opens Accepted _ _ h = absurd (cc only h)
 answer_never_opens Closed _ _ h = absurd (cc only h)
-answer_never_opens (Waiting sent) kind result h = go (is_the_id sent (answered_id kind)) refl (usable result) refl
+answer_never_opens (Waiting sent) kind result h = go (is_the_id sent.id (answered_id kind)) refl (usable result) refl
   where
-    go : (b : Bool) → is_the_id sent (answered_id kind) ≡ b → (u : Bool) → usable result ≡ u → Waiting sent ≡ Open
+    go : (b : Bool) → is_the_id sent.id (answered_id kind) ≡ b → (u : Bool) → usable result ≡ u → Waiting sent ≡ Open
     go true m true u = absurd (grind only (m, u, h))
     go true m false u = absurd (grind only (m, u, h))
     go false m _ _ = absurd (grind only (m, h))
@@ -160,16 +149,36 @@ answer_never_opens (Waiting sent) kind result h = go (is_the_id sent (answered_i
 pub accepted_by_answer : (state : ClientState) (kind : Kind) (result : Option InitializeResult)
     → (client_answered state kind result).0 ≡ Accepted
     → (state ≡ Accepted)
-      ⊎ ((sent : Id) × (state ≡ Waiting sent) × (is_the_id sent (answered_id kind) ≡ true) × (usable result ≡ true))
+      ⊎ ((sent : SentId) × (state ≡ Waiting sent) × (is_the_id sent.id (answered_id kind) ≡ true) × (usable result ≡ true))
 accepted_by_answer Accepted _ _ _ = inl refl
 accepted_by_answer Idle _ _ h = absurd (cc only h)
 accepted_by_answer Open _ _ h = absurd (cc only h)
 accepted_by_answer Closed _ _ h = absurd (cc only h)
-accepted_by_answer (Waiting sent) kind result h = go (is_the_id sent (answered_id kind)) refl (usable result) refl
+accepted_by_answer (Waiting sent) kind result h = go (is_the_id sent.id (answered_id kind)) refl (usable result) refl
   where
-    go : (b : Bool) → is_the_id sent (answered_id kind) ≡ b → (u : Bool) → usable result ≡ u
+    go : (b : Bool) → is_the_id sent.id (answered_id kind) ≡ b → (u : Bool) → usable result ≡ u
         → (Waiting sent ≡ Accepted)
-          ⊎ ((s : Id) × (Waiting sent ≡ Waiting s) × (is_the_id s (answered_id kind) ≡ true) × (usable result ≡ true))
+          ⊎ ((s : SentId) × (Waiting sent ≡ Waiting s) × (is_the_id s.id (answered_id kind) ≡ true) × (usable result ≡ true))
     go true m true u = inr (sent, refl, m, u)
     go true m false u = absurd (grind only (m, u, h))
     go false m _ _ = absurd (grind only (m, h))
+
+-- ---- What the upstream sends
+
+-- Only a request is served, and only a notification is heeded. So what is served is due an answer, and
+-- nothing else is.
+pub client_serves_requests : (state : ClientState) (kind : Kind) → received_as state kind ≡ Serve
+    → (id : Id) × (name : _) × (kind ≡ Request id name)
+client_serves_requests _ (Request id name) _ = (id, name, refl)
+client_serves_requests Open (Notification name) h = go (is_news (route name)) refl
+  where
+    go : (b : Bool) → is_news (route name) ≡ b
+        → (id : Id) × (other : _) × (Notification name ≡ Request id other)
+    go true b = absurd (grind only (b, h))
+    go false b = absurd (grind only (b, h))
+client_serves_requests Idle (Notification _) h = absurd (cc only h)
+client_serves_requests (Waiting _) (Notification _) h = absurd (cc only h)
+client_serves_requests Accepted (Notification _) h = absurd (cc only h)
+client_serves_requests Closed (Notification _) h = absurd (cc only h)
+client_serves_requests _ (Response _) h = absurd (cc only h)
+client_serves_requests _ (Failure _ _ _) h = absurd (cc only h)

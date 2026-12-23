@@ -1,0 +1,182 @@
+-- Theorems about `receive`: what the gateway does with the body of a `POST`.
+
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, false, length, ltb, not, refl, true, ℕ, ◌&&◌, ◌++◌, ◌||◌,
+    ◌≡◌, ◌∷◌, ◌-ℤ◌, pos
+from std.Path use ap, sym, ◌∙◌
+from Rattle.json.specs.Keys use has_duplicate_keys
+from Rattle.json.specs.Rfc8259 use
+    JsonValue, get, jarr, jbool, jnull, jnum, jobj, jstr, parse_limited
+from Rattle.mcp.specs.Classify use fault_code, is_empty, optional_id, reason_code, request_id, some_id
+from Rattle.mcp.specs.Gateway use
+    asked, known_id, numbered, post_judged, post_value, posted, receive, repeats_in_object, stateless, unreadable
+from Rattle.mcp.specs.Lemmas.Ranges use ParamRead, tool_params_read
+from Rattle.mcp.specs.Lemmas.Reading use fits
+from Rattle.mcp.specs.Lemmas.States use alone_serves
+from Rattle.mcp.specs.Lifecycle use class_of, is_page, is_prompt_get, is_resource_read, is_tool_call, route
+from Rattle.mcp.specs.Lifecycle use fits as params_fit
+from Rattle.mcp.specs.Message use params_at
+from Rattle.mcp.specs.Names use
+    arguments-text, initialize-text, method-text, notifications-prefix, params-text, ping-text, prompts-get-text,
+    prompts-list-text, resources-list-text, resources-read-text, tools-call-text, tools-list-text, two-text,
+    v2026-07-28-text
+from Rattle.mcp.specs.Params use is_absent, params_of, starts_with, tool_params
+from Rattle.json.specs.Keys use same_bytes
+from Rattle.mcp.types use
+    BadVersion, DuplicateMember, EmptyMethod, Id, Ignore, InvalidParams, Limits, Marked, Meta, NotJson, NullId, Params,
+    Reason, Received, Refuse, Serve, Span, TooLarge, ToolCall, ToolsCall, V20250326, V20260728, Verdict, Version
+
+-- ---- From the text to the value
+
+pub received_value : (limits : Limits) (per_request : Bool) (text : List ℕ) (v : JsonValue)
+    → parse_limited limits.max_depth limits.max_message text ≡ Some v → repeats_in_object v ≡ false
+    → receive limits per_request text ≡ posted limits per_request text v
+received_value limits per_request text v h once =
+  ap (λ b. cond b (unreadable per_request TooLarge)
+        (post_value limits per_request text (parse_limited limits.max_depth limits.max_message text))) (fits limits text v h)
+    ∙ ap (post_value limits per_request text) h
+    ∙ ap (λ b. cond b (unreadable per_request DuplicateMember) (posted limits per_request text v)) once
+
+-- An object that repeats a name, at any depth, is not read, and no id is echoed.
+pub repeated_name_unread : (limits : Limits) (per_request : Bool) (text : List ℕ) (v : JsonValue)
+    → parse_limited limits.max_depth limits.max_message text ≡ Some v → repeats_in_object v ≡ true
+    → receive limits per_request text ≡ unreadable per_request DuplicateMember
+repeated_name_unread limits per_request text v h twice =
+  ap (λ b. cond b (unreadable per_request TooLarge)
+        (post_value limits per_request text (parse_limited limits.max_depth limits.max_message text))) (fits limits text v h)
+    ∙ ap (post_value limits per_request text) h
+    ∙ ap (λ b. cond b (unreadable per_request DuplicateMember) (posted limits per_request text v)) twice
+
+-- The codes that go with it: -32700 with the headers of a version with a handshake, and -32600 with those of
+-- 2026-07-28. What is no JSON is -32700 with both.
+pub unread_codes :
+    (reason_code (unreadable false DuplicateMember).version DuplicateMember ≡ (pos 0 -ℤ pos 32700))
+    × (reason_code (unreadable true DuplicateMember).version DuplicateMember ≡ (pos 0 -ℤ pos 32600))
+    × (reason_code (unreadable false NotJson).version NotJson ≡ (pos 0 -ℤ pos 32700))
+    × (reason_code (unreadable true NotJson).version NotJson ≡ (pos 0 -ℤ pos 32700))
+unread_codes = (refl, refl, refl, refl)
+
+-- ---- Requests of the versions with a handshake
+
+read_id_is_there : (limits : Limits) (idv : JsonValue) (id : Id) → request_id limits idv ≡ Ok id
+    → is_absent (Some idv) ≡ false
+read_id_is_there _ (jstr _) _ _ = refl
+read_id_is_there _ (jnum _) _ _ = refl
+read_id_is_there _ jnull _ h = absurd (cc only h)
+read_id_is_there _ (jbool _) _ h = absurd (cc only h)
+read_id_is_there _ (jarr _) _ h = absurd (cc only h)
+read_id_is_there _ (jobj _) _ h = absurd (cc only h)
+
+-- A request with an id, whose method is no notification, is judged by its method and its params alone. No state
+-- and no earlier message is asked for.
+pub request_judged : (limits : Limits) (idv : JsonValue) (id : Id) (method : List ℕ) (params : Params) (meta : Meta)
+    → request_id limits idv ≡ Ok id → is_empty method ≡ false → starts_with notifications-prefix method ≡ false
+    → post_judged limits V20250326 (Some (jstr two-text)) method (Some idv) params meta
+      ≡ (Some id, Ok (stateless (class_of (route method)) (params_fit (route method) params)))
+request_judged limits idv id method params meta h named request =
+  let verdict = stateless (class_of (route method)) (params_fit (route method) params) in
+  ap (λ b. cond b (known_id limits (Some idv), Err EmptyMethod)
+        (cond (is_absent (Some idv) || starts_with notifications-prefix method) (None, Ok Ignore)
+          (numbered (some_id (request_id limits idv)) verdict))) named
+    ∙ ap (λ b. cond (b || starts_with notifications-prefix method) (None, Ok Ignore)
+        (numbered (some_id (request_id limits idv)) verdict)) (read_id_is_there limits idv id h)
+    ∙ ap (λ b. cond b (None, Ok Ignore) (numbered (some_id (request_id limits idv)) verdict)) request
+    ∙ ap (λ r. numbered (some_id r) verdict) h
+
+-- What a body with this method, and with this id, is judged to be.
+abbrev pub Serves : Limits → JsonValue → Id → List ℕ → Params → Meta → Type 0
+Serves limits idv id method params meta =
+  post_judged limits V20250326 (Some (jstr two-text)) method (Some idv) params meta ≡ (Some id, Ok Serve)
+
+serves_fitting : (limits : Limits) (idv : JsonValue) (id : Id) (method : List ℕ) (params : Params) (meta : Meta)
+    → request_id limits idv ≡ Ok id → is_empty method ≡ false → starts_with notifications-prefix method ≡ false
+    → stateless (class_of (route method)) (params_fit (route method) params) ≡ Serve
+    → Serves limits idv id method params meta
+serves_fitting limits idv id method params meta h named request served =
+  request_judged limits idv id method params meta h named request
+    ∙ ap (λ (verdict : Verdict). (Some id, Ok verdict)) served
+
+-- `initialize` and `ping` are served whenever they come and whatever their params are.
+pub initialize_always : (limits : Limits) (idv : JsonValue) (id : Id) (params : Params) (meta : Meta)
+    → request_id limits idv ≡ Ok id → Serves limits idv id initialize-text params meta
+initialize_always limits idv id params meta h = serves_fitting limits idv id initialize-text params meta h refl refl refl
+
+pub ping_always : (limits : Limits) (idv : JsonValue) (id : Id) (params : Params) (meta : Meta)
+    → request_id limits idv ≡ Ok id → Serves limits idv id ping-text params meta
+ping_always limits idv id params meta h = serves_fitting limits idv id ping-text params meta h refl refl refl
+
+-- Every method of tools, prompts and resources is served on the first request, if its params read.
+pub work_at_once : (limits : Limits) (idv : JsonValue) (id : Id) (params : Params) (meta : Meta)
+    → request_id limits idv ≡ Ok id
+    → (is_page params ≡ true → Serves limits idv id tools-list-text params meta)
+      × (is_tool_call params ≡ true → Serves limits idv id tools-call-text params meta)
+      × (is_prompt_get params ≡ true → Serves limits idv id prompts-get-text params meta)
+      × (is_resource_read params ≡ true → Serves limits idv id resources-read-text params meta)
+      × Serves limits idv id prompts-list-text params meta
+      × Serves limits idv id resources-list-text params meta
+work_at_once limits idv id params meta h =
+  (λ f. serves_fitting limits idv id tools-list-text params meta h refl refl (fitting (is_page params) f),
+    λ f. serves_fitting limits idv id tools-call-text params meta h refl refl (fitting (is_tool_call params) f),
+    λ f. serves_fitting limits idv id prompts-get-text params meta h refl refl (fitting (is_prompt_get params) f),
+    λ f. serves_fitting limits idv id resources-read-text params meta h refl refl (fitting (is_resource_read params) f),
+    serves_fitting limits idv id prompts-list-text params meta h refl refl refl,
+    serves_fitting limits idv id resources-list-text params meta h refl refl refl)
+  where
+    fitting : (b : Bool) → b ≡ true → cond b Serve (Refuse InvalidParams) ≡ Serve
+    fitting b f = ap (λ x. cond x Serve (Refuse InvalidParams)) f
+
+-- ---- Notifications
+
+-- In the versions with a handshake a body whose id is null, or whose method starts with "notifications/", is a
+-- notification. It is not answered, whatever its id is.
+pub null_id_unanswered : (limits : Limits) (method : List ℕ) (params : Params) (meta : Meta) → is_empty method ≡ false
+    → post_judged limits V20250326 (Some (jstr two-text)) method (Some jnull) params meta ≡ (None, Ok Ignore)
+null_id_unanswered limits method _ meta named =
+  ap (λ b. cond b (None, Err EmptyMethod) (None, Ok Ignore)) named
+
+prefixed : (rest : List ℕ) → (is_empty (notifications-prefix ++ rest) ≡ false)
+    × (starts_with notifications-prefix (notifications-prefix ++ rest) ≡ true)
+prefixed rest = (grind, grind)
+
+pub notifications_unanswered : (limits : Limits) (rest : List ℕ) (id : Option JsonValue) (params : Params) (meta : Meta)
+    → post_judged limits V20250326 (Some (jstr two-text)) (notifications-prefix ++ rest) id params meta
+      ≡ (None, Ok Ignore)
+notifications_unanswered limits rest id _ meta =
+  grind only (post_judged, (prefixed rest).0, (prefixed rest).1)
+
+-- In 2026-07-28 only a body without "id" is one. An id that is null is refused, and is not echoed.
+pub null_id_refused : (limits : Limits) (method : List ℕ) (params : Params) (meta : Meta) → is_empty method ≡ false
+    → post_judged limits V20260728 (Some (jstr two-text)) method (Some jnull) params meta ≡ (None, Err NullId)
+null_id_refused limits method _ meta named = ap (λ b. cond b (None, Err EmptyMethod) (None, Err NullId)) named
+
+pub no_id_unanswered : (limits : Limits) (version : Version) (method : List ℕ) (params : Params) (meta : Meta)
+    → is_empty method ≡ false
+    → post_judged limits version (Some (jstr two-text)) method None params meta ≡ (None, Ok Ignore)
+no_id_unanswered limits version method _ meta named = grind only (post_judged, named)
+
+-- ---- 2026-07-28
+
+-- What is served in that revision names it in its "_meta".
+pub modern_serves_marked : (meta : Meta) (method : List ℕ) (params : Params)
+    → asked V20260728 meta (class_of (route method)) (params_fit (route method) params) ≡ Serve
+    → (version : List ℕ) × (meta ≡ Marked version) × (same_bytes version v2026-07-28-text ≡ true)
+modern_serves_marked meta method params h =
+  (alone_serves meta (class_of (route method)) (params_fit (route method) params) h).0
+
+-- ---- The arguments of a tool call
+
+-- The range of the arguments holds the value that the parser read for them.
+pub received_arguments_read : (limits : Limits) (per_request : Bool) (text : List ℕ) (v : JsonValue)
+    (name : List ℕ) (arguments : Option Span)
+    → parse_limited limits.max_depth limits.max_message text ≡ Some v → repeats_in_object v ≡ false
+    → route (receive limits per_request text).method ≡ ToolsCall
+    → (receive limits per_request text).params ≡ ToolCall name arguments
+    → ParamRead limits text arguments-text arguments
+received_arguments_read limits per_request text v name arguments h once method params =
+  let whole = received_value limits per_request text v h once in
+  let routed : route (posted limits per_request text v).method ≡ ToolsCall =
+      sym (ap (λ (r : Received). route r.method) whole) ∙ method in
+  let typed : (posted limits per_request text v).params ≡ ToolCall name arguments =
+      sym (ap (λ (r : Received). r.params) whole) ∙ params in
+  tool_params_read limits text v name arguments h
+    (sym (ap (params_of limits text (params_at text v) (get v params-text)) routed) ∙ typed)

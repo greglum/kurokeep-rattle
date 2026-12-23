@@ -1,0 +1,193 @@
+-- An id that is sent comes back as the same id, and every id that is recorded can be taken out again.
+
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, false, length, ltb, not, refl, true, ℕ, ◌&&◌, ◌++◌,
+    ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+from std.Path use ap, sym, ◌∙◌
+from Rattle.json.specs.Keys use same_bytes
+from Rattle.json.specs.Lemmas.Limits use parse_limited_print
+from Rattle.json.specs.Rfc8259 use
+    JsonValue, is_valid_number, is_valid_utf8, is_valid_value, jnum, jobj, jonil, json_depth, jstr, parse_limited, print
+from Rattle.mcp.specs.Classify use and_then, answered, classify, is_integer_text, request_id
+from Rattle.mcp.specs.Lemmas.Bytes use same_bytes_self
+from Rattle.mcp.specs.Lemmas.Ids use completed_is_gone, same_id_equal
+from Rattle.mcp.specs.Lemmas.Messages use written_is_read
+from Rattle.mcp.specs.Message use message_of, read, read_upstream
+from Rattle.mcp.specs.Names use minus-zero-text
+from Rattle.mcp.specs.Outstanding use
+    Cancel, Complete, Register, Step, after_step, after_steps, holds, is_minus_zero, may_register, may_send_id, plain_id,
+    registered, same_id, without
+from Rattle.mcp.specs.Write use id_value, response_value, written
+from Rattle.mcp.types use Id, Kind, Limits, Number, Reason, Response, Text
+
+-- ---- An id alone
+
+pub sent_is_accepted : (limits : Limits) (id : Id) → may_send_id limits id ≡ true
+    → request_id limits (id_value id) ≡ Ok id
+sent_is_accepted limits (Number text) h = grind only h
+sent_is_accepted limits (Text text) h = grind only h
+
+pub sent_is_valid : (limits : Limits) (id : Id) → may_send_id limits id ≡ true → is_valid_value (id_value id) ≡ true
+sent_is_valid limits (Number text) h = grind only h
+sent_is_valid limits (Text text) h = grind only h
+
+flat : (id : Id) (d : ℕ) → json_depth (id_value id) ≤ d
+flat (Number _) d = omega
+flat (Text _) d = omega
+
+-- Every id that may be sent is written, and the text is read back as the same id: a number as the same number
+-- and a string as the same string. The one condition is that the text is within the size limit.
+pub sent_is_read : (limits : Limits) (id : Id) → may_send_id limits id ≡ true
+    → length (print (id_value id)) ≤ limits.max_message
+    → (value : JsonValue)
+      × (parse_limited limits.max_depth limits.max_message (print (id_value id)) ≡ Some value)
+      × (request_id limits value ≡ Ok id)
+sent_is_read limits id h short =
+  (id_value id,
+    parse_limited_print limits.max_depth limits.max_message (id_value id) (sent_is_valid limits id h)
+      (flat id limits.max_depth) short,
+    sent_is_accepted limits id h)
+
+-- ---- The answer to it
+
+-- The least that an upstream can answer: {"jsonrpc":"2.0","id":...,"result":{}}.
+abbrev pub least_answer : Id → JsonValue
+least_answer id = response_value id (jobj jonil)
+
+answer_value : (limits : Limits) (id : Id) → request_id limits (id_value id) ≡ Ok id
+    → classify limits (least_answer id) ≡ Ok (Response id)
+answer_value limits (Number text) h = ap (λ r. and_then r (λ found. answered found (jobj jonil))) h
+answer_value limits (Text text) h = ap (λ r. and_then r (λ found. answered found (jobj jonil))) h
+
+answer_valid : (id : Id) → is_valid_value (id_value id) ≡ true → is_valid_value (least_answer id) ≡ true
+answer_valid (Number text) h = ap (λ b. b && true) h
+answer_valid (Text text) h = ap (λ b. b && true) h
+
+answer_depth : (id : Id) (d : ℕ) → 2 ≤ d → json_depth (least_answer id) ≤ d
+answer_depth (Number _) d h = h
+answer_depth (Text _) d h = h
+
+-- An answer to an id that may be sent is written, and the client reads it as the answer to that id.
+pub sent_is_answered : (limits : Limits) (id : Id) → may_send_id limits id ≡ true → 2 ≤ limits.max_depth
+    → length (print (least_answer id)) ≤ limits.max_message
+    → read_upstream limits (print (least_answer id))
+      ≡ Ok (message_of limits (print (least_answer id)) (least_answer id) (Response id))
+sent_is_answered limits id h deep short =
+  let kind = answer_value limits id (sent_is_accepted limits id h) in
+  let valid = answer_valid id (sent_is_valid limits id h) in
+  let level = answer_depth id limits.max_depth deep in
+  let sealed : written limits (least_answer id) ≡ Ok (print (least_answer id)) =
+      grind only (written, kind, valid, level, short) in
+  let back = written_is_read limits (least_answer id) (print (least_answer id)) sealed in
+  let same : back.0 ≡ Response id = cc only (sym back.1 ∙ kind) in
+  back.3 ∙ ap (λ k. Ok (message_of limits (print (least_answer id)) (least_answer id) k)) same
+
+-- ---- What is recorded
+
+-- Written as a number or a string that JSON has, and not "-0".
+abbrev pub is_plain : Id → Bool
+is_plain (Number text) = is_integer_text text && not (same_bytes text minus-zero-text)
+is_plain (Text text) = is_valid_utf8 text
+
+abbrev pub all_plain : List Id → Bool
+all_plain [] = true
+all_plain (first ∷ rest) = is_plain first && all_plain rest
+
+sent_is_plain : (limits : Limits) (id : Id) → may_send_id limits id ≡ true → is_plain id ≡ true
+sent_is_plain limits (Number text) h = grind only h
+sent_is_plain limits (Text text) h = grind only h
+
+added_plain : (ids : List Id) (id : Id) → all_plain ids ≡ true → is_plain id ≡ true → all_plain (ids ++ [ id ]) ≡ true
+added_plain [] id _ h = grind only h
+added_plain (x ∷ rest) id hs h =
+  let ih = added_plain rest id (grind only hs) h in
+  grind only (ih, hs)
+
+fewer_plain : (ids : List Id) (id : Id) → all_plain ids ≡ true → all_plain (without ids id) ≡ true
+fewer_plain [] _ _ = refl
+fewer_plain (x ∷ rest) id hs =
+  let ih = fewer_plain rest id (grind only hs) in
+  go ih (same_id x id) refl
+  where
+    go : all_plain (without rest id) ≡ true → (b : Bool) → same_id x id ≡ b → all_plain (without (x ∷ rest) id) ≡ true
+    go ih true m = grind only (ih, m)
+    go ih false m = grind only (ih, m, hs)
+
+step_plain : (ids : List Id) (step : Step) → all_plain ids ≡ true → all_plain (after_step ids step) ≡ true
+step_plain ids (Complete id) h = fewer_plain ids (plain_id id) h
+step_plain ids (Cancel id) h = fewer_plain ids (plain_id id) h
+step_plain ids (Register limits max id) h = go (may_register limits max ids id) refl
+  where
+    go : (b : Bool) → may_register limits max ids id ≡ b → all_plain (registered limits max ids id) ≡ true
+    go true m = grind only (m, added_plain ids id h (sent_is_plain limits id (grind only m)))
+    go false m = grind only (m, h)
+
+steps_plain : (ids : List Id) (steps : List Step) → all_plain ids ≡ true → all_plain (after_steps ids steps) ≡ true
+steps_plain _ [] h = h
+steps_plain ids (step ∷ rest) h = steps_plain (after_step ids step) rest (step_plain ids step h)
+
+-- Whatever is registered, completed and cancelled, in any order: every id that is outstanding can be written and
+-- is not "-0".
+pub always_plain : (steps : List Step) → all_plain (after_steps [] steps) ≡ true
+always_plain steps = steps_plain [] steps refl
+
+plain_stays : (id : Id) → is_plain id ≡ true → plain_id id ≡ id
+plain_stays (Number text) h = grind only h
+plain_stays (Text _) _ = refl
+
+held_is_plain : (ids : List Id) (id : Id) → all_plain ids ≡ true → holds ids id ≡ true → is_plain id ≡ true
+held_is_plain [] _ _ h = absurd (cc only h)
+held_is_plain (x ∷ rest) id hs h = go (held_is_plain rest id (grind only hs)) (same_id x id) refl
+  where
+    go : (holds rest id ≡ true → is_plain id ≡ true) → (b : Bool) → same_id x id ≡ b → is_plain id ≡ true
+    go _ true m = sym (ap is_plain (same_id_equal x id m)) ∙ grind only hs
+    go later false m = later (grind only (m, h))
+
+pub minus_zero_never_held : (steps : List Step) → holds (after_steps [] steps) (Number minus-zero-text) ≡ false
+minus_zero_never_held steps = go (holds (after_steps [] steps) (Number minus-zero-text)) refl
+  where
+    go : (b : Bool) → holds (after_steps [] steps) (Number minus-zero-text) ≡ b
+        → holds (after_steps [] steps) (Number minus-zero-text) ≡ false
+    go false h = h
+    go true h =
+      absurd (cc only (held_is_plain (after_steps [] steps) (Number minus-zero-text) (always_plain steps) h))
+
+-- Every id that is outstanding is found by an answer that has it, and is gone after that: no slot is lost.
+pub always_removable : (steps : List Step) (id : Id) → holds (after_steps [] steps) id ≡ true
+    → (holds (after_steps [] steps) (plain_id id) ≡ true)
+      × (holds (after_step (after_steps [] steps) (Complete id)) id ≡ false)
+always_removable steps id h =
+  let ids = after_steps [] steps in
+  let same = plain_stays id (held_is_plain ids id (always_plain steps) h) in
+  (ap (holds ids) same ∙ h, ap (λ x. holds (without ids x) id) same ∙ completed_is_gone ids id)
+
+itself : (id : Id) → same_id id id ≡ true
+itself (Number text) = same_bytes_self text
+itself (Text text) = same_bytes_self text
+
+held_when_added : (ids : List Id) (id : Id) → holds (ids ++ [ id ]) id ≡ true
+held_when_added [] id = grind only (itself id)
+held_when_added (x ∷ rest) id = grind only (held_when_added rest id)
+
+-- An id that `register` takes is outstanding, and an answer that has it takes it out.
+pub registered_is_removed : (limits : Limits) (max : ℕ) (ids : List Id) (id : Id)
+    → may_register limits max ids id ≡ true
+    → (holds (registered limits max ids id) (plain_id id) ≡ true)
+      × (holds (without (registered limits max ids id) (plain_id id)) id ≡ false)
+registered_is_removed limits max ids id h =
+  let may : may_send_id limits id ≡ true = grind only h in
+  let same = plain_stays id (sent_is_plain limits id may) in
+  let made : registered limits max ids id ≡ ids ++ [ id ] = ap (λ b. cond b (ids ++ [ id ]) ids) h in
+  (ap (holds (registered limits max ids id)) same ∙ ap (λ xs. holds xs id) made ∙ held_when_added ids id,
+    ap (λ x. holds (without (registered limits max ids id) x) id) same
+      ∙ completed_is_gone (registered limits max ids id) id)
+
+-- An id that is no UTF-8 is not recorded. For example the one byte 0xFF.
+pub no_utf8_not_registered : (limits : Limits) (max : ℕ) (ids : List Id) (text : List ℕ)
+    → is_valid_utf8 text ≡ false → registered limits max ids (Text text) ≡ ids
+no_utf8_not_registered limits max ids text h =
+  let no : may_register limits max ids (Text text) ≡ false = grind only (may_register, h) in
+  ap (λ b. cond b (ids ++ [ Text text ]) ids) no
+
+pub byte_ff_not_registered : (limits : Limits) (max : ℕ) → registered limits max [] (Text [ 0xFF ]) ≡ []
+byte_ff_not_registered limits max = no_utf8_not_registered limits max [] [ 0xFF ] refl

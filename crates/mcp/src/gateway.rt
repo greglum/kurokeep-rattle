@@ -1,0 +1,183 @@
+//! What the gateway does with the body of one `POST`: `receive`. The gateway has no sessions. Each body is
+//! judged alone, so any method is served on the first request, and `initialize` may be repeated.
+
+use json::Value;
+
+use crate::classify::{is_object, is_version, optional_id, text_of};
+use crate::lifecycle::{alone, class_of, fits, route};
+use crate::params::{is_absent, meta_of, params_of, starts_with};
+use crate::read::params_span;
+use crate::versions::has_handshake;
+use crate::{Class, Fault, Id, Limits, Meta, Params, Reason, Received, Verdict, Version};
+
+/// Whether some name in "_meta" starts with "io.modelcontextprotocol/".
+#[total]
+fn marks(meta: &Meta) -> bool
+    ensures { result ≡ specs.marks meta.now }
+{
+    match meta {
+        Meta::Unmarked => return false,
+        _ => return true,
+    }
+}
+
+/// The version to answer in. `per_request`: the headers are those of 2026-07-28.
+#[total]
+fn answer_version(per_request: bool) -> Version
+    ensures { result ≡ specs.answer_version per_request }
+{
+    if per_request {
+        return Version::V20260728;
+    }
+    Version::V20250326
+}
+
+/// A body that is not read. Only the headers say which version it has.
+#[total]
+fn unreadable(per_request: bool, reason: Reason) -> Received
+    ensures { result ≡ specs.unreadable per_request reason }
+{
+    Received {
+        version: answer_version(per_request),
+        id: None,
+        method: Vec::new(),
+        params: Params::NoParams,
+        meta: Meta::Unmarked,
+        verdict: Err(reason),
+    }
+}
+
+/// "method", or nothing if it is no string.
+#[total]
+fn method_text(method: Option<&Value>) -> Vec<u8>
+    ensures { result ≡ specs.method_text (specs.value_of method) }
+{
+    match text_of(method) {
+        Some(name) => return name,
+        None => return Vec::new(),
+    }
+}
+
+/// The id, if it is there and is a string or an integer.
+#[total]
+fn known_id(id: Option<&Value>, limits: Limits) -> Option<Id>
+    ensures { result ≡ specs.known_id limits (specs.value_of id) }
+{
+    match optional_id(id, limits) {
+        Ok(found) => return found,
+        Err(_) => return None,
+    }
+}
+
+/// Whether no answer is due. In a version with a handshake an id that is null says so too, and so does the
+/// name of the method.
+#[total]
+fn is_notice(version: Version, method: &[u8], id: Option<&Value>) -> bool
+    ensures { result ≡ specs.is_notice version method.now (specs.value_of id) }
+{
+    if has_handshake(version) {
+        return is_absent(id) || starts_with(method, b"notifications/");
+    }
+    id.is_none()
+}
+
+/// A request of a version with a handshake. "params" of `initialize` and `ping` are not looked at.
+#[total]
+fn stateless(class: Class, fit: bool) -> Verdict
+    ensures { result ≡ specs.stateless class fit }
+{
+    match class {
+        Class::Opening => return Verdict::Serve,
+        Class::Liveness => return Verdict::Serve,
+        Class::Work => {
+            if fit {
+                return Verdict::Serve;
+            }
+            return Verdict::Refuse(Fault::InvalidParams);
+        }
+        _ => return Verdict::Refuse(Fault::UnknownMethod),
+    }
+}
+
+#[total]
+fn asked(version: Version, meta: &Meta, class: Class, fit: bool) -> Verdict
+    ensures { result ≡ specs.asked version meta.now class fit }
+{
+    if has_handshake(version) {
+        return stateless(class, fit);
+    }
+    alone(meta, class, fit)
+}
+
+/// The id to answer with, and what to do. The envelope is judged first, then whether it is a notification,
+/// then the id, and then the request.
+#[total]
+fn judged(
+    version: Version,
+    jsonrpc: Option<&Value>,
+    method: &[u8],
+    id: Option<&Value>,
+    params: &Params,
+    meta: &Meta,
+    limits: Limits,
+) -> (Option<Id>, Result<Verdict, Reason>)
+    ensures {
+        result
+            ≡ specs.post_judged limits version (specs.value_of jsonrpc) method.now (specs.value_of id) params.now
+                meta.now
+    }
+{
+    if !is_version(jsonrpc) {
+        return (known_id(id, limits), Err(Reason::BadVersion));
+    }
+    if method.len() == 0 {
+        return (known_id(id, limits), Err(Reason::EmptyMethod));
+    }
+    if is_notice(version, method, id) {
+        return (None, Ok(Verdict::Ignore));
+    }
+    let name = route(method);
+    match optional_id(id, limits) {
+        Ok(Some(found)) => return (Some(found), Ok(asked(version, meta, class_of(name), fits(name, params)))),
+        Ok(None) => return (None, Ok(Verdict::Ignore)),
+        Err(reason) => return (None, Err(reason)),
+    }
+}
+
+/// A body that is one JSON value.
+#[total]
+fn posted(text: &[u8], value: &Value, per_request: bool, limits: Limits) -> Received
+    ensures { result ≡ specs.posted limits per_request text.now value.now }
+{
+    let given = json::get(value, b"params");
+    let meta = meta_of(given);
+    let version = answer_version(per_request || marks(&meta));
+    let method = method_text(json::get(value, b"method"));
+    let body = params_span(text, given);
+    let params = params_of(text, body, given, route(&method), limits);
+    let (id, verdict) =
+        judged(version, json::get(value, b"jsonrpc"), &method, json::get(value, b"id"), &params, &meta, limits);
+    Received { version, id, method, params, meta, verdict }
+}
+
+/// What the gateway does with the body of one `POST`. `per_request` says that the headers are those of
+/// revision 2026-07-28: there is "Mcp-Method" or "Mcp-Name", or "MCP-Protocol-Version" names a revision
+/// without a handshake. The body is of that revision too if its "_meta" is marked.
+#[total]
+pub fn receive(text: &[u8], per_request: bool, limits: Limits) -> Received
+    ensures { result ≡ specs.receive limits per_request text.now }
+{
+    let bounds = json::Limits { max_depth: limits.max_depth, max_size: limits.max_message };
+    match json::parse(text, bounds) {
+        Ok(value) => {
+            if is_object(&value) && json::has_duplicate_keys(&value) {
+                return unreadable(per_request, Reason::DuplicateMember);
+            }
+            return posted(text, &value, per_request, limits);
+        }
+        Err(e) => match e {
+            json::Error::SizeLimit => return unreadable(per_request, Reason::TooLarge),
+            _ => return unreadable(per_request, Reason::NotJson),
+        },
+    }
+}

@@ -1,7 +1,8 @@
 -- The params of the requests that are read here, and what "_meta" says about the protocol.
 
+from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, cond, eqb, false, leb, length, ltb, not, take, true, ℕ, ◌&&◌, ◌-◌, ◌||◌
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, not, take, true, ℕ, ◌&&◌, ◌-◌, ◌||◌, ◌∷◌
 from Rattle.json.specs.Rfc8259 use
     JsonObject, JsonValue, get, jarr, jbool, jnull, jnum, jobj, jocons, jonil, jstr
 from Rattle.json.specs.Keys use same_bytes
@@ -25,6 +26,45 @@ within max (Some text) = cond (ltb max (length text)) None (Some text)
 abbrev pub filled : ℕ → Option (List ℕ) → Option (List ℕ)
 filled _ None = None
 filled max (Some text) = cond (is_empty text || ltb max (length text)) None (Some text)
+
+-- A character that is white space in Unicode (the property White_Space), in UTF-8. Two bytes: U+0085 and
+-- U+00A0. Three: U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F and U+3000.
+abbrev pub is_white_1 : ℕ → Bool
+is_white_1 a = (leb 0x09 a && leb a 0x0D) || eqb a 0x20
+
+abbrev pub is_white_2 : ℕ → ℕ → Bool
+is_white_2 a b = eqb a 0xC2 && (eqb b 0x85 || eqb b 0xA0)
+
+abbrev pub is_white_3 : ℕ → ℕ → ℕ → Bool
+is_white_3 a b c =
+  (eqb a 0xE1 && eqb b 0x9A && eqb c 0x80)
+    || (eqb a 0xE2 && eqb b 0x80 && ((leb 0x80 c && leb c 0x8A) || eqb c 0xA8 || eqb c 0xA9 || eqb c 0xAF))
+    || (eqb a 0xE2 && eqb b 0x81 && eqb c 0x9F)
+    || (eqb a 0xE3 && eqb b 0x80 && eqb c 0x80)
+
+-- The bytes of the white space character at the start: 0 if there is none.
+abbrev pub white_width : List ℕ → ℕ
+white_width [] = 0
+white_width (a ∷ []) = cond (is_white_1 a) 1 0
+white_width (a ∷ b ∷ []) = cond (is_white_1 a) 1 (cond (is_white_2 a b) 2 0)
+white_width (a ∷ b ∷ c ∷ _) =
+  cond (is_white_1 a) 1 (cond (is_white_2 a b) 2 (cond (is_white_3 a b c) 3 0))
+
+-- Whether there is nothing but white space after the first `skip` bytes, which belong to a character that
+-- was seen.
+abbrev pub blank_after : (skip : ℕ) → List ℕ → Bool
+blank_after _ [] = true
+blank_after (suc skip) (_ ∷ rest) = blank_after skip rest
+blank_after zero (a ∷ rest) =
+  cond (eqb (white_width (a ∷ rest)) 0) false (blank_after (white_width (a ∷ rest) - 1) rest)
+
+abbrev pub is_blank : List ℕ → Bool
+is_blank text = blank_after 0 text
+
+-- A string within the limit that is not blank.
+abbrev pub visible : ℕ → Option (List ℕ) → Option (List ℕ)
+visible _ None = None
+visible max (Some text) = cond (ltb max (length text) || is_blank text) None (Some text)
 
 -- ---- Members of members
 
@@ -99,7 +139,7 @@ abbrev pub prompt_get : Option (List ℕ) → Option Span → Params
 prompt_get None _ = Invalid
 prompt_get (Some name) arguments = PromptGet name arguments
 
--- "name" is a string that is not empty.
+-- "name" of a tool is a string that is not empty, and "name" of a prompt one that is not blank.
 abbrev pub tool_params : Limits → List ℕ → Option (List ℕ × List ℕ) → Option JsonValue → Params
 tool_params limits text body params =
   let arguments = member_of_value params arguments-text in
@@ -112,7 +152,7 @@ abbrev pub prompt_params : Limits → List ℕ → Option (List ℕ × List ℕ)
 prompt_params limits text body params =
   let arguments = member_of_value params arguments-text in
   cond (arguments_fit arguments)
-    (prompt_get (filled limits.max_name (string_of (member_of_value params name-text)))
+    (prompt_get (visible limits.max_name (string_of (member_of_value params name-text)))
       (arguments_span text body arguments))
     Invalid
 
@@ -167,18 +207,18 @@ abbrev pub marked : Option (List ℕ) → Bool → Meta
 marked None _ = BadMeta
 marked (Some version) capabilities = cond capabilities (Marked version) BadMeta
 
-abbrev pub meta_value : Limits → Option JsonValue → Meta
-meta_value _ None = Unmarked
-meta_value _ (Some jnull) = Unmarked
-meta_value _ (Some (jbool _)) = Unmarked
-meta_value _ (Some (jnum _)) = Unmarked
-meta_value _ (Some (jstr _)) = Unmarked
-meta_value _ (Some (jarr _)) = Unmarked
-meta_value limits (Some (jobj ms)) =
+abbrev pub meta_value : Option JsonValue → Meta
+meta_value None = Unmarked
+meta_value (Some jnull) = Unmarked
+meta_value (Some (jbool _)) = Unmarked
+meta_value (Some (jnum _)) = Unmarked
+meta_value (Some (jstr _)) = Unmarked
+meta_value (Some (jarr _)) = Unmarked
+meta_value (Some (jobj ms)) =
   cond (is_marked ms)
-    (marked (within limits.max_info (string_of (get (jobj ms) meta-version-text)))
+    (marked (string_of (get (jobj ms) meta-version-text))
       (present_object (get (jobj ms) meta-capabilities-text)))
     Unmarked
 
-abbrev pub meta_of : Limits → Option JsonValue → Meta
-meta_of limits params = meta_value limits (member_of_value params meta-text)
+abbrev pub meta_of : Option JsonValue → Meta
+meta_of params = meta_value (member_of_value params meta-text)

@@ -8,7 +8,7 @@ fn number(text: &[u8]) -> Id {
 
 fn is_waiting(state: &ClientState, id: &[u8]) -> bool {
     match state {
-        ClientState::Waiting(found) => is_number(found, id),
+        ClientState::Waiting(sent) => is_number(sent.id(), id),
         _ => false,
     }
 }
@@ -50,11 +50,34 @@ fn a_handshake() {
     assert!(sent && is_open(&state));
     let (state, sent) = client_send(state, Method::ToolsCall);
     assert!(sent && is_open(&state));
-    assert!(client_receive(&state, false, Method::ToolsListChanged) == Verdict::Serve);
-    assert!(client_receive(&state, true, Method::Ping) == Verdict::Serve);
-    assert!(client_receive(&state, true, Method::ToolsCall) == Verdict::Refuse(Fault::UnknownMethod));
+    assert!(client_receive(&state, &message(LIST_CHANGED)) == Verdict::Heed);
+    assert!(client_receive(&state, &message(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}")) == Verdict::Serve);
+    assert!(client_receive(&state, &message(TOOLS_CALL)) == Verdict::Refuse(Fault::UnknownMethod));
+    assert!(client_receive(&state, &message(INITIALIZE_RESULT)) == Verdict::Ignore);
     let (state, sent) = client_send(state, Method::Initialize);
     assert!(!sent && is_open(&state));
+}
+
+// Nothing goes out before `initialize`, not even a ping.
+#[test]
+fn nothing_before_initialize() {
+    for method in [Method::Ping, Method::Initialize, Method::Initialized, Method::ToolsList] {
+        let (_, sent) = client_send(ClientState::Idle, method);
+        assert!(!sent);
+    }
+}
+
+// "serverInfo" is not needed, and one that does not read is no fault.
+#[test]
+fn an_answer_without_server_info() {
+    let bare = message(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}}}}");
+    let Some(info) = bare.initialize_result() else { panic!() };
+    assert!(info.server_name.is_none() && info.server_version.is_none() && info.tools);
+    let (state, good) = client_answer(waiting(), &bare);
+    assert!(good && is_accepted(&state));
+    let odd = message(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":7}}}");
+    let (state, good) = client_answer(waiting(), &odd);
+    assert!(good && is_accepted(&state));
 }
 
 // MCP, "Lifecycle", "Initialization": a client may ping before the server has answered.
@@ -106,9 +129,24 @@ fn broken_answers_name_their_request() {
     assert!(broken(b"oops").failed.is_none());
 }
 
+// Request 1 is outstanding, and the upstream sends something of its own with the id 1.
+#[test]
+fn what_is_no_answer_fails_nothing() {
+    let frames: [&[u8]; 5] = [
+        b"{\"id\":1}",
+        b"{\"jsonrpc\":\"2.0\",\"id\":1}",
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"metod\":\"ping\"}",
+        b"{\"id\":1,\"method\":\"ping\"}",
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":7}",
+    ];
+    for frame in frames {
+        assert!(broken(frame).failed.is_none());
+    }
+}
+
 #[test]
 fn outstanding_ids() {
-    let mut ids = Vec::new();
+    let mut ids = SentIds::new();
     assert!(register(&mut ids, number(b"1"), 2, DEFAULT_LIMITS));
     assert!(!register(&mut ids, number(b"1"), 2, DEFAULT_LIMITS));
     assert!(register(&mut ids, Id::Text(b"1".to_vec()), 2, DEFAULT_LIMITS));
@@ -124,7 +162,14 @@ fn outstanding_ids() {
 
 #[test]
 fn ids_that_may_not_be_sent() {
-    let mut ids = Vec::new();
+    let mut ids = SentIds::new();
+    // Bytes that are no UTF-8: a lone 0xFF, and a surrogate.
+    assert!(!register(&mut ids, Id::Text(b"\xff".to_vec()), 9, DEFAULT_LIMITS));
+    assert!(!register(&mut ids, Id::Text(b"\xed\xa0\x80".to_vec()), 9, DEFAULT_LIMITS));
+    let (_, sent) = client_start(ClientState::Idle, Id::Text(b"\xff".to_vec()), DEFAULT_LIMITS);
+    assert!(!sent);
+    assert!(register(&mut ids, Id::Text(b"\xc3\xa9".to_vec()), 9, DEFAULT_LIMITS));
+    assert!(complete(&mut ids, &Id::Text(b"\xc3\xa9".to_vec())));
     for text in [b"-0".to_vec(), b"1.5".to_vec(), b"01".to_vec(), b"".to_vec(), b"x".to_vec()] {
         assert!(!register(&mut ids, Id::Number(text), 9, DEFAULT_LIMITS));
     }

@@ -1,0 +1,127 @@
+-- What the gateway does with the body of one `POST`. It has no sessions, so there is no state here: any method
+-- is served on the first request, and `initialize` as often as it comes.
+
+from Rattle.json.specs.Keys use has_duplicate_keys
+from Rattle.json.specs.Rfc8259 use JsonValue, get, parse_limited
+from Rattle.mcp.specs.Classify use is_empty, is_object, is_version, optional_id, present, string_of
+from Rattle.mcp.specs.Lifecycle use alone, class_of, fits, route
+from Rattle.mcp.specs.Message use id_found, params_at
+from Rattle.mcp.specs.Names use id-text, jsonrpc-text, method-text, notifications-prefix, params-text
+from Rattle.mcp.specs.Params use is_absent, meta_of, params_of, starts_with
+from Rattle.mcp.specs.Versions use has_handshake
+from Rattle.mcp.types use
+    BadMeta, BadVersion, Class, Discovery, DuplicateMember, EmptyMethod, Id, Ignore, InvalidParams, Limits, Liveness,
+    Marked, Meta, NoParams, NoRequest, NotJson, Opening, Params, Reason, Received, Refuse, Serve, TooLarge,
+    UnknownMethod, Unmarked, V20250326, V20260728, Verdict, Version, Work
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, false, length, ltb, not, true, ℕ, ◌&&◌, ◌||◌
+
+-- ---- The version
+
+-- The headers name revision 2026-07-28, or the body carries its "_meta".
+abbrev pub marks : Meta → Bool
+marks Unmarked = false
+marks (Marked _) = true
+marks BadMeta = true
+
+abbrev pub answer_version : Bool → Version
+answer_version per_request = cond per_request V20260728 V20250326
+
+-- ---- A body that is not read
+--
+-- It is no JSON, or it is an object that repeats a name. Only the headers say which version it has, and no id
+-- is echoed.
+
+abbrev pub unreadable : Bool → Reason → Received
+unreadable per_request reason =
+  record {
+    version = answer_version per_request; id = None; method = []; params = NoParams; meta = Unmarked;
+    verdict = Err reason;
+  }
+
+-- ---- A body that is one JSON value
+--
+-- The checks, in this order. The first that applies decides.
+--
+-- | what                                             | handshake versions | 2026-07-28         |
+-- |--------------------------------------------------|--------------------|--------------------|
+-- | "jsonrpc" is not "2.0", or there is no "method"  | invalid request    | invalid request    |
+-- | "id" is left out                                 | notification       | notification       |
+-- | "id" is null                                     | notification       | invalid request    |
+-- | "method" starts with "notifications/"            | notification       | goes on            |
+-- | "id" is no string and no integer, or is too long | invalid request    | invalid request    |
+-- | initialize, ping                                 | serve              | unknown method (*) |
+-- | tools, prompts, resources; params fit            | serve              | serve (*)          |
+-- | tools, prompts, resources; params do not fit     | invalid params     | invalid params (*) |
+-- | server/discover                                  | unknown method     | serve (*)          |
+-- | any other method                                 | unknown method     | unknown method (*) |
+--
+-- (*) after "_meta" and its version: see `alone`.
+
+abbrev pub method_or_none : Option (List ℕ) → List ℕ
+method_or_none None = []
+method_or_none (Some name) = name
+
+abbrev pub method_text : Option JsonValue → List ℕ
+method_text method = method_or_none (string_of method)
+
+abbrev pub known_id : Limits → Option JsonValue → Option Id
+known_id limits id = id_found (optional_id limits id)
+
+abbrev pub is_notice : Version → List ℕ → Option JsonValue → Bool
+is_notice version method id =
+  cond (has_handshake version) (is_absent id || starts_with notifications-prefix method) (not (present id))
+
+abbrev pub stateless : Class → Bool → Verdict
+stateless Opening _ = Serve
+stateless Liveness _ = Serve
+stateless Work fit = cond fit Serve (Refuse InvalidParams)
+stateless Discovery _ = Refuse UnknownMethod
+stateless NoRequest _ = Refuse UnknownMethod
+
+abbrev pub asked : Version → Meta → Class → Bool → Verdict
+asked version meta class fit = cond (has_handshake version) (stateless class fit) (alone meta class fit)
+
+abbrev pub Judgment : Type 0
+Judgment = Option Id × Result Verdict Reason
+
+abbrev pub numbered : Result (Option Id) Reason → Verdict → Judgment
+numbered (Err reason) _ = (None, Err reason)
+numbered (Ok None) _ = (None, Ok Ignore)
+numbered (Ok (Some id)) verdict = (Some id, Ok verdict)
+
+abbrev pub post_judged
+  : Limits → Version → (jsonrpc : Option JsonValue) → (method : List ℕ) → (id : Option JsonValue) → Params → Meta
+    → Judgment
+post_judged limits version jsonrpc method id params meta =
+  cond (not (is_version (string_of jsonrpc))) (known_id limits id, Err BadVersion)
+    (cond (is_empty method) (known_id limits id, Err EmptyMethod)
+      (cond (is_notice version method id) (None, Ok Ignore)
+        (numbered (optional_id limits id)
+          (asked version meta (class_of (route method)) (fits (route method) params)))))
+
+abbrev pub posted : Limits → Bool → List ℕ → JsonValue → Received
+posted limits per_request text value =
+  let given = get value params-text in
+  let meta = meta_of given in
+  let version = answer_version (per_request || marks meta) in
+  let method = method_text (get value method-text) in
+  let params = params_of limits text (params_at text value) given (route method) in
+  let judgment = post_judged limits version (get value jsonrpc-text) method (get value id-text) params meta in
+  record {
+    version = version; id = judgment.0; method = method; params = params; meta = meta; verdict = judgment.1;
+  }
+
+-- Not only an object repeats names: so may one in an array. But an array is no request, whatever is in it.
+abbrev pub repeats_in_object : JsonValue → Bool
+repeats_in_object value = is_object value && has_duplicate_keys value
+
+abbrev pub post_value : Limits → Bool → List ℕ → Option JsonValue → Received
+post_value _ per_request _ None = unreadable per_request NotJson
+post_value limits per_request text (Some value) =
+  cond (repeats_in_object value) (unreadable per_request DuplicateMember) (posted limits per_request text value)
+
+abbrev pub receive : Limits → Bool → List ℕ → Received
+receive limits per_request text =
+  cond (ltb limits.max_message (length text)) (unreadable per_request TooLarge)
+    (post_value limits per_request text (parse_limited limits.max_depth limits.max_message text))

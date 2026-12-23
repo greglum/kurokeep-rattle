@@ -1,18 +1,20 @@
 -- Which refused messages are answered, and with which id.
 
 from RattleGenerated.Prelude use
-    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, false, not, refl, true, ℕ, ◌&&◌, ◌∷◌, ◌≡◌, ◌||◌
-from std.Path use ap, ◌∙◌
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, false, length, ltb, not, refl, true, ℕ, ◌&&◌, ◌∷◌, ◌≡◌, ◌||◌
+from std.Path use ap, sym, ◌∙◌
 from Rattle.json.specs.Rfc8259 use
     JsonArray, JsonObject, JsonValue, get, jarr, jbool, jnull, jnum, jobj, jstr, parse_limited
 from Rattle.json.specs.Keys use object_has_duplicate_keys
 from Rattle.mcp.specs.Classify use classify, members, params_fault, present
 from Rattle.mcp.specs.Lemmas.Reading use read_value
 from Rattle.mcp.specs.Message use
-    broken, broken_or, clear_id, fallen, judged, notification_fault, read, read_upstream, refusal, refused, repeats_name
+    broken, broken_or, clear_id, fallen, judged, notification_fault, read, read_upstream, refusal, refused, repeats_name, take_in,
+    unread
 from Rattle.mcp.specs.Names use error-text, id-text, jsonrpc-text, method-text, result-text
 from Rattle.mcp.types use
-    Answer, BadParams, Batch, DuplicateMember, EmptyMethod, Limits, MethodTooLong, Reason, ScalarParams, Silence
+    Answer, BadParams, Batch, Broken, DuplicateMember, EmptyMethod, Fallen, Id, Kind, Limits, Message, MethodTooLong,
+    NotJson, Reason, ScalarParams, Silence, TooLarge
 
 -- What `read` and `read_upstream` say of a text that parses and is refused.
 pub refused_read : (limits : Limits) (text : List ℕ) (v : JsonValue) (reason : Reason)
@@ -31,7 +33,8 @@ repeated_name limits ms h = ap (λ d. cond d (Err DuplicateMember) (members limi
 abbrev pub has_answer : JsonValue → Bool
 has_answer v = present (get v result-text) || present (get v error-text)
 
--- A response is never answered, whatever is wrong with it.
+-- A text that parses and is refused is not answered if it has "result" or "error" and no "method". Nothing is
+-- said of a text that does not parse: it is answered, whatever it was meant to be.
 pub response_silent : (limits : Limits) (text : List ℕ) (v : JsonValue) (reason : Reason)
     → parse_limited limits.max_depth limits.max_message text ≡ Some v → classify limits v ≡ Err reason
     → present (get v method-text) ≡ false → has_answer v ≡ true
@@ -84,21 +87,56 @@ response_names_request limits text v reason parsed refuses answers =
   (refused_read limits text v reason parsed refuses).1
     ∙ ap (λ a. Err (record {
           reason = reason;
-          failed = cond (present (get v method-text) && not a) None (clear_id limits v);
+          failed = cond a (clear_id limits v) None;
           is_answer = present (get v jsonrpc-text) && a;
         })) answers
     ∙ λ i. Err (record {
           reason = reason;
-          failed = cond (ends (present (get v method-text)) i) None (clear_id limits v);
+          failed = clear_id limits v;
           is_answer = whole (present (get v jsonrpc-text)) i;
         })
   where
-    ends : (b : Bool) → (b && false) ≡ false
-    ends true = refl
-    ends false = refl
     whole : (b : Bool) → (b && true) ≡ b
     whole true = refl
     whole false = refl
+
+-- A frame that fails a request is an answer: the text parses, and it has "result" or "error". So `{"id":1}`, or
+-- a request of the upstream that does not read, never fails the client's own request 1.
+pub failed_is_answer : (limits : Limits) (text : List ℕ) (b : Broken) (id : Id)
+    → read_upstream limits text ≡ Err b → b.failed ≡ Some id
+    → (v : JsonValue) × (parse_limited limits.max_depth limits.max_message text ≡ Some v) × (has_answer v ≡ true)
+failed_is_answer limits text b id h named = size (ltb limits.max_message (length text)) refl
+  where
+    Goal : Type 0
+    Goal = (v : JsonValue) × (parse_limited limits.max_depth limits.max_message text ≡ Some v) × (has_answer v ≡ true)
+    same : (f : Fallen) → take_in limits text ≡ Err f → (broken f).failed ≡ Some id
+    same f t =
+      let both : ◌≡◌ {A = Result Message Broken} (Err (broken f)) (Err b) = sym (ap broken_or t) ∙ h in
+      let one : broken f ≡ b = cc only both in
+      ap (λ (x : Broken). x.failed) one ∙ named
+    lone : (reason : Reason) → take_in limits text ≡ Err (unread reason) → Goal
+    lone reason t = absurd (cc only (same (unread reason) t))
+    answers : (v : JsonValue) → parse_limited limits.max_depth limits.max_message text ≡ Some v
+        → (reason : Reason) → take_in limits text ≡ Err (fallen limits v reason)
+        → (a : Bool) → has_answer v ≡ a → Goal
+    answers v p reason t true a = (v, p, a)
+    answers v p reason t false a =
+      let none : cond (has_answer v) (clear_id limits v) None ≡ None = ap (λ c. cond c (clear_id limits v) None) a in
+      absurd (cc only (sym none ∙ same (fallen limits v reason) t))
+    kinds : (v : JsonValue) → parse_limited limits.max_depth limits.max_message text ≡ Some v
+        → (r : Result Kind Reason) → classify limits v ≡ r → Goal
+    kinds v p (Err reason) c =
+      answers v p reason (read_value limits text v p ∙ ap (judged limits text v) c) (has_answer v) refl
+    kinds v p (Ok kind) c =
+      let taken = read_value limits text v p ∙ ap (judged limits text v) c in
+      absurd (cc only (sym (ap broken_or taken) ∙ h))
+    values : ltb limits.max_message (length text) ≡ false → (o : Option JsonValue)
+        → parse_limited limits.max_depth limits.max_message text ≡ o → Goal
+    values s None p = lone NotJson (grind only (s, p))
+    values s (Some v) p = kinds v p (classify limits v) refl
+    size : (b : Bool) → ltb limits.max_message (length text) ≡ b → Goal
+    size true s = lone TooLarge (grind only s)
+    size false s = values s (parse_limited limits.max_depth limits.max_message text) refl
 
 -- ---- "params"
 

@@ -2,7 +2,25 @@
 
 use crate::classify::{is_integer_text, owned};
 use crate::span::same;
-use crate::{Id, Limits};
+use crate::{Id, Limits, SentIds};
+
+impl SentIds {
+    /// No request is outstanding.
+    #[total]
+    pub fn new() -> SentIds
+        ensures { result.ids ≡ [] }
+    {
+        SentIds { ids: Vec::new() }
+    }
+
+    /// How many are outstanding.
+    #[total]
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.ids }
+    {
+        self.ids.len()
+    }
+}
 
 #[total]
 pub fn same_id(left: &Id, right: &Id) -> bool
@@ -57,7 +75,17 @@ pub fn answers(sent: &Id, found: &Id) -> bool
     same_id(sent, found)
 }
 
-/// Whether the id may be sent: `read` accepts it, and it is not the number -0.
+#[total]
+fn is_utf8(text: &[u8]) -> bool
+    ensures { result ≡ specs.is_valid_utf8 text.now }
+{
+    if utf8::validate(text) {
+        return true;
+    }
+    false
+}
+
+/// Whether the id may be sent: it can be written, `read` accepts it, and it is not the number -0.
 #[total]
 pub fn may_send_id(id: &Id, limits: Limits) -> bool
     ensures { result ≡ specs.may_send_id limits id.now }
@@ -72,7 +100,12 @@ pub fn may_send_id(id: &Id, limits: Limits) -> bool
             }
             return !is_minus_zero(id);
         }
-        Id::Text(text) => return text.len() <= limits.max_id,
+        Id::Text(text) => {
+            if !is_utf8(text) {
+                return false;
+            }
+            return text.len() <= limits.max_id;
+        }
     }
 }
 
@@ -80,20 +113,20 @@ pub fn may_send_id(id: &Id, limits: Limits) -> bool
 /// `max` ids are outstanding already, or if this one is. Never use an id twice in a session, even after
 /// its answer came: only the outstanding ids are known here.
 #[total]
-pub fn register(ids: &mut Vec<Id>, id: Id, max: usize, limits: Limits) -> bool
-    ensures answer { result ≡ specs.may_register limits max ids.old id }
-    ensures kept { ids.new ≡ specs.registered limits max ids.old id }
+pub fn register(sent: &mut SentIds, id: Id, max: usize, limits: Limits) -> bool
+    ensures answer { result ≡ specs.may_register limits max sent.old.ids id }
+    ensures kept { sent.new.ids ≡ specs.registered limits max sent.old.ids id }
 {
     if !may_send_id(&id, limits) {
         return false;
     }
-    if ids.len() >= max {
+    if sent.ids.len() >= max {
         return false;
     }
-    if holds(ids, &id) {
+    if holds(&sent.ids, &id) {
         return false;
     }
-    ids.push(id);
+    sent.ids.push(id);
     true
 }
 
@@ -116,23 +149,23 @@ fn take_out(ids: &mut Vec<Id>, id: &Id) -> bool
 
 /// Matches the id of a response. True once for each registered id: it is removed.
 #[total]
-pub fn complete(ids: &mut Vec<Id>, id: &Id) -> bool
-    ensures found { result ≡ specs.holds ids.old (specs.plain_id id.now) }
-    ensures removed { ids.new ≡ specs.without ids.old (specs.plain_id id.now) }
+pub fn complete(sent: &mut SentIds, id: &Id) -> bool
+    ensures found { result ≡ specs.holds sent.old.ids (specs.plain_id id.now) }
+    ensures removed { sent.new.ids ≡ specs.without sent.old.ids (specs.plain_id id.now) }
 {
     if is_minus_zero(id) {
         let zero = Id::Number(owned(b"0"));
-        return take_out(ids, &zero);
+        return take_out(&mut sent.ids, &zero);
     }
-    take_out(ids, id)
+    take_out(&mut sent.ids, id)
 }
 
 /// Gives up on a request. True if it was outstanding. A late answer to it then matches nothing. Never do
 /// this to `initialize`, which MCP does not let a client cancel.
 #[total]
-pub fn cancel(ids: &mut Vec<Id>, id: &Id) -> bool
-    ensures found { result ≡ specs.holds ids.old (specs.plain_id id.now) }
-    ensures removed { ids.new ≡ specs.without ids.old (specs.plain_id id.now) }
+pub fn cancel(sent: &mut SentIds, id: &Id) -> bool
+    ensures found { result ≡ specs.holds sent.old.ids (specs.plain_id id.now) }
+    ensures removed { sent.new.ids ≡ specs.without sent.old.ids (specs.plain_id id.now) }
 {
-    complete(ids, id)
+    complete(sent, id)
 }

@@ -8,6 +8,7 @@ mod answers;
 mod classify;
 mod client;
 mod codes;
+mod gateway;
 mod lifecycle;
 mod message;
 mod outstanding;
@@ -24,6 +25,7 @@ pub use codes::{
     code, fault_code, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR,
     UNSUPPORTED_VERSION,
 };
+pub use gateway::receive;
 pub use lifecycle::{route, serve, serve_alone};
 pub use outstanding::{cancel, complete, register};
 pub use probe::{called, probed};
@@ -43,9 +45,10 @@ pub struct Limits {
     pub max_id: usize,
     /// The most bytes in a method name.
     pub max_method: usize,
-    /// The most bytes in the name of a tool or a prompt.
+    /// The most bytes in the name of a tool or a prompt. A tool of an upstream has a prefixed name of up to
+    /// 180 bytes.
     pub max_name: usize,
-    /// The most bytes in a protocol version, and in "name" and "version" of a client or a server.
+    /// The most bytes in "protocolVersion", and in "name" and "version" of a client or a server.
     pub max_info: usize,
     /// The most bytes in the "uri" of a resource.
     pub max_uri: usize,
@@ -53,14 +56,14 @@ pub struct Limits {
     pub max_cursor: usize,
 }
 
-/// 1 MiB for a message, 64 levels, 128 bytes for an id, for a method name and for the name of a tool or
-/// a prompt, 256 for versions and names of clients and servers, 2,048 for a uri and 1,024 for a cursor.
+/// 1 MiB for a message, 64 levels, 1,024 bytes for an id, for the name of a tool or a prompt and for a
+/// cursor, 256 for a method name and for versions and names of clients and servers, and 2,048 for a uri.
 pub const DEFAULT_LIMITS: Limits = Limits {
     max_message: 1048576,
     max_depth: 64,
-    max_id: 128,
-    max_method: 128,
-    max_name: 128,
+    max_id: 1024,
+    max_method: 256,
+    max_name: 1024,
     max_info: 256,
     max_uri: 2048,
     max_cursor: 1024,
@@ -70,7 +73,7 @@ pub const DEFAULT_LIMITS: Limits = Limits {
 pub const DEFAULT_MAX_OUTSTANDING: usize = 64;
 
 /// The id of a request. A number is kept as its text, so it goes back as it came.
-#[derive(Drop)]
+#[derive(Clone, Drop)]
 pub enum Id {
     Number(Vec<u8>),
     Text(Vec<u8>),
@@ -146,8 +149,8 @@ pub enum Refusal {
 #[derive(Drop)]
 pub struct Broken {
     pub reason: Reason,
-    /// The outstanding request that fails with this message, if its id can be read. Hand it to
-    /// `complete`, and to `client_failed`.
+    /// The outstanding request that fails with this message: only if it has "result" or "error", and its id
+    /// can be read. Hand it to `complete`, and to `client_failed`.
     pub failed: Option<Id>,
     /// Whether it is JSON-RPC at all: it has "jsonrpc", and "result" or "error".
     pub is_answer: bool,
@@ -243,8 +246,9 @@ pub struct Message {
 #[derive(Drop)]
 pub struct InitializeResult {
     pub protocol_version: Vec<u8>,
-    pub server_name: Vec<u8>,
-    pub server_version: Vec<u8>,
+    /// "name" and "version" of "serverInfo". `None`: it is left out, is no string, or is too long.
+    pub server_name: Option<Vec<u8>>,
+    pub server_version: Option<Vec<u8>>,
     /// Whether it offers tools.
     pub tools: bool,
 }
@@ -292,11 +296,23 @@ pub enum ServerState {
     Ready,
 }
 
+/// The ids of the requests that are outstanding. Only `register` puts one in.
+#[derive(Drop)]
+pub struct SentIds {
+    ids: Vec<Id>,
+}
+
+/// The id of an `initialize` that was sent. Only `client_start` makes one.
+#[derive(Drop)]
+pub struct SentId {
+    id: Id,
+}
+
 #[derive(Drop)]
 pub enum ClientState {
     Idle,
     /// `initialize` was sent with this id.
-    Waiting(Id),
+    Waiting(SentId),
     /// The upstream's answer was accepted. `notifications/initialized` has to be sent.
     Accepted,
     /// `notifications/initialized` was sent.
@@ -320,14 +336,31 @@ pub enum Fault {
 /// What to do with a message.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
-    /// Act on it.
+    /// A request: act on it and answer it.
     Serve,
+    /// A notification: act on it. Do not answer it.
+    Heed,
     /// The client is ready: requests are served from now on. Do not answer it.
     Opened,
     /// Do not answer it and do not act on it.
     Ignore,
     /// Answer with an error.
     Refuse(Fault),
+}
+
+/// What the gateway does with the body of one `POST`. See `receive`.
+#[derive(Drop)]
+pub struct Received {
+    /// The version to answer in: 2025-03-26 or 2026-07-28.
+    pub version: Version,
+    /// The id to answer with. `None`: it is not known, or no answer is due.
+    pub id: Option<Id>,
+    /// "method". Empty if there is none.
+    pub method: Vec<u8>,
+    pub params: Params,
+    pub meta: Meta,
+    /// `Err`: answer with `code(version, reason)`. `Ok(Ignore)`: a notification, which is not answered.
+    pub verdict: Result<Verdict, Reason>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -1,8 +1,18 @@
 //! The client side of the lifecycle, for an upstream that has a handshake.
 
+use crate::lifecycle::route;
 use crate::outstanding::{answers, may_send_id};
 use crate::versions::client_version;
-use crate::{ClientState, Fault, Id, InitializeResult, Kind, Limits, Message, Method, Verdict};
+use crate::{ClientState, Fault, Id, InitializeResult, Kind, Limits, Message, Method, SentId, Verdict};
+
+impl SentId {
+    #[total]
+    pub fn id(&self) -> &Id
+        ensures { result.now ≡ self.now.id }
+    {
+        &self.id
+    }
+}
 
 /// Records that `initialize` is sent with this id. False, with nothing changed, if the state is not `Idle`
 /// or the id may not be sent.
@@ -13,7 +23,7 @@ pub fn client_start(state: ClientState, id: Id, limits: Limits) -> (ClientState,
     match state {
         ClientState::Idle => {
             if may_send_id(&id, limits) {
-                return (ClientState::Waiting(id), true);
+                return (ClientState::Waiting(SentId { id }), true);
             }
             return (ClientState::Idle, false);
         }
@@ -28,13 +38,10 @@ pub fn client_send(state: ClientState, method: Method) -> (ClientState, bool)
     ensures { result ≡ (specs.after_send state method, specs.may_send state method) }
 {
     match state {
-        ClientState::Idle => match method {
-            Method::Ping => return (state, true),
-            _ => return (state, false),
-        },
-        ClientState::Waiting(id) => match method {
-            Method::Ping => return (ClientState::Waiting(id), true),
-            _ => return (ClientState::Waiting(id), false),
+        ClientState::Idle => return (state, false),
+        ClientState::Waiting(sent) => match method {
+            Method::Ping => return (ClientState::Waiting(sent), true),
+            _ => return (ClientState::Waiting(sent), false),
         },
         ClientState::Accepted => match method {
             Method::Initialized => return (ClientState::Open, true),
@@ -90,7 +97,7 @@ pub fn client_answer(state: ClientState, message: &Message) -> (ClientState, boo
 {
     match state {
         ClientState::Waiting(sent) => {
-            if !answers_it(&sent, &message.kind) {
+            if !answers_it(&sent.id, &message.kind) {
                 return (ClientState::Waiting(sent), false);
             }
             if is_usable(&message.answer) {
@@ -110,7 +117,7 @@ pub fn client_failed(state: ClientState, id: &Id) -> ClientState
 {
     match state {
         ClientState::Waiting(sent) => {
-            if answers(&sent, id) {
+            if answers(&sent.id, id) {
                 return ClientState::Closed;
             }
             return ClientState::Waiting(sent);
@@ -135,28 +142,27 @@ fn client_notification(state: &ClientState, method: Method) -> Verdict
 {
     match state {
         ClientState::Open => match method {
-            Method::Cancelled => return Verdict::Serve,
-            Method::Progress => return Verdict::Serve,
-            Method::ToolsListChanged => return Verdict::Serve,
+            Method::Cancelled => return Verdict::Heed,
+            Method::Progress => return Verdict::Heed,
+            Method::ToolsListChanged => return Verdict::Heed,
             _ => return Verdict::Ignore,
         },
         _ => return Verdict::Ignore,
     }
 }
 
-/// What a client does with a request or a notification from the upstream. It changes no state.
+/// What a client does with a request or a notification from the upstream. It changes no state. For a response
+/// use `client_answer`.
 #[total]
-pub fn client_receive(state: &ClientState, is_request: bool, method: Method) -> Verdict
-    ensures {
-        result
-            ≡ cond is_request (specs.client_request state.now method) (specs.client_notification state.now method)
-    }
+pub fn client_receive(state: &ClientState, message: &Message) -> Verdict
+    ensures { result ≡ specs.client_receive state.now message.now }
 {
-    if is_request {
-        match state {
+    match &message.kind {
+        Kind::Request(_, name) => match state {
             ClientState::Closed => return Verdict::Ignore,
-            _ => return ping_only(method),
-        }
+            _ => return ping_only(route(name)),
+        },
+        Kind::Notification(name) => return client_notification(state, route(name)),
+        _ => return Verdict::Ignore,
     }
-    client_notification(state, method)
 }

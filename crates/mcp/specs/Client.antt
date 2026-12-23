@@ -1,12 +1,13 @@
 -- The client side of the lifecycle: the keep calls an upstream that has a handshake.
 -- Model Context Protocol, "Lifecycle".
 
+from Rattle.mcp.specs.Lifecycle use route
 from Rattle.mcp.specs.Outstanding use may_send_id, plain_id, same_id
 from Rattle.mcp.specs.Versions use client_versions, member_of
 from Rattle.mcp.types use
-    Accepted, Cancelled, ClientState, Closed, Discover, Failure, Id, Idle, Ignore, Initialize, InitializeResult,
+    Accepted, Cancelled, ClientState, Closed, Discover, Failure, Heed, Id, Idle, Ignore, Initialize, InitializeResult,
     Initialized, Kind, Limits, Message, Method, Notification, Open, Ping, Progress, PromptsGet, PromptsList, Refuse,
-    Request, ResourcesList, ResourcesRead, Response, Serve, ToolsCall, ToolsList, ToolsListChanged, Unknown,
+    Request, ResourcesList, ResourcesRead, Response, SentId, Serve, ToolsCall, ToolsList, ToolsListChanged, Unknown,
     UnknownMethod, Verdict, Waiting
 from RattleGenerated.Prelude use Bool, None, Option, Some, cond, false, true, ◌&&◌, ◌||◌
 
@@ -15,7 +16,6 @@ from RattleGenerated.Prelude use Bool, None, Option, Some, cond, false, true, �
 -- | state    | what                                              | next     |
 -- |----------|---------------------------------------------------|----------|
 -- | Idle     | initialize, with an id that may be sent           | Waiting  |
--- | Idle     | ping                                              | Idle     |
 -- | Waiting  | ping                                              | Waiting  |
 -- | Accepted | initialized                                       | Open     |
 -- | Accepted | ping                                              | Accepted |
@@ -31,11 +31,15 @@ is_idle Accepted = false
 is_idle Open = false
 is_idle Closed = false
 
+-- The state keeps the id.
+abbrev pub sent_as : Id → SentId
+sent_as id = record { id = id }
+
 abbrev pub may_start : Limits → ClientState → Id → Bool
 may_start limits state id = is_idle state && may_send_id limits id
 
 abbrev pub after_start : Limits → ClientState → Id → ClientState
-after_start limits state id = cond (may_start limits state id) (Waiting id) state
+after_start limits state id = cond (may_start limits state id) (Waiting (sent_as id)) state
 
 abbrev pub is_ping : Method → Bool
 is_ping Ping = true
@@ -86,7 +90,7 @@ sent_open ToolsListChanged = false
 sent_open Unknown = false
 
 abbrev pub may_send : ClientState → Method → Bool
-may_send Idle method = is_ping method
+may_send Idle _ = false
 may_send (Waiting _) method = is_ping method
 may_send Accepted method = sent_accepted method
 may_send Open method = sent_open method
@@ -112,7 +116,7 @@ opened_by Unknown = Accepted
 abbrev pub after_send : ClientState → Method → ClientState
 after_send Accepted method = opened_by method
 after_send Idle _ = Idle
-after_send (Waiting id) _ = Waiting id
+after_send (Waiting sent) _ = Waiting sent
 after_send Open _ = Open
 after_send Closed _ = Closed
 
@@ -135,8 +139,8 @@ answered_id (Request _ _) = None
 answered_id (Notification _) = None
 
 -- The answer that ends the wait. An error response has no `InitializeResult`.
-abbrev pub answer_to : Id → Option Id → Bool → ClientState × Bool
-answer_to sent id good = cond (is_the_id sent id) (cond good (Accepted, true) (Closed, false)) (Waiting sent, false)
+abbrev pub answer_to : SentId → Option Id → Bool → ClientState × Bool
+answer_to sent id good = cond (is_the_id sent.id id) (cond good (Accepted, true) (Closed, false)) (Waiting sent, false)
 
 abbrev pub client_answered : ClientState → Kind → Option InitializeResult → ClientState × Bool
 client_answered (Waiting sent) kind result = answer_to sent (answered_id kind) (usable result)
@@ -150,7 +154,7 @@ client_answer state message = client_answered state message.kind message.answer
 
 -- A request failed without a good answer: a broken one, or none in time.
 abbrev pub client_failed : ClientState → Id → ClientState
-client_failed (Waiting sent) id = cond (same_id sent (plain_id id)) Closed (Waiting sent)
+client_failed (Waiting sent) id = cond (same_id sent.id (plain_id id)) Closed (Waiting sent)
 client_failed Idle _ = Idle
 client_failed Accepted _ = Accepted
 client_failed Open _ = Open
@@ -186,8 +190,18 @@ is_news Initialized = false
 is_news Unknown = false
 
 abbrev pub client_notification : ClientState → Method → Verdict
-client_notification Open method = cond (is_news method) Serve Ignore
+client_notification Open method = cond (is_news method) Heed Ignore
 client_notification Idle _ = Ignore
 client_notification (Waiting _) _ = Ignore
 client_notification Accepted _ = Ignore
 client_notification Closed _ = Ignore
+
+-- A response is for `client_answer`.
+abbrev pub received_as : ClientState → Kind → Verdict
+received_as state (Request _ name) = client_request state (route name)
+received_as state (Notification name) = client_notification state (route name)
+received_as _ (Response _) = Ignore
+received_as _ (Failure _ _ _) = Ignore
+
+abbrev pub client_receive : ClientState → Message → Verdict
+client_receive state message = received_as state message.kind

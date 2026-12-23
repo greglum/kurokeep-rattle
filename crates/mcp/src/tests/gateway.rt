@@ -1,0 +1,194 @@
+//! What the gateway does with the body of a `POST`. The expected answers are those of the gateway that this one
+//! replaces, read from its source: see the README for the lines.
+
+use super::*;
+
+/// The answer to a body: its version, its code if it is an error, and its id as JSON text.
+#[derive(Drop)]
+struct Answer {
+    version: Version,
+    code: Option<i64>,
+    id: Option<Id>,
+    notice: bool,
+}
+
+fn post(text: &[u8], per_request: bool) -> Answer {
+    let got = receive(text, per_request, DEFAULT_LIMITS);
+    let version = got.version;
+    match got.verdict {
+        Err(reason) => Answer { version, code: Some(code(version, reason)), id: got.id, notice: false },
+        Ok(Verdict::Refuse(fault)) => Answer { version, code: Some(fault_code(fault)), id: got.id, notice: false },
+        Ok(Verdict::Serve) => Answer { version, code: None, id: got.id, notice: false },
+        Ok(_) => Answer { version, code: None, id: got.id, notice: true },
+    }
+}
+
+/// Served, with this number as its id.
+fn serves(text: &[u8], per_request: bool, version: Version, number: &[u8]) -> bool {
+    let answer = post(text, per_request);
+    let Some(id) = &answer.id else { return false };
+    answer.version == version && answer.code.is_none() && !answer.notice && is_number(id, number)
+}
+
+fn ignores(text: &[u8], per_request: bool, version: Version) -> bool {
+    let answer = post(text, per_request);
+    answer.version == version && answer.notice && answer.id.is_none()
+}
+
+fn refuses(text: &[u8], per_request: bool, version: Version, code: i64, number: Option<&[u8]>) -> bool {
+    let answer = post(text, per_request);
+    let same_id = match (&answer.id, number) {
+        (Some(id), Some(number)) => is_number(id, number),
+        (None, None) => true,
+        _ => false,
+    };
+    answer.version == version && answer.code == Some(code) && same_id
+}
+
+const OLD: Version = Version::V20250326;
+const NEW: Version = Version::V20260728;
+
+// Any method on the first request, and `initialize` again and again.
+#[test]
+fn there_is_no_handshake_to_wait_for() {
+    let list = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}";
+    assert!(serves(list, false, OLD, b"1"));
+    assert!(serves(TOOLS_CALL, false, OLD, b"2"));
+    assert!(serves(INITIALIZE, false, OLD, b"1"));
+    assert!(serves(INITIALIZE, false, OLD, b"1"));
+    assert!(serves(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"prompts/list\",\"params\":[1]}", false, OLD, b"3"));
+    assert!(serves(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/list\"}", false, OLD, b"3"));
+}
+
+// "params" of `initialize` and `ping` are not looked at.
+#[test]
+fn params_that_do_not_matter() {
+    assert!(serves(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}", false, OLD, b"1"));
+    assert!(serves(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":7}", false, OLD, b"1"));
+    assert!(serves(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":\"x\"}", false, OLD, b"1"));
+    assert!(serves(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":[]}", false, OLD, b"1"));
+    assert!(serves(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":[]}", false, OLD, b"1"));
+    assert!(serves(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"result\":{}}", false, OLD, b"1"));
+}
+
+#[test]
+fn notifications_of_the_old_versions() {
+    assert!(ignores(b"{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"tools/list\"}", false, OLD));
+    assert!(ignores(b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"notifications/initialized\"}", false, OLD));
+    assert!(ignores(b"{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"notifications/x\"}", false, OLD));
+    assert!(ignores(INITIALIZED, false, OLD));
+    assert!(ignores(b"{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\"}", false, OLD));
+}
+
+#[test]
+fn notifications_of_2026_07_28() {
+    let null = b"{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"tools/list\"}";
+    assert!(refuses(null, true, NEW, -32600, None));
+    let named = b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"notifications/x\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}";
+    assert!(refuses(named, true, NEW, -32601, Some(b"5")));
+    assert!(ignores(INITIALIZED, true, NEW));
+}
+
+// The body names revision 2026-07-28, whatever the headers say.
+#[test]
+fn a_marked_body() {
+    let marked = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}";
+    assert!(serves(marked, false, NEW, b"1") && serves(marked, true, NEW, b"1"));
+    let bare = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\"}";
+    assert!(refuses(bare, false, OLD, -32601, Some(b"1")));
+    assert!(refuses(bare, true, NEW, -32602, Some(b"1")));
+    let ping = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}";
+    assert!(refuses(ping, false, NEW, -32601, Some(b"1")));
+}
+
+#[test]
+fn bodies_that_are_not_read() {
+    let twice = b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\",\"params\":{\"k\":1,\"k\":2}}";
+    assert!(refuses(twice, false, OLD, -32700, None) && refuses(twice, true, NEW, -32600, None));
+    let notice = b"{\"jsonrpc\":\"2.0\",\"method\":\"n\",\"method\":\"m\"}";
+    assert!(refuses(notice, false, OLD, -32700, None));
+    assert!(refuses(b"{", false, OLD, -32700, None) && refuses(b"{", true, NEW, -32700, None));
+    assert!(refuses(b"[{\"jsonrpc\":\"2.0\"}]", false, OLD, -32600, None));
+    assert!(refuses(b"[{\"a\":1,\"a\":2}]", false, OLD, -32600, None));
+    let mut deep = Vec::new();
+    for _ in 0..70usize {
+        deep.push(0x5B);
+    }
+    for _ in 0..70usize {
+        deep.push(0x5D);
+    }
+    assert!(refuses(&deep, false, OLD, -32700, None));
+}
+
+#[test]
+fn bodies_that_are_no_request() {
+    assert!(refuses(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}", false, OLD, -32600, Some(b"7")));
+    assert!(refuses(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"\"}", false, OLD, -32600, Some(b"7")));
+    assert!(refuses(b"{\"jsonrpc\":\"2.0\",\"method\":3}", false, OLD, -32600, None));
+    assert!(refuses(b"{\"jsonrpc\":\"1.0\",\"id\":7,\"method\":\"ping\"}", true, NEW, -32600, Some(b"7")));
+    assert!(refuses(b"{\"jsonrpc\":\"2.0\",\"id\":1.5,\"method\":\"ping\"}", true, NEW, -32600, None));
+    assert!(refuses(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":1}}", false, OLD, -32602, Some(b"7")));
+    assert!(refuses(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"nope\"}", false, OLD, -32601, Some(b"7")));
+}
+
+/// A call of the tool with this name.
+fn calls(method: &[u8], name: &[u8]) -> Vec<u8> {
+    let parts: [&[u8]; 5] =
+        [b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"", method, b"\",\"params\":{\"name\":\"", name, b"\"}}"];
+    let mut out = Vec::new();
+    for part in parts {
+        for &b in part {
+            out.push(b);
+        }
+    }
+    out
+}
+
+/// `upstream__`, an id, `__` and a tool name of these lengths.
+fn upstream_tool(id: usize, tool: usize) -> Vec<u8> {
+    let mut name = b"upstream__".to_vec();
+    for _ in 0..id {
+        name.push(0x61);
+    }
+    name.push(0x5F);
+    name.push(0x5F);
+    for _ in 0..tool {
+        name.push(0x62);
+    }
+    name
+}
+
+// 168 bytes is the name in the review that led to this limit, and 180 the longest that the gateway can list.
+#[test]
+fn long_tool_names() {
+    for (id, tool, whole) in [(36usize, 120usize, 168usize), (40, 128, 180)] {
+        let name = upstream_tool(id, tool);
+        assert!(name.len() == whole);
+        let text = calls(b"tools/call", &name);
+        assert!(serves(&text, false, OLD, b"1"));
+        match receive(&text, false, DEFAULT_LIMITS).params {
+            Params::ToolCall(found, None) => assert!(equal(&found, &name)),
+            _ => panic!(),
+        }
+    }
+}
+
+// A name of a prompt that is nothing but white space is refused: spaces, and U+3000 with U+00A0.
+#[test]
+fn blank_prompt_names() {
+    assert!(refuses(&calls(b"prompts/get", b""), false, OLD, -32602, Some(b"1")));
+    assert!(refuses(&calls(b"prompts/get", b"  \\t"), false, OLD, -32602, Some(b"1")));
+    assert!(refuses(&calls(b"prompts/get", b"\xe3\x80\x80\xc2\xa0"), false, OLD, -32602, Some(b"1")));
+    assert!(serves(&calls(b"prompts/get", b" a "), false, OLD, b"1"));
+    assert!(serves(&calls(b"prompts/get", b"\xe3\x80\x81"), false, OLD, b"1"));
+    assert!(serves(&calls(b"prompts/get", &upstream_tool(36, 128)), false, OLD, b"1"));
+}
+
+// An id can be used twice by a caller: once to answer, once to log.
+#[test]
+fn an_id_is_cloned() {
+    let got = receive(TOOLS_CALL, false, DEFAULT_LIMITS);
+    let Some(id) = got.id else { panic!() };
+    let copy = id.clone();
+    assert!(is_number(&id, b"2") && is_number(&copy, b"2"));
+}

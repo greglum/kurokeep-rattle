@@ -58,16 +58,23 @@ All public functions and `Value::drop` are `#[total]`: they cannot panic and the
 ## Choosing the limits
 
 The caller chooses both limits. `parse`, `parse_strict`, `is_valid`, `has_duplicate_keys`, `print`
-and dropping a value recur once per nesting level. The parser's recursion depth is proved to be
+and `prints_within` recur once per nesting level. The parser's recursion depth is proved to be
 bounded by `max_depth`, but nothing is proved about stack space. A large `max_depth` lets a small
 text of open brackets exhaust the stack and abort the process. 64 is recommended, and a test runs 64
 levels through all of these functions. A hand-built value has no depth limit at all.
 
 `depth_within` is the one function that is safe on a value of any depth, as long as `max_depth` is.
-Call it before the others on a hand-built value. Dropping such a value still recurs.
+Call it before the others on a hand-built value, `prints_within` included: that one bounds the bytes, and
+recurs as deep as the value goes until they are spent.
+
+Dropping a value does not recur, so a value of any depth can be dropped (`src/dropping.rt`). The destructor moves
+what is inside into a list on the heap, and drops it one by one. A test drops 1,000,000 levels, which ran out of
+stack when the drop was derived. Because `Value` has a destructor, nothing can be moved out of an owned `Value` by a
+pattern: match on a reference and copy, or use `mem::take`.
 
 `has_duplicate_keys`, and so `parse_strict`, sorts the keys of each object with the standard library's
-merge sort and compares neighbors. For an object with n members that is in the order of n log n
+stable sort and compares neighbors. It is a hybrid: a quicksort through a buffer, which merges where
+it finds long runs in order. For an object with n members that is in the order of n log n
 comparisons, and each reads at most the shorter key. It keeps one reference for each key, and the sort
 keeps a buffer of up to as many. A strict parse of 1 MiB with 131,000 different keys took about 12 ms where
 comparing each key with every other took 10.4 s. The result is proved; the running time is measured,
@@ -129,6 +136,7 @@ not proved.
 - `src/strings.rt`: string parsing (using `utf8::decode_one` and `utf8::encode_scalar`) and minimal
   canonical escaping.
 - `src/values.rt`: `Limits`, `Error`, `Value`, `Model` impl, depth-bounded parser, and `parse`.
+- `src/dropping.rt`: the destructor of `Value`.
 - `src/validity.rt`: `is_valid`.
 - `src/printing.rt`: canonical compact `print`.
 - `src/keys.rt`: `has_duplicate_keys`, `parse_strict`, and `get`.
@@ -143,11 +151,12 @@ not proved.
 ## Checked
 
 - `bazel build //crates/json:all` exits 0 with no axioms.
-- `bazel test //crates/json:json_test` passes (16 passed, 0 failed): all 28 cases from
+- `bazel test //crates/json:json_test` passes (17 passed, 0 failed): all 28 cases from
   `vectors/json/rfc8259.json`, 49 cases from `vectors/json/jsontestsuite.json`, depth and size limit
   checks, lone surrogates, canonical escaping, duplicate-key order, `as_u64`/`as_i64` boundary
   checks, hand-built values, duplicate keys at any depth, error reasons, `get`, integers, 64
-  nested levels, 131,000 keys with and without a repeat, and the depth and printed length of values.
+  nested levels, 131,000 keys with and without a repeat, the depth and printed length of values, and
+  dropping 1,000,000 nested levels.
 - Break checks (each failed the build and was restored afterward):
   - `parse`: weakening `end == text.len()` to `end <= text.len()` fails on `values-parse`
     (`returns-clause-ok`).
@@ -177,6 +186,7 @@ not proved.
     `returns-clause-duplicate`). Reporting a duplicate as `InvalidSyntax` fails there too
     (`clause-duplicate`, `clause-syntax`).
   - `get`: returning another member fails on `keys-find_first` (`returns-then-same_bytes`).
+  - Dropping: leaving the items in an array fails on `dropping-empty_into` (`returns-clause-flat`).
   - `from_u64`: writing `n / 2` fails on `integers-from_u64` (`returns-clause-text`). A wrong digit
     fails on `integers-push_digits` (`returns-then-n-lt10`).
   - `from_i64`: an off-by-one magnitude fails on `integers-from_i64` (`returns-clause-text`).
