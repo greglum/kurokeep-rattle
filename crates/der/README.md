@@ -16,8 +16,9 @@ The specification is in `specs/`, and it is the part to read and trust:
 
 ## What it promises
 
-Each reader takes the bytes from here on. It returns what the next element holds and the bytes after it, as
-parts of the input. Nothing is copied. Every function is total: it ends on every input and cannot panic.
+Each reader takes the bytes from here on. It returns what the next element holds and the bytes after it.
+Nothing is copied, and the results are parts of the input: the borrowed types of the signatures say so, while
+the contracts speak about contents. Every function is total: it ends on every input and cannot panic.
 
 Every contract has the same shape, `specs.Exactly Right result`:
 
@@ -97,9 +98,11 @@ constant, or two results swapped) was built, and the proof refused it.
 
 These theorems follow from the specification, and are in `lemmas/` for other crates to use:
 
-- `tlv-unique`: some bytes have at most one reading.
-- `tlv-encodes`: what was read writes back to the same bytes.
-- `encoded-reads`: what is written can be read.
+- `tlv-unique`: some bytes have at most one reading. This is the theorem with content: it rests on the length
+  encoding being one-to-one below 2^24.
+- `tlv-encodes` (what was read writes back to the same bytes) and `encoded-reads` (what is written can be
+  read) follow directly from how a reading is defined.
+- `is_tag-byte`: a tag is below 256.
 - `element-unique`: no element is the start of a longer one.
 - `unsigned-value`: the leading zero byte doesn't change the number.
 - `unsigned-unique`: two magnitudes with the same contents are the same.
@@ -115,8 +118,10 @@ cases for SET OF and for broken lengths are made by hand from the text of X.690.
 ## What was not checked
 
 - That `specs/` says what X.690 means. It was compared by hand and by the tests.
-- `read_tlv`, `expect`, `sequence`, `set`, `context` and `octet_string` don't look inside the value, and `explicit`
-  only sees that one element is there.
+- `read_tlv`, `expect`, `sequence`, `set`, `context` and `octet_string` don't look inside the value, `explicit`
+  only sees that one element is there, and `set_of` checks only each element's framing and the ascending order.
+  So `31 04 02 02 00 00`, a SET OF that holds a longer INTEGER than needed, is accepted. Callers must still read
+  each element with its typed reader.
   A strict reader of a certificate has to read each field with the reader or the check for its type, and has to
   see that nothing is left over.
 - That a field with its DEFAULT value was left out (section 11.5), as `cA FALSE` in BasicConstraints must be. No
