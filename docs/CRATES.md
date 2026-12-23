@@ -58,7 +58,8 @@ counted under `p256` also exercise `der`. A refusal passes only when its reason 
 | --- | --- |
 | Reviewed, fixes applied | `hex`, `utf8`, `base64`, `sha256`, `chacha20poly1305`, `ct`, `kdf` (SHA-384/512 change reviewed, clean), `x25519`, `sha512`, `json` (second review clean), `p256`, `ed25519`, `random` (clean), `rsa`, `aes_gcm`, `der`, `http1` (two reviews; policy in DECISIONS D8), `vecrun` (test tool; fixes not yet re-read), `pgwire` (decisions in its README; the fixes were re-read and found clean), `p384` (no defect found; every constant, both primality certificates and all tests recomputed by the reviewer; a few refusing tests and one README sentence on the cofactor are still to add), `jwt` (the fixes were re-read; one item is open: a key whose `key_ops` lists `verify` beside an unrelated operation is accepted) |
 | Reviewed, fixes open | `scram`: no defect found that accepts a wrong server or leaks a secret; it offers no channel binding yet, so over TLS the exchange is not tied to the connection, and a malformed server error message is reported as a server refusal |
-| Not yet reviewed | `x509` (review running), `tls13` (review running) |
+| Reviewed, fixes open | `x509`: do not rely on it yet. A critical key-identifier extension is accepted without being processed; the leaf's own public key is not checked for size or validity; issuer and subject names are not parsed, so empty names are accepted and can dodge path-length counting; a leaf that is itself marked as an authority is accepted; a trust anchor sent by the server is checked as if it were an intermediate |
+| Not yet reviewed | `tls13` (review running) |
 
 No review is recorded for `m0_echo`. A review is a second reading of the contracts and code. It is
 not a security audit, and Rattle itself is a research preview that is not security audited.
