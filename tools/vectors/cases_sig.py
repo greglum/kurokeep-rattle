@@ -1,12 +1,14 @@
-"""Mappings for signatures: Ed25519, ECDSA over P-256 and RSA, and the DER reader on the keys and
-signatures that come as DER."""
+"""Mappings for signatures: Ed25519, ECDSA over P-256 and P-384, RSA, and the DER reader on the keys
+and signatures that come as DER."""
 
 from __future__ import annotations
 
+import hashlib
 from typing import Any, Callable, Iterator
 
 from core import Case, Check, Steps, accepted, check, refused, wycheproof_tests
 from der_check import two_integers
+from ec_curves import BY_NAME, BY_WYCHEPROOF, Curve
 
 HASHES = {"SHA-256": "sha256", "SHA-384": "sha384", "SHA-512": "sha512"}
 HASH_BYTES = {"sha256": 32, "sha384": 48, "sha512": 64}
@@ -60,34 +62,49 @@ def wycheproof_ed25519(doc: dict[str, Any]) -> Iterator[Case]:
 
 
 def cavp_ecdsa(doc: dict[str, Any]) -> Iterator[Case]:
-    """NIST CAVP. With SHA-384 or SHA-512 the number signed is the first 32 bytes of the hash (FIPS
-    186-5, section 6.4), which goes to `p256::verify` as a digest."""
+    """NIST CAVP and RFC 6979. A message signed with the curve's own hash goes to `verify-message`.
+    With another hash the digest goes to `verify-digest`: on P-256 cut to its first 32 bytes here
+    (FIPS 186-5, section 6.4), on P-384 whole, as the crate makes the cut. vecrun has no SHA-1 and
+    no SHA-224, so this tool computes those digests."""
     for c in doc["cases"]:
+        curve = BY_NAME[c["curve"]]
         public = "04" + c["qx"] + c["qy"]
         signature = c["r"] + c["s"]
-        if len(signature) != 128:
-            raise ValueError(f"{c['id']}: r or s is not 32 bytes")
+        if len(signature) != 4 * curve.size:
+            raise ValueError(f"{c['id']}: r or s is not {curve.size} bytes")
         valid = c["expect"]["valid"]
 
-        def verdict(op: str, message: str, public: str = public, signature: str = signature,
-                    valid: bool = valid) -> Check:
+        def verdict(what: str, message: str, curve: Curve = curve, public: str = public,
+                    signature: str = signature, valid: bool = valid) -> Check:
+            op = f"{curve.op}-{what}"
             if valid:
                 return check("ok", op, public, message, signature)
             return refused("signature", op, public, message, signature)
 
-        if c["hash"] == "sha256":
-            yield Case(c["id"], [verdict("p256-verify-message", c["msg"])])
+        if c["hash"] == curve.message_hash:
+            yield Case(c["id"], [verdict("verify-message", c["msg"])])
         elif c["hash"] in HASH_BYTES:
-            yield Case(c["id"], [accepted(c["hash"], c["msg"])], follow=truncated_digest(verdict))
+            follow = with_digest(verdict, curve.digest_cut)
+            yield Case(c["id"], [accepted(c["hash"], c["msg"])], follow=follow)
+        elif c["hash"] in ("sha1", "sha224"):
+            digest = hashlib.new(c["hash"], bytes.fromhex(c["msg"])).hexdigest()
+            yield Case(c["id"], [verdict("verify-digest", digest[: curve.digest_cut])])
         else:
             raise ValueError(f"{c['id']}: unknown hash {c['hash']!r}")
 
 
-def truncated_digest(verdict: Callable[[str, str], Check]) -> Any:
+def with_digest(verdict: Callable[[str, str], Check], cut: int | None) -> Any:
     def follow(answers: list[str]) -> Steps:
-        yield [verdict("p256-verify-digest", answers[0][:64])]
+        yield [verdict("verify-digest", answers[0][:cut])]
 
     return follow
+
+
+def ecdsa_group(name: str, group: dict[str, Any], c: dict[str, Any]) -> Curve:
+    curve = BY_WYCHEPROOF[group["publicKey"]["curve"]]
+    if c["result"] not in ("valid", "invalid") or HASHES.get(group["sha"]) != curve.message_hash:
+        raise ValueError(f"{name}: unexpected result or hash")
+    return curve
 
 
 def wycheproof_ecdsa_der(doc: dict[str, Any]) -> Iterator[Case]:
@@ -95,35 +112,35 @@ def wycheproof_ecdsa_der(doc: dict[str, Any]) -> Iterator[Case]:
     reading of the DER, so the crate's reader has to agree with it case by case."""
     for group, c in wycheproof_tests(doc):
         name = f"tcId {c['tcId']}"
-        if c["result"] not in ("valid", "invalid") or group["sha"] != "SHA-256":
-            raise ValueError(f"{name}: unexpected result or hash")
+        curve = ecdsa_group(name, group, c)
+        op = f"{curve.op}-verify-der"
         fields = (group["publicKey"]["uncompressed"], c["msg"], c["sig"])
         numbers = two_integers(bytes.fromhex(c["sig"]))
         if c["result"] == "valid":
-            expected = check("ok", "p256-verify-der", *fields)
+            expected = check("ok", op, *fields)
         elif numbers is None:
-            expected = refused("der", "p256-verify-der", *fields)
-        elif max(len(n) for n in numbers) > 32:
-            expected = refused("integer-too-long", "p256-verify-der", *fields)
+            expected = refused("der", op, *fields)
+        elif max(len(n) for n in numbers) > curve.size:
+            expected = refused("integer-too-long", op, *fields)
         else:
-            expected = refused("signature", "p256-verify-der", *fields)
+            expected = refused("signature", op, *fields)
         yield Case(name, [expected])
 
 
 def wycheproof_ecdsa_p1363(doc: dict[str, Any]) -> Iterator[Case]:
-    """The signature is r and s, 32 bytes each."""
+    """The signature is r and s, each of the curve's size."""
     for group, c in wycheproof_tests(doc):
         name = f"tcId {c['tcId']}"
-        if c["result"] not in ("valid", "invalid") or group["sha"] != "SHA-256":
-            raise ValueError(f"{name}: unexpected result or hash")
+        curve = ecdsa_group(name, group, c)
+        op = f"{curve.op}-verify-message"
         fields = (group["publicKey"]["uncompressed"], c["msg"], c["sig"])
         if c["result"] == "valid":
-            expected = check("ok", "p256-verify-message", *fields)
-        elif len(c["sig"]) != 128:
-            why = "not 64 bytes, so it is no r and s; vecrun refuses before the call"
-            expected = refused("signature-length", "p256-verify-message", *fields, why=why)
+            expected = check("ok", op, *fields)
+        elif len(c["sig"]) != 4 * curve.size:
+            why = f"not {2 * curve.size} bytes, so it is no r and s; vecrun refuses before the call"
+            expected = refused("signature-length", op, *fields, why=why)
         else:
-            expected = refused("signature", "p256-verify-message", *fields)
+            expected = refused("signature", op, *fields)
         yield Case(name, [expected])
 
 

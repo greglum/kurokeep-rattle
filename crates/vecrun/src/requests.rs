@@ -1,7 +1,8 @@
 //! The line protocol: parsing of fields, and the table of requests. The handlers are in
-//! `aes`, `ciphers`, `keys`, `signatures` and `text`. The crate's README describes the protocol.
+//! `aes`, `ciphers`, `keys`, `p384_ops`, `signatures` and `text`. The crate's README describes the
+//! protocol.
 
-use crate::{aes, ciphers, keys, signatures, text};
+use crate::{aes, ciphers, keys, p384_ops, signatures, text};
 
 const MAX_LINE: usize = 4 * 1024 * 1024;
 
@@ -57,6 +58,11 @@ const OPS: &[(&str, bool, Handler)] = &[
     ("p256-verify-der", true, signatures::p256_verify_der),
     ("p256-ecdh", true, signatures::p256_ecdh),
     ("p256-decode-point", true, signatures::p256_decode_point),
+    ("p384-verify-message", true, p384_ops::verify_message),
+    ("p384-verify-digest", true, p384_ops::verify_digest),
+    ("p384-verify-der", true, p384_ops::verify_der),
+    ("p384-ecdh", true, p384_ops::ecdh),
+    ("p384-decode-point", true, p384_ops::decode_point),
     ("rsa-pkcs1v15-verify", true, signatures::rsa_pkcs1v15_verify),
     ("rsa-pss-verify", true, signatures::rsa_pss_verify),
     ("der-two-integers", true, signatures::der_two_integers),

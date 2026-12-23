@@ -48,6 +48,11 @@ input and `:-` if not, with spaces between. It comes from the same table that di
 | `p256-verify-der <point> <msg> <signature>` | `ok` for a DER ECDSA-Sig-Value, read by `der::two_integers` | `der`, `integer-too-long` (over 32 bytes), `signature` |
 | `p256-ecdh <private> <point>` | x of the product | `point` |
 | `p256-decode-point <bytes>` | x, then y | `point` |
+| `p384-verify-message <point> <msg> <rs>` | `ok` for r and s, 48 bytes each in a row. SHA-384 | `signature` |
+| `p384-verify-digest <point> <digest> <rs>` | `ok`. The digest has any length and is passed whole | `signature` |
+| `p384-verify-der <point> <msg> <signature>` | as `p256-verify-der`, with SHA-384 | `der`, `integer-too-long` (over 48 bytes), `signature` |
+| `p384-ecdh <private> <point>` | x of the product | `point` |
+| `p384-decode-point <bytes>` | x, then y | `point` |
 | `rsa-pkcs1v15-verify <hash> <n> <e> <msg> <signature>`, `rsa-pss-verify ...` | `ok`. `<hash>` is the word `sha256`, `sha384` or `sha512` | `signature` |
 | `der-two-integers <bytes>` | the two numbers, with a space between | `der` |
 | `base64-encode <bytes>`, `base64url-encode <bytes>` | the text, as hex. The URL-safe one has no padding | |

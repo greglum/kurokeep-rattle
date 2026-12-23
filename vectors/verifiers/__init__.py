@@ -18,7 +18,14 @@ from .common import (
     ensure_cryptography,
     write_manifest,
 )
-from .curves import verify_ed25519, verify_p256_ecdh, verify_p256_ecdsa, verify_x25519
+from .curves import (
+    verify_ed25519,
+    verify_p256_ecdh,
+    verify_p256_ecdsa,
+    verify_p384_ecdh,
+    verify_p384_ecdsa,
+    verify_x25519,
+)
 from .hashes import (
     verify_base16,
     verify_base64,
@@ -32,6 +39,7 @@ from .rsa import verify_rsa_pkcs1v15, verify_rsa_pss
 from .shapes import NOT_MACHINE_VERIFIED, verify_shape_list
 from .tls13 import verify_tls13_rfc8448
 from .wycheproof import verify_wycheproof
+from .x509 import verify_x509
 
 DISPATCH = {
     "hash/sha256.json": lambda d: verify_hash(d, "sha256"),
@@ -56,10 +64,14 @@ DISPATCH = {
     "dh/x25519.json": verify_x25519,
     "ec/p256-ecdh.json": verify_p256_ecdh,
     "ec/p256-ecdsa-verify.json": verify_p256_ecdsa,
+    "ec/p384-ecdh.json": verify_p384_ecdh,
+    "ec/p384-ecdsa-rfc6979.json": verify_p384_ecdsa,
+    "ec/p384-ecdsa-verify.json": verify_p384_ecdsa,
     "sig/ed25519.json": verify_ed25519,
     "rsa/rsa-pkcs1v15-verify.json": verify_rsa_pkcs1v15,
     "rsa/rsa-pss-verify.json": verify_rsa_pss,
     "tls13/rfc8448.json": verify_tls13_rfc8448,
+    "x509/certificates.json": verify_x509,
 }
 
 __all__ = [

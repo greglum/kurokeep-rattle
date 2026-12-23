@@ -1,4 +1,4 @@
-"""Probes of Ed25519, P-256, RSA and the DER reader."""
+"""Probes of Ed25519, P-256, P-384, RSA and the DER reader."""
 
 from __future__ import annotations
 
@@ -56,6 +56,42 @@ def p256_probes() -> Iterator[Case]:
                   OFF_CURVE)
 
 
+def p384_probes() -> Iterator[Case]:
+    public = data.P384_PUBLIC
+    off_curve = public[:-2] + f"{int(public[-2:], 16) ^ 1:02x}"
+    second = bytes(range(48, 96)).hex()
+    message = bytes.fromhex(data.MESSAGE)
+    other = bytes.fromhex(OTHER_MESSAGE)
+    digest = hashlib.sha384(message).hexdigest()
+    short = hashlib.sha1(message).hexdigest()
+    yield gives("p384-verify-message", "ok", "p384-verify-message", public, data.MESSAGE,
+                data.P384_RS)
+    yield refuses("p384-verify-message refuses another message", "signature",
+                  "p384-verify-message", public, OTHER_MESSAGE, data.P384_RS)
+    yield gives("p384-verify-digest", "ok", "p384-verify-digest", public, digest, data.P384_RS)
+    yield refuses("p384-verify-digest refuses another digest", "signature", "p384-verify-digest",
+                  public, hashlib.sha384(other).hexdigest(), data.P384_RS)
+    yield gives("p384-verify-digest takes a digest of 20 bytes", "ok", "p384-verify-digest",
+                public, short, data.P384_SHA1_RS)
+    yield refuses("p384-verify-digest refuses another digest of 20 bytes", "signature",
+                  "p384-verify-digest", public, hashlib.sha1(other).hexdigest(), data.P384_SHA1_RS)
+    yield gives("p384-verify-der", "ok", "p384-verify-der", public, data.MESSAGE, data.P384_DER)
+    yield refuses("p384-verify-der refuses another message", "signature", "p384-verify-der",
+                  public, OTHER_MESSAGE, data.P384_DER)
+    yield refuses("p384-verify-der refuses a byte after the signature", "der", "p384-verify-der",
+                  public, data.MESSAGE, data.P384_DER + "00")
+    long_r = "30360231" + "01" + "00" * 48 + "020101"
+    yield refuses("p384-verify-der refuses an r of 49 bytes", "integer-too-long",
+                  "p384-verify-der", public, data.MESSAGE, long_r)
+
+    yield gives("p384-ecdh", data.P384_SHARED, "p384-ecdh", second, public)
+    yield refuses("p384-ecdh refuses a point off the curve", "point", "p384-ecdh", second,
+                  off_curve)
+    yield gives("p384-decode-point", public[2:], "p384-decode-point", public)
+    yield refuses("p384-decode-point refuses a point off the curve", "point", "p384-decode-point",
+                  off_curve)
+
+
 def rsa_probes() -> Iterator[Case]:
     for op, signature, other in (
         ("rsa-pkcs1v15-verify", data.RSA_PKCS1, data.RSA_PSS),
@@ -83,5 +119,6 @@ def der_probes() -> Iterator[Case]:
 def signature_probes() -> Iterator[Case]:
     yield from ed25519_probes()
     yield from p256_probes()
+    yield from p384_probes()
     yield from rsa_probes()
     yield from der_probes()

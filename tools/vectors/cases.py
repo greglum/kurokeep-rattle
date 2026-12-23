@@ -62,6 +62,13 @@ FILES: dict[str, Mapping] = {
     "ec/p256-ecdh.json": ecdh.cavp_ecdh,
     "wycheproof/ecdh_secp256r1_ecpoint_test.json": ecdh.wycheproof_ecpoint,
     "wycheproof/ecdh_secp256r1_test.json": ecdh.wycheproof_ecdh_spki,
+    "ec/p384-ecdsa-verify.json": sig.cavp_ecdsa,
+    "ec/p384-ecdsa-rfc6979.json": sig.cavp_ecdsa,
+    "wycheproof/ecdsa_secp384r1_sha384_test.json": sig.wycheproof_ecdsa_der,
+    "wycheproof/ecdsa_secp384r1_sha384_p1363_test.json": sig.wycheproof_ecdsa_p1363,
+    "ec/p384-ecdh.json": ecdh.cavp_ecdh,
+    "wycheproof/ecdh_secp384r1_ecpoint_test.json": ecdh.wycheproof_ecpoint,
+    "wycheproof/ecdh_secp384r1_test.json": ecdh.wycheproof_ecdh_spki,
     "rsa/rsa-pkcs1v15-verify.json": sig.cavp_rsa("pkcs1v15"),
     "rsa/rsa-pss-verify.json": sig.cavp_rsa("pss"),
 }

@@ -35,46 +35,62 @@ def verify_x25519(doc: dict[str, Any]) -> tuple[int, int]:
     return passed, len(doc["cases"])
 
 
-def verify_p256_ecdh(doc: dict[str, Any]) -> tuple[int, int]:
+def nist_curve(curve: str) -> tuple[Any, int]:
+    """The curve object and the number of bytes of its numbers."""
     from cryptography.hazmat.primitives.asymmetric import ec
 
+    return {"P-256": (ec.SECP256R1(), 32), "P-384": (ec.SECP384R1(), 48)}[curve]
+
+
+def curve_number(c: dict[str, Any], name: str, size: int) -> int:
+    value = from_hex(c[name])
+    if len(value) != size:
+        raise ValueError(f"{c['id']}: {name} is not {size} bytes")
+    return int.from_bytes(value, "big")
+
+
+def same_curve(c: dict[str, Any], curve: str) -> None:
+    if c["curve"] != curve:
+        raise ValueError(f"{c['id']}: curve is {c['curve']!r}, not {curve}")
+
+
+def verify_nist_ecdh(doc: dict[str, Any], curve: str) -> tuple[int, int]:
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    group, size = nist_curve(curve)
     passed = 0
     for c in doc["cases"]:
-        d = p256_number(c, "private_d")
-        priv = ec.derive_private_key(d, ec.SECP256R1())
-        pub_nums = priv.public_key().public_numbers()
-        if f"{pub_nums.x:064x}" != c["expect"]["public_x"] or f"{pub_nums.y:064x}" != c["expect"]["public_y"]:
-            raise AssertionError(f"{c['id']}: P-256 public key mismatch")
-        peer_pub = ec.EllipticCurvePublicNumbers(
-            p256_number(c, "peer_x"), p256_number(c, "peer_y"), ec.SECP256R1()
-        ).public_key()
-        z = priv.exchange(ec.ECDH(), peer_pub)
-        if z.hex() != c["expect"]["shared_z"]:
-            raise AssertionError(f"{c['id']}: P-256 ECDH shared secret mismatch")
+        same_curve(c, curve)
+        d, peer_x, peer_y = (curve_number(c, name, size) for name in ("private_d", "peer_x", "peer_y"))
+        want = c["expect"]
+        public_x, public_y, shared = (curve_number(want | {"id": c["id"]}, name, size)
+                                      for name in ("public_x", "public_y", "shared_z"))
+        priv = ec.derive_private_key(d, group)
+        own = priv.public_key().public_numbers()
+        if (own.x, own.y) != (public_x, public_y):
+            raise AssertionError(f"{c['id']}: {curve} public key mismatch")
+        peer = ec.EllipticCurvePublicNumbers(peer_x, peer_y, group).public_key()
+        if int.from_bytes(priv.exchange(ec.ECDH(), peer), "big") != shared:
+            raise AssertionError(f"{c['id']}: {curve} ECDH shared secret mismatch")
         passed += 1
     return passed, len(doc["cases"])
 
 
-def p256_number(c: dict[str, Any], name: str) -> int:
-    value = from_hex(c[name])
-    if len(value) != 32:
-        raise ValueError(f"{c['id']}: {name} is not 32 bytes")
-    return int.from_bytes(value, "big")
-
-
-def verify_p256_ecdsa(doc: dict[str, Any]) -> tuple[int, int]:
+def verify_nist_ecdsa(doc: dict[str, Any], curve: str) -> tuple[int, int]:
     from cryptography.exceptions import InvalidSignature
     from cryptography.hazmat.primitives.asymmetric import ec, utils
 
+    group, size = nist_curve(curve)
     passed = 0
     for c in doc["cases"]:
-        qx, qy, r, s = (p256_number(c, name) for name in ("qx", "qy", "r", "s"))
+        same_curve(c, curve)
+        qx, qy, r, s = (curve_number(c, name, size) for name in ("qx", "qy", "r", "s"))
         msg = from_hex(c["msg"])
         h = hash_alg_crypto(c["hash"])
         valid = c["expect"]["valid"]
         if not isinstance(valid, bool):
             raise ValueError(f"{c['id']}: expect.valid is not true or false")
-        pub = ec.EllipticCurvePublicNumbers(qx, qy, ec.SECP256R1()).public_key()
+        pub = ec.EllipticCurvePublicNumbers(qx, qy, group).public_key()
         der_sig = utils.encode_dss_signature(r, s)
         try:
             pub.verify(der_sig, msg, ec.ECDSA(h))
@@ -85,6 +101,22 @@ def verify_p256_ecdsa(doc: dict[str, Any]) -> tuple[int, int]:
             raise AssertionError(f"{c['id']}: ECDSA verify got {sig_valid}, expect {valid}")
         passed += 1
     return passed, len(doc["cases"])
+
+
+def verify_p256_ecdh(doc: dict[str, Any]) -> tuple[int, int]:
+    return verify_nist_ecdh(doc, "P-256")
+
+
+def verify_p256_ecdsa(doc: dict[str, Any]) -> tuple[int, int]:
+    return verify_nist_ecdsa(doc, "P-256")
+
+
+def verify_p384_ecdh(doc: dict[str, Any]) -> tuple[int, int]:
+    return verify_nist_ecdh(doc, "P-384")
+
+
+def verify_p384_ecdsa(doc: dict[str, Any]) -> tuple[int, int]:
+    return verify_nist_ecdsa(doc, "P-384")
 
 
 def verify_ed25519(doc: dict[str, Any]) -> tuple[int, int]:

@@ -40,6 +40,17 @@ def judge(filename: str, t: dict[str, Any], what: str, res: str, ok: bool) -> No
         raise AssertionError(f"{filename} tcId={t['tcId']}: {what} expected invalid, succeeded")
 
 
+def judge_secret(
+    filename: str, t: dict[str, Any], what: str, res: str, got: bytes | None, want: bytes
+) -> None:
+    """For a key agreement: `got` is the computed secret, or None for a refused input. Every case
+    leaves only its verdict open: a secret that is computed has to be the published one, also in an
+    `acceptable` case."""
+    if got is not None and got != want:
+        raise AssertionError(f"{filename} tcId={t['tcId']}: {what} computed another secret")
+    judge(filename, t, what, res, got is not None)
+
+
 def verify_wycheproof(filename: str, doc: dict[str, Any]) -> tuple[int, int]:
     from cryptography.exceptions import InvalidSignature, InvalidTag, UnsupportedAlgorithm
     from cryptography.hazmat.primitives import serialization
@@ -105,6 +116,7 @@ def verify_wycheproof(filename: str, doc: dict[str, Any]) -> tuple[int, int]:
         inc_j0 = j0[:12] + ((int.from_bytes(j0[12:], "big") + 1) & 0xFFFFFFFF).to_bytes(4, "big")
         return gctr(inc_j0, ct)
 
+    curves = {"secp256r1": ec.SECP256R1(), "secp384r1": ec.SECP384R1()}
     schema = doc["schema"].replace("_v1.json", ".json")
     passed = 0
     total = 0
@@ -197,48 +209,51 @@ def verify_wycheproof(filename: str, doc: dict[str, Any]) -> tuple[int, int]:
                 priv = X25519PrivateKey.from_private_bytes(private)
                 pub = X25519PublicKey.from_public_bytes(public)
                 try:
-                    ok = priv.exchange(pub) == want
+                    got = priv.exchange(pub)
                 except ValueError:  # the library refuses an all-zero shared secret
-                    ok = False
-                judge(filename, t, "X25519", res, ok)
+                    got = None
+                judge_secret(filename, t, "X25519", res, got, want)
                 passed += 1
 
     elif schema in ("ecdh_test_schema.json", "ecdh_ecpoint_test_schema.json"):
         for g in doc["testGroups"]:
+            curve = curves[g["curve"]]
             for t in g["tests"]:
                 total += 1
                 res = expected_result(t)
                 private, public, want = hex_fields(t, "private", "public", "shared")
-                priv = ec.derive_private_key(int.from_bytes(private, "big"), ec.SECP256R1())
+                priv = ec.derive_private_key(int.from_bytes(private, "big"), curve)
                 try:
                     if schema == "ecdh_test_schema.json":
                         pub = serialization.load_der_public_key(public)
                     else:
-                        pub = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), public)
+                        pub = ec.EllipticCurvePublicKey.from_encoded_point(curve, public)
                 except (ValueError, UnsupportedAlgorithm):
                     pub = None
                 # A key of another type or curve is refused too.
-                ok = (
-                    isinstance(pub, ec.EllipticCurvePublicKey)
-                    and isinstance(pub.curve, ec.SECP256R1)
-                    and priv.exchange(ec.ECDH(), pub) == want
-                )
-                judge(filename, t, "ECDH", res, ok)
+                same = isinstance(pub, ec.EllipticCurvePublicKey) and pub.curve.name == curve.name
+                got = priv.exchange(ec.ECDH(), pub) if same else None
+                judge_secret(filename, t, "ECDH", res, got, want)
                 passed += 1
 
     elif schema in ("ecdsa_verify_schema.json", "ecdsa_p1363_verify_schema.json"):
         for g in doc["testGroups"]:
+            curve = curves[g["publicKey"]["curve"]]
+            width = (curve.key_size + 7) // 8
             h = hash_alg_crypto(g["sha"])
             pub = serialization.load_der_public_key(from_hex(g["publicKeyDer"]))
+            if pub.curve.name != curve.name:
+                raise ValueError(f"{filename}: publicKeyDer is not on {curve.name}")
             for t in g["tests"]:
                 total += 1
                 res = expected_result(t)
                 sig, msg = hex_fields(t, "sig", "msg")
                 der_sig = sig
                 if schema == "ecdsa_p1363_verify_schema.json":
-                    # Refused without a call: not 64 bytes, or r or s is zero.
-                    r, s = int.from_bytes(sig[:32], "big"), int.from_bytes(sig[32:], "big")
-                    der_sig = utils.encode_dss_signature(r, s) if len(sig) == 64 and r and s else None
+                    # Refused without a call: not two numbers of the curve's size, or r or s is zero.
+                    r, s = int.from_bytes(sig[:width], "big"), int.from_bytes(sig[width:], "big")
+                    usable = len(sig) == 2 * width and r and s
+                    der_sig = utils.encode_dss_signature(r, s) if usable else None
                 ok = False
                 if der_sig is not None:
                     try:

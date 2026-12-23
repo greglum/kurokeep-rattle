@@ -7,6 +7,7 @@ mod aes;
 mod ciphers;
 mod guard;
 mod keys;
+mod p384_ops;
 mod requests;
 mod signatures;
 mod text;

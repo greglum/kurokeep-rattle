@@ -63,6 +63,10 @@ adds failed cases, crashes and uncovered requests, so one crashing request can c
 | `wycheproof/ecdsa_secp256r1_sha256_p1363_test.json` | `p256-verify-message` |
 | `ec/p256-ecdh.json` | `p256-ecdh` for the shared secret and for x of the own public key (d times G), `p256-decode-point` for both points |
 | `wycheproof/ecdh_secp256r1_ecpoint_test.json`, `wycheproof/ecdh_secp256r1_test.json` | `p256-ecdh` and `p256-decode-point` |
+| `ec/p384-ecdsa-verify.json`, `ec/p384-ecdsa-rfc6979.json` | `p384-verify-message` for SHA-384; for SHA-256 and SHA-512 the whole hash to `p384-verify-digest`, and for SHA-1 and SHA-224 too, hashed by this tool |
+| `wycheproof/ecdsa_secp384r1_sha384_test.json` | `p384-verify-der` |
+| `wycheproof/ecdsa_secp384r1_sha384_p1363_test.json` | `p384-verify-message` |
+| `ec/p384-ecdh.json`, `wycheproof/ecdh_secp384r1_ecpoint_test.json`, `wycheproof/ecdh_secp384r1_test.json` | `p384-ecdh` and `p384-decode-point`, as for P-256 |
 | `rsa/*.json`, `wycheproof/rsa_*_test.json` | `rsa-pkcs1v15-verify`, `rsa-pss-verify` |
 | `wycheproof/rsa_signature_*_test.json#key` | `der-two-integers` on each group's DER public key |
 | `encoding/base64.json`, `encoding/base16.json` | encode and decode. The RFC's hex is uppercase and the crate is lowercase, so the text is lowercased first |
@@ -89,14 +93,16 @@ a request has no probe that expects a value, or can refuse and has no probe that
   the start of the HMAC itself, and requires the verify request to refuse it, also for a valid tag.
 - **Skips that hide a case the file has an opinion on.** AES-192, nonces that are not 96 bits and
   GCM tags that are not 128 bits are not offered by the crates. In the ECDH file with
-  SubjectPublicKeyInfo keys, only the plain named-curve P-256 form is read, by its fixed start; the
-  rest, mostly unusual DER encodings, is skipped.
+  SubjectPublicKeyInfo keys, only the plain named-curve P-256 or P-384 form is read, by its fixed
+  start; the rest, mostly unusual DER encodings, is skipped.
+- **`acceptable` key agreement cases.** The runner asks for one outcome: the published secret, or a
+  refusal. It does not leave the choice free.
 - **X25519.** 31 Wycheproof cases expect an all-zero shared secret. The function is right to return
   it. A protocol must refuse it, which this tool does not test.
 - **JSON.** The files publish no expected print; this tool's own printing rule stands in. The parser
   runs with a depth limit of 128 and a size limit of 1 MiB.
-- **P-256 public keys** are not made by any request, so a public key that a file publishes is
-  checked by its x coordinate only.
+- **P-256 and P-384 public keys** are not made by any request, so a public key that a file
+  publishes is checked by its x coordinate only.
 - **Streaming.** The `Hmac`, `Sha256`, `Sha512` and `Sha384` types that take a message in pieces are
   not run here. Every request is one call on the whole input.
 

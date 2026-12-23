@@ -39,6 +39,34 @@ P256_RS = (
 # The shared secret of the second private key and P256_PUBLIC.
 P256_SHARED = "3bf93df2bbc3bbfc82a8afc49bf6025f85a9619bb95617a7f63f72c67306a77c"
 
+# P-384: the first key is the bytes 0 to 47, the second 48 to 95. The signatures are over SHA-384,
+# but for P384_SHA1_RS, which is over SHA-1: a digest shorter than the order.
+P384_PUBLIC = (
+    "04e62a3a94e407b16bff82947b56a30380269da64a130371cb641501d9b90b226a93d2e8c059b265"
+    "30f025bd8d83d55613cc96e994d700581e2d9785cb2974e5e0a0937e71f09c7b51178b40cadb28e1"
+    "444e387b9c2b967add040b087157c39836"
+)
+P384_DER = (
+    "3065023100de81b22793a1ebdd833165d1536d98db1249c927ef2f1d72313f574d666b9a3fd74873"
+    "e209aba0459c2a2eba8cd4eeb9023023d99189912d81744a6db6b49dbded6ef2e367241792ac9a67"
+    "3a6b39e9839e67fb0c95dfca8188e53700cf3700d30401"
+)
+P384_RS = (
+    "de81b22793a1ebdd833165d1536d98db1249c927ef2f1d72313f574d666b9a3fd74873e209aba045"
+    "9c2a2eba8cd4eeb923d99189912d81744a6db6b49dbded6ef2e367241792ac9a673a6b39e9839e67"
+    "fb0c95dfca8188e53700cf3700d30401"
+)
+P384_SHA1_RS = (
+    "46b8232a8ba47b34e4d6013c0a311f3b07f70a717c1a4863cbe571ca667af51294dd3c4562ff4dff"
+    "0b15bef72a0f6eba507525ba14cbb795ab4fd25fb2af68f0268922fa0a7afa2f0ac6660ad2681168"
+    "52ee614cd43265c6e19ef36d2bfdd782"
+)
+# The shared secret of the second private key and P384_PUBLIC.
+P384_SHARED = (
+    "b85cacb5031be94aa170646a604994c2918dd1e4f431b63e8929cd2de34da6ddba6de32b45caab76"
+    "c03e537e60bc4007"
+)
+
 RSA_N = (
     "cfa6db94bfd64a4eaa23cf437fe2ffeb2092cd45ea88103d35cce8ee6ae7d3e6"
     "ec596ff0847e0b4bcc99341bfe0c97c21beef138bedf304331cbdc9fe6861fe3"

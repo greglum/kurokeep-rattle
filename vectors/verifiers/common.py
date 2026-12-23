@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,26 +16,39 @@ from typing import Any
 VECTORS_DIR = Path(__file__).resolve().parent.parent
 MANIFEST_PATH = VECTORS_DIR / "MANIFEST.sha256"
 HEX_RE = re.compile(r"^[0-9a-f]*$")
+CRYPTOGRAPHY_VERSION = "51.0.1"
 
 
 def ensure_cryptography() -> None:
-    """Re-exec inside a $TMPDIR virtualenv if `cryptography` is not importable."""
+    """Run under exactly the pinned `cryptography`: what it refuses decides verdicts, so another
+    release could change a result. Re-exec inside a $TMPDIR virtualenv if this Python has none or
+    another one."""
     try:
-        import cryptography  # noqa: F401
-        return
+        import cryptography
+
+        found = cryptography.__version__
     except ImportError:
-        pass
+        found = None
+    if found == CRYPTOGRAPHY_VERSION:
+        return
 
     tmpdir = Path(os.environ.get("TMPDIR") or tempfile.gettempdir())
-    venv_dir = tmpdir / "kurokeep-rattle-vectors-venv"
+    venv_dir = tmpdir / f"kurokeep-rattle-vectors-venv-{CRYPTOGRAPHY_VERSION}"
     venv_py = venv_dir / "bin" / "python3"
+    if Path(sys.prefix).resolve() == venv_dir.resolve():
+        sys.exit(f"{venv_dir} has cryptography {found}, not {CRYPTOGRAPHY_VERSION}: delete it")
     if not venv_py.exists():
         print(f"Creating isolated virtualenv under {venv_dir} for `cryptography`...", file=sys.stderr)
         subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
-        subprocess.run(
-            [str(venv_dir / "bin" / "pip"), "install", "--quiet", "cryptography"],
-            check=True,
-        )
+        try:
+            subprocess.run(
+                [str(venv_dir / "bin" / "pip"), "install", "--quiet",
+                 f"cryptography=={CRYPTOGRAPHY_VERSION}"],
+                check=True,
+            )
+        except subprocess.CalledProcessError:
+            shutil.rmtree(venv_dir)  # so that the next run does not find a half-made one
+            raise
     os.execv(str(venv_py), [str(venv_py), *sys.argv])
 
 
