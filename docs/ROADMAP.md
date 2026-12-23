@@ -49,7 +49,7 @@ over TLS once the handshake exists, and storage on top.
 
 **Wire, other.** `jwt` is proved, reviewed and committed. MCP framing (`mcp`) is proved and committed; its transport is not started.
 
-**M7.** The pure core of `ledger` is proved and committed. `authorize` is in progress. Nothing above them is started.
+**M7.** The pure core of `ledger` is proved and committed. `authorize` is proved and committed, not yet reviewed. A PostgreSQL store for the ledger is in progress.
 
 One receipt covers the whole tree: at commit `b52c1c4` every crate builds with its proofs checked
 and no axioms, every unit-test target passes, and the vector runner reports no failure.

@@ -1,0 +1,123 @@
+-- A key allows exactly what its principal may do in its app and its scopes name.
+
+from Rattle.authorize.specs.Basics use In
+from Rattle.authorize.specs.Decide use
+    authorize, authorize_session, authorize_with, check, check_key, check_with, first_failing, key_check, key_order,
+    use_order, verdict
+from Rattle.authorize.specs.Lemmas.Decided use all_hold, allow_iff, session_allow_iff
+from Rattle.authorize.specs.Lemmas.Exact use exact
+from Rattle.authorize.specs.Lemmas.Order use all_pass, none_fails, stays_first
+from Rattle.authorize.specs.Matching use needed, serves
+from Rattle.authorize.specs.Written use Holds
+from Rattle.authorize.types use
+    Allow, Call, Caller, Decision, Deny, DisabledApp, DisabledPrincipal, ExpiredKey, Facts, Grant, Key, Kind, McpCall,
+    MissingAppGrant, MissingScope, MissingUserGrant, Model, NoAppAccess, Operate, Publisher, Reason, RevokedKey, Sql,
+    Target, Unavailable, UngrantedTarget, UnknownKey, Vector, WrongOrigin
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+key_passes : (x : Reason) (facts : Facts) (key : Key) (caller : Caller) (target : Target) (now : ℕ)
+    → Holds x facts key caller target now → key_check x facts key caller now ≡ true
+key_passes UnknownKey facts key caller target now = (exact UnknownKey facts key caller target now).1
+key_passes RevokedKey facts key caller target now = (exact RevokedKey facts key caller target now).1
+key_passes ExpiredKey facts key caller target now = (exact ExpiredKey facts key caller target now).1
+key_passes DisabledPrincipal facts key caller target now = (exact DisabledPrincipal facts key caller target now).1
+key_passes DisabledApp facts key caller target now = (exact DisabledApp facts key caller target now).1
+key_passes WrongOrigin facts key caller target now = (exact WrongOrigin facts key caller target now).1
+key_passes MissingScope facts key caller target now = λ _. refl
+key_passes NoAppAccess facts key caller target now = λ _. refl
+key_passes UngrantedTarget facts key caller target now = λ _. refl
+key_passes MissingAppGrant facts key caller target now = λ _. refl
+key_passes MissingUserGrant facts key caller target now = λ _. refl
+key_passes Unavailable facts key caller target now = λ _. refl
+
+-- A request with a key is allowed exactly if the key itself passes, the key has the scope, and the principal could do
+-- the same in the app without a key.
+pub key_and_scope_and_grants : (facts : Facts) (key : Key) (caller : Caller) (target : Target) (now : ℕ)
+    → facts.key ≡ Some key
+    → (authorize facts caller target now ≡ Allow)
+      ↔ ((check_key facts caller now ≡ None) × In (needed target) key.scopes
+        × (authorize_session facts key.principal key.app target ≡ Allow))
+key_and_scope_and_grants facts key caller target now at = (forth, back)
+  where
+    checked : check_key facts caller now ≡ first_failing (λ x. key_check x facts key caller now) key_order
+    checked = ap (λ (o : Option Key). check_with o facts caller now) at
+    forth : authorize facts caller target now ≡ Allow
+        → (check_key facts caller now ≡ None) × In (needed target) key.scopes
+          × (authorize_session facts key.principal key.app target ≡ Allow)
+    forth h =
+        let holds = all_hold facts key caller target now at ((allow_iff facts caller target now).0 h) in
+        ( checked ∙ all_pass (λ x. key_check x facts key caller now) key_order
+              (λ x _. key_passes x facts key caller target now (holds x))
+        , holds MissingScope
+        , (session_allow_iff facts key.principal key.app target).1
+            ( holds DisabledPrincipal, holds DisabledApp, holds NoAppAccess, holds MissingAppGrant
+            , holds MissingUserGrant, holds Unavailable ) )
+    back : (check_key facts caller now ≡ None) × In (needed target) key.scopes
+          × (authorize_session facts key.principal key.app target ≡ Allow)
+        → authorize facts caller target now ≡ Allow
+    back (passed, scoped, session) =
+        let p : Reason → Bool = λ x. key_check x facts key caller now in
+        let ok = none_fails p key_order (sym checked ∙ passed) in
+        let does = (session_allow_iff facts key.principal key.app target).0 session in
+        (allow_iff facts caller target now).1
+          ( key, at
+          , ((exact UnknownKey facts key caller target now).0 (ok UnknownKey (inl refl))).0
+          , (exact RevokedKey facts key caller target now).0 (ok RevokedKey (inr (inl refl)))
+          , (exact ExpiredKey facts key caller target now).0 (ok ExpiredKey (inr (inr (inl refl))))
+          , (exact WrongOrigin facts key caller target now).0 (ok WrongOrigin (inr (inr (inr (inr (inr (inl refl)))))))
+          , scoped, does )
+
+-- So no list of scopes makes a key do more than its principal may.
+pub scopes_add_nothing : (facts : Facts) (key : Key) (caller : Caller) (target : Target) (now : ℕ)
+    → facts.key ≡ Some key → authorize facts caller target now ≡ Allow
+    → authorize_session facts key.principal key.app target ≡ Allow
+scopes_add_nothing facts key caller target now at h = ((key_and_scope_and_grants facts key caller target now at).0 h).2
+
+-- A key that `check_key` refuses is refused for every target, and for the same reason.
+pub key_refused_for_every_target : (facts : Facts) (caller : Caller) (target : Target) (now : ℕ) (x : Reason)
+    → check_key facts caller now ≡ Some x → authorize facts caller target now ≡ Deny x
+key_refused_for_every_target facts caller target now x = go facts.key
+  where
+    go : (o : Option Key) → check_with o facts caller now ≡ Some x → authorize_with o facts caller target now ≡ Deny x
+    go None h = let same : UnknownKey ≡ x = cc only h in ap (λ (r : Reason). Deny r) same
+    go (Some key) h =
+        ap verdict (stays_first (λ y. check y facts key caller target now) key_order (MissingScope ∷ use_order) x h)
+
+-- ---- What grants never allow
+
+serves_no_call : (kind : Kind) → serves kind McpCall ≡ true → ⊥
+serves_no_call Sql h = cc only h
+serves_no_call Vector h = cc only h
+serves_no_call Model h = cc only h
+
+-- `mcp.call` is for tools: no grant makes a resource carry it out.
+pub no_call_on_a_resource : (facts : Facts) (who : ℕ) (app id : List ℕ)
+    → authorize_session facts who app (Operate id McpCall) ≡ Allow → ⊥
+no_call_on_a_resource facts who app id h =
+    let ready = ((session_allow_iff facts who app (Operate id McpCall)).0 h).5 in
+    serves_no_call ready.0.kind ready.4
+
+-- A publisher grant changes no decision.
+pub publishers_get_nothing : (facts : Facts) (principal : ℕ) (published : List ℕ) (who : ℕ) (app : List ℕ)
+    (target : Target)
+    → authorize_session (record facts { grants = Publisher principal published ∷ facts.grants }) who app target
+      ≡ authorize_session facts who app target
+publishers_get_nothing facts principal published who app target = refl
+
+pub publishers_get_nothing-key : (facts : Facts) (principal : ℕ) (published : List ℕ) (caller : Caller)
+    (target : Target) (now : ℕ)
+    → authorize (record facts { grants = Publisher principal published ∷ facts.grants }) caller target now
+      ≡ authorize facts caller target now
+publishers_get_nothing-key facts principal published caller target now = go facts.key
+  where
+    go : (o : Option Key)
+        → authorize_with o (record facts { grants = Publisher principal published ∷ facts.grants }) caller target now
+          ≡ authorize_with o facts caller target now
+    go None = refl
+    go (Some key) = refl

@@ -1,0 +1,178 @@
+//! The key itself: AUTH-002, 004 to 007 and 010, GW-ANTH-017, GW-EMB-008 and ADMIN-002, and the edges of expiry.
+
+use super::*;
+
+fn decide(facts: &Facts, target: &Target) -> Decision {
+    authorize(facts, &holder(), target, NOW)
+}
+
+fn with_key(key: Key) -> Facts {
+    let mut facts = working();
+    facts.key = Some(key);
+    facts
+}
+
+fn with_scopes(scopes: Vec<Operation>) -> Facts {
+    let mut key = usual_key();
+    key.scopes = scopes;
+    with_key(key)
+}
+
+/// No row fits the secret, so no key is in the facts.
+#[test]
+fn auth_002_a_wrong_secret_is_no_key() {
+    let mut facts = working();
+    facts.key = None;
+    assert!(is_denied(decide(&facts, &chat()), Reason::UnknownKey));
+    assert!(answer(&chat(), Reason::UnknownKey) == Answer::InvalidApiKey);
+    assert!(http_status(Answer::InvalidApiKey) == Some(401));
+}
+
+#[test]
+fn auth_004_a_revoked_key_stops_working() {
+    assert!(is_allowed(decide(&working(), &chat())));
+    let mut key = usual_key();
+    key.revoked = true;
+    let facts = with_key(key);
+    assert!(is_denied(decide(&facts, &chat()), Reason::RevokedKey));
+    assert!(answer(&chat(), Reason::RevokedKey) == Answer::ApiKeyRevoked);
+    assert!(http_status(Answer::ApiKeyRevoked) == Some(401));
+}
+
+#[test]
+fn auth_005_a_key_of_a_disabled_app_waits_for_it() {
+    let mut facts = working();
+    facts.app = Some(App { id: text(APP), enabled: false });
+    assert!(is_denied(decide(&facts, &chat()), Reason::DisabledApp));
+    assert!(answer(&chat(), Reason::DisabledApp) == Answer::AppDisabled);
+    assert!(http_status(Answer::AppDisabled) == Some(403));
+    facts.app = Some(App { id: text(APP), enabled: true });
+    assert!(is_allowed(decide(&facts, &chat())));
+}
+
+#[test]
+fn auth_006_a_key_is_refused_on_the_origin_of_another_app() {
+    let astray = Caller { key: KEY, origin: Some(text(b"shop")) };
+    assert!(check_key(&working(), &astray, NOW) == Some(Reason::WrongOrigin));
+    assert!(is_denied(authorize(&working(), &astray, &chat(), NOW), Reason::WrongOrigin));
+    assert!(answer(&chat(), Reason::WrongOrigin) == Answer::OriginMismatch);
+    assert!(http_status(Answer::OriginMismatch) == Some(403));
+}
+
+#[test]
+fn auth_007_a_key_works_on_the_origin_of_its_app() {
+    let home = Caller { key: KEY, origin: Some(text(APP)) };
+    assert!(check_key(&working(), &home, NOW) == None);
+    assert!(is_allowed(authorize(&working(), &home, &chat(), NOW)));
+}
+
+/// AUTH-010, GW-ANTH-017 and MCP-007: chat with a key for embeddings only.
+#[test]
+fn auth_010_a_key_needs_the_scope() {
+    let mut scopes = Vec::new();
+    scopes.push(Operation::ModelEmbed);
+    assert!(is_denied(decide(&with_scopes(scopes), &chat()), Reason::MissingScope));
+    assert!(answer(&chat(), Reason::MissingScope) == Answer::ForbiddenScope);
+    assert!(http_status(Answer::ForbiddenScope) == Some(403));
+}
+
+/// GW-EMB-008: embeddings with a key for chat only, though all grants are there.
+#[test]
+fn gw_emb_008_and_so_do_embeddings() {
+    let embed = on(MODEL, Operation::ModelEmbed);
+    let mut scopes = Vec::new();
+    scopes.push(Operation::ModelGenerate);
+    let mut facts = with_scopes(scopes);
+    facts.grants.push(Grant::AppResource { app: text(APP), target: on(MODEL, Operation::ModelEmbed) });
+    facts.grants.push(Grant::UserResource { principal: PERSON, target: on(MODEL, Operation::ModelEmbed) });
+    assert!(is_denied(decide(&facts, &embed), Reason::MissingScope));
+    facts.key = Some(usual_key());
+    assert!(is_allowed(decide(&facts, &embed)));
+}
+
+/// GW-MODELS-004: a key for tools only can use no model, and so it lists none.
+#[test]
+fn gw_models_004_a_key_without_a_model_scope_uses_no_model() {
+    let mut scopes = Vec::new();
+    scopes.push(Operation::McpCall);
+    let facts = with_scopes(scopes);
+    assert!(is_denied(decide(&facts, &chat()), Reason::MissingScope));
+    assert!(is_denied(decide(&facts, &on(MODEL, Operation::ModelEmbed)), Reason::MissingScope));
+}
+
+/// A key without scopes does nothing.
+#[test]
+fn no_scope_allows_nothing() {
+    assert!(is_denied(decide(&with_scopes(Vec::new()), &chat()), Reason::MissingScope));
+}
+
+/// It works up to the last moment before its end, and not at the end.
+#[test]
+fn a_key_ends_at_its_end() {
+    let mut key = usual_key();
+    key.expires_at = Some(NOW);
+    let facts = with_key(key);
+    assert!(is_allowed(authorize(&facts, &holder(), &chat(), NOW - 1)));
+    assert!(is_denied(authorize(&facts, &holder(), &chat(), NOW), Reason::ExpiredKey));
+    assert!(is_denied(authorize(&facts, &holder(), &chat(), NOW + 1), Reason::ExpiredKey));
+    assert!(answer(&chat(), Reason::ExpiredKey) == Answer::ApiKeyExpired);
+    assert!(http_status(Answer::ApiKeyExpired) == Some(401));
+}
+
+#[test]
+fn a_disabled_person_has_no_working_key() {
+    let mut facts = working();
+    facts.principal = Some(Principal { id: PERSON, enabled: false });
+    assert!(is_denied(decide(&facts, &chat()), Reason::DisabledPrincipal));
+    assert!(answer(&chat(), Reason::DisabledPrincipal) == Answer::PrincipalDisabled);
+    assert!(http_status(Answer::PrincipalDisabled) == Some(403));
+}
+
+/// Rows of someone else, or of another app, do not stand in for those of the key.
+#[test]
+fn rows_that_belong_elsewhere_do_not_count() {
+    let mut facts = working();
+    facts.principal = Some(Principal { id: PERSON + 1, enabled: true });
+    assert!(is_denied(decide(&facts, &chat()), Reason::UnknownKey));
+    facts.principal = None;
+    assert!(is_denied(decide(&facts, &chat()), Reason::UnknownKey));
+    let mut facts = working();
+    facts.app = Some(App { id: text(b"shop"), enabled: true });
+    assert!(is_denied(decide(&facts, &chat()), Reason::UnknownKey));
+    let mut key = usual_key();
+    key.id = KEY + 1;
+    assert!(is_denied(decide(&with_key(key), &chat()), Reason::UnknownKey));
+}
+
+/// A key that is revoked, expired, of a disabled person and app, on a wrong origin and without the scope: each
+/// repair uncovers the next reason.
+#[test]
+fn the_first_reason_is_given() {
+    let astray = Caller { key: KEY, origin: Some(text(b"shop")) };
+    let mut facts = working();
+    facts.grants = Vec::new();
+    facts.principal = Some(Principal { id: PERSON, enabled: false });
+    facts.app = Some(App { id: text(APP), enabled: false });
+    let mut key = usual_key();
+    key.scopes = Vec::new();
+    key.revoked = true;
+    key.expires_at = Some(NOW);
+    facts.key = Some(key);
+    assert!(is_denied(authorize(&facts, &astray, &chat(), NOW), Reason::RevokedKey));
+    let mut key = usual_key();
+    key.scopes = Vec::new();
+    key.expires_at = Some(NOW);
+    facts.key = Some(key);
+    assert!(is_denied(authorize(&facts, &astray, &chat(), NOW), Reason::ExpiredKey));
+    let mut key = usual_key();
+    key.scopes = Vec::new();
+    facts.key = Some(key);
+    assert!(is_denied(authorize(&facts, &astray, &chat(), NOW), Reason::DisabledPrincipal));
+    facts.principal = Some(Principal { id: PERSON, enabled: true });
+    assert!(is_denied(authorize(&facts, &astray, &chat(), NOW), Reason::DisabledApp));
+    facts.app = Some(App { id: text(APP), enabled: true });
+    assert!(is_denied(authorize(&facts, &astray, &chat(), NOW), Reason::WrongOrigin));
+    assert!(is_denied(decide(&facts, &chat()), Reason::MissingScope));
+    facts.key = Some(usual_key());
+    assert!(is_denied(decide(&facts, &chat()), Reason::NoAppAccess));
+}

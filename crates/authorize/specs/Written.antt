@@ -1,0 +1,123 @@
+-- What has to hold for a request to be allowed, as statements. `lemmas/Decided.antt` proves that `Decide.antt`
+-- computes exactly this.
+
+from Rattle.authorize.specs.Basics use In
+from Rattle.authorize.specs.Matching use needed, serves
+from Rattle.authorize.types use
+    App, AppResource, Call, Caller, DisabledApp, DisabledPrincipal, ExpiredKey, Facts, GroupApp, GroupResource, Key,
+    Member, MissingAppGrant, MissingScope, MissingUserGrant, NoAppAccess, Operate, Operation, Principal, Reason,
+    Resource, RevokedKey, Target, Tool, Unavailable, UngrantedTarget, UnknownKey, UserApp, UserResource, WrongOrigin
+from RattleGenerated.Prelude use List, Option, Some, false, true, ℕ, ⊤, ◌<◌, ◌≡◌, ◌⊎◌
+
+abbrev pub IsMember : Facts → (group : List ℕ) → (who : ℕ) → Type 0
+IsMember facts group who =
+  (member : Member) × In member facts.members × (member.principal ≡ who) × (member.group ≡ group)
+
+-- The principal has access to the app, or a group that the principal is in has it.
+abbrev pub CanOpen : Facts → (who : ℕ) → (app : List ℕ) → Type 0
+CanOpen facts who app =
+  In (UserApp who app) facts.grants
+    ⊎ ((group : List ℕ) × In (GroupApp group app) facts.grants × IsMember facts group who)
+
+-- The app has some grant on the resource, or it has the one on the tool.
+abbrev pub AppKnows : Facts → (app : List ℕ) → Target → Type 0
+AppKnows facts app (Operate resource _) =
+  (operation : Operation) × In (AppResource app (Operate resource operation)) facts.grants
+AppKnows facts app (Call upstream tool) = In (AppResource app (Call upstream tool)) facts.grants
+
+-- The principal has the grant, or a group that the principal is in has it.
+abbrev pub PersonMay : Facts → (who : ℕ) → Target → Type 0
+PersonMay facts who target =
+  In (UserResource who target) facts.grants
+    ⊎ ((group : List ℕ) × In (GroupResource group target) facts.grants × IsMember facts group who)
+
+abbrev pub IsReady : Facts → Target → Type 0
+IsReady facts (Operate id operation) =
+  (resource : Resource) × In resource facts.resources × (resource.id ≡ id) × (resource.enabled ≡ true)
+    × (serves resource.kind operation ≡ true)
+IsReady facts (Call upstream name) =
+  (tool : Tool) × In tool facts.tools × (tool.upstream ≡ upstream) × (tool.name ≡ name) × (tool.available ≡ true)
+
+abbrev pub PrincipalThere : Facts → (who : ℕ) → Type 0
+PrincipalThere facts who = (principal : Principal) × (facts.principal ≡ Some principal) × (principal.id ≡ who)
+
+abbrev pub AppThere : Facts → (id : List ℕ) → Type 0
+AppThere facts id = (app : App) × (facts.app ≡ Some app) × (app.id ≡ id)
+
+-- ---- What each reason says is missing
+
+-- For a principal in an app, with a key or without. The other reasons ask nothing here.
+abbrev pub UseHolds : Reason → Facts → (who : ℕ) → (app : List ℕ) → Target → Type 0
+UseHolds DisabledPrincipal facts who app target =
+  (principal : Principal) × (facts.principal ≡ Some principal) × (principal.id ≡ who) × (principal.enabled ≡ true)
+UseHolds DisabledApp facts who app target =
+  (row : App) × (facts.app ≡ Some row) × (row.id ≡ app) × (row.enabled ≡ true)
+UseHolds NoAppAccess facts who app target = CanOpen facts who app
+UseHolds UngrantedTarget facts who app target = AppKnows facts app target
+UseHolds MissingAppGrant facts who app target = In (AppResource app target) facts.grants
+UseHolds MissingUserGrant facts who app target = PersonMay facts who target
+UseHolds Unavailable facts who app target = IsReady facts target
+UseHolds _ facts who app target = ⊤
+
+-- For a request with a key.
+abbrev pub Holds : Reason → Facts → Key → Caller → Target → (now : ℕ) → Type 0
+Holds UnknownKey facts key caller target now =
+  (key.id ≡ caller.key) × PrincipalThere facts key.principal × AppThere facts key.app
+Holds RevokedKey facts key caller target now = key.revoked ≡ false
+Holds ExpiredKey facts key caller target now = (end : ℕ) → key.expires_at ≡ Some end → now < end
+Holds WrongOrigin facts key caller target now = (app : List ℕ) → caller.origin ≡ Some app → app ≡ key.app
+Holds MissingScope facts key caller target now = In (needed target) key.scopes
+Holds DisabledPrincipal facts key caller target now = UseHolds DisabledPrincipal facts key.principal key.app target
+Holds DisabledApp facts key caller target now = UseHolds DisabledApp facts key.principal key.app target
+Holds NoAppAccess facts key caller target now = UseHolds NoAppAccess facts key.principal key.app target
+Holds UngrantedTarget facts key caller target now = UseHolds UngrantedTarget facts key.principal key.app target
+Holds MissingAppGrant facts key caller target now = UseHolds MissingAppGrant facts key.principal key.app target
+Holds MissingUserGrant facts key caller target now = UseHolds MissingUserGrant facts key.principal key.app target
+Holds Unavailable facts key caller target now = UseHolds Unavailable facts key.principal key.app target
+
+-- The place of each reason in the order of the checks.
+abbrev pub place : Reason → ℕ
+place UnknownKey = 0
+place RevokedKey = 1
+place ExpiredKey = 2
+place DisabledPrincipal = 3
+place DisabledApp = 4
+place WrongOrigin = 5
+place MissingScope = 6
+place NoAppAccess = 7
+place UngrantedTarget = 8
+place MissingAppGrant = 9
+place MissingUserGrant = 10
+place Unavailable = 11
+
+-- What the facts allow a principal in an app, with a key or without.
+abbrev pub UseAllowed : Facts → (who : ℕ) → (app : List ℕ) → Target → Type 0
+UseAllowed facts who app target =
+  UseHolds DisabledPrincipal facts who app target
+    × UseHolds DisabledApp facts who app target
+    × CanOpen facts who app
+    × In (AppResource app target) facts.grants
+    × PersonMay facts who target
+    × IsReady facts target
+
+-- The key is there, is the one that the caller has, and works at this time for an enabled principal in an enabled app.
+-- The app, the scopes of the key, and the principal all have what the target needs.
+abbrev pub Allowed : Facts → Caller → Target → (now : ℕ) → Type 0
+Allowed facts caller target now =
+  (key : Key) × (facts.key ≡ Some key) × (key.id ≡ caller.key) × (key.revoked ≡ false)
+    × ((end : ℕ) → key.expires_at ≡ Some end → now < end)
+    × ((app : List ℕ) → caller.origin ≡ Some app → app ≡ key.app)
+    × In (needed target) key.scopes
+    × UseAllowed facts key.principal key.app target
+
+-- The condition of this reason does not hold, and those of all reasons before it do.
+abbrev pub DeniedFor : Reason → Facts → Key → Caller → Target → (now : ℕ) → Type 0
+DeniedFor x facts key caller target now =
+  ((y : Reason) → place y < place x → Holds y facts key caller target now)
+    × (Holds x facts key caller target now → ⊥)
+
+-- The same without a key.
+abbrev pub UseDeniedFor : Reason → Facts → (who : ℕ) → (app : List ℕ) → Target → Type 0
+UseDeniedFor x facts who app target =
+  ((y : Reason) → place y < place x → UseHolds y facts who app target)
+    × (UseHolds x facts who app target → ⊥)

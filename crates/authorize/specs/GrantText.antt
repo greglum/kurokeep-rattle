@@ -1,0 +1,157 @@
+-- Grants as an operator writes them.
+
+from Rattle.authorize.specs.Basics use same_bytes
+from Rattle.authorize.specs.Names use operation_name, parse_operation
+from Rattle.authorize.types use
+    AppResource, BadApp, BadGroup, BadOperation, BadResource, Call, Grant, GrantSpec, GroupApp, GroupResource, McpCall,
+    MissingPrincipal, Operate, Operation, Publisher, SpecError, Target, UnknownType, UnusedField, UserApp, UserResource
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, leb, length, true, ℕ, ◌&&◌, ◌||◌, ◌∷◌
+from text.TextBytes use bytes
+
+-- ---- Ids: ^[a-z][a-z0-9-]{1,39}$
+
+abbrev pub is_small_letter : ℕ → Bool
+is_small_letter byte = leb 0x61 byte && leb byte 0x7a
+
+abbrev pub is_id_byte : ℕ → Bool
+is_id_byte byte = is_small_letter byte || (eqb byte 0x2d || (leb 0x30 byte && leb byte 0x39))
+
+abbrev pub all_id_bytes : List ℕ → Bool
+all_id_bytes [] = true
+all_id_bytes (x ∷ xs) = is_id_byte x && all_id_bytes xs
+
+abbrev pub starts_with_letter : List ℕ → Bool
+starts_with_letter [] = false
+starts_with_letter (x ∷ xs) = is_small_letter x
+
+abbrev pub is_valid_id : List ℕ → Bool
+is_valid_id text = (leb 2 (length text) && leb (length text) 40) && (starts_with_letter text && all_id_bytes text)
+
+-- ---- Fields
+
+abbrev pub is_there : Option (List ℕ) → Bool
+is_there None = false
+is_there (Some _) = true
+
+abbrev pub is_named : Option ℕ → Bool
+is_named None = false
+is_named (Some _) = true
+
+abbrev pub and_then : {A B : Type 0} → Result A SpecError → (A → Result B SpecError) → Result B SpecError
+and_then (Err e) next = Err e
+and_then (Ok a) next = next a
+
+abbrev pub needed_id : Option (List ℕ) → SpecError → Result (List ℕ) SpecError
+needed_id None wrong = Err wrong
+needed_id (Some id) wrong = cond (is_valid_id id) (Ok id) (Err wrong)
+
+abbrev pub needed_principal : Option ℕ → Result ℕ SpecError
+needed_principal None = Err MissingPrincipal
+needed_principal (Some who) = Ok who
+
+-- `mcp.call` is granted for each tool, and not here.
+abbrev pub is_grantable : Operation → Bool
+is_grantable McpCall = false
+is_grantable _ = true
+
+abbrev pub grantable : Option Operation → Result Operation SpecError
+grantable None = Err BadOperation
+grantable (Some operation) = cond (is_grantable operation) (Ok operation) (Err BadOperation)
+
+abbrev pub needed_operation : Option (List ℕ) → Result Operation SpecError
+needed_operation None = Err BadOperation
+needed_operation (Some name) = grantable (parse_operation name)
+
+abbrev pub needed_target : GrantSpec → Result Target SpecError
+needed_target spec =
+  and_then (needed_id spec.resource BadResource) (λ resource.
+    and_then (needed_operation spec.operation) (λ operation. Ok (Operate resource operation)))
+
+-- ---- The six types. First the fields that the type does not use have to be missing.
+
+abbrev pub unless_unused : Bool → Result Grant SpecError → Result Grant SpecError
+unless_unused unused grant = cond unused (Err UnusedField) grant
+
+abbrev pub user_app : GrantSpec → Result Grant SpecError
+user_app spec =
+  unless_unused (is_there spec.group || is_there spec.resource || is_there spec.operation)
+    (and_then (needed_principal spec.principal) (λ principal.
+      and_then (needed_id spec.app BadApp) (λ app. Ok (UserApp principal app))))
+
+abbrev pub publisher : GrantSpec → Result Grant SpecError
+publisher spec =
+  unless_unused (is_there spec.group || is_there spec.resource || is_there spec.operation)
+    (and_then (needed_principal spec.principal) (λ principal.
+      and_then (needed_id spec.app BadApp) (λ app. Ok (Publisher principal app))))
+
+abbrev pub group_app : GrantSpec → Result Grant SpecError
+group_app spec =
+  unless_unused (is_named spec.principal || is_there spec.resource || is_there spec.operation)
+    (and_then (needed_id spec.group BadGroup) (λ group.
+      and_then (needed_id spec.app BadApp) (λ app. Ok (GroupApp group app))))
+
+abbrev pub app_resource : GrantSpec → Result Grant SpecError
+app_resource spec =
+  unless_unused (is_named spec.principal || is_there spec.group)
+    (and_then (needed_id spec.app BadApp) (λ app.
+      and_then (needed_target spec) (λ target. Ok (AppResource app target))))
+
+abbrev pub user_resource : GrantSpec → Result Grant SpecError
+user_resource spec =
+  unless_unused (is_there spec.group || is_there spec.app)
+    (and_then (needed_principal spec.principal) (λ principal.
+      and_then (needed_target spec) (λ target. Ok (UserResource principal target))))
+
+abbrev pub group_resource : GrantSpec → Result Grant SpecError
+group_resource spec =
+  unless_unused (is_named spec.principal || is_there spec.app)
+    (and_then (needed_id spec.group BadGroup) (λ group.
+      and_then (needed_target spec) (λ target. Ok (GroupResource group target))))
+
+abbrev pub parse_grant : GrantSpec → Result Grant SpecError
+parse_grant spec =
+  cond (same_bytes spec.kind (bytes "user_app")) (user_app spec)
+    (cond (same_bytes spec.kind (bytes "publisher")) (publisher spec)
+      (cond (same_bytes spec.kind (bytes "group_app")) (group_app spec)
+        (cond (same_bytes spec.kind (bytes "app_resource")) (app_resource spec)
+          (cond (same_bytes spec.kind (bytes "user_resource")) (user_resource spec)
+            (cond (same_bytes spec.kind (bytes "group_resource")) (group_resource spec)
+              (Err UnknownType))))))
+
+-- ---- Back to the fields
+
+abbrev pub written_target : Target → Option (List ℕ × List ℕ)
+written_target (Operate resource operation) =
+  cond (is_valid_id resource && is_grantable operation) (Some (resource, operation_name operation)) None
+written_target (Call upstream tool) = None
+
+abbrev pub with_target : (List ℕ → List ℕ → GrantSpec) → Option (List ℕ × List ℕ) → Option GrantSpec
+with_target make None = None
+with_target make (Some written) = Some (make written.0 written.1)
+
+abbrev pub fields :
+  (kind : List ℕ) → Option ℕ → (group app resource operation : Option (List ℕ)) → GrantSpec
+fields kind principal group app resource operation =
+  record {
+    kind = kind; principal = principal; group = group; app = app; resource = resource; operation = operation;
+  }
+
+abbrev pub print_grant : Grant → Option GrantSpec
+print_grant (UserApp principal app) =
+  cond (is_valid_id app) (Some (fields (bytes "user_app") (Some principal) None (Some app) None None)) None
+print_grant (Publisher principal app) =
+  cond (is_valid_id app) (Some (fields (bytes "publisher") (Some principal) None (Some app) None None)) None
+print_grant (GroupApp group app) =
+  cond (is_valid_id group && is_valid_id app)
+    (Some (fields (bytes "group_app") None (Some group) (Some app) None None)) None
+print_grant (AppResource app target) =
+  cond (is_valid_id app)
+    (with_target (λ r o. fields (bytes "app_resource") None None (Some app) (Some r) (Some o)) (written_target target))
+    None
+print_grant (UserResource principal target) =
+  with_target (λ r o. fields (bytes "user_resource") (Some principal) None None (Some r) (Some o)) (written_target target)
+print_grant (GroupResource group target) =
+  cond (is_valid_id group)
+    (with_target (λ r o. fields (bytes "group_resource") None (Some group) None (Some r) (Some o)) (written_target target))
+    None

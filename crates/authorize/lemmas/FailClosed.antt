@@ -1,0 +1,119 @@
+-- Leaving out facts never allows more.
+
+from Rattle.authorize.specs.Basics use In
+from Rattle.authorize.specs.Decide use authorize, authorize_session
+from Rattle.authorize.specs.Lemmas.Decided use allow_iff, no_key, session_allow_iff
+from Rattle.authorize.specs.Written use Allowed, CanOpen, IsMember, IsReady, PersonMay, UseAllowed, UseHolds
+from Rattle.authorize.types use
+    Allow, App, AppResource, Caller, Deny, DisabledApp, DisabledPrincipal, Facts, Grant, Key, Operate, Operation, Call, Principal,
+    Target, UnknownKey
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub Within : {A : Type 0} → List A → List A → Type 0
+Within {A} xs ys = (x : A) → In x xs → In x ys
+
+-- `fewer` has no row that `facts` does not have. Its key can lack scopes too.
+abbrev pub Fewer : (fewer facts : Facts) → Type 0
+Fewer fewer facts =
+  ((key : Key) → fewer.key ≡ Some key
+      → (scopes : List Operation) × (facts.key ≡ Some (record key { scopes = scopes })) × Within key.scopes scopes)
+    × ((row : Principal) → fewer.principal ≡ Some row → facts.principal ≡ Some row)
+    × ((row : App) → fewer.app ≡ Some row → facts.app ≡ Some row)
+    × Within fewer.members facts.members
+    × Within fewer.grants facts.grants
+    × Within fewer.resources facts.resources
+    × Within fewer.tools facts.tools
+
+member_more : (fewer facts : Facts) (group : List ℕ) (who : ℕ) → Within fewer.members facts.members
+    → IsMember fewer group who → IsMember facts group who
+member_more fewer facts group who more (member, there, is, named) = (member, more member there, is, named)
+
+ready_more : (fewer facts : Facts) (target : Target) → Within fewer.resources facts.resources
+    → Within fewer.tools facts.tools → IsReady fewer target → IsReady facts target
+ready_more fewer facts (Operate id operation) rows tools (row, there, rest0, rest1, rest2) =
+    (row, rows row there, rest0, rest1, rest2)
+ready_more fewer facts (Call upstream name) rows tools (tool, there, rest0, rest1, rest2) =
+    (tool, tools tool there, rest0, rest1, rest2)
+
+open_more : (fewer facts : Facts) (who : ℕ) (app : List ℕ) → Within fewer.members facts.members
+    → Within fewer.grants facts.grants → CanOpen fewer who app → CanOpen facts who app
+open_more fewer facts who app members grants (inl there) = inl (grants _ there)
+open_more fewer facts who app members grants (inr (group, there, member)) =
+    inr (group, grants _ there, member_more fewer facts group who members member)
+
+person_more : (fewer facts : Facts) (who : ℕ) (target : Target) → Within fewer.members facts.members
+    → Within fewer.grants facts.grants → PersonMay fewer who target → PersonMay facts who target
+person_more fewer facts who target members grants (inl there) = inl (grants _ there)
+person_more fewer facts who target members grants (inr (group, there, member)) =
+    inr (group, grants _ there, member_more fewer facts group who members member)
+
+use_more : (fewer facts : Facts) (who : ℕ) (app : List ℕ) (target : Target) → Fewer fewer facts
+    → UseAllowed fewer who app target → UseAllowed facts who app target
+use_more fewer facts who app target (key, principal, row, members, grants, resources, tools) all =
+    ( (all.0.0, principal all.0.0 all.0.1, all.0.2, all.0.3)
+    , (all.1.0, row all.1.0 all.1.1, all.1.2, all.1.3)
+    , open_more fewer facts who app members grants all.2
+    , grants _ all.3
+    , person_more fewer facts who target members grants all.4
+    , ready_more fewer facts target resources tools all.5 )
+
+-- What is allowed with fewer facts is allowed with more.
+pub fewer_facts_allow_no_more : (fewer facts : Facts) (caller : Caller) (target : Target) (now : ℕ)
+    → Fewer fewer facts → authorize fewer caller target now ≡ Allow → authorize facts caller target now ≡ Allow
+fewer_facts_allow_no_more fewer facts caller target now less h =
+    let all = (allow_iff fewer caller target now).0 h in
+    let key = all.0 in
+    let more = less.0 key all.1 in
+    let does = use_more fewer facts key.principal key.app target less all.7 in
+    (allow_iff facts caller target now).1
+      ( record key { scopes = more.0 }, more.1, all.2, all.3, all.4, all.5, more.2 _ all.6
+      , does )
+
+pub fewer_facts_allow_no_more-session : (fewer facts : Facts) (who : ℕ) (app : List ℕ) (target : Target)
+    → Fewer fewer facts → authorize_session fewer who app target ≡ Allow
+    → authorize_session facts who app target ≡ Allow
+fewer_facts_allow_no_more-session fewer facts who app target less h =
+    (session_allow_iff facts who app target).1
+      (use_more fewer facts who app target less ((session_allow_iff fewer who app target).0 h))
+
+-- ---- Later, nothing more is allowed
+
+-- With the same facts, what is allowed at a time was allowed at every time before. So a key that is refused because it
+-- has expired never works again by waiting.
+pub later_allows_no_more : (facts : Facts) (caller : Caller) (target : Target) (now later : ℕ) → now ≤ later
+    → authorize facts caller target later ≡ Allow → authorize facts caller target now ≡ Allow
+later_allows_no_more facts caller target now later less h =
+    let all = (allow_iff facts caller target later).0 h in
+    (allow_iff facts caller target now).1
+      ( all.0, all.1, all.2, all.3
+      , λ end is. (let before : later < end = all.4 end is in omega only (less, before))
+      , all.5, all.6, all.7 )
+
+-- ---- Nothing known, nothing allowed
+
+pub no_grants_no_use : (facts : Facts) (who : ℕ) (app : List ℕ) (target : Target) → facts.grants ≡ []
+    → UseAllowed facts who app target → ⊥
+no_grants_no_use facts who app target none all =
+    subst (λ (grants : List Grant). In (AppResource app target) grants) none all.3
+
+pub empty : Facts
+empty =
+    record {
+      key = None; principal = None; app = None; members = []; grants = []; resources = []; tools = [];
+    }
+
+pub empty_denies : (caller : Caller) (target : Target) (now : ℕ)
+    → authorize empty caller target now ≡ Deny UnknownKey
+unfolding empty
+empty_denies caller target now = refl
+
+pub empty_denies-session : (who : ℕ) (app : List ℕ) (target : Target)
+    → authorize_session empty who app target ≡ Deny DisabledPrincipal
+unfolding empty
+empty_denies-session who app target = refl

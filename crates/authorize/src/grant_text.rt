@@ -1,0 +1,364 @@
+//! Grants as an operator writes them: a type and the fields that this type uses.
+
+use crate::matching::same;
+use crate::names::{operation_name, owned, parse_operation};
+use crate::{Grant, GrantSpec, Operation, SpecError, Target};
+
+#[total]
+fn is_small_letter(byte: u8) -> bool
+    ensures { result ≡ specs.is_small_letter byte }
+{
+    if byte < 0x61 {
+        return false;
+    }
+    byte <= 0x7a
+}
+
+#[total]
+fn is_id_byte(byte: u8) -> bool
+    ensures { result ≡ specs.is_id_byte byte }
+{
+    if is_small_letter(byte) {
+        return true;
+    }
+    if byte == 0x2d {
+        return true;
+    }
+    if byte < 0x30 {
+        return false;
+    }
+    byte <= 0x39
+}
+
+#[total]
+fn all_id_bytes(text: &[u8]) -> bool
+    ensures { result ≡ specs.all_id_bytes text.now }
+{
+    let mut i: usize = 0;
+    while i < text.len() {
+        if !is_id_byte(text[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+#[total]
+fn starts_with_letter(text: &[u8]) -> bool
+    ensures { result ≡ specs.starts_with_letter text.now }
+{
+    if text.len() == 0 {
+        return false;
+    }
+    is_small_letter(text[0])
+}
+
+/// The one form of the id of an app, a group or a resource: a small letter, then 1 to 39 small letters, digits or '-'.
+#[total]
+pub fn is_valid_id(text: &[u8]) -> bool
+    ensures { result ≡ specs.is_valid_id text.now }
+{
+    if text.len() < 2 {
+        return false;
+    }
+    if text.len() > 40 {
+        return false;
+    }
+    if starts_with_letter(text) {
+        return all_id_bytes(text);
+    }
+    false
+}
+
+#[total]
+fn is_there(field: &Option<Vec<u8>>) -> bool
+    ensures { result ≡ specs.is_there field.now }
+{
+    match field {
+        Some(_) => return true,
+        None => return false,
+    }
+}
+
+#[total]
+fn is_named(principal: Option<u128>) -> bool
+    ensures { result ≡ specs.is_named principal }
+{
+    match principal {
+        Some(_) => return true,
+        None => return false,
+    }
+}
+
+#[total]
+fn needed_id(field: &Option<Vec<u8>>, wrong: SpecError) -> Result<Vec<u8>, SpecError>
+    ensures { result ≡ specs.needed_id field.now wrong }
+{
+    let Some(id) = field else { return Err(wrong) };
+    if is_valid_id(id) {
+        return Ok(owned(id));
+    }
+    Err(wrong)
+}
+
+#[total]
+fn is_grantable(operation: Operation) -> bool
+    ensures { result ≡ specs.is_grantable operation }
+{
+    match operation {
+        Operation::McpCall => return false,
+        _ => return true,
+    }
+}
+
+#[total]
+fn needed_operation(field: &Option<Vec<u8>>) -> Result<Operation, SpecError>
+    ensures { result ≡ specs.needed_operation field.now }
+{
+    let Some(name) = field else { return Err(SpecError::BadOperation) };
+    let Some(operation) = parse_operation(name) else { return Err(SpecError::BadOperation) };
+    if is_grantable(operation) {
+        return Ok(operation);
+    }
+    Err(SpecError::BadOperation)
+}
+
+/// The resource and the operation of a grant on a resource.
+#[total]
+fn needed_target(spec: &GrantSpec) -> Result<Target, SpecError>
+    ensures { result ≡ specs.needed_target spec.now }
+{
+    let resource = match needed_id(&spec.resource, SpecError::BadResource) {
+        Ok(resource) => resource,
+        Err(e) => return Err(e),
+    };
+    let operation = match needed_operation(&spec.operation) {
+        Ok(operation) => operation,
+        Err(e) => return Err(e),
+    };
+    Ok(Target::Operate { resource, operation })
+}
+
+#[total]
+fn user_app(spec: &GrantSpec) -> Result<Grant, SpecError>
+    ensures { result ≡ specs.user_app spec.now }
+{
+    if is_there(&spec.group) || is_there(&spec.resource) || is_there(&spec.operation) {
+        return Err(SpecError::UnusedField);
+    }
+    let Some(principal) = spec.principal else { return Err(SpecError::MissingPrincipal) };
+    match needed_id(&spec.app, SpecError::BadApp) {
+        Ok(app) => return Ok(Grant::UserApp { principal, app }),
+        Err(e) => return Err(e),
+    }
+}
+
+#[total]
+fn publisher(spec: &GrantSpec) -> Result<Grant, SpecError>
+    ensures { result ≡ specs.publisher spec.now }
+{
+    if is_there(&spec.group) || is_there(&spec.resource) || is_there(&spec.operation) {
+        return Err(SpecError::UnusedField);
+    }
+    let Some(principal) = spec.principal else { return Err(SpecError::MissingPrincipal) };
+    match needed_id(&spec.app, SpecError::BadApp) {
+        Ok(app) => return Ok(Grant::Publisher { principal, app }),
+        Err(e) => return Err(e),
+    }
+}
+
+#[total]
+fn group_app(spec: &GrantSpec) -> Result<Grant, SpecError>
+    ensures { result ≡ specs.group_app spec.now }
+{
+    if is_named(spec.principal) || is_there(&spec.resource) || is_there(&spec.operation) {
+        return Err(SpecError::UnusedField);
+    }
+    let group = match needed_id(&spec.group, SpecError::BadGroup) {
+        Ok(group) => group,
+        Err(e) => return Err(e),
+    };
+    match needed_id(&spec.app, SpecError::BadApp) {
+        Ok(app) => return Ok(Grant::GroupApp { group, app }),
+        Err(e) => return Err(e),
+    }
+}
+
+#[total]
+fn app_resource(spec: &GrantSpec) -> Result<Grant, SpecError>
+    ensures { result ≡ specs.app_resource spec.now }
+{
+    if is_named(spec.principal) || is_there(&spec.group) {
+        return Err(SpecError::UnusedField);
+    }
+    let app = match needed_id(&spec.app, SpecError::BadApp) {
+        Ok(app) => app,
+        Err(e) => return Err(e),
+    };
+    match needed_target(spec) {
+        Ok(target) => return Ok(Grant::AppResource { app, target }),
+        Err(e) => return Err(e),
+    }
+}
+
+#[total]
+fn user_resource(spec: &GrantSpec) -> Result<Grant, SpecError>
+    ensures { result ≡ specs.user_resource spec.now }
+{
+    if is_there(&spec.group) || is_there(&spec.app) {
+        return Err(SpecError::UnusedField);
+    }
+    let Some(principal) = spec.principal else { return Err(SpecError::MissingPrincipal) };
+    match needed_target(spec) {
+        Ok(target) => return Ok(Grant::UserResource { principal, target }),
+        Err(e) => return Err(e),
+    }
+}
+
+#[total]
+fn group_resource(spec: &GrantSpec) -> Result<Grant, SpecError>
+    ensures { result ≡ specs.group_resource spec.now }
+{
+    if is_named(spec.principal) || is_there(&spec.app) {
+        return Err(SpecError::UnusedField);
+    }
+    let group = match needed_id(&spec.group, SpecError::BadGroup) {
+        Ok(group) => group,
+        Err(e) => return Err(e),
+    };
+    match needed_target(spec) {
+        Ok(target) => return Ok(Grant::GroupResource { group, target }),
+        Err(e) => return Err(e),
+    }
+}
+
+/// The grant that the fields describe. A field that the type does not use is refused, and so is a missing one.
+#[total]
+pub fn parse_grant(spec: &GrantSpec) -> Result<Grant, SpecError>
+    ensures { result ≡ specs.parse_grant spec.now }
+{
+    if same(&spec.kind, b"user_app") {
+        return user_app(spec);
+    }
+    if same(&spec.kind, b"publisher") {
+        return publisher(spec);
+    }
+    if same(&spec.kind, b"group_app") {
+        return group_app(spec);
+    }
+    if same(&spec.kind, b"app_resource") {
+        return app_resource(spec);
+    }
+    if same(&spec.kind, b"user_resource") {
+        return user_resource(spec);
+    }
+    if same(&spec.kind, b"group_resource") {
+        return group_resource(spec);
+    }
+    Err(SpecError::UnknownType)
+}
+
+/// The resource and the name of the operation, if a grant on a resource can name them.
+#[total]
+fn written_target(target: &Target) -> Option<(Vec<u8>, Vec<u8>)>
+    ensures { result ≡ specs.written_target target.now }
+{
+    match target {
+        Target::Operate { resource, operation } => {
+            if is_valid_id(resource) && is_grantable(*operation) {
+                return Some((owned(resource), operation_name(*operation)));
+            }
+            return None;
+        }
+        Target::Call { upstream: _, tool: _ } => return None,
+    }
+}
+
+/// The fields that describe the grant. `None` for a grant on a tool, which is written elsewhere, for the operation
+/// `mcp.call`, and for an id that is not valid.
+#[total]
+pub fn print_grant(grant: &Grant) -> Option<GrantSpec>
+    ensures { result ≡ specs.print_grant grant.now }
+{
+    match grant {
+        Grant::UserApp { principal, app } => {
+            if !is_valid_id(app) {
+                return None;
+            }
+            return Some(GrantSpec {
+                kind: owned(b"user_app"),
+                principal: Some(*principal),
+                group: None,
+                app: Some(owned(app)),
+                resource: None,
+                operation: None,
+            });
+        }
+        Grant::Publisher { principal, app } => {
+            if !is_valid_id(app) {
+                return None;
+            }
+            return Some(GrantSpec {
+                kind: owned(b"publisher"),
+                principal: Some(*principal),
+                group: None,
+                app: Some(owned(app)),
+                resource: None,
+                operation: None,
+            });
+        }
+        Grant::GroupApp { group, app } => {
+            if !(is_valid_id(group) && is_valid_id(app)) {
+                return None;
+            }
+            return Some(GrantSpec {
+                kind: owned(b"group_app"),
+                principal: None,
+                group: Some(owned(group)),
+                app: Some(owned(app)),
+                resource: None,
+                operation: None,
+            });
+        }
+        Grant::AppResource { app, target } => {
+            if !is_valid_id(app) {
+                return None;
+            }
+            let Some((resource, operation)) = written_target(target) else { return None };
+            return Some(GrantSpec {
+                kind: owned(b"app_resource"),
+                principal: None,
+                group: None,
+                app: Some(owned(app)),
+                resource: Some(resource),
+                operation: Some(operation),
+            });
+        }
+        Grant::UserResource { principal, target } => {
+            let Some((resource, operation)) = written_target(target) else { return None };
+            return Some(GrantSpec {
+                kind: owned(b"user_resource"),
+                principal: Some(*principal),
+                group: None,
+                app: None,
+                resource: Some(resource),
+                operation: Some(operation),
+            });
+        }
+        Grant::GroupResource { group, target } => {
+            if !is_valid_id(group) {
+                return None;
+            }
+            let Some((resource, operation)) = written_target(target) else { return None };
+            return Some(GrantSpec {
+                kind: owned(b"group_resource"),
+                principal: None,
+                group: Some(owned(group)),
+                app: None,
+                resource: Some(resource),
+                operation: Some(operation),
+            });
+        }
+    }
+}

@@ -1,0 +1,185 @@
+//! The decision, as a chain of checks. The first that fails gives the reason.
+
+use crate::matching::{needed, same};
+use crate::rows::{app_knows, app_may, can_open, has_scope, is_ready, person_may};
+use crate::{App, Caller, Decision, Facts, Key, Principal, Reason, Target};
+
+#[total]
+fn principal_there(row: &Option<Principal>, who: u128) -> bool
+    ensures { result ≡ specs.principal_there row.now who }
+{
+    let Some(principal) = row else { return false };
+    principal.id == who
+}
+
+#[total]
+fn principal_enabled(row: &Option<Principal>, who: u128) -> bool
+    ensures { result ≡ specs.principal_enabled row.now who }
+{
+    let Some(principal) = row else { return false };
+    if principal.id == who {
+        return principal.enabled;
+    }
+    false
+}
+
+#[total]
+fn app_there(row: &Option<App>, id: &[u8]) -> bool
+    ensures { result ≡ specs.app_there row.now id.now }
+{
+    let Some(app) = row else { return false };
+    same(&app.id, id)
+}
+
+#[total]
+fn app_enabled(row: &Option<App>, id: &[u8]) -> bool
+    ensures { result ≡ specs.app_enabled row.now id.now }
+{
+    let Some(app) = row else { return false };
+    if same(&app.id, id) {
+        return app.enabled;
+    }
+    false
+}
+
+#[total]
+fn is_known(facts: &Facts, key: &Key, id: u128) -> bool
+    ensures { result ≡ specs.is_known facts.now key.now id }
+{
+    if key.id == id {
+        if principal_there(&facts.principal, key.principal) {
+            return app_there(&facts.app, &key.app);
+        }
+        return false;
+    }
+    false
+}
+
+#[total]
+fn is_current(expires_at: Option<u64>, now: u64) -> bool
+    ensures { result ≡ specs.is_current expires_at now }
+{
+    let Some(end) = expires_at else { return true };
+    now < end
+}
+
+#[total]
+fn fits_origin(origin: &Option<Vec<u8>>, app: &[u8]) -> bool
+    ensures { result ≡ specs.fits_origin origin.now app.now }
+{
+    let Some(id) = origin else { return true };
+    same(id, app)
+}
+
+/// The checks on the key itself.
+#[total]
+fn key_refusal(facts: &Facts, key: &Key, caller: &Caller, now: u64) -> Option<Reason>
+    ensures { result ≡ specs.key_refusal facts.now key.now caller.now now }
+{
+    if !is_known(facts, key, caller.key) {
+        return Some(Reason::UnknownKey);
+    }
+    if key.revoked {
+        return Some(Reason::RevokedKey);
+    }
+    if !is_current(key.expires_at, now) {
+        return Some(Reason::ExpiredKey);
+    }
+    if !principal_enabled(&facts.principal, key.principal) {
+        return Some(Reason::DisabledPrincipal);
+    }
+    if !app_enabled(&facts.app, &key.app) {
+        return Some(Reason::DisabledApp);
+    }
+    if !fits_origin(&caller.origin, &key.app) {
+        return Some(Reason::WrongOrigin);
+    }
+    None
+}
+
+/// The checks on the grants and on the target. Its row is looked at last.
+#[total]
+fn use_refusal(facts: &Facts, who: u128, app: &[u8], target: &Target) -> Option<Reason>
+    ensures { result ≡ specs.use_refusal facts.now who app.now target.now }
+{
+    if !can_open(&facts.members, &facts.grants, who, app) {
+        return Some(Reason::NoAppAccess);
+    }
+    if !app_knows(&facts.grants, app, target) {
+        return Some(Reason::UngrantedTarget);
+    }
+    if !app_may(&facts.grants, app, target) {
+        return Some(Reason::MissingAppGrant);
+    }
+    if !person_may(&facts.members, &facts.grants, who, target) {
+        return Some(Reason::MissingUserGrant);
+    }
+    if !is_ready(&facts.resources, &facts.tools, target) {
+        return Some(Reason::Unavailable);
+    }
+    None
+}
+
+#[total]
+fn verdict(refusal: Option<Reason>) -> Decision
+    ensures { result ≡ specs.verdict refusal }
+{
+    match refusal {
+        Some(reason) => return Decision::Deny(reason),
+        None => return Decision::Allow,
+    }
+}
+
+/// The checks on the key alone, for a caller that does not know the target yet. `None` if they pass.
+///
+/// These are the first six checks of `authorize`. Passing them allows nothing.
+#[total]
+pub fn check_key(facts: &Facts, caller: &Caller, now: u64) -> Option<Reason>
+    ensures { result ≡ specs.check_key facts.now caller.now now }
+{
+    let Some(key) = &facts.key else { return Some(Reason::UnknownKey) };
+    key_refusal(facts, key, caller, now)
+}
+
+/// Whether a request with a key may use the target.
+#[total]
+pub fn authorize(facts: &Facts, caller: &Caller, target: &Target, now: u64) -> Decision
+    ensures { result ≡ specs.authorize facts.now caller.now target.now now }
+{
+    let Some(key) = &facts.key else { return Decision::Deny(Reason::UnknownKey) };
+    match key_refusal(facts, key, caller, now) {
+        Some(reason) => return Decision::Deny(reason),
+        None => {}
+    }
+    if !has_scope(&key.scopes, needed(target)) {
+        return Decision::Deny(Reason::MissingScope);
+    }
+    verdict(use_refusal(facts, key.principal, &key.app, target))
+}
+
+/// Whether a principal who is signed in to the app, without a key, may use the target. `facts.key` is not looked at.
+///
+/// The session itself is checked before this: that it is not over, and that it belongs to this app and origin.
+#[total]
+pub fn authorize_session(facts: &Facts, who: u128, app: &[u8], target: &Target) -> Decision
+    ensures { result ≡ specs.authorize_session facts.now who app.now target.now }
+{
+    if !principal_enabled(&facts.principal, who) {
+        return Decision::Deny(Reason::DisabledPrincipal);
+    }
+    if !app_enabled(&facts.app, app) {
+        return Decision::Deny(Reason::DisabledApp);
+    }
+    verdict(use_refusal(facts, who, app, target))
+}
+
+/// Whether the principal may open the app, and the app is enabled. This allows no use of a resource.
+#[total]
+pub fn has_app_access(facts: &Facts, who: u128, app: &[u8]) -> bool
+    ensures { result ≡ specs.has_app_access facts.now who app.now }
+{
+    if app_enabled(&facts.app, app) {
+        return can_open(&facts.members, &facts.grants, who, app);
+    }
+    false
+}

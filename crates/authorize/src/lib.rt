@@ -1,0 +1,232 @@
+//! The one decision on whether a request may use a resource. It does no IO and reads no clock: the facts, the request
+//! and the time are arguments, and the answer is `Allow` or one reason. `specs/` holds the definitions.
+
+#![targets("x86_64-linux")]
+
+mod answers;
+mod decide;
+mod grant_text;
+mod matching;
+mod names;
+mod rows;
+mod scopes;
+
+pub use answers::{answer, http_status, session_answer};
+pub use decide::{authorize, authorize_session, check_key, has_app_access};
+pub use grant_text::{is_valid_id, parse_grant, print_grant};
+pub use names::{operation_name, parse_operation};
+pub use scopes::parse_scopes;
+
+/// What a grant and a key scope let someone do.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Operation {
+    SqlQuery,
+    VectorSearch,
+    SearchQuery,
+    ModelGenerate,
+    ModelEmbed,
+    ModelDecide,
+    /// Calling a tool of an upstream. No resource serves it.
+    McpCall,
+}
+
+/// The kinds of resource that a row can have.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Kind {
+    Sql,
+    Vector,
+    Model,
+}
+
+/// What a request wants to use, and what a grant names: one thing, and never a pattern.
+#[derive(Drop)]
+pub enum Target {
+    /// One operation on one resource.
+    Operate { resource: Vec<u8>, operation: Operation },
+    /// One tool of one upstream.
+    Call { upstream: Vec<u8>, tool: Vec<u8> },
+}
+
+/// One row of the grant tables.
+#[derive(Drop)]
+pub enum Grant {
+    /// The principal may open the app.
+    UserApp { principal: u128, app: Vec<u8> },
+    /// Every member of the group may open the app.
+    GroupApp { group: Vec<u8>, app: Vec<u8> },
+    /// The principal may publish releases of the app. This allows no request.
+    Publisher { principal: u128, app: Vec<u8> },
+    /// Requests that come through the app may use the target.
+    AppResource { app: Vec<u8>, target: Target },
+    /// The principal may use the target.
+    UserResource { principal: u128, target: Target },
+    /// Every member of the group may use the target.
+    GroupResource { group: Vec<u8>, target: Target },
+}
+
+/// The row of an API key. Its secret has been checked before: this crate never sees it.
+#[derive(Drop)]
+pub struct Key {
+    pub id: u128,
+    /// Whom the key belongs to.
+    pub principal: u128,
+    /// The app that the key is for.
+    pub app: Vec<u8>,
+    pub scopes: Vec<Operation>,
+    pub revoked: bool,
+    /// In the same unit as `now`. The key works before this moment, and not at it.
+    pub expires_at: Option<u64>,
+}
+
+#[derive(Drop)]
+pub struct Principal {
+    pub id: u128,
+    pub enabled: bool,
+}
+
+#[derive(Drop)]
+pub struct App {
+    pub id: Vec<u8>,
+    pub enabled: bool,
+}
+
+/// The principal is in the group. Groups hold no groups.
+#[derive(Drop)]
+pub struct Member {
+    pub group: Vec<u8>,
+    pub principal: u128,
+}
+
+#[derive(Drop)]
+pub struct Resource {
+    pub id: Vec<u8>,
+    pub kind: Kind,
+    pub enabled: bool,
+}
+
+/// A tool of an upstream.
+#[derive(Drop)]
+pub struct Tool {
+    pub upstream: Vec<u8>,
+    pub name: Vec<u8>,
+    /// The upstream is enabled and still lists the tool, and the tool is approved as it is now.
+    pub available: bool,
+}
+
+/// What is known. A row that is not here does not count, so leaving one out never allows more.
+#[derive(Drop)]
+pub struct Facts {
+    pub key: Option<Key>,
+    pub principal: Option<Principal>,
+    pub app: Option<App>,
+    pub members: Vec<Member>,
+    pub grants: Vec<Grant>,
+    pub resources: Vec<Resource>,
+    pub tools: Vec<Tool>,
+}
+
+/// Who sent a request with a key.
+#[derive(Drop)]
+pub struct Caller {
+    /// The id of the key whose secret fits.
+    pub key: u128,
+    /// The app whose own origin the request came to. `None` on the management origin.
+    pub origin: Option<Vec<u8>>,
+}
+
+/// Why a request is refused. The checks are made in this order, and the first that fails gives the reason.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Reason {
+    /// There is no such key, or the row of its principal or of its app is missing.
+    UnknownKey,
+    RevokedKey,
+    ExpiredKey,
+    DisabledPrincipal,
+    DisabledApp,
+    /// The request came to the origin of another app than the key's.
+    WrongOrigin,
+    /// The key does not have the scope.
+    MissingScope,
+    /// The principal may not open the app, neither directly nor through a group.
+    NoAppAccess,
+    /// The app has no grant on the resource or the tool, for no operation.
+    UngrantedTarget,
+    /// The app has a grant on the resource, but for other operations only.
+    MissingAppGrant,
+    /// Neither the principal nor a group of theirs has the grant.
+    MissingUserGrant,
+    /// No enabled resource of the right kind has this id, or the tool is not available.
+    Unavailable,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Decision {
+    Allow,
+    Deny(Reason),
+}
+
+/// What the caller is told.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Answer {
+    InvalidApiKey,
+    ApiKeyRevoked,
+    ApiKeyExpired,
+    PrincipalDisabled,
+    AppDisabled,
+    OriginMismatch,
+    /// Only without a key: there is no session that counts.
+    Unauthenticated,
+    /// Refused, and nothing more is said.
+    Forbidden,
+    /// Refused, naming the scope that the key lacks.
+    ForbiddenScope,
+    /// Refused, saying that the app lacks a grant.
+    ForbiddenAppGrant,
+    /// Refused, saying that the principal lacks a grant.
+    ForbiddenUserGrant,
+    /// Refused, saying that the resource is disabled or does not serve the operation.
+    ForbiddenResource,
+    /// The same for every tool that can't be called, whether it exists or not.
+    UnknownTool,
+}
+
+/// A grant on an app or on a resource as an operator writes it: the type, and the fields that this type uses.
+#[derive(Drop)]
+pub struct GrantSpec {
+    pub kind: Vec<u8>,
+    pub principal: Option<u128>,
+    pub group: Option<Vec<u8>>,
+    pub app: Option<Vec<u8>>,
+    pub resource: Option<Vec<u8>>,
+    pub operation: Option<Vec<u8>>,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum SpecError {
+    /// The type is none of the six.
+    UnknownType,
+    /// A field is there that the type does not use.
+    UnusedField,
+    MissingPrincipal,
+    /// The group is missing, or is no valid id.
+    BadGroup,
+    /// The app is missing, or is no valid id.
+    BadApp,
+    /// The resource is missing, or is no valid id.
+    BadResource,
+    /// The operation is missing, is unknown, or is `mcp.call`, which is granted for each tool.
+    BadOperation,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum ScopeError {
+    /// A name is no operation.
+    UnknownScope,
+    /// The list is empty.
+    NoScope,
+    /// `model.decide` is no scope for a key.
+    NotForKeys,
+}
+
+#[cfg(test)]
+mod tests;

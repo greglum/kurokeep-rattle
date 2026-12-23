@@ -1,0 +1,127 @@
+-- The decision. Each reason has one check, and the first check that fails gives the reason.
+
+from Rattle.authorize.specs.Basics use same_bytes
+from Rattle.authorize.specs.Matching use app_knows, app_may, can_open, has_scope, is_ready, needed, person_may
+from Rattle.authorize.types use
+    Allow, App, Caller, Decision, Deny, DisabledApp, DisabledPrincipal, ExpiredKey, Facts, Key, MissingAppGrant,
+    MissingScope, MissingUserGrant, NoAppAccess, Principal, Reason, RevokedKey, Target, Unavailable, UngrantedTarget,
+    UnknownKey, WrongOrigin
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, ltb, not, true, ℕ, ◌&&◌, ◌++◌, ◌∷◌
+
+abbrev pub principal_there : Option Principal → (who : ℕ) → Bool
+principal_there None who = false
+principal_there (Some principal) who = eqb principal.id who
+
+abbrev pub principal_enabled : Option Principal → (who : ℕ) → Bool
+principal_enabled None who = false
+principal_enabled (Some principal) who = eqb principal.id who && principal.enabled
+
+abbrev pub app_there : Option App → (id : List ℕ) → Bool
+app_there None id = false
+app_there (Some app) id = same_bytes app.id id
+
+abbrev pub app_enabled : Option App → (id : List ℕ) → Bool
+app_enabled None id = false
+app_enabled (Some app) id = same_bytes app.id id && app.enabled
+
+abbrev pub is_known : Facts → Key → (id : ℕ) → Bool
+is_known facts key id = eqb key.id id && (principal_there facts.principal key.principal && app_there facts.app key.app)
+
+-- A key without an end does not expire.
+abbrev pub is_current : Option ℕ → (now : ℕ) → Bool
+is_current None now = true
+is_current (Some end) now = ltb now end
+
+abbrev pub fits_origin : Option (List ℕ) → (app : List ℕ) → Bool
+fits_origin None app = true
+fits_origin (Some id) app = same_bytes id app
+
+-- ---- One check for each reason
+
+-- Of a principal in an app, with a key or without.
+abbrev pub use_check : Reason → Facts → (who : ℕ) → (app : List ℕ) → Target → Bool
+use_check DisabledPrincipal facts who app target = principal_enabled facts.principal who
+use_check DisabledApp facts who app target = app_enabled facts.app app
+use_check NoAppAccess facts who app target = can_open facts.members facts.grants who app
+use_check UngrantedTarget facts who app target = app_knows facts.grants app target
+use_check MissingAppGrant facts who app target = app_may facts.grants app target
+use_check MissingUserGrant facts who app target = person_may facts.members facts.grants who target
+use_check Unavailable facts who app target = is_ready facts.resources facts.tools target
+use_check _ facts who app target = true
+
+-- Of the key alone.
+abbrev pub key_check : Reason → Facts → Key → Caller → (now : ℕ) → Bool
+key_check UnknownKey facts key caller now = is_known facts key caller.key
+key_check RevokedKey facts key caller now = not key.revoked
+key_check ExpiredKey facts key caller now = is_current key.expires_at now
+key_check DisabledPrincipal facts key caller now = principal_enabled facts.principal key.principal
+key_check DisabledApp facts key caller now = app_enabled facts.app key.app
+key_check WrongOrigin facts key caller now = fits_origin caller.origin key.app
+key_check _ facts key caller now = true
+
+-- Of a request with a key.
+abbrev pub check : Reason → Facts → Key → Caller → Target → (now : ℕ) → Bool
+check UnknownKey facts key caller target now = key_check UnknownKey facts key caller now
+check RevokedKey facts key caller target now = key_check RevokedKey facts key caller now
+check ExpiredKey facts key caller target now = key_check ExpiredKey facts key caller now
+check DisabledPrincipal facts key caller target now = key_check DisabledPrincipal facts key caller now
+check DisabledApp facts key caller target now = key_check DisabledApp facts key caller now
+check WrongOrigin facts key caller target now = key_check WrongOrigin facts key caller now
+check MissingScope facts key caller target now = has_scope key.scopes (needed target)
+check NoAppAccess facts key caller target now = use_check NoAppAccess facts key.principal key.app target
+check UngrantedTarget facts key caller target now = use_check UngrantedTarget facts key.principal key.app target
+check MissingAppGrant facts key caller target now = use_check MissingAppGrant facts key.principal key.app target
+check MissingUserGrant facts key caller target now = use_check MissingUserGrant facts key.principal key.app target
+check Unavailable facts key caller target now = use_check Unavailable facts key.principal key.app target
+
+-- ---- The order
+
+abbrev pub key_order : List Reason
+key_order = [ UnknownKey, RevokedKey, ExpiredKey, DisabledPrincipal, DisabledApp, WrongOrigin ]
+
+abbrev pub use_order : List Reason
+use_order = [ NoAppAccess, UngrantedTarget, MissingAppGrant, MissingUserGrant, Unavailable ]
+
+abbrev pub order : List Reason
+order = key_order ++ (MissingScope ∷ use_order)
+
+abbrev pub session_order : List Reason
+session_order = DisabledPrincipal ∷ (DisabledApp ∷ use_order)
+
+abbrev pub first_failing : (Reason → Bool) → List Reason → Option Reason
+first_failing passes [] = None
+first_failing passes (x ∷ xs) = cond (passes x) (first_failing passes xs) (Some x)
+
+-- ---- The decision
+
+abbrev pub verdict : Option Reason → Decision
+verdict None = Allow
+verdict (Some reason) = Deny reason
+
+abbrev pub key_refusal : Facts → Key → Caller → (now : ℕ) → Option Reason
+key_refusal facts key caller now = first_failing (λ x. key_check x facts key caller now) key_order
+
+abbrev pub use_refusal : Facts → (who : ℕ) → (app : List ℕ) → Target → Option Reason
+use_refusal facts who app target = first_failing (λ x. use_check x facts who app target) use_order
+
+abbrev pub check_with : Option Key → Facts → Caller → (now : ℕ) → Option Reason
+check_with None facts caller now = Some UnknownKey
+check_with (Some key) facts caller now = key_refusal facts key caller now
+
+abbrev pub check_key : Facts → Caller → (now : ℕ) → Option Reason
+check_key facts caller now = check_with facts.key facts caller now
+
+abbrev pub authorize_with : Option Key → Facts → Caller → Target → (now : ℕ) → Decision
+authorize_with None facts caller target now = Deny UnknownKey
+authorize_with (Some key) facts caller target now =
+  verdict (first_failing (λ x. check x facts key caller target now) order)
+
+abbrev pub authorize : Facts → Caller → Target → (now : ℕ) → Decision
+authorize facts caller target now = authorize_with facts.key facts caller target now
+
+abbrev pub authorize_session : Facts → (who : ℕ) → (app : List ℕ) → Target → Decision
+authorize_session facts who app target = verdict (first_failing (λ x. use_check x facts who app target) session_order)
+
+abbrev pub has_app_access : Facts → (who : ℕ) → (app : List ℕ) → Bool
+has_app_access facts who app = app_enabled facts.app app && can_open facts.members facts.grants who app

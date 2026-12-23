@@ -1,0 +1,186 @@
+-- `authorize` allows exactly what `Allowed` describes, and each reason to refuse has exactly its own cause.
+
+from Rattle.authorize.specs.Basics use In
+from Rattle.authorize.specs.Decide use
+    authorize, authorize_session, authorize_with, check, first_failing, order, session_order, use_check, verdict
+from Rattle.authorize.specs.Lemmas.Exact use exact, use_exact
+from Rattle.authorize.specs.Lemmas.Order use
+    all_pass, allow_none, deny_some, every, fails_first, none_fails, order_goes_up, session_order_goes_up, some_fails
+from Rattle.authorize.specs.Lemmas.Rows use app_iff, knows_iff
+from Rattle.authorize.specs.Matching use needed
+from Rattle.authorize.specs.Written use
+    Allowed, AppKnows, DeniedFor, Holds, UseAllowed, UseDeniedFor, UseHolds, place
+from Rattle.authorize.types use
+    Allow, AppResource, Call, Caller, Deny, DisabledApp, DisabledPrincipal, ExpiredKey, Facts, Key, MissingAppGrant,
+    MissingScope, MissingUserGrant, NoAppAccess, Operate, Reason, RevokedKey, Target, Unavailable, UngrantedTarget,
+    UnknownKey, WrongOrigin
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- An app that has the grant has one on the thing.
+pub granted_is_known : (facts : Facts) (app : List ℕ) (target : Target)
+    → In (AppResource app target) facts.grants → AppKnows facts app target
+granted_is_known facts app (Operate resource operation) there = (operation, there)
+granted_is_known facts app (Call upstream tool) there = there
+
+no_then : (b : Bool) (P : Type 0) → (b ≡ true) ↔ P → b ≡ false → P → ⊥
+no_then b P means fails p = let is = means.1 p in absurd (cc only (is, fails))
+
+then_no : (b : Bool) (P : Type 0) → (b ≡ true) ↔ P → (P → ⊥) → b ≡ false
+then_no true P means not_p = absurd (not_p (means.0 refl))
+then_no false P means not_p = refl
+
+-- ---- With a key
+
+pub all_hold : (facts : Facts) (key : Key) (caller : Caller) (target : Target) (now : ℕ) → facts.key ≡ Some key
+    → Allowed facts caller target now → (x : Reason) → Holds x facts key caller target now
+all_hold facts key caller target now at (k, is, ids, live, timely, own, scoped, (who, app, opens, grant, person, ready)) =
+    let same : k ≡ key = cc only (is, at) in
+    subst (λ (z : Key). (x : Reason) → Holds x facts z caller target now) same each
+  where
+    each : (x : Reason) → Holds x facts k caller target now
+    each UnknownKey = (ids, (who.0, who.1, who.2), (app.0, app.1, app.2))
+    each RevokedKey = live
+    each ExpiredKey = timely
+    each DisabledPrincipal = who
+    each DisabledApp = app
+    each WrongOrigin = own
+    each MissingScope = scoped
+    each NoAppAccess = opens
+    each UngrantedTarget = granted_is_known facts k.app target grant
+    each MissingAppGrant = grant
+    each MissingUserGrant = person
+    each Unavailable = ready
+
+pub allow_iff : (facts : Facts) (caller : Caller) (target : Target) (now : ℕ)
+    → (authorize facts caller target now ≡ Allow) ↔ Allowed facts caller target now
+allow_iff facts caller target now = (forth facts.key refl, λ all. back facts.key refl all)
+  where
+    forth : (o : Option Key) → facts.key ≡ o → authorize_with o facts caller target now ≡ Allow
+        → Allowed facts caller target now
+    forth None at h = absurd (cc only h)
+    forth (Some key) at h =
+        let p : Reason → Bool = λ x. check x facts key caller target now in
+        let none = allow_none (first_failing p order) h in
+        let holds : (x : Reason) → Holds x facts key caller target now =
+              λ x. (exact x facts key caller target now).0 (none_fails p order none x (every x)) in
+        ( key, at, (holds UnknownKey).0, holds RevokedKey, holds ExpiredKey, holds WrongOrigin, holds MissingScope
+        , ( holds DisabledPrincipal, holds DisabledApp, holds NoAppAccess, holds MissingAppGrant
+          , holds MissingUserGrant, holds Unavailable ) )
+    back : (o : Option Key) → facts.key ≡ o → Allowed facts caller target now
+        → authorize_with o facts caller target now ≡ Allow
+    back None at all = let is = all.1 in absurd (cc only (is, at))
+    back (Some key) at all =
+        let p : Reason → Bool = λ x. check x facts key caller target now in
+        ap verdict (all_pass p order
+          (λ x _. (exact x facts key caller target now).1 (all_hold facts key caller target now at all x)))
+
+-- A key that is there: the reason is the first condition that does not hold.
+pub deny_iff : (facts : Facts) (key : Key) (caller : Caller) (target : Target) (now : ℕ) (x : Reason)
+    → facts.key ≡ Some key
+    → (authorize facts caller target now ≡ Deny x) ↔ DeniedFor x facts key caller target now
+deny_iff facts key caller target now x at =
+    ( λ h. forth (ap (λ (o : Option Key). authorize_with o facts caller target now) (sym at) ∙ h)
+    , λ why. ap (λ (o : Option Key). authorize_with o facts caller target now) at ∙ back why )
+  where
+    forth : verdict (first_failing (λ y. check y facts key caller target now) order) ≡ Deny x
+        → DeniedFor x facts key caller target now
+    forth h =
+        let it = some_fails 0 (λ y. check y facts key caller target now) order order_goes_up x (deny_some _ x h) in
+        ( λ y less. (exact y facts key caller target now).0 (it.2 y (every y) less)
+        , no_then (check x facts key caller target now) (Holds x facts key caller target now)
+            (exact x facts key caller target now) it.1 )
+    back : DeniedFor x facts key caller target now
+        → verdict (first_failing (λ y. check y facts key caller target now) order) ≡ Deny x
+    back why =
+        ap verdict (fails_first 0 (λ y. check y facts key caller target now) order order_goes_up x (every x)
+          (then_no (check x facts key caller target now) (Holds x facts key caller target now)
+            (exact x facts key caller target now) why.1)
+          (λ y _ less. (exact y facts key caller target now).1 (why.0 y less)))
+
+-- And without a key there is only one answer.
+pub no_key : (facts : Facts) (caller : Caller) (target : Target) (now : ℕ) → facts.key ≡ None
+    → authorize facts caller target now ≡ Deny UnknownKey
+no_key facts caller target now at = ap (λ (o : Option Key). authorize_with o facts caller target now) at
+
+-- ---- Without a key
+
+in_session : (facts : Facts) (who : ℕ) (app : List ℕ) (target : Target) (y : Reason)
+    → In y session_order ⊎ (use_check y facts who app target ≡ true)
+in_session facts who app target DisabledPrincipal = inl (inl refl)
+in_session facts who app target DisabledApp = inl (inr (inl refl))
+in_session facts who app target NoAppAccess = inl (inr (inr (inl refl)))
+in_session facts who app target UngrantedTarget = inl (inr (inr (inr (inl refl))))
+in_session facts who app target MissingAppGrant = inl (inr (inr (inr (inr (inl refl)))))
+in_session facts who app target MissingUserGrant = inl (inr (inr (inr (inr (inr (inl refl))))))
+in_session facts who app target Unavailable = inl (inr (inr (inr (inr (inr (inr (inl refl)))))))
+in_session facts who app target UnknownKey = inr refl
+in_session facts who app target RevokedKey = inr refl
+in_session facts who app target ExpiredKey = inr refl
+in_session facts who app target WrongOrigin = inr refl
+in_session facts who app target MissingScope = inr refl
+
+pub session_allow_iff : (facts : Facts) (who : ℕ) (app : List ℕ) (target : Target)
+    → (authorize_session facts who app target ≡ Allow) ↔ UseAllowed facts who app target
+session_allow_iff facts who app target = (forth, back)
+  where
+    forth : authorize_session facts who app target ≡ Allow → UseAllowed facts who app target
+    forth h =
+        let p : Reason → Bool = λ x. use_check x facts who app target in
+        let none = allow_none (first_failing p session_order) h in
+        let holds : (x : Reason) → In x session_order → UseHolds x facts who app target =
+              λ x there. (use_exact x facts who app target).0 (none_fails p session_order none x there) in
+        ( holds DisabledPrincipal (inl refl), holds DisabledApp (inr (inl refl))
+        , holds NoAppAccess (inr (inr (inl refl))), holds MissingAppGrant (inr (inr (inr (inr (inl refl)))))
+        , holds MissingUserGrant (inr (inr (inr (inr (inr (inl refl))))))
+        , holds Unavailable (inr (inr (inr (inr (inr (inr (inl refl))))))) )
+    each : UseAllowed facts who app target → (x : Reason) → UseHolds x facts who app target
+    each all DisabledPrincipal = all.0
+    each all DisabledApp = all.1
+    each all NoAppAccess = all.2
+    each all UngrantedTarget = granted_is_known facts app target all.3
+    each all MissingAppGrant = all.3
+    each all MissingUserGrant = all.4
+    each all Unavailable = all.5
+    each all UnknownKey = tt
+    each all RevokedKey = tt
+    each all ExpiredKey = tt
+    each all WrongOrigin = tt
+    each all MissingScope = tt
+    back : UseAllowed facts who app target → authorize_session facts who app target ≡ Allow
+    back all =
+        ap verdict (all_pass (λ x. use_check x facts who app target) session_order
+          (λ x _. (use_exact x facts who app target).1 (each all x)))
+
+pub session_deny_iff : (facts : Facts) (who : ℕ) (app : List ℕ) (target : Target) (x : Reason)
+    → (authorize_session facts who app target ≡ Deny x) ↔ UseDeniedFor x facts who app target
+session_deny_iff facts who app target x = (forth, back)
+  where
+    passes : ((y : Reason) → In y session_order → place y < place x → use_check y facts who app target ≡ true)
+        → (y : Reason) → place y < place x → In y session_order ⊎ (use_check y facts who app target ≡ true)
+        → use_check y facts who app target ≡ true
+    passes all y less (inl there) = all y there less
+    passes all y less (inr is) = is
+    forth : authorize_session facts who app target ≡ Deny x → UseDeniedFor x facts who app target
+    forth h =
+        let it = some_fails 0 (λ y. use_check y facts who app target) session_order session_order_goes_up x
+              (deny_some _ x h) in
+        ( λ y less. (use_exact y facts who app target).0 (passes it.2 y less (in_session facts who app target y))
+        , no_then (use_check x facts who app target) (UseHolds x facts who app target)
+            (use_exact x facts who app target) it.1 )
+    placed : use_check x facts who app target ≡ false
+        → In x session_order ⊎ (use_check x facts who app target ≡ true) → In x session_order
+    placed fails (inl there) = there
+    placed fails (inr is) = absurd (cc only (is, fails))
+    back : UseDeniedFor x facts who app target → authorize_session facts who app target ≡ Deny x
+    back why =
+        let fails = then_no (use_check x facts who app target) (UseHolds x facts who app target)
+              (use_exact x facts who app target) why.1 in
+        ap verdict (fails_first 0 (λ y. use_check y facts who app target) session_order session_order_goes_up x
+          (placed fails (in_session facts who app target x)) fails
+          (λ y _ less. (use_exact y facts who app target).1 (why.0 y less)))

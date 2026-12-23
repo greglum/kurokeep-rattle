@@ -1,0 +1,202 @@
+//! Grants: GRANT-001 to 004, 010 and 011, and the cases of other areas that a grant decides.
+
+use super::*;
+
+fn decide(facts: &Facts, target: &Target) -> Decision {
+    authorize(facts, &holder(), target, NOW)
+}
+
+fn user_app() -> Grant {
+    Grant::UserApp { principal: PERSON, app: text(APP) }
+}
+
+fn app_resource(resource: &[u8], operation: Operation) -> Grant {
+    Grant::AppResource { app: text(APP), target: on(resource, operation) }
+}
+
+fn user_resource(resource: &[u8], operation: Operation) -> Grant {
+    Grant::UserResource { principal: PERSON, target: on(resource, operation) }
+}
+
+/// The working facts with these grants only.
+fn granted(first: Grant, second: Grant) -> Facts {
+    let mut facts = working();
+    let mut grants = Vec::new();
+    grants.push(first);
+    grants.push(second);
+    facts.grants = grants;
+    facts
+}
+
+/// GRANT-001, and GRANT-004 for this grant: without the row the next call is refused.
+#[test]
+fn grant_001_the_person_needs_the_app() {
+    let generate = Operation::ModelGenerate;
+    let mut facts = granted(app_resource(MODEL, generate), user_resource(MODEL, generate));
+    assert!(is_denied(decide(&facts, &chat()), Reason::NoAppAccess));
+    assert!(answer(&chat(), Reason::NoAppAccess) == Answer::Forbidden);
+    assert!(http_status(Answer::Forbidden) == Some(403));
+    facts.grants.push(user_app());
+    assert!(is_allowed(decide(&facts, &chat())));
+}
+
+#[test]
+fn grant_002_the_app_needs_the_resource() {
+    let mut facts = granted(user_app(), user_resource(MODEL, Operation::ModelGenerate));
+    assert!(is_denied(decide(&facts, &chat()), Reason::UngrantedTarget));
+    assert!(answer(&chat(), Reason::UngrantedTarget) == Answer::Forbidden);
+    facts.grants.push(app_resource(MODEL, Operation::ModelGenerate));
+    assert!(is_allowed(decide(&facts, &chat())));
+}
+
+/// GRANT-003, and GRANT-004, which removes this grant from a key that was working.
+#[test]
+fn grant_003_the_person_needs_the_resource() {
+    let mut facts = granted(user_app(), app_resource(MODEL, Operation::ModelGenerate));
+    assert!(is_denied(decide(&facts, &chat()), Reason::MissingUserGrant));
+    assert!(answer(&chat(), Reason::MissingUserGrant) == Answer::ForbiddenUserGrant);
+    assert!(http_status(Answer::ForbiddenUserGrant) == Some(403));
+    facts.grants.push(user_resource(MODEL, Operation::ModelGenerate));
+    assert!(is_allowed(decide(&facts, &chat())));
+}
+
+/// Both through a group, and only while the person is in it.
+#[test]
+fn grant_010_a_group_gives_access_to_its_members() {
+    let team = Grant::GroupApp { group: text(b"team"), app: text(APP) };
+    let mut facts = granted(team, app_resource(MODEL, Operation::ModelGenerate));
+    facts.grants.push(Grant::GroupResource { group: text(b"team"), target: chat() });
+    assert!(is_denied(decide(&facts, &chat()), Reason::NoAppAccess));
+    let mut members = Vec::new();
+    members.push(Member { group: text(b"team"), principal: PERSON });
+    facts.members = members;
+    assert!(is_allowed(decide(&facts, &chat())));
+    facts.members = Vec::new();
+    assert!(is_denied(decide(&facts, &chat()), Reason::NoAppAccess));
+}
+
+/// Access to the app through one group and to the resource through another.
+#[test]
+fn two_groups_can_share_the_work() {
+    let one = Grant::GroupApp { group: text(b"office"), app: text(APP) };
+    let mut facts = granted(one, app_resource(MODEL, Operation::ModelGenerate));
+    facts.grants.push(Grant::GroupResource { group: text(b"team"), target: chat() });
+    facts.members.push(Member { group: text(b"office"), principal: PERSON });
+    assert!(is_denied(decide(&facts, &chat()), Reason::MissingUserGrant));
+    facts.members.push(Member { group: text(b"team"), principal: PERSON });
+    assert!(is_allowed(decide(&facts, &chat())));
+}
+
+/// The app has the grant on this model, but for embeddings.
+#[test]
+fn grant_011_a_grant_is_for_one_operation() {
+    let mut facts = granted(user_app(), app_resource(MODEL, Operation::ModelEmbed));
+    facts.grants.push(user_resource(MODEL, Operation::ModelGenerate));
+    assert!(is_denied(decide(&facts, &chat()), Reason::MissingAppGrant));
+    assert!(answer(&chat(), Reason::MissingAppGrant) == Answer::ForbiddenAppGrant);
+    assert!(http_status(Answer::ForbiddenAppGrant) == Some(403));
+}
+
+/// GW-CHAT-030, GW-MODELS-003 and MCP-006: a model without a grant and one that does not exist.
+#[test]
+fn gw_chat_030_hidden_and_absent_look_the_same() {
+    let mut facts = working();
+    facts.resources.push(Resource { id: text(b"hidden-model"), kind: Kind::Model, enabled: true });
+    let hidden = decide(&facts, &on(b"hidden-model", Operation::ModelGenerate));
+    let absent = decide(&facts, &on(b"absent-model", Operation::ModelGenerate));
+    assert!(is_denied(hidden, Reason::UngrantedTarget));
+    assert!(hidden == absent);
+}
+
+/// The person has a grant on the hidden model, and the app has none: this is not said either.
+#[test]
+fn a_grant_of_the_person_alone_reveals_nothing() {
+    let mut facts = working();
+    facts.grants.push(user_resource(b"hidden-model", Operation::ModelGenerate));
+    facts.resources.push(Resource { id: text(b"hidden-model"), kind: Kind::Model, enabled: true });
+    assert!(is_denied(decide(&facts, &on(b"hidden-model", Operation::ModelGenerate)), Reason::UngrantedTarget));
+}
+
+/// The rig of the case grants chat only, so embeddings lack the app's grant.
+#[test]
+fn gw_emb_009_a_model_for_chat_does_not_embed() {
+    assert!(is_denied(decide(&working(), &on(MODEL, Operation::ModelEmbed)), Reason::MissingAppGrant));
+}
+
+/// ADMIN-011 and GW-MODELS-006.
+#[test]
+fn admin_011_a_disabled_resource_is_refused() {
+    let mut facts = working();
+    let mut resources = Vec::new();
+    resources.push(Resource { id: text(MODEL), kind: Kind::Model, enabled: false });
+    facts.resources = resources;
+    assert!(is_denied(decide(&facts, &chat()), Reason::Unavailable));
+    assert!(answer(&chat(), Reason::Unavailable) == Answer::ForbiddenResource);
+    assert!(http_status(Answer::ForbiddenResource) == Some(403));
+}
+
+/// Each target of a route is asked about by itself: the first lacks the person's grant, the second has all.
+#[test]
+fn route_019_each_target_of_a_route_is_decided_alone() {
+    let backup = on(b"backup-model", Operation::ModelGenerate);
+    let mut facts = granted(user_app(), app_resource(MODEL, Operation::ModelGenerate));
+    facts.grants.push(app_resource(b"backup-model", Operation::ModelGenerate));
+    facts.grants.push(user_resource(b"backup-model", Operation::ModelGenerate));
+    facts.resources.push(Resource { id: text(b"backup-model"), kind: Kind::Model, enabled: true });
+    assert!(is_denied(decide(&facts, &chat()), Reason::MissingUserGrant));
+    assert!(is_allowed(decide(&facts, &backup)));
+}
+
+/// Ids are compared whole: no prefix, no star, no other case.
+#[test]
+fn there_are_no_patterns() {
+    let generate = Operation::ModelGenerate;
+    for id in [&b"*"[..], &b"small-*"[..], &b"small"[..], &b"small-model2"[..], &b"Small-model"[..], &b""[..]] {
+        let mut facts = granted(user_app(), app_resource(id, generate));
+        facts.grants.push(user_resource(MODEL, generate));
+        assert!(is_denied(decide(&facts, &chat()), Reason::UngrantedTarget));
+        let mut facts = granted(user_app(), app_resource(MODEL, generate));
+        facts.grants.push(user_resource(id, generate));
+        assert!(is_denied(decide(&facts, &chat()), Reason::MissingUserGrant));
+    }
+}
+
+/// The right to publish an app does not open it.
+#[test]
+fn a_publisher_gets_no_access() {
+    let publisher = Grant::Publisher { principal: PERSON, app: text(APP) };
+    let mut facts = granted(publisher, app_resource(MODEL, Operation::ModelGenerate));
+    facts.grants.push(user_resource(MODEL, Operation::ModelGenerate));
+    assert!(is_denied(decide(&facts, &chat()), Reason::NoAppAccess));
+}
+
+/// Each kind of resource and each operation, with all grants there: six of the pairs work.
+#[test]
+fn a_kind_serves_its_own_operations() {
+    let all = [
+        Operation::SqlQuery,
+        Operation::VectorSearch,
+        Operation::SearchQuery,
+        Operation::ModelGenerate,
+        Operation::ModelEmbed,
+        Operation::ModelDecide,
+        Operation::McpCall,
+    ];
+    let kinds = [Kind::Sql, Kind::Vector, Kind::Model];
+    let serves = [
+        [true, false, false, false, false, false, false],
+        [false, true, true, false, false, false, false],
+        [false, false, false, true, true, true, false],
+    ];
+    for row in 0..3usize {
+        for column in 0..7usize {
+            let mut facts = granted(user_app(), app_resource(MODEL, all[column]));
+            facts.grants.push(user_resource(MODEL, all[column]));
+            let mut resources = Vec::new();
+            resources.push(Resource { id: text(MODEL), kind: kinds[row], enabled: true });
+            facts.resources = resources;
+            let decision = authorize_session(&facts, PERSON, APP, &on(MODEL, all[column]));
+            assert!(is_allowed(decision) == serves[row][column]);
+        }
+    }
+}

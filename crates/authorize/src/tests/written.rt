@@ -1,0 +1,182 @@
+//! Grants and scopes as an operator writes them: GRANT-007 and 012, ADMIN-002, 004 and 005.
+
+use super::*;
+
+fn field(bytes: &[u8]) -> Option<Vec<u8>> {
+    Some(text(bytes))
+}
+
+fn nothing(kind: &[u8]) -> GrantSpec {
+    GrantSpec { kind: text(kind), principal: None, group: None, app: None, resource: None, operation: None }
+}
+
+fn user_app() -> GrantSpec {
+    let mut spec = nothing(b"user_app");
+    spec.principal = Some(PERSON);
+    spec.app = field(APP);
+    spec
+}
+
+fn group_app() -> GrantSpec {
+    let mut spec = nothing(b"group_app");
+    spec.group = field(b"team");
+    spec.app = field(APP);
+    spec
+}
+
+fn app_resource(operation: &[u8]) -> GrantSpec {
+    let mut spec = nothing(b"app_resource");
+    spec.app = field(APP);
+    spec.resource = field(MODEL);
+    spec.operation = field(operation);
+    spec
+}
+
+fn user_resource(operation: &[u8]) -> GrantSpec {
+    let mut spec = nothing(b"user_resource");
+    spec.principal = Some(PERSON);
+    spec.resource = field(MODEL);
+    spec.operation = field(operation);
+    spec
+}
+
+fn group_resource(operation: &[u8]) -> GrantSpec {
+    let mut spec = nothing(b"group_resource");
+    spec.group = field(b"team");
+    spec.resource = field(MODEL);
+    spec.operation = field(operation);
+    spec
+}
+
+fn error_of(spec: &GrantSpec) -> Option<SpecError> {
+    match parse_grant(spec) {
+        Ok(_) => None,
+        Err(error) => Some(error),
+    }
+}
+
+fn is(left: &Option<Vec<u8>>, right: &Option<Vec<u8>>) -> bool {
+    match left {
+        Some(a) => match right {
+            Some(b) => ct::equal(a, b),
+            None => false,
+        },
+        None => match right {
+            Some(_) => false,
+            None => true,
+        },
+    }
+}
+
+/// It is read, and what is written for it has the same six fields.
+fn comes_back(spec: &GrantSpec) -> bool {
+    let Ok(grant) = parse_grant(spec) else { return false };
+    let Some(back) = print_grant(&grant) else { return false };
+    ct::equal(&back.kind, &spec.kind)
+        && back.principal == spec.principal
+        && is(&back.group, &spec.group)
+        && is(&back.app, &spec.app)
+        && is(&back.resource, &spec.resource)
+        && is(&back.operation, &spec.operation)
+}
+
+#[test]
+fn the_six_types_are_read_and_written() {
+    let mut publisher = user_app();
+    publisher.kind = text(b"publisher");
+    assert!(comes_back(&user_app()));
+    assert!(comes_back(&publisher));
+    assert!(comes_back(&group_app()));
+    assert!(comes_back(&app_resource(b"sql.query")));
+    assert!(comes_back(&user_resource(b"search.query")));
+    assert!(comes_back(&group_resource(b"model.generate")));
+}
+
+/// The three bodies of the case.
+#[test]
+fn grant_007_a_grant_has_its_own_fields_and_a_known_operation() {
+    let mut extra = user_app();
+    extra.resource = field(MODEL);
+    assert!(error_of(&extra) == Some(SpecError::UnusedField));
+    assert!(error_of(&app_resource(b"model.fly")) == Some(SpecError::BadOperation));
+    assert!(error_of(&nothing(b"everything")) == Some(SpecError::UnknownType));
+}
+
+/// Refused for an app, a person and a group, where `model.generate` is fine.
+#[test]
+fn grant_012_calls_of_tools_are_not_granted_on_a_resource() {
+    assert!(error_of(&app_resource(b"mcp.call")) == Some(SpecError::BadOperation));
+    assert!(error_of(&user_resource(b"mcp.call")) == Some(SpecError::BadOperation));
+    assert!(error_of(&group_resource(b"mcp.call")) == Some(SpecError::BadOperation));
+    assert!(error_of(&app_resource(b"model.generate")) == None);
+    assert!(error_of(&user_resource(b"model.generate")) == None);
+    assert!(error_of(&group_resource(b"model.generate")) == None);
+}
+
+/// Each field that is missing has its own error, and an unused field is seen before a missing one.
+#[test]
+fn a_missing_field_is_named() {
+    let mut spec = user_app();
+    spec.principal = None;
+    assert!(error_of(&spec) == Some(SpecError::MissingPrincipal));
+    spec.group = field(b"team");
+    assert!(error_of(&spec) == Some(SpecError::UnusedField));
+    let mut spec = user_app();
+    spec.app = field(b"BAD_ID");
+    assert!(error_of(&spec) == Some(SpecError::BadApp));
+    let mut spec = group_app();
+    spec.group = None;
+    assert!(error_of(&spec) == Some(SpecError::BadGroup));
+    let mut spec = app_resource(b"model.embed");
+    spec.resource = None;
+    assert!(error_of(&spec) == Some(SpecError::BadResource));
+    spec.app = None;
+    assert!(error_of(&spec) == Some(SpecError::BadApp));
+    let mut spec = group_resource(b"model.embed");
+    spec.operation = None;
+    assert!(error_of(&spec) == Some(SpecError::BadOperation));
+}
+
+/// ADMIN-005 lists the bad ones, but for the last two.
+#[test]
+fn admin_005_the_form_of_an_id() {
+    for id in [&b"ab"[..], &b"a-"[..], &b"a1"[..], &[b'x'; 40][..]] {
+        assert!(is_valid_id(id));
+    }
+    for id in [&b"Upper"[..], &b"a"[..], &b"-x"[..], &[b'x'; 41][..], &b"a/b"[..], &b"1a"[..], &b""[..]] {
+        assert!(!is_valid_id(id));
+    }
+}
+
+/// The error of `parse_scopes` for this list, or the number of scopes.
+fn scopes_of(names: &[&[u8]]) -> Result<usize, ScopeError> {
+    let mut list = Vec::new();
+    for &name in names {
+        list.push(text(name));
+    }
+    match parse_scopes(&Some(list)) {
+        Ok(scopes) => Ok(scopes.len()),
+        Err(error) => Err(error),
+    }
+}
+
+#[test]
+fn admin_002_the_usual_scopes() {
+    let Ok(scopes) = parse_scopes(&None) else { panic!() };
+    assert!(scopes.len() == 2);
+    assert!(scopes[0] == Operation::ModelGenerate);
+    assert!(scopes[1] == Operation::ModelEmbed);
+}
+
+#[test]
+fn admin_004_a_key_needs_a_known_scope() {
+    assert!(scopes_of(&[]) == Err(ScopeError::NoScope));
+    assert!(scopes_of(&[b"everything"]) == Err(ScopeError::UnknownScope));
+}
+
+#[test]
+fn scopes_are_kept_once_and_decide_is_none() {
+    assert!(scopes_of(&[b"sql.query", b"mcp.call", b"sql.query"]) == Ok(2));
+    assert!(scopes_of(&[b"model.embed", b"model.decide"]) == Err(ScopeError::NotForKeys));
+    assert!(scopes_of(&[b"model.decide", b"Model.Embed"]) == Err(ScopeError::UnknownScope));
+}

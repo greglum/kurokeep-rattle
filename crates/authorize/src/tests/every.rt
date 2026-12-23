@@ -1,0 +1,225 @@
+//! Every combination of the facts that matter, against the answers of the earlier gateway. A separate program ran that
+//! gateway's own SQL statements on the same rows. The answers are compared as one checksum over all of them, and as
+//! the number of times that each was given.
+
+use super::*;
+
+const MANY: &[u8] = b"files";
+const READ: &[u8] = b"read";
+const OTHER: u128 = 21;
+
+fn code(answer: Answer) -> usize {
+    match answer {
+        Answer::InvalidApiKey => 1,
+        Answer::ApiKeyRevoked => 2,
+        Answer::ApiKeyExpired => 3,
+        Answer::PrincipalDisabled => 4,
+        Answer::AppDisabled => 5,
+        Answer::OriginMismatch => 6,
+        Answer::ForbiddenScope => 7,
+        Answer::Forbidden => 8,
+        Answer::ForbiddenAppGrant => 9,
+        Answer::ForbiddenUserGrant => 10,
+        Answer::ForbiddenResource => 11,
+        Answer::UnknownTool => 12,
+        Answer::Unauthenticated => 13,
+    }
+}
+
+/// The checksum, and how often each code came.
+#[derive(Drop)]
+struct Tally {
+    sum: u64,
+    counts: [u32; 14],
+}
+
+fn note(tally: &mut Tally, code: usize) {
+    tally.sum = tally.sum.wrapping_mul(31).wrapping_add(code as u64).wrapping_add(1);
+    if code < 14 {
+        tally.counts[code] = tally.counts[code].wrapping_add(1);
+    }
+}
+
+fn person(principal: u128, group: &[u8]) -> Member {
+    Member { group: text(group), principal }
+}
+
+/// Access to the app, with rows of other apps, groups and people beside it.
+fn around(user_app: bool, group_app: bool, member: bool, off: bool, closed: bool) -> Facts {
+    let mut grants = Vec::new();
+    grants.push(Grant::UserApp { principal: OTHER, app: text(APP) });
+    grants.push(Grant::UserApp { principal: PERSON, app: text(b"shop") });
+    grants.push(Grant::GroupApp { group: text(b"night"), app: text(b"shop") });
+    grants.push(Grant::Publisher { principal: PERSON, app: text(APP) });
+    if user_app {
+        grants.push(Grant::UserApp { principal: PERSON, app: text(APP) });
+    }
+    if group_app {
+        grants.push(Grant::GroupApp { group: text(b"crew"), app: text(APP) });
+    }
+    let mut members = Vec::new();
+    members.push(person(OTHER, b"crew"));
+    members.push(person(PERSON, b"night"));
+    if member {
+        members.push(person(PERSON, b"crew"));
+    }
+    Facts {
+        key: None,
+        principal: Some(Principal { id: PERSON, enabled: !off }),
+        app: Some(App { id: text(APP), enabled: !closed }),
+        members,
+        grants,
+        resources: Vec::new(),
+        tools: Vec::new(),
+    }
+}
+
+/// Bits 0 to 8 of `n`, and whether the person and the app are disabled.
+fn with_resource(n: u32, off: bool, closed: bool) -> Facts {
+    let mut facts = around(n % 2 == 1, n / 2 % 2 == 1, n / 4 % 2 == 1, off, closed);
+    let spare = b"spare";
+    facts.grants.push(Grant::AppResource { app: text(b"shop"), target: chat() });
+    facts.grants.push(Grant::AppResource { app: text(APP), target: on(spare, Operation::ModelGenerate) });
+    facts.grants.push(Grant::UserResource { principal: PERSON, target: on(MODEL, Operation::ModelEmbed) });
+    facts.grants.push(Grant::UserResource { principal: OTHER, target: chat() });
+    facts.grants.push(Grant::UserResource { principal: PERSON, target: on(spare, Operation::ModelGenerate) });
+    facts.grants.push(Grant::GroupResource { group: text(b"night"), target: on(MODEL, Operation::ModelEmbed) });
+    facts.grants.push(Grant::GroupResource { group: text(b"night"), target: on(spare, Operation::ModelGenerate) });
+    if n / 8 % 2 == 1 {
+        facts.grants.push(Grant::AppResource { app: text(APP), target: chat() });
+    }
+    if n / 16 % 2 == 1 {
+        facts.grants.push(Grant::AppResource { app: text(APP), target: on(MODEL, Operation::ModelEmbed) });
+    }
+    if n / 32 % 2 == 1 {
+        facts.grants.push(Grant::UserResource { principal: PERSON, target: chat() });
+    }
+    if n / 64 % 2 == 1 {
+        facts.grants.push(Grant::GroupResource { group: text(b"crew"), target: chat() });
+    }
+    let kind = if n / 256 % 2 == 1 { Kind::Vector } else { Kind::Model };
+    facts.resources.push(Resource { id: text(spare), kind: Kind::Model, enabled: true });
+    facts.resources.push(Resource { id: text(MODEL), kind, enabled: n / 128 % 2 == 0 });
+    facts
+}
+
+/// A key that ends at `NOW` or right after it, and has the scope or all others.
+fn key_with(revoked: bool, expired: bool, bare: bool, needed: Operation) -> Key {
+    let mut scopes = Vec::new();
+    scopes.push(Operation::ModelEmbed);
+    scopes.push(Operation::SqlQuery);
+    if !bare {
+        scopes.push(needed);
+    }
+    let end = if expired { NOW } else { NOW + 1 };
+    Key { id: KEY, principal: PERSON, app: text(APP), scopes, revoked, expires_at: Some(end) }
+}
+
+fn caller(astray: bool) -> Caller {
+    if astray {
+        return Caller { key: KEY, origin: Some(text(b"shop")) };
+    }
+    Caller { key: KEY, origin: Some(text(APP)) }
+}
+
+fn result_code(decision: Decision, target: &Target) -> usize {
+    match decision {
+        Decision::Allow => 0,
+        Decision::Deny(reason) => code(answer(target, reason)),
+    }
+}
+
+/// 32,768 combinations: the nine of `with_resource`, a disabled person, a disabled app, a revoked key, an expired
+/// key, another app's origin, and a missing scope.
+#[test]
+fn every_request_with_a_key() {
+    let mut tally = Tally { sum: 0, counts: [0; 14] };
+    let target = chat();
+    for n in 0..32768u32 {
+        let mut facts = with_resource(n, n / 512 % 2 == 1, n / 1024 % 2 == 1);
+        let bare = n / 16384 % 2 == 1;
+        facts.key = Some(key_with(n / 2048 % 2 == 1, n / 4096 % 2 == 1, bare, Operation::ModelGenerate));
+        let decision = authorize(&facts, &caller(n / 8192 % 2 == 1), &target, NOW);
+        note(&mut tally, result_code(decision, &target));
+    }
+    assert!(tally.counts == [26, 0, 16384, 8192, 4096, 2048, 1024, 512, 272, 80, 56, 78, 0, 0]);
+    assert!(tally.sum == 13410928349209664718);
+}
+
+/// 2,048 combinations: the nine of `with_resource`, a disabled person and a disabled app.
+#[test]
+fn every_request_in_a_session() {
+    let mut tally = Tally { sum: 0, counts: [0; 14] };
+    let target = chat();
+    for n in 0..2048u32 {
+        let facts = with_resource(n, n / 512 % 2 == 1, n / 1024 % 2 == 1);
+        match authorize_session(&facts, PERSON, APP, &target) {
+            Decision::Allow => note(&mut tally, 0),
+            Decision::Deny(reason) => note(&mut tally, code(session_answer(reason))),
+        }
+    }
+    assert!(tally.counts == [26, 0, 0, 0, 0, 0, 0, 0, 784, 80, 56, 78, 0, 1024]);
+    assert!(tally.sum == 10368102229678718158);
+}
+
+fn read() -> Target {
+    Target::Call { upstream: text(MANY), tool: text(READ) }
+}
+
+fn call(upstream: &[u8], tool: &[u8]) -> Target {
+    Target::Call { upstream: text(upstream), tool: text(tool) }
+}
+
+/// Bits 0 to 7 of `n`, and whether the person and the app are disabled.
+fn with_tool(n: u32, off: bool, closed: bool) -> Facts {
+    let mut facts = around(n % 2 == 1, n / 2 % 2 == 1, n / 4 % 2 == 1, off, closed);
+    facts.grants.push(Grant::AppResource { app: text(b"shop"), target: read() });
+    facts.grants.push(Grant::AppResource { app: text(APP), target: call(b"spare", READ) });
+    facts.grants.push(Grant::UserResource { principal: PERSON, target: call(MANY, b"write") });
+    facts.grants.push(Grant::UserResource { principal: OTHER, target: read() });
+    facts.grants.push(Grant::UserResource { principal: PERSON, target: call(b"spare", READ) });
+    facts.grants.push(Grant::GroupResource { group: text(b"night"), target: call(MANY, b"write") });
+    if n / 8 % 2 == 1 {
+        facts.grants.push(Grant::AppResource { app: text(APP), target: read() });
+    }
+    if n / 16 % 2 == 1 {
+        facts.grants.push(Grant::AppResource { app: text(APP), target: call(MANY, b"write") });
+    }
+    if n / 32 % 2 == 1 {
+        facts.grants.push(Grant::UserResource { principal: PERSON, target: read() });
+    }
+    if n / 64 % 2 == 1 {
+        facts.grants.push(Grant::GroupResource { group: text(b"crew"), target: read() });
+    }
+    facts.tools.push(Tool { upstream: text(MANY), name: text(READ), available: n / 128 % 2 == 0 });
+    facts.tools.push(Tool { upstream: text(MANY), name: text(b"write"), available: true });
+    facts.tools.push(Tool { upstream: text(b"spare"), name: text(READ), available: true });
+    facts
+}
+
+/// 16,384 combinations: the eight of `with_tool`, a disabled person, a disabled app, a revoked key, an expired key,
+/// another app's origin, and a missing scope.
+#[test]
+fn every_call_of_a_tool() {
+    let mut tally = Tally { sum: 0, counts: [0; 14] };
+    let target = read();
+    for n in 0..16384u32 {
+        let mut facts = with_tool(n, n / 256 % 2 == 1, n / 512 % 2 == 1);
+        let bare = n / 8192 % 2 == 1;
+        facts.key = Some(key_with(n / 1024 % 2 == 1, n / 2048 % 2 == 1, bare, Operation::McpCall));
+        let decision = authorize(&facts, &caller(n / 4096 % 2 == 1), &target, NOW);
+        note(&mut tally, result_code(decision, &target));
+    }
+    assert!(tally.counts == [26, 0, 8192, 4096, 2048, 1024, 512, 0, 0, 0, 0, 0, 486, 0]);
+    assert!(tally.sum == 13696124386379312216);
+}
+
+/// A person's grant, a group's grant, a membership, and a disabled app. Access needs 1, or 2 and 4, and not 8.
+#[test]
+fn every_way_into_an_app() {
+    for n in 0..16u32 {
+        let facts = around(n % 2 == 1, n / 2 % 2 == 1, n / 4 % 2 == 1, false, n / 8 % 2 == 1);
+        let wanted = n == 1 || n == 3 || n == 5 || n == 6 || n == 7;
+        assert!(has_app_access(&facts, PERSON, APP) == wanted);
+    }
+}
