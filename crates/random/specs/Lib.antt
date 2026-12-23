@@ -1,0 +1,75 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    List, [], cond, drop, leb, length, refl, take, ℕ, ℤ, ⊤, ◌++◌, ◌-◌, ◌∷◌, ◌≡◌, ◌≤◌
+from RattleIntegers.Integer use negsuc, pos
+
+-- A reply is one read seen from outside: what is in the part the source was offered when it
+-- returns, and what it answered. Linux answers with a count, or with a negated error number.
+
+-- The reads that a source made, one after another, from state `s` to state `t`.
+abbrev pub Chain
+    : {S : Type 0} → (S → S → List ℕ → ℤ → Type 0) → S → List (List ℕ × ℤ) → S → Type 0
+Chain _ s [] t = s ≡ t
+Chain {S} said s (reply ∷ rest) t =
+    (m : S) × said s m reply.0 reply.1 × Chain said m rest t
+
+-- How many replies with no bytes are put up with.
+abbrev pub stall_limit : ℕ
+stall_limit = 128
+
+-- What a whole fill comes to.
+pub data Outcome : Type 0 where
+  full : List ℕ → Outcome
+  refused : ℤ → Outcome
+  overrun : Outcome
+  stalled : Outcome
+  unfinished : Outcome
+  surplus : Outcome
+
+-- What one answer means. Error 4 is `EINTR`: nothing was read, so ask again.
+pub data Kind : Type 0 where
+  wrote : ℕ → Kind
+  nothing : Kind
+  failure : ℤ → Kind
+
+abbrev pub kind : ℤ → Kind
+kind (pos zero) = nothing
+kind (pos (suc n)) = wrote (suc n)
+kind (negsuc zero) = failure (negsuc zero)
+kind (negsuc (suc zero)) = failure (negsuc (suc zero))
+kind (negsuc (suc (suc zero))) = failure (negsuc (suc (suc zero)))
+kind (negsuc (suc (suc (suc zero)))) = nothing
+kind (negsuc (suc (suc (suc (suc n))))) = failure (negsuc (suc (suc (suc (suc n)))))
+
+-- `got` goes in front of what a full buffer holds.
+abbrev pub before : List ℕ → Outcome → Outcome
+before got (full rest) = full (got ++ rest)
+before _ (refused code) = refused code
+before _ overrun = overrun
+before _ stalled = stalled
+before _ unfinished = unfinished
+before _ surplus = surplus
+
+-- An outcome that ends the fill, so no read may follow it.
+abbrev pub ending : List (List ℕ × ℤ) → Outcome → Outcome
+ending [] outcome = outcome
+ending (_ ∷ _) _ = surplus
+
+-- One reply, when `want` bytes are still wanted and `spare` empty replies are still allowed.
+-- `again` handles the replies that follow.
+abbrev pub answer
+    : Kind → ℕ → ℕ → List ℕ → List (List ℕ × ℤ) → (ℕ → ℕ → Outcome) → Outcome
+answer (wrote n) want spare left rest again =
+    cond (leb n want) (before (take n left) (again (want - n) spare)) (ending rest overrun)
+answer nothing _ zero _ rest _ = ending rest stalled
+answer nothing want (suc spare) _ _ again = again want spare
+answer (failure code) _ _ _ rest _ = ending rest (refused code)
+
+-- The definition of a fill: ask while bytes are wanted, take what each reply gives, and stop at
+-- the first error.
+abbrev pub run : ℕ → ℕ → List (List ℕ × ℤ) → Outcome
+run zero _ [] = full []
+run zero _ (_ ∷ _) = surplus
+run (suc _) _ [] = unfinished
+run (suc w) spare (reply ∷ rest) =
+    answer (kind reply.1) (suc w) spare reply.0 rest (λ want left. run want left rest)

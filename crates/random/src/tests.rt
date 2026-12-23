@@ -1,0 +1,156 @@
+//! The loop against fake sources, then the kernel. The cases are written for this crate: they are
+//! not published vectors, since random bytes have none.
+
+use super::*;
+
+/// Answers from a script. For a positive answer it writes a running count, as far as the part
+/// goes. When the script runs out it answers error 5.
+#[derive(Drop)]
+struct Script<'a> {
+    answers: &'a [isize],
+    calls: usize,
+    count: u8,
+}
+
+impl<'a> Source for Script<'a> {
+    ghost Said = { λ _ _ _ _. ⊤ };
+
+    fn read(&mut self, part: &mut [u8]) -> isize {
+        let Some(&answer) = self.answers.get(self.calls) else { return -5 };
+        self.calls = self.calls.wrapping_add(1);
+        if answer > 0 {
+            for (place, _) in part.iter_mut().zip(0..answer) {
+                *place = self.count;
+                self.count = self.count.wrapping_add(1);
+            }
+        }
+        answer
+    }
+}
+
+/// Gives no bytes `quiet` times, then one byte at a time.
+#[derive(Drop)]
+struct Late {
+    quiet: u32,
+    answer: isize,
+    calls: u32,
+}
+
+impl Source for Late {
+    ghost Said = { λ _ _ _ _. ⊤ };
+
+    fn read(&mut self, part: &mut [u8]) -> isize {
+        self.calls = self.calls.wrapping_add(1);
+        if self.quiet > 0 {
+            self.quiet -= 1;
+            return self.answer;
+        }
+        if let Some(place) = part.first_mut() {
+            *place = 7;
+        }
+        1
+    }
+}
+
+/// Whether filling `length` bytes from `answers` gives `expected` after `calls` reads.
+fn gives(length: usize, answers: &[isize], expected: Result<(), Error>, calls: usize) -> bool {
+    let mut script = Script { answers, calls: 0, count: 1 };
+    let mut buffer = vec![0; length];
+    fill_from(&mut script, buffer.as_mut_slice()) == expected && script.calls == calls
+}
+
+#[test]
+fn short_reads_land_one_after_another() {
+    let mut script = Script { answers: &[3, 4, 3], calls: 0, count: 1 };
+    let mut buffer = [0; 10];
+    assert!(fill_from(&mut script, &mut buffer) == Ok(()));
+    assert!(buffer == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    assert!(script.calls == 3);
+}
+
+#[test]
+fn an_interrupted_or_empty_read_is_tried_again() {
+    let mut script = Script { answers: &[-4, 0, 2, -4, 2], calls: 0, count: 1 };
+    let mut buffer = [0; 4];
+    assert!(fill_from(&mut script, &mut buffer) == Ok(()));
+    assert!(buffer == [1, 2, 3, 4]);
+    assert!(script.calls == 5);
+}
+
+#[test]
+fn any_other_error_ends_the_fill() {
+    // Error 38 is what a kernel without the call answers, and 11 is "try again".
+    assert!(gives(4, &[2, -38, 2], Err(Error::Refused(-38)), 2));
+    assert!(gives(4, &[-11, 4], Err(Error::Refused(-11)), 1));
+    assert!(gives(4, &[-1, 4], Err(Error::Refused(-1)), 1));
+    assert!(gives(4, &[-5, 4], Err(Error::Refused(-5)), 1));
+}
+
+#[test]
+fn a_count_beyond_the_room_is_refused() {
+    assert!(gives(4, &[5], Err(Error::Overrun), 1));
+    assert!(gives(4, &[3, 2], Err(Error::Overrun), 2));
+}
+
+#[test]
+fn an_empty_buffer_reads_nothing() {
+    assert!(gives(0, &[], Ok(()), 0));
+}
+
+#[test]
+fn a_source_that_never_gives_bytes_is_given_up_on() {
+    for answer in [0, -4] {
+        let mut late = Late { quiet: u32::MAX, answer, calls: 0 };
+        assert!(fill_from(&mut late, &mut [0; 8]) == Err(Error::Stalled));
+        assert!(late.calls == 129);
+    }
+}
+
+#[test]
+fn the_limit_on_empty_replies_is_128() {
+    let mut late = Late { quiet: 128, answer: 0, calls: 0 };
+    let mut buffer = [0; 1];
+    assert!(fill_from(&mut late, &mut buffer) == Ok(()));
+    assert!(buffer == [7]);
+    let mut later = Late { quiet: 129, answer: 0, calls: 0 };
+    assert!(fill_from(&mut later, &mut buffer) == Err(Error::Stalled));
+}
+
+/// Whether the kernel fills a buffer of `length` bytes.
+#[unconfined]
+fn fills(length: usize) -> bool {
+    let mut buffer = vec![0; length];
+    fill(buffer.as_mut_slice()) == Ok(())
+}
+
+#[test]
+#[unconfined]
+fn the_kernel_fills_buffers_of_each_size() {
+    assert!(fills(0));
+    assert!(fills(1));
+    assert!(fills(32));
+    assert!(fills(256));
+    assert!(fills(100_000));
+}
+
+#[test]
+#[unconfined]
+fn two_draws_differ() {
+    let Ok(first) = array::<32>() else { panic!() };
+    let Ok(second) = array::<32>() else { panic!() };
+    assert!(first != second);
+}
+
+/// A smoke test, not a proof of randomness: it catches a buffer that stayed zero or was filled
+/// with a short pattern. A uniform source misses some value here less than once in 10^160 runs.
+#[test]
+#[unconfined]
+fn a_large_draw_has_every_byte_value() {
+    let mut buffer = vec![0; 100_000];
+    assert!(fill(buffer.as_mut_slice()) == Ok(()));
+    let mut seen = [false; 256];
+    for &byte in &buffer {
+        seen[byte as usize] = true;
+    }
+    assert!(seen == [true; 256]);
+}

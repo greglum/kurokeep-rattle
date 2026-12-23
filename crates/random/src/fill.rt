@@ -1,0 +1,78 @@
+//! The loop: the whole buffer, or an error.
+
+use crate::Error;
+
+/// The error number of an interrupted system call (`EINTR`), negated as Linux returns it.
+const INTERRUPTED: isize = -4;
+
+/// How many replies with no bytes one fill puts up with before it gives up.
+const STALL_LIMIT: u32 = 128;
+
+/// Something that writes bytes into a buffer, as a read system call does.
+pub trait Source {
+    /// What one read can do: the state before, the state after, what is in the part it was offered
+    /// when it returns, and what it answered. Each source says this about itself.
+    ghost Said: { Self → Self → List ℕ → ℤ → Type 0 };
+
+    /// Writes at the front of `part` and answers how many bytes, or a negative error number.
+    fn read(&mut self, part: &mut [u8]) -> isize
+        requires some { 0 < length part.old }
+        ensures said { Said self.old self.new part.new result };
+}
+
+/// Fills `buffer` from `source`, or says why it could not.
+///
+/// Each clause says that there is a list of replies, one for each read that the source made, on
+/// which `specs.run` gives this very result. `specs.run` is the definition to read.
+///
+/// After an error the buffer may be partly written. Do not use it.
+#[total]
+pub fn fill_from<S: Source>(source: &mut S, buffer: &mut [u8]) -> Result<(), Error>
+    ensures filled {
+        result ≡ Ok tt →
+            (replies : List (List ℕ × ℤ))
+                × specs.Chain S-Source.Said source.old replies source.new
+                × (specs.run (length buffer.old) specs.stall_limit replies ≡ specs.Outcome.full buffer.new)
+    }
+    ensures refused {
+        (code : ℤ) → result ≡ Err (types.Error.Refused code) →
+            (replies : List (List ℕ × ℤ))
+                × specs.Chain S-Source.Said source.old replies source.new
+                × (specs.run (length buffer.old) specs.stall_limit replies ≡ specs.Outcome.refused code)
+    }
+    ensures stalled {
+        result ≡ Err types.Error.Stalled →
+            (replies : List (List ℕ × ℤ))
+                × specs.Chain S-Source.Said source.old replies source.new
+                × (specs.run (length buffer.old) specs.stall_limit replies ≡ specs.Outcome.stalled)
+    }
+    ensures overrun {
+        result ≡ Err types.Error.Overrun →
+            (replies : List (List ℕ × ℤ))
+                × specs.Chain S-Source.Said source.old replies source.new
+                × (specs.run (length buffer.old) specs.stall_limit replies ≡ specs.Outcome.overrun)
+    }
+{
+    let mut filled = 0;
+    let mut spare = STALL_LIMIT;
+    while filled < buffer.len() {
+        let wanted = buffer.len() - filled;
+        let answer = source.read(&mut buffer[filled..]);
+        if answer == INTERRUPTED || answer == 0 {
+            if spare == 0 {
+                return Err(Error::Stalled);
+            }
+            spare -= 1;
+        } else if answer < 0 {
+            return Err(Error::Refused(answer));
+        } else {
+            // The answer is positive here, so this is the count itself.
+            let count = answer.unsigned_abs();
+            if count > wanted {
+                return Err(Error::Overrun);
+            }
+            filled += count;
+        }
+    }
+    Ok(())
+}
