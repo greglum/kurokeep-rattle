@@ -55,8 +55,10 @@ validate_chain(&leaf, &middle, &[anchor], seconds_since_1970, server, policy)
 | `suffixes` | the caller's | `*.P` counts for nothing if `P` is in the list, without regard to case. **There is no list in this crate. An empty one means no such check:** then `*.co.uk` is for `a.co.uk` |
 | `most` | 8 | how many certificates there may be, with the leaf |
 
-Two theorems in [lemmas/Wildcards.antt](lemmas/Wildcards.antt) say what the list does. `listed-refused`: a wildcard whose
-parent is listed matches no host name. `no-list`: with wildcards and an empty list, the answer is that of `matches_dns_name`.
+The code that reads the list equals its definition, and `named-exact` in [lemmas/Matching.antt](lemmas/Matching.antt) ties
+that definition to `validate_chain`. No separate theorem yet says that a wildcard whose parent is listed matches no host
+name; `lemmas/Wildcards.antt` is empty. The list fails open: it must hold ASCII names (A-labels) without a trailing dot, or
+an entry never matches.
 Each entry is one plain host name. The Public Suffix List also has rules such as `*.ck` and `!www.ck`: an entry with a `*` or a
 `!` in it does nothing here, and the caller has to work out what such a rule means for the host at hand.
 `matches_dns_name` has no policy, and doesn't look at any list.
@@ -235,7 +237,7 @@ definitions agree:
   about the list of extensions: that no two are the same is said with two places in the list, and that an extension says something
   with membership.
 - `Identifiers` for the AlgorithmIdentifiers, those of RSASSA-PSS included.
-- `Host`, `Matching` and `Wildcards` for names. `HostName` says that there are labels, and that the last one has something else than digits.
+- `Host` and `Matching` for names. `HostName` says that there are labels, and that the last one has something else than digits.
 - `ChainExact` and `Anchors` for chains. `PathLength` proves that the count from the leaf upwards, which the code does, and
   max_path_length from the anchor downwards, which section 6.1.4 (l) and (m) describes and `IsTrusted` says, refuse the same
   chains. The pathLenConstraint of the anchor takes part: max_path_length starts at it if it is less than the length of the path.
