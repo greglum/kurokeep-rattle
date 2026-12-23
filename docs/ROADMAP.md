@@ -46,7 +46,7 @@ client shells and SSE.
 93 scenarios against PostgreSQL 16, 17 and 18 (`tools/pglive/run.sh`). Remaining: channel binding
 over TLS once the handshake exists, and storage on top.
 
-**Wire, other.** `jwt` is proved, reviewed and committed. MCP framing is in progress.
+**Wire, other.** `jwt` is proved, reviewed and committed. MCP framing (`mcp`) is proved and committed; its transport is not started.
 
 **M7.** The pure core of `ledger` is proved and committed. `authorize` is in progress. Nothing above them is started.
 
