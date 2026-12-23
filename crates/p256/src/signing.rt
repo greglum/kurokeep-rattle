@@ -1,0 +1,161 @@
+//! Making signatures and public keys.
+//!
+//! The private key and the nonce are secrets. What the time may show of them: whether the private key is
+//! from 1 to n - 1, and how many candidates for the nonce were passed over, which says nothing of the one that
+//! is used. Nothing else here branches on a secret or uses one as an index.
+
+use crate::bytes::{below, load, same, store};
+use crate::montgomery::Element;
+use crate::nonce::{draw, retry, seed, Generator};
+use crate::point::{affine_x, affine_y, is_infinity, multiply};
+use crate::scalar;
+use crate::schemes::{BASE_X, BASE_Y, N};
+
+/// Whether 32 bytes are a number from 1 to n - 1, without a branch on what they are.
+#[total]
+pub fn is_scalar(bytes: &[u8; 32]) -> bool
+    ensures { result ≡ specs.in_range (specs.of_big_endian bytes.now) }
+{
+    let zero = ct::is_zero(bytes);
+    let small = below(load(bytes, 0), N);
+    !zero & small
+}
+
+/// The signing equation: FIPS 186-5, section 6.4.1, steps 4 to 11. `None` if r or s is 0.
+///
+/// This is open to the crate for its tests, and must not leave it: two signatures with one k give away d.
+#[total]
+pub fn equation(e: Element, d: Element, k: &[u8; 32]) -> Option<(Element, Element)>
+    ensures {
+        specs.decoded result ≡ specs.equation (specs.value e) (specs.value d) (specs.of_big_endian k.now)
+    }
+{
+    let product = multiply(k, BASE_X, BASE_Y);
+    let x = scalar::enter(affine_x(product));
+    let i = scalar::inverse(scalar::enter(load(k, 0)));
+    let more = scalar::mul(x, scalar::enter(d));
+    let sum = scalar::add(scalar::enter(e), more);
+    let r = scalar::leave(x);
+    let s = scalar::leave(scalar::mul(i, sum));
+    let none = is_infinity(product);
+    let no_r = same(r, (0, 0, 0, 0));
+    let no_s = same(s, (0, 0, 0, 0));
+    if none | no_r | no_s {
+        return None;
+    }
+    Some((r, s))
+}
+
+/// The signature with the nonce k, or `None` if k does not serve. Like `equation`, it must not leave the crate.
+#[total]
+pub fn sign_with(e: Element, d: Element, k: &[u8; 32]) -> Option<(Element, Element)>
+    ensures {
+        specs.decoded result ≡ specs.signed_with (specs.value e) (specs.value d) (specs.of_big_endian k.now)
+    }
+{
+    if !is_scalar(k) {
+        return None;
+    }
+    equation(e, d, k)
+}
+
+/// RFC 6979, section 3.2, step h: the signature with the first candidate that serves, among 16. A candidate
+/// is n or more with a chance of about 2^-32.
+#[total]
+fn first_signed(e: Element, d: Element, start: Generator) -> Option<(Element, Element)>
+    ensures {
+        specs.decoded result ≡ specs.first_signed 16 (specs.value e) (specs.value d) start
+    }
+{
+    let mut state = start;
+    for i in 0..16usize {
+        let next = draw(&state);
+        let found = sign_with(e, d, &next.1);
+        if found.is_some() {
+            return found;
+        }
+        state = retry(&next);
+    }
+    None
+}
+
+#[total]
+fn append(out: &mut Vec<u8>, bytes: &[u8])
+    ensures { out.new ≡ out.old ++ bytes.now }
+{
+    for &byte in bytes {
+        out.push(byte);
+    }
+}
+
+/// r and s, one after the other.
+#[total]
+fn signature_bytes(r: &[u8; 32], s: &[u8; 32]) -> [u8; 64]
+    ensures { result ≡ r.now ++ s.now }
+{
+    let mut out = Vec::new();
+    append(&mut out, r);
+    append(&mut out, s);
+    *out[..].as_array().unwrap()
+}
+
+/// SEC 1, section 2.3.3: 0x04, X and Y.
+#[total]
+fn point_bytes(x: &[u8; 32], y: &[u8; 32]) -> [u8; 65]
+    ensures { result ≡ [ 4 ] ++ x.now ++ y.now }
+{
+    let mut out = Vec::new();
+    out.push(4u8);
+    append(&mut out, x);
+    append(&mut out, y);
+    *out[..].as_array().unwrap()
+}
+
+/// ECDSA: the signature of a hash of 32 bytes, as r and s of 32 bytes each, the highest first. The nonce is
+/// that of RFC 6979 with HMAC-SHA-256.
+///
+/// `None` if the private key is 0 or is not below n, or if 16 candidates for the nonce in a row do not serve.
+/// The private key and the values made from it are not cleared from memory.
+#[total]
+pub fn sign(private: &[u8; 32], digest: &[u8; 32]) -> Option<[u8; 64]>
+    ensures { result ≡ specs.sign private.now digest.now }
+{
+    if !is_scalar(private) {
+        return None;
+    }
+    let d = load(private, 0);
+    let e = load(digest, 0);
+    let reduced = scalar::leave(scalar::enter(e));
+    let start = seed(&store(d), &store(reduced));
+    match first_signed(e, d, start) {
+        None => None,
+        Some(pair) => Some(signature_bytes(&store(pair.0), &store(pair.1))),
+    }
+}
+
+/// The same for a message, whose hash is SHA-256. A message is below 2 ^ 61 bytes: see `sha256::digest`.
+#[total]
+pub fn sign_message(private: &[u8; 32], message: &[u8]) -> Option<[u8; 64]>
+    ensures { result ≡ specs.sign_message private.now message.now }
+{
+    let digest = sha256::digest(message);
+    sign(private, &digest)
+}
+
+/// The public key of a private key, as a point in SEC 1's uncompressed form (0x04, X, Y).
+///
+/// `None` if the private key is 0 or is not below n, and only then: see `key_exists` in `lemmas/Signing.antt`.
+#[total]
+pub fn public_key(private: &[u8; 32]) -> Option<[u8; 65]>
+    ensures { result ≡ specs.public_key private.now }
+{
+    if !is_scalar(private) {
+        return None;
+    }
+    let product = multiply(private, BASE_X, BASE_Y);
+    let bytes = point_bytes(&store(affine_x(product)), &store(affine_y(product)));
+    if is_infinity(product) {
+        return None;
+    }
+    Some(bytes)
+}

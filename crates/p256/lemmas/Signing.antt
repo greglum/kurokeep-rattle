@@ -1,0 +1,333 @@
+-- A signature that `sign` makes is one that `verify` accepts, for the public key of the same private key.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, cond, drop, eqb, false, ltb, refl, take, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌,
+    ◌-◌, ◌<◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff, ltb-eq-true_iff
+from native.Nat use mod-eq_of_lt, mod-lt
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.sha256.specs use sha256
+from Rattle.p256.specs.Curve use Point, add, base, multiply, on_curve
+from Rattle.p256.specs.Field use inverse_mod, mul_mod, n, p
+from Rattle.p256.specs.Lemmas.Endian use value_of_bytes
+from Rattle.p256.specs.Lemmas.Equation use same_point
+from Rattle.p256.specs.Lemmas.Group use Good
+from Rattle.p256.specs.Lemmas.Keys use bounds, within
+from Rattle.p256.specs.Lemmas.Multiply use good_multiple
+from Rattle.p256.specs.Lemmas.Order use good_base, not_infinity
+from Rattle.p256.specs.Schemes use accepts, decode_point, in_range, is_point, verify, verify_message, x_of, x_part, y_part
+from Rattle.p256.specs.Signing use
+    Generator, drawn, equation, first_signed, point_bytes, public_key, retried, seeded, sign, sign_message,
+    signature_bytes, signed_with
+
+-- ---- What the definitions are, by cases on what they look at
+
+abbrev pub made : (e d k : ℕ) → Option ℕ → Option (ℕ × ℕ)
+made e d k None = None
+made e d k (Some x) =
+    cond (eqb (x % n) 0 || eqb (mul_mod n (inverse_mod n k) (e + x % n * d)) 0) None
+      (Some (x % n, mul_mod n (inverse_mod n k) (e + x % n * d)))
+
+pub equation_is : (e d k : ℕ) → equation e d k ≡ made e d k (x_of (multiply k base))
+unfolding equation
+equation_is e d k = same (x_of (multiply k base))
+  where
+    same : (o : Option ℕ) → elim o as (λ _. Option (ℕ × ℕ)) [
+        | None ↦ None
+        | Some x ↦
+          let r = x % n in
+          let s = mul_mod n (inverse_mod n k) (e + r * d) in
+          cond (eqb r 0 || eqb s 0) None (Some (r, s))
+      ] ≡ made e d k o
+    same None = refl
+    same (Some x) = refl
+
+pub signed_with_is : (e d k : ℕ) → signed_with e d k ≡ cond (in_range k) (equation e d k) None
+unfolding signed_with
+signed_with_is e d k = refl
+
+abbrev pub otherwise : Option (ℕ × ℕ) → Option (ℕ × ℕ) → Option (ℕ × ℕ)
+otherwise None rest = rest
+otherwise (Some pair) rest = Some pair
+
+pub first_signed_is : (tries e d : ℕ) (g : Generator) → first_signed (suc tries) e d g
+    ≡ otherwise (signed_with e d (of_big_endian (drawn g).1)) (first_signed tries e d (retried (drawn g)))
+unfolding first_signed
+first_signed_is tries e d g = same (signed_with e d (of_big_endian (drawn g).1))
+  where
+    same : (o : Option (ℕ × ℕ)) → elim o as (λ _. Option (ℕ × ℕ)) [
+        | None ↦ first_signed tries e d (retried (drawn g))
+        | Some pair ↦ Some pair
+      ] ≡ otherwise o (first_signed tries e d (retried (drawn g)))
+    same None = refl
+    same (Some pair) = refl
+
+pub no_tries : (e d : ℕ) (g : Generator) → first_signed 0 e d g ≡ None
+unfolding first_signed
+no_tries e d g = refl
+
+pub sign_is : (private digest : List ℕ) → sign private digest
+    ≡ cond (in_range (of_big_endian private))
+        (signature_bytes (first_signed 16 (of_big_endian digest) (of_big_endian private)
+          (seeded (of_big_endian private) digest)))
+        None
+unfolding sign
+sign_is private digest = refl
+
+pub public_key_is : (private : List ℕ) → public_key private
+    ≡ cond (in_range (of_big_endian private)) (point_bytes (multiply (of_big_endian private) base)) None
+unfolding public_key
+public_key_is private = refl
+
+-- ---- More tries never change an answer, so the limit on them shows only where there is no answer
+
+pub more_tries : (tries more e d : ℕ) (g : Generator) (pair : ℕ × ℕ) → first_signed tries e d g ≡ Some pair
+    → first_signed (tries + more) e d g ≡ Some pair
+more_tries zero more e d g pair h = absurd (cc only (sym (no_tries e d g) ∙ h))
+more_tries (suc tries) more e d g pair h =
+    let k = of_big_endian (drawn g).1 in
+    ap (λ t. first_signed t e d g) {x = suc tries + more} {y = suc (tries + more)} (omega)
+      ∙ first_signed_is (tries + more) e d g
+      ∙ go (signed_with e d k) (sym (first_signed_is tries e d g) ∙ h)
+        (more_tries tries more e d (retried (drawn g)) pair)
+  where
+    go : (o : Option (ℕ × ℕ)) {less rest : Option (ℕ × ℕ)} → otherwise o less ≡ Some pair
+        → (less ≡ Some pair → rest ≡ Some pair) → otherwise o rest ≡ Some pair
+    go None e f = f e
+    go (Some other) e f = e
+
+-- ---- What a signature is made of
+
+kept : (a c : Bool) (v pair : ℕ × ℕ) → cond (a || c) None (Some v) ≡ Some pair
+    → (a ≡ false) × (c ≡ false) × (v ≡ pair)
+kept true c v pair h = absurd (cc only h)
+kept false true v pair h = absurd (cc only h)
+kept false false v pair h = (refl, refl, cc only h)
+
+some_of : (v : ℕ) → eqb v 0 ≡ false → 0 < v
+some_of v e = positive v ((eqb-eq-false_iff v 0).0 e)
+  where
+    positive : (v : ℕ) → ¬ (v ≡ 0) → 0 < v
+    positive zero h = absurd (h refl)
+    positive (suc v) h = omega
+
+abbrev Made : (e d k : ℕ) (pair : ℕ × ℕ) → Type 0
+Made e d k pair =
+    (x : ℕ) × (x_of (multiply k base) ≡ Some x) × (pair.0 ≡ x % n)
+      × (pair.1 ≡ mul_mod n (inverse_mod n k) (e + pair.0 * d)) × (0 < pair.0) × (0 < pair.1)
+
+taken_apart : (e d k : ℕ) (pair : ℕ × ℕ) → equation e d k ≡ Some pair → Made e d k pair
+taken_apart e d k pair h = go (x_of (multiply k base)) refl (sym (equation_is e d k) ∙ h)
+  where
+    go : (o : Option ℕ) → x_of (multiply k base) ≡ o → made e d k o ≡ Some pair → Made e d k pair
+    go None is h = absurd (cc only h)
+    go (Some x) is h =
+        let (no_r, no_s, same) = kept _ _ _ pair h in
+        subst (Made e d k) same (x, is, refl, refl, some_of _ no_r, some_of _ no_s)
+
+-- The nonce that served.
+served : (tries e d : ℕ) (g : Generator) (pair : ℕ × ℕ) → first_signed tries e d g ≡ Some pair
+    → (k : ℕ) × (in_range k ≡ true) × (equation e d k ≡ Some pair)
+served zero e d g pair h = absurd (cc only (sym (no_tries e d g) ∙ h))
+served (suc tries) e d g pair h =
+    let k = of_big_endian (drawn g).1 in
+    go k (signed_with e d k) refl (sym (first_signed_is tries e d g) ∙ h) (served tries e d (retried (drawn g)) pair)
+  where
+    fits : (k : ℕ) (c : Bool) → in_range k ≡ c → cond c (equation e d k) None ≡ Some pair
+        → (k : ℕ) × (in_range k ≡ true) × (equation e d k ≡ Some pair)
+    fits k true is h = (k, is, h)
+    fits k false is h = absurd (cc only h)
+    go : (k : ℕ) (o : Option (ℕ × ℕ)) {rest : Option (ℕ × ℕ)} → signed_with e d k ≡ o → otherwise o rest ≡ Some pair
+        → (rest ≡ Some pair → (k : ℕ) × (in_range k ≡ true) × (equation e d k ≡ Some pair))
+        → (k : ℕ) × (in_range k ≡ true) × (equation e d k ≡ Some pair)
+    go k None is h f = f h
+    go k (Some other) is h f =
+        fits k (in_range k) refl (sym (signed_with_is e d k) ∙ is ∙ h)
+
+-- ---- Bytes that are written and read back
+
+read_back : (a : ℕ) → a < 2 ^ 256 → of_big_endian (big_endian 32 a) ≡ a
+read_back a small = value_of_bytes 32 a ∙ mod-eq_of_lt (omega)
+
+first_half : (a c : ℕ) → take 32 (big_endian 32 a ++ big_endian 32 c) ≡ big_endian 32 a
+first_half a c = refl
+
+second_half : (a c : ℕ) → drop 32 (big_endian 32 a ++ big_endian 32 c) ≡ big_endian 32 c
+second_half a c = refl
+
+five : (a c d : Bool) → a ≡ true → c ≡ true → d ≡ true → (true && true && a && c && d) ≡ true
+five a c d e f g = λ i. true && true && e i && f i && g i
+
+decode_point_is : (bytes : List ℕ) → decode_point bytes ≡ cond (is_point bytes) (Some (x_part bytes, y_part bytes)) None
+unfolding decode_point
+decode_point_is bytes = refl
+
+pub decoded_key : (x y : ℕ) → Good (Point.at x y)
+    → decode_point (4 ∷ big_endian 32 x ++ big_endian 32 y) ≡ Some (x, y)
+decoded_key x y (hx, hy, e) =
+    let bytes = 4 ∷ big_endian 32 x ++ big_endian 32 y in
+    let fx : x_part bytes ≡ x = unfold x_part in read_back x (omega) in
+    let fy : y_part bytes ≡ y = unfold y_part in read_back y (omega) in
+    let on : on_curve x y ≡ true = unfold on_curve in (eqb-eq-true_iff _ _).1 e in
+    let is : is_point bytes ≡ true =
+      unfold is_point in five _ _ _ (ap (λ v. ltb v p) fx ∙ (ltb-eq-true_iff x p).1 hx)
+        (ap (λ v. ltb v p) fy ∙ (ltb-eq-true_iff y p).1 hy) ((λ i. on_curve (fx i) (fy i)) ∙ on) in
+    decode_point_is bytes ∙ λ i. cond (is i) (Some (fx i, fy i)) None
+
+-- ---- Verification
+
+abbrev checked : (digest r s : List ℕ) → Option (ℕ × ℕ) → Bool
+checked digest r s None = false
+checked digest r s (Some q) =
+    in_range (of_big_endian r) && in_range (of_big_endian s)
+      && accepts (of_big_endian digest) (of_big_endian r) (of_big_endian s) q.0 q.1
+
+verify_is : (public digest r s : List ℕ) → verify public digest r s ≡ checked digest r s (decode_point public)
+unfolding verify
+verify_is public digest r s = same (decode_point public)
+  where
+    same : (o : Option (ℕ × ℕ)) → elim o as (λ _. Bool) [
+        | None ↦ false
+        | Some q ↦ in_range (of_big_endian r) && in_range (of_big_endian s)
+            && accepts (of_big_endian digest) (of_big_endian r) (of_big_endian s) q.0 q.1
+      ] ≡ checked digest r s o
+    same None = refl
+    same (Some q) = refl
+
+abbrev matches : Option ℕ → ℕ → Bool
+matches None r = false
+matches (Some x1) r = eqb (x1 % n) r
+
+accepts_is : (e r s x y : ℕ) → accepts e r s x y ≡ matches (x_of (add
+    (multiply (mul_mod n e (inverse_mod n s)) base) (multiply (mul_mod n r (inverse_mod n s)) (Point.at x y)))) r
+unfolding accepts
+accepts_is e r s x y =
+    same (x_of (add (multiply (mul_mod n e (inverse_mod n s)) base)
+      (multiply (mul_mod n r (inverse_mod n s)) (Point.at x y))))
+  where
+    same : (o : Option ℕ) → elim o as (λ _. Bool) [ None ↦ false | Some x1 ↦ eqb (x1 % n) r ] ≡ matches o r
+    same None = refl
+    same (Some x1) = refl
+
+small_mod : (a : ℕ) → a % n < n
+small_mod a = mod-lt a (omega)
+
+small_product : (a c : ℕ) → mul_mod n a c < n
+unfolding mul_mod
+small_product a c = small_mod (a * c)
+
+accepted : (e d k x y : ℕ) (pair : ℕ × ℕ) → multiply d base ≡ Point.at x y → in_range k ≡ true
+    → Made e d k pair → accepts e pair.0 pair.1 x y ≡ true
+accepted e d k x y pair key fits (x1, is, r_is, s_is, r_some, s_some) =
+    let (k_some, k_small) = bounds k fits in
+    let r = pair.0 in
+    let s = pair.1 in
+    let s_small : s < n = subst (λ v. v < n) (sym s_is) (small_product _ _) in
+    accepts_is e r s x y
+      ∙ ap (λ Q. matches (x_of (add (multiply (mul_mod n e (inverse_mod n s)) base)
+          (multiply (mul_mod n r (inverse_mod n s)) Q))) r) (sym key)
+      ∙ ap (λ R. matches (x_of R) r) (same_point e r d k s k_some k_small s_some s_small s_is)
+      ∙ ap (λ o. matches o r) is
+      ∙ (eqb-eq-true_iff (x1 % n) r).1 (sym r_is)
+
+-- ---- The theorems
+
+point_of : (d : ℕ) → in_range d ≡ true
+    → (x : ℕ) × (y : ℕ) × (multiply d base ≡ Point.at x y) × Good (Point.at x y)
+point_of d fits = go (multiply d base) refl
+  where
+    go : (P : Point) → multiply d base ≡ P
+        → (x : ℕ) × (y : ℕ) × (multiply d base ≡ Point.at x y) × Good (Point.at x y)
+    go Point.infinity is = absurd (not_infinity d (bounds d fits).0 (bounds d fits).1 is)
+    go (Point.at x y) is = (x, y, is, subst Good is (good_multiple d base good_base))
+
+point_bytes_is : (x y : ℕ) → point_bytes (Point.at x y) ≡ Some (4 ∷ big_endian 32 x ++ big_endian 32 y)
+unfolding point_bytes
+point_bytes_is x y = refl
+
+-- Every private key from 1 to n - 1 has a public key, and `decode_point` takes it.
+pub key_exists : (private : List ℕ) → in_range (of_big_endian private) ≡ true
+    → (public : List ℕ) × (public_key private ≡ Some public) × (is_point public ≡ true)
+key_exists private fits =
+    let d = of_big_endian private in
+    let (x, y, is, good) = point_of d fits in
+    let bytes = 4 ∷ big_endian 32 x ++ big_endian 32 y in
+    (bytes,
+      public_key_is private ∙ ap (λ c. cond c (point_bytes (multiply d base)) None) fits ∙ ap point_bytes is
+        ∙ point_bytes_is x y,
+      decodes bytes (is_point bytes) refl (sym (decode_point_is bytes) ∙ decoded_key x y good))
+  where
+    decodes : (bytes : List ℕ) (c : Bool) {v w : ℕ × ℕ} → is_point bytes ≡ c → cond c (Some v) None ≡ Some w
+        → is_point bytes ≡ true
+    decodes bytes true is h = is
+    decodes bytes false is h = absurd (cc only h)
+
+pub signature_bytes_none : signature_bytes None ≡ None
+unfolding signature_bytes
+signature_bytes_none = refl
+
+pub signature_bytes_some : (pair : ℕ × ℕ)
+    → signature_bytes (Some pair) ≡ Some (big_endian 32 pair.0 ++ big_endian 32 pair.1)
+unfolding signature_bytes
+signature_bytes_some pair = refl
+
+pair_of : (o : Option (ℕ × ℕ)) (signature : List ℕ) → signature_bytes o ≡ Some signature
+    → (pair : ℕ × ℕ) × (o ≡ Some pair) × (big_endian 32 pair.0 ++ big_endian 32 pair.1 ≡ signature)
+pair_of None signature h = absurd (cc only (sym signature_bytes_none ∙ h))
+pair_of (Some pair) signature h =
+    let same : Some (big_endian 32 pair.0 ++ big_endian 32 pair.1) ≡ Some signature =
+      sym (signature_bytes_some pair) ∙ h in
+    (pair, refl, cc only same)
+
+valid_key : (private digest signature : List ℕ) → sign private digest ≡ Some signature
+    → (in_range (of_big_endian private) ≡ true)
+      × (signature_bytes (first_signed 16 (of_big_endian digest) (of_big_endian private)
+          (seeded (of_big_endian private) digest)) ≡ Some signature)
+valid_key private digest signature h =
+    go (in_range (of_big_endian private)) refl (sym (sign_is private digest) ∙ h)
+  where
+    go : (c : Bool) {o : Option (List ℕ)} → in_range (of_big_endian private) ≡ c → cond c o None ≡ Some signature
+        → (in_range (of_big_endian private) ≡ true) × (o ≡ Some signature)
+    go true is h = (is, h)
+    go false is h = absurd (cc only h)
+
+-- What `sign` makes, `verify` accepts: the public key exists, and with it the two halves of the signature are
+-- the r and s of a signature of the digest. There is no hypothesis beside that `sign` gives a signature.
+pub signed_verifies : (private digest signature : List ℕ) → sign private digest ≡ Some signature
+    → (public : List ℕ) × (public_key private ≡ Some public)
+      × (verify public digest (take 32 signature) (drop 32 signature) ≡ true)
+signed_verifies private digest signature h =
+    let d = of_big_endian private in
+    let e = of_big_endian digest in
+    let (fits, h2) = valid_key private digest signature h in
+    let (pair, h3, bytes) = pair_of _ signature h2 in
+    let (k, k_fits, h4) = served 16 e d (seeded d digest) pair h3 in
+    let parts = taken_apart e d k pair h4 in
+    let (x1, _, r_is, s_is, r_some, s_some) = parts in
+    let (x, y, key, good) = point_of d fits in
+    let public = 4 ∷ big_endian 32 x ++ big_endian 32 y in
+    let r_small : pair.0 < n = subst (λ v. v < n) (sym r_is) (small_mod x1) in
+    let s_small : pair.1 < n = subst (λ v. v < n) (sym s_is) (small_product _ _) in
+    let r : of_big_endian (take 32 signature) ≡ pair.0 =
+      ap (λ l. of_big_endian (take 32 l)) (sym bytes) ∙ ap of_big_endian (first_half pair.0 pair.1)
+        ∙ read_back pair.0 (omega) in
+    let s : of_big_endian (drop 32 signature) ≡ pair.1 =
+      ap (λ l. of_big_endian (drop 32 l)) (sym bytes) ∙ ap of_big_endian (second_half pair.0 pair.1)
+        ∙ read_back pair.1 (omega) in
+    (public,
+      public_key_is private ∙ ap (λ c. cond c (point_bytes (multiply d base)) None) fits ∙ ap point_bytes key
+        ∙ point_bytes_is x y,
+      verify_is public digest (take 32 signature) (drop 32 signature)
+        ∙ ap (checked digest (take 32 signature) (drop 32 signature)) (decoded_key x y good)
+        ∙ (λ i. in_range (r i) && in_range (s i) && accepts e (r i) (s i) x y)
+        ∙ (λ i. within pair.0 r_some r_small i && within pair.1 s_some s_small i
+          && accepted e d k x y pair key k_fits parts i))
+
+-- The same for a message.
+pub signed_message_verifies : (private message signature : List ℕ) → sign_message private message ≡ Some signature
+    → (public : List ℕ) × (public_key private ≡ Some public)
+      × (verify_message public message (take 32 signature) (drop 32 signature) ≡ true)
+unfolding sign_message verify_message
+signed_message_verifies private message signature h = signed_verifies private (sha256 message) signature h

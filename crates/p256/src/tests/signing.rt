@@ -1,0 +1,184 @@
+//! `sign`, `sign_message` and `public_key`. The key, nonces and signatures named rfc6979 are those of RFC 6979,
+//! appendix A.2.5 (P-256, SHA-256). The other expected values were computed with integer arithmetic and `hmac` in
+//! Python, by a program that gives the RFC's values too. The other private keys are plain patterns.
+
+use super::bytes;
+use crate::bytes::load;
+use crate::nonce::{draw, retry, seed};
+use crate::signing::{equation, is_scalar, sign_with};
+use crate::{public_key, sign, sign_message, verify, verify_message};
+
+const RFC6979_KEY: &[u8] = b"c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721";
+const RFC6979_POINT: &[u8] = b"0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299";
+const ORDER: &[u8] = b"ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551";
+const LAST: &[u8] = b"ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550";
+const ZERO: &[u8] = b"0000000000000000000000000000000000000000000000000000000000000000";
+const ONE: &[u8] = b"0000000000000000000000000000000000000000000000000000000000000001";
+const TWO: &[u8] = b"0000000000000000000000000000000000000000000000000000000000000002";
+const HIGHEST: &[u8] = b"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+
+/// Whether the private key has this public key, signs the digest with this r and s, and the public key takes the
+/// signature.
+fn signs(private: &[u8], point: &[u8], digest: &[u8], r: &[u8], s: &[u8]) -> bool {
+    let (private, digest, r, s) = (bytes(private), bytes(digest), bytes(r), bytes(s));
+    match (public_key(&private), sign(&private, &digest)) {
+        (Some(public), Some(signature)) => {
+            public.to_vec() == hex::decode(point).unwrap()
+                && signature[..32].to_vec() == r.to_vec()
+                && signature[32..].to_vec() == s.to_vec()
+                && verify(&public, &digest, &r, &s)
+        }
+        _ => false,
+    }
+}
+
+fn is_refused(private: &[u8]) -> bool {
+    let private = bytes(private);
+    let digest = [7u8; 32];
+    public_key(&private).is_none() && sign(&private, &digest).is_none() && sign_message(&private, b"sample").is_none()
+}
+
+// rfc6979-a.2.5, SHA-256, message "sample". This s is above n / 2: a signer that keeps to low s would differ.
+#[test]
+fn rfc6979_sample() {
+    let r = b"efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716";
+    let s = b"f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8";
+    let digest = b"af2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1bf";
+    assert!(signs(RFC6979_KEY, RFC6979_POINT, digest, r, s));
+    let signature = sign_message(&bytes(RFC6979_KEY), b"sample").unwrap();
+    assert!(signature[..32].to_vec() == bytes(r).to_vec() && signature[32..].to_vec() == bytes(s).to_vec());
+    assert!(verify_message(&hex::decode(RFC6979_POINT).unwrap(), b"sample", &bytes(r), &bytes(s)));
+}
+
+// rfc6979-a.2.5, SHA-256, message "test".
+#[test]
+fn rfc6979_test() {
+    let r = b"f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367";
+    let s = b"019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083";
+    let digest = b"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+    assert!(signs(RFC6979_KEY, RFC6979_POINT, digest, r, s));
+    let signature = sign_message(&bytes(RFC6979_KEY), b"test").unwrap();
+    assert!(signature[..32].to_vec() == bytes(r).to_vec() && signature[32..].to_vec() == bytes(s).to_vec());
+    assert!(verify_message(&hex::decode(RFC6979_POINT).unwrap(), b"test", &bytes(r), &bytes(s)));
+}
+
+// rfc6979-a.2.5: the nonces k that the RFC gives for both messages. Neither hash is n or more, so each is its
+// own reduction.
+#[test]
+fn rfc6979_nonces() {
+    let sample = bytes(b"af2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1bf");
+    let test = bytes(b"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08");
+    let key = bytes(RFC6979_KEY);
+    assert!(draw(&seed(&key, &sample)).1 == bytes(b"a6e3c57dd01abe90086538398355dd4c3b17aa873382b0f24d6129493d8aad60"));
+    assert!(draw(&seed(&key, &test)).1 == bytes(b"d16b6ae827f17175e040871a1c7ec3500192c4c92677336ec2537acaee0008e0"));
+}
+
+// Step h.3, which no published case for this curve and hash reaches: K, and the second candidate, for "sample".
+#[test]
+fn a_second_candidate() {
+    let sample = bytes(b"af2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1bf");
+    let next = draw(&retry(&draw(&seed(&bytes(RFC6979_KEY), &sample))));
+    assert!(next.0 == bytes(b"05ff78abcc4ad570d623f66015133ca62589cf603e7acbf6adbbfbab9b992bd5"));
+    assert!(next.1 == bytes(b"8e83dc490bc5fc4d5992bd63cd87f254adffcb930f8a8011702a88870f638fdb"));
+}
+
+// The least private key, whose public key is G, and a digest of zeros.
+#[test]
+fn key_one() {
+    assert!(signs(
+        ONE,
+        b"046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5",
+        ZERO,
+        b"0e6b3bb68d65aa645104de3abb94cbc6f568e2d55ea511d0e6d300e177002159",
+        b"167afc0b518bd63853ccc1b5292e27024c557c8924ca3dec81d59651b9021794",
+    ));
+}
+
+// A digest above n: the nonce takes it reduced modulo n.
+#[test]
+fn key_two_and_the_highest_digest() {
+    assert!(signs(
+        TWO,
+        b"047cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc4766997807775510db8ed040293d9ac69f7430dbba7dade63ce982299e04b79d227873d1",
+        HIGHEST,
+        b"db73d2a3d241d2f2c7528d4c4b7e937b69a35a781588d64163d8a11e04a1bfd5",
+        b"d2f26e35d0c04b0d46bae323dd33222b484582557adf9aafa141db20959a613d",
+    ));
+}
+
+#[test]
+fn key_of_ones() {
+    assert!(signs(
+        b"0101010101010101010101010101010101010101010101010101010101010101",
+        b"046ff03b949241ce1dadd43519e6960e0a85b41a69a05c328103aa2bce1594ca163c4f753a55bf01dc53f6c0b0c7eee78b40c6ff7d25a96e2282b989cef71c144a",
+        b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        b"bb6d3f0c15c43f539c77cf9ffd76789cbe35d76dcd2c9ef2223e8baee34d694b",
+        b"a2a7e4d2e5c1f2dada6a275b67861aedd0e5049dd3f96a7e1e37001bd4e510f6",
+    ));
+}
+
+// The highest private key, n - 1, whose public key is the negative of G.
+#[test]
+fn last_key() {
+    assert!(signs(
+        LAST,
+        b"046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296b01cbd1c01e58065711814b583f061e9d431cca994cea1313449bf97c840ae0a",
+        b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        b"9a4460ec5a9484c194d61987c2d9bddb2ada0e708fdf51ae0fe5974d8580012d",
+        b"c3f2dbedc40a96ef521afd115ad45c3043e30d612fcdd411ec3833abd6715b4d",
+    ));
+}
+
+#[test]
+fn zero_key_is_refused() {
+    assert!(is_refused(ZERO));
+}
+
+#[test]
+fn key_n_is_refused() {
+    assert!(is_refused(ORDER));
+}
+
+#[test]
+fn keys_above_n_are_refused() {
+    assert!(is_refused(b"ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632552"));
+    assert!(is_refused(HIGHEST));
+}
+
+// One bit of the digest changes: the signature is another, and neither digest takes the signature of the other.
+#[test]
+fn changed_digest() {
+    let key = bytes(RFC6979_KEY);
+    let public = public_key(&key).unwrap();
+    let old = bytes(b"af2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1bf");
+    let new = bytes(b"af2bdbe1aa9b6ec1e2ade1d694f41fc71a831d0268e9891562113d8a62add1be");
+    let (first, second) = (sign(&key, &old).unwrap(), sign(&key, &new).unwrap());
+    let half = |signature: &[u8; 64], at: usize| -> [u8; 32] { *signature[at..at + 32].as_array().unwrap() };
+    assert!(first.to_vec() != second.to_vec());
+    assert!(verify(&public, &old, &half(&first, 0), &half(&first, 32)));
+    assert!(verify(&public, &new, &half(&second, 0), &half(&second, 32)));
+    assert!(!verify(&public, &old, &half(&second, 0), &half(&second, 32)));
+    assert!(!verify(&public, &new, &half(&first, 0), &half(&first, 32)));
+}
+
+// Candidates for the nonce that do not serve, which `sign` meets with a chance of about 2^-32.
+#[test]
+fn nonces_out_of_range() {
+    let (e, d) = ((5, 0, 0, 0), (3, 0, 0, 0));
+    assert!(sign_with(e, d, &bytes(ZERO)).is_none());
+    assert!(sign_with(e, d, &bytes(ORDER)).is_none());
+    assert!(sign_with(e, d, &bytes(HIGHEST)).is_none());
+    assert!(sign_with(e, d, &bytes(LAST)).is_some());
+    assert!(is_scalar(&bytes(ONE)) && is_scalar(&bytes(LAST)) && !is_scalar(&bytes(ORDER)));
+}
+
+// With k = 2 and d = 3, the hash e = - r * d makes s 0, which is no signature. The next hash makes one.
+#[test]
+fn s_is_not_zero() {
+    let e = bytes(b"89288eb458f61186610957f6f1e0afb43831b7b3e658eb68f551ba9122927e3a");
+    let next = bytes(b"89288eb458f61186610957f6f1e0afb43831b7b3e658eb68f551ba9122927e3b");
+    assert!(equation(load(&e, 0), (3, 0, 0, 0), &bytes(TWO)).is_none());
+    let (r, s) = equation(load(&next, 0), (3, 0, 0, 0), &bytes(TWO)).unwrap();
+    assert!(r == load(&bytes(b"7cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978"), 0));
+    assert!(s == load(&bytes(b"7fffffff800000007fffffffffffffffde737d56d38bcf4279dce5617e3192a9"), 0));
+}

@@ -1,0 +1,108 @@
+-- Making signatures: ECDSA (FIPS 186-5, section 6.4.1) with the nonce of RFC 6979, section 3.2, for P-256
+-- and SHA-256, on lists of bytes.
+
+from Rattle.p256.specs.Field use inverse_mod, mul_mod, n
+from Rattle.p256.specs.Curve use Point, base, multiply
+from Rattle.p256.specs.Schemes use in_range, x_of
+from Rattle.kdf.specs use hmac
+from Rattle.sha256.specs use sha256
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌
+from native.Bool use eqb
+from native.List use replicate
+from std.Bool use cond, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from RattleGenerated.Prelude use None, Option, Some
+
+-- ---- The signing equation
+
+-- FIPS 186-5, section 6.4.1, steps 4 to 11, for the number e of the hash, the private key d and the nonce k:
+-- r is the x of k * G modulo n, and s is k ^ -1 * (e + r * d) modulo n. There is no signature if r or s is 0.
+unfoldable pub equation : (e d k : ℕ) → Option (ℕ × ℕ)
+equation e d k = elim (x_of (multiply k base)) [
+  | None ↦ None
+  | Some x ↦
+    let r = x % n in
+    let s = mul_mod n (inverse_mod n k) (e + r * d) in
+    cond (eqb r 0 || eqb s 0) None (Some (r, s))
+]
+
+-- ---- The nonce: RFC 6979
+
+-- Section 2.3.3: a number below n as 32 bytes.
+unfoldable pub int_to_octets : ℕ → List ℕ
+int_to_octets x = big_endian 32 x
+
+-- Section 2.3.4: a hash as 32 bytes, reduced modulo n. n has 256 bits, as many as the hash, so bits2int only
+-- reads the bytes as a number.
+unfoldable pub bits_to_octets : List ℕ → List ℕ
+bits_to_octets h1 = int_to_octets (of_big_endian h1 % n)
+
+-- K and V.
+abbrev pub Generator : Type 0
+Generator = List ℕ × List ℕ
+
+-- Section 3.2, steps b and c.
+unfoldable pub blank : Generator
+blank = (replicate 32 0, replicate 32 1)
+
+-- Steps d and e, and with another byte steps f and g: K = HMAC_K(V || byte || more), then V = HMAC_K(V).
+unfoldable pub mixed : (byte : ℕ) (more : List ℕ) → Generator → Generator
+mixed byte more g =
+    let key = hmac g.0 (g.1 ++ [ byte ] ++ more) in
+    (key, hmac key g.1)
+
+-- Steps b to g, for the private key x and the hash h1.
+unfoldable pub seeded : (x : ℕ) (h1 : List ℕ) → Generator
+seeded x h1 =
+    let more = int_to_octets x ++ bits_to_octets h1 in
+    mixed 1 more (mixed 0 more blank)
+
+-- Step h.2: V = HMAC_K(V). One V has the 256 bits that k needs, so T is this V.
+unfoldable pub drawn : Generator → Generator
+drawn g = (g.0, hmac g.0 g.1)
+
+-- Step h.3, when k does not serve: K = HMAC_K(V || 0x00), then V = HMAC_K(V).
+unfoldable pub retried : Generator → Generator
+retried g =
+    let key = hmac g.0 (g.1 ++ [ 0 ]) in
+    (key, hmac key g.1)
+
+-- The signature with the nonce k, if k is from 1 to n - 1 and neither r nor s is 0.
+unfoldable pub signed_with : (e d k : ℕ) → Option (ℕ × ℕ)
+signed_with e d k = cond (in_range k) (equation e d k) None
+
+-- Step h: the signature with the first k that serves, among the next `tries` of them.
+unfoldable pub first_signed : (tries e d : ℕ) → Generator → Option (ℕ × ℕ)
+first_signed zero e d g = None
+first_signed (suc tries) e d g = elim (signed_with e d (of_big_endian (drawn g).1)) [
+  | None ↦ first_signed tries e d (retried (drawn g))
+  | Some pair ↦ Some pair
+]
+
+-- ---- Signatures and public keys as bytes
+
+-- r and s, 32 bytes each.
+unfoldable pub signature_bytes : Option (ℕ × ℕ) → Option (List ℕ)
+signature_bytes None = None
+signature_bytes (Some pair) = Some (big_endian 32 pair.0 ++ big_endian 32 pair.1)
+
+-- The signature of a hash of 32 bytes. RFC 6979 goes on until a k serves, and this stops after 16.
+unfoldable pub sign : (private digest : List ℕ) → Option (List ℕ)
+sign private digest =
+    let d = of_big_endian private in
+    cond (in_range d) (signature_bytes (first_signed 16 (of_big_endian digest) d (seeded d digest))) None
+
+unfoldable pub sign_message : (private message : List ℕ) → Option (List ℕ)
+sign_message private message = sign private (sha256 message)
+
+-- SEC 1, section 2.3.3, without compression: 0x04, X and Y. The point at infinity has no such form.
+unfoldable pub point_bytes : Point → Option (List ℕ)
+point_bytes Point.infinity = None
+point_bytes (Point.at x y) = Some (4 ∷ big_endian 32 x ++ big_endian 32 y)
+
+-- The public key d * G of a private key d from 1 to n - 1.
+unfoldable pub public_key : (private : List ℕ) → Option (List ℕ)
+public_key private =
+    let d = of_big_endian private in
+    cond (in_range d) (point_bytes (multiply d base)) None
