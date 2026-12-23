@@ -1,0 +1,113 @@
+-- What is wrong with a Finished message, and when nothing is: RFC 8446, section 4.4.4.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.kdf.specs.Lemmas.Outputs use length-hmac, length-hmac384
+from Rattle.tls13.specs.Lemmas.Steps use equal_number, equal_yes, same_bytes_is, same_bytes_yes
+from Rattle.tls13.specs.Messages use finished_problem
+from Rattle.tls13.specs.Reading use same_bytes
+from Rattle.tls13.specs.Schedule use digest_bytes, finished_data, finished_key, fits, hash_length, hash_of, secret_bytes, verify_data
+from Rattle.tls13.types use AlertDescription, Digest, Secret
+from std.Path use ap, sym, ◌∙◌
+
+-- verify_data has as many bytes as the hash function makes.
+pub length-finished_data : (traffic : Secret) (transcript : Digest)
+    → length (finished_data traffic transcript) ≡ hash_length (hash_of traffic)
+length-finished_data (Secret.Aes128 bytes) transcript = length-hmac _ _
+length-finished_data (Secret.Aes256 bytes) transcript = length-hmac384 _ _
+length-finished_data (Secret.ChaCha20 bytes) transcript = length-hmac _ _
+
+abbrev outcome : (fit long right : Bool) → Option AlertDescription
+outcome fit long right =
+  cond fit
+    (cond long (cond right None (Some AlertDescription.DecryptError)) (Some AlertDescription.DecodeError))
+    (Some AlertDescription.InternalError)
+
+finished_is : (traffic : Secret) (transcript : Digest) (body : List ℕ)
+    → finished_problem traffic transcript body
+      ≡ outcome (fits traffic transcript) (eqb (length body) (hash_length (hash_of traffic)))
+          (same_bytes body (finished_data traffic transcript))
+unfolding finished_problem
+finished_is traffic transcript body = refl
+
+none_is : (fit long right : Bool) → outcome fit long right ≡ None → (fit ≡ true) × (long ≡ true) × (right ≡ true)
+none_is true true true _ = (refl, refl, refl)
+none_is true true false e = absurd (cc only e)
+none_is true false right e = absurd (cc only e)
+none_is false long right e = absurd (cc only e)
+
+decode_is : (fit long right : Bool) → outcome fit long right ≡ Some AlertDescription.DecodeError
+    → (fit ≡ true) × (long ≡ false)
+decode_is true true true e = absurd (cc only e)
+decode_is true true false e = absurd (cc only e)
+decode_is true false right _ = (refl, refl)
+decode_is false long right e = absurd (cc only e)
+
+decrypt_is : (fit long right : Bool) → outcome fit long right ≡ Some AlertDescription.DecryptError
+    → (fit ≡ true) × (long ≡ true) × (right ≡ false)
+decrypt_is true true true e = absurd (cc only e)
+decrypt_is true true false _ = (refl, refl, refl)
+decrypt_is true false right e = absurd (cc only e)
+decrypt_is false long right e = absurd (cc only e)
+
+unequal : (a b : ℕ) → a ≢ b → eqb a b ≡ false
+unequal a b h = grind only h
+
+different : (xs ys : List ℕ) (answer : Bool) → same_bytes xs ys ≡ answer → xs ≢ ys → same_bytes xs ys ≡ false
+different xs ys true is apart = absurd (apart (same_bytes_is xs ys is))
+different xs ys false is _ = is
+
+-- Nothing is wrong exactly if the body is the verify_data of these keys and this transcript, and the hash functions fit.
+pub finished-accepted : (traffic : Secret) (transcript : Digest) (body : List ℕ)
+    → (finished_problem traffic transcript body ≡ None)
+      ↔ ((fits traffic transcript ≡ true)
+        × (body ≡ verify_data (hash_of traffic) (secret_bytes traffic) (digest_bytes transcript)))
+finished-accepted traffic transcript body =
+    let data_ = finished_data traffic transcript in
+    let size = hash_length (hash_of traffic) in
+    let steps = finished_is traffic transcript body in
+    ((λ none.
+        let (fit, _, right) =
+            none_is (fits traffic transcript) (eqb (length body) size) (same_bytes body data_) (sym steps ∙ none) in
+        (fit, same_bytes_is body data_ right)),
+      (λ (it : (fits traffic transcript ≡ true) × (body ≡ data_)).
+        let long = equal_yes (length body) size (ap length it.1 ∙ length-finished_data traffic transcript) in
+        let right = same_bytes_yes body data_ it.1 in
+        steps ∙ (λ i. outcome (it.0 i) (long i) (right i))))
+
+-- "decode_error" exactly if it hasn't as many bytes as the hash function makes.
+pub finished-decode_error : (traffic : Secret) (transcript : Digest) (body : List ℕ)
+    → (finished_problem traffic transcript body ≡ Some AlertDescription.DecodeError)
+      ↔ ((fits traffic transcript ≡ true) × (length body ≢ hash_length (hash_of traffic)))
+finished-decode_error traffic transcript body =
+    let data_ = finished_data traffic transcript in
+    let size = hash_length (hash_of traffic) in
+    let steps = finished_is traffic transcript body in
+    ((λ is.
+        let (fit, long) = decode_is (fits traffic transcript) (eqb (length body) size) (same_bytes body data_) (sym steps ∙ is) in
+        (fit, (λ same. grind only (long, same)))),
+      (λ (it : (fits traffic transcript ≡ true) × (length body ≢ size)).
+        let long = unequal (length body) size it.1 in
+        steps ∙ (λ i. outcome (it.0 i) (long i) (same_bytes body data_))))
+
+-- "decrypt_error" exactly if it has, but other ones than verify_data.
+pub finished-decrypt_error : (traffic : Secret) (transcript : Digest) (body : List ℕ)
+    → (finished_problem traffic transcript body ≡ Some AlertDescription.DecryptError)
+      ↔ ((fits traffic transcript ≡ true) × (length body ≡ hash_length (hash_of traffic))
+        × (body ≢ verify_data (hash_of traffic) (secret_bytes traffic) (digest_bytes transcript)))
+finished-decrypt_error traffic transcript body =
+    let data_ = finished_data traffic transcript in
+    let size = hash_length (hash_of traffic) in
+    let steps = finished_is traffic transcript body in
+    ((λ is.
+        let (fit, long, right) =
+            decrypt_is (fits traffic transcript) (eqb (length body) size) (same_bytes body data_) (sym steps ∙ is) in
+        (fit, equal_number (length body) size long,
+          (λ same. absurd (cc only (right, same_bytes_yes body data_ same))))),
+      (λ (it : (fits traffic transcript ≡ true) × (length body ≡ size) × (body ≢ data_)).
+        let long = equal_yes (length body) size it.1 in
+        let right = different body data_ (same_bytes body data_) refl it.2 in
+        steps ∙ (λ i. outcome (it.0 i) (long i) (right i))))

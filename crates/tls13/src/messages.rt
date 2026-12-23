@@ -1,15 +1,16 @@
 //! The other handshake messages of a server (RFC 8446, sections 4.3 to 4.6). Each decoder takes the body of one
 //! message, all of it, and gives parts of the input or the alert to send.
 
-use crate::extensions::{extension_list, extensions_problem, found};
+use crate::extensions::{among, extension_list, extensions_problem, found, has_duplicate};
 use crate::read::{number8, number16, number24, same, split, vector8, vector16, vector24};
-use crate::secrets::digest_bytes;
+use crate::secrets::{digest_bytes, digest_size};
 use crate::{AlertDescription, Digest, Entry, Extension, Message, Place, Secret, ServerSettings, Signed, verify_data};
 
 /// Section 4: the first message in `input`, and what comes after it. `Ok(None)` says that some of it is missing.
 ///
 /// A message of more than 2^17 bytes is refused as soon as its length is there, so a caller never has to keep more
-/// than 2^17 + 4 bytes of an incomplete message.
+/// than 2^17 + 4 bytes of an incomplete message. The alert is `internal_error`: the RFC allows such a message, so nothing
+/// that the server sent is wrong, and it is this client that can't go on.
 #[total]
 pub fn next_message<'a>(input: &'a [u8]) -> Result<Option<(Message<'a>, &'a [u8])>, AlertDescription>
     ensures { result ≡ specs.next_message input.now }
@@ -17,7 +18,7 @@ pub fn next_message<'a>(input: &'a [u8]) -> Result<Option<(Message<'a>, &'a [u8]
     let Some((kind, rest)) = number8(input) else { return Ok(None) };
     let Some((size, rest)) = number24(rest) else { return Ok(None) };
     if size > 131_072 {
-        return Err(AlertDescription::IllegalParameter);
+        return Err(AlertDescription::InternalError);
     }
     let Some((body, after)) = split(rest, size) else { return Ok(None) };
     Ok(Some((Message { kind, body, whole: &input[..4 + size] }, after)))
@@ -67,6 +68,38 @@ fn chosen_protocol(content: Option<&[u8]>) -> Result<bool, AlertDescription>
     Ok(true)
 }
 
+/// Section 3 of RFC 6066: the answer to server_name has no data.
+#[total]
+fn name_problem(content: Option<&[u8]>) -> Option<AlertDescription>
+    ensures { result ≡ specs.name_problem content }
+{
+    let Some(content) = content else { return None };
+    if content.len() != 0 {
+        return Some(AlertDescription::DecodeError);
+    }
+    None
+}
+
+/// Section 4.2.7: supported_groups is a list of at least one group, and nothing after it. Which groups these are makes
+/// no difference: "clients MUST NOT act upon any information found in "supported_groups"" before the handshake is done.
+#[total]
+fn groups_problem(content: Option<&[u8]>) -> Option<AlertDescription>
+    ensures { result ≡ specs.groups_problem content }
+{
+    let Some(content) = content else { return None };
+    let Some((list, rest)) = vector16(content) else { return Some(AlertDescription::DecodeError) };
+    if rest.len() != 0 {
+        return Some(AlertDescription::DecodeError);
+    }
+    if list.len() < 2 {
+        return Some(AlertDescription::DecodeError);
+    }
+    if list.len() % 2 != 0 {
+        return Some(AlertDescription::DecodeError);
+    }
+    None
+}
+
 /// Section 4.3.1: EncryptedExtensions. `offered` has the numbers of the extensions that the ClientHello had.
 #[total]
 pub fn encrypted_extensions<'a>(offered: &[u16], body: &'a [u8]) -> Result<ServerSettings<'a>, AlertDescription>
@@ -74,6 +107,12 @@ pub fn encrypted_extensions<'a>(offered: &[u16], body: &'a [u8]) -> Result<Serve
 {
     let Some(extensions) = whole_list(body) else { return Err(AlertDescription::DecodeError) };
     if let Some(alert) = extensions_problem(Place::InEncryptedExtensions, offered, &extensions) {
+        return Err(alert);
+    }
+    if let Some(alert) = name_problem(found(&extensions, 0)) {
+        return Err(alert);
+    }
+    if let Some(alert) = groups_problem(found(&extensions, 10)) {
         return Err(alert);
     }
     match chosen_protocol(found(&extensions, 16)) {
@@ -201,27 +240,14 @@ pub fn certificate_verify<'a>(body: &'a [u8]) -> Result<Signed<'a>, AlertDescrip
 }
 
 /// Section 4.4.4: what is wrong with the server's Finished. `traffic` is the server's handshake traffic secret, and
-/// `transcript` the hash of the messages up to the server's CertificateVerify.
+/// `transcript` the hash of the messages up to the server's CertificateVerify. `internal_error` if these two are of
+/// different hash functions.
 #[total]
 pub fn finished_problem(traffic: &Secret, transcript: &Digest, body: &[u8]) -> Option<AlertDescription>
-    ensures {
-        result
-            ≡ specs.finished_problem
-                (specs.same_bytes body.now
-                    (specs.verify_data (specs.hash_of traffic.now) (specs.secret_bytes traffic.now)
-                        (specs.digest_bytes transcript.now)))
-                (specs.digest_for (specs.hash_of traffic.now)
-                    (specs.verify_data (specs.hash_of traffic.now) (specs.secret_bytes traffic.now)
-                        (specs.digest_bytes transcript.now)))
-                body.now
-    }
+    ensures { result ≡ specs.finished_problem traffic.now transcript.now body.now }
 {
-    let expect = verify_data(traffic, transcript);
-    let size = match &expect {
-        Digest::Sha256(_) => 32usize,
-        Digest::Sha384(_) => 48usize,
-    };
-    if body.len() != size {
+    let Some(expect) = verify_data(traffic, transcript) else { return Some(AlertDescription::InternalError) };
+    if body.len() != digest_size(&expect) {
         return Some(AlertDescription::DecodeError);
     }
     if !same(body, digest_bytes(&expect)) {
@@ -230,18 +256,78 @@ pub fn finished_problem(traffic: &Secret, transcript: &Digest, body: &[u8]) -> O
     None
 }
 
-/// Section 4.6.1: whether this is a well-formed NewSessionTicket. This client doesn't use tickets.
+/// The extensions of a NewSessionTicket. Before them are ticket_lifetime and ticket_age_add (8 bytes), ticket_nonce, and
+/// the ticket, which is not empty.
 #[total]
-pub fn is_ticket(body: &[u8]) -> bool
-    ensures { result ≡ specs.is_ticket body.now }
+fn ticket_extensions<'a>(body: &'a [u8]) -> Option<Vec<Extension<'a>>>
+    ensures { result ≡ specs.ticket_extensions body.now }
 {
-    let Some((_, rest)) = split(body, 8) else { return false };
-    let Some((_, rest)) = vector8(rest) else { return false };
-    let Some((ticket, rest)) = vector16(rest) else { return false };
+    let Some((_, rest)) = split(body, 8) else { return None };
+    let Some((_, rest)) = vector8(rest) else { return None };
+    let Some((ticket, rest)) = vector16(rest) else { return None };
     if ticket.len() == 0 {
-        return false;
+        return None;
     }
-    whole_list(rest).is_some()
+    let Some((list, rest)) = vector16(rest) else { return None };
+    if rest.len() != 0 {
+        return None;
+    }
+    if list.len() > 65534 {
+        return None;
+    }
+    extension_list(list)
+}
+
+/// Whether section 4.2 of RFC 8446 has this extension in its table.
+#[total]
+fn is_in_table(number: u16) -> bool
+    ensures { result ≡ specs.among specs.table number }
+{
+    among(&[0, 1, 5, 10, 13, 14, 15, 16, 18, 19, 20, 21, 41, 42, 43, 44, 45, 47, 48, 49, 50, 51], number)
+}
+
+/// Section 4.2: an extension of the table is only allowed in the messages that the table says. For a NewSessionTicket this
+/// is early_data (42), which has 4 bytes there (section 4.2.10). Others are ignored.
+#[total]
+fn ticket_extension_problem(number: u16, content: &[u8]) -> Option<AlertDescription>
+    ensures { result ≡ specs.ticket_extension_problem number content.now }
+{
+    if number == 42 {
+        if content.len() != 4 {
+            return Some(AlertDescription::DecodeError);
+        }
+        return None;
+    }
+    if is_in_table(number) {
+        return Some(AlertDescription::IllegalParameter);
+    }
+    None
+}
+
+#[total]
+fn ticket_list_problem(list: &[Extension]) -> Option<AlertDescription>
+    ensures { result ≡ specs.ticket_list_problem list.now }
+{
+    let mut i: usize = 0;
+    while i < list.len() {
+        if let Some(alert) = ticket_extension_problem(list[i].number, list[i].content) {
+            return Some(alert);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Section 4.6.1: what is wrong with a NewSessionTicket. This client doesn't use tickets, so a good one is ignored.
+#[total]
+pub fn ticket_problem(body: &[u8]) -> Option<AlertDescription>
+    ensures { result ≡ specs.ticket_problem body.now }
+{
+    let Some(list) = ticket_extensions(body) else { return Some(AlertDescription::DecodeError) };
+    if has_duplicate(&list) {
+        return Some(AlertDescription::IllegalParameter);
+    }
+    ticket_list_problem(&list)
 }
 
 /// Section 4.6.3: whether this KeyUpdate asks for one in return.

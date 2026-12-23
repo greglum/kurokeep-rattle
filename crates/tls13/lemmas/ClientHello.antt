@@ -1,0 +1,179 @@
+-- The ClientHello that is written, and how the second one differs from the first: RFC 8446, section 4.1.2.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.tls13.specs.ClientHello use
+    Written, client_hello, client_hello_message, client_offers, cookie_entries, cookie_fits, entries_of, extension_with,
+    fields_fit, first_extensions, hello_with, key_share, offers_after_retry, protocols, second_client_hello,
+    second_extensions, server_name, share_fits, signature_algorithms, with_cookie, with_share
+from Rattle.tls13.specs.Groups use key_size, share_group, share_key
+from Rattle.tls13.specs.Lemmas.Steps use and_true, cond_some, cond_true
+from Rattle.tls13.specs.Reading use Slice, vector_of
+from Rattle.tls13.types use ClientFields, Group, KeyShare, RetryRequest
+from native.List use length-append
+from std.List use append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+pub entries_append : (one other : List Written) → entries_of (one ++ other) ≡ entries_of one ++ entries_of other
+entries_append [] other = refl
+entries_append (x ∷ xs) other =
+    ap (λ l. extension_with x ++ l) (entries_append xs other) ∙ sym (append_assoc (extension_with x) (entries_of xs) (entries_of other))
+
+abbrev outcome : (fields : ClientFields) → List Written → (fit cookie short : Bool) → Option (List ℕ)
+outcome fields list fit cookie short =
+  cond fit (cond cookie (cond short (Some (client_hello_message fields list)) None) None) None
+
+hello_is : (fields : ClientFields) (list : List Written) (cookie : Option Slice)
+    → hello_with fields list cookie
+      ≡ outcome fields list (fields_fit fields) (cookie_fits cookie) (leb (length (entries_of list)) 65535)
+unfolding hello_with
+hello_is fields list cookie = refl
+
+pub hello_long : (fields : ClientFields) (list : List Written) (cookie : Option Slice) → 65535 < length (entries_of list)
+    → hello_with fields list cookie ≡ None
+hello_long fields list cookie long =
+    let short : leb (length (entries_of list)) 65535 ≡ false = grind only long in
+    hello_is fields list cookie ∙ ap (outcome fields list (fields_fit fields) (cookie_fits cookie)) short
+      ∙ go (fields_fit fields) (cookie_fits cookie)
+  where
+    go : (fit cookie : Bool) → outcome fields list fit cookie false ≡ None
+    go true true = refl
+    go true false = refl
+    go false _ = refl
+
+pub hello_some : (fields : ClientFields) (list : List Written) (cookie : Option Slice) → fields_fit fields ≡ true
+    → cookie_fits cookie ≡ true → length (entries_of list) ≤ 65535
+    → hello_with fields list cookie ≡ Some (client_hello_message fields list)
+hello_some fields list cookie fit fine small =
+    let short : leb (length (entries_of list)) 65535 ≡ true = grind only small in
+    hello_is fields list cookie ∙ (λ i. outcome fields list (fit i) (fine i) (short i))
+
+-- ---- The first ClientHello is written
+
+entries_size : (x : Written) (xs : List Written) → length (entries_of (x ∷ xs)) ≡ 4 + length x.1 + length (entries_of xs)
+entries_size x xs = omega (length-append (extension_with x) (entries_of xs))
+
+pub client_hello-written : (fields : ClientFields) → fields_fit fields ≡ true
+    → length (share_key fields.share) ≡ key_size (share_group fields.share)
+    → client_hello fields ≡ Some (client_hello_message fields (first_extensions fields.name.now fields.share))
+unfolding client_hello
+client_hello-written fields fit long =
+    let name = fields.name.now in
+    let share = fields.share in
+    let (_, named) = and_true (leb (length fields.session_id.now) 32) (leb 1 (length name) && leb (length name) 255) fit in
+    let short_name : length name ≤ 255 = grind only (and_true (leb 1 (length name)) (leb (length name) 255) named).1 in
+    let short_key : length (share_key share) ≤ 65 = omega only (long, size (share_group share)) in
+    let e5 : List Written = [ (16, protocols) ] in
+    let e4 : List Written = (13, signature_algorithms) ∷ e5 in
+    let e3 : List Written = (51, key_share share) ∷ e4 in
+    let e2 : List Written = (10, [ 0, 4, 0, 29, 0, 23 ]) ∷ e3 in
+    let e1 : List Written = (43, [ 2, 3, 4 ]) ∷ e2 in
+    let named : length (server_name name) ≡ 5 + length name = omega in
+    let keyed : length (key_share share) ≡ 6 + length (share_key share) = omega in
+    let small : length (entries_of (first_extensions name share)) ≤ 65535 =
+        omega only (entries_size (0, server_name name) e1, entries_size (43, [ 2, 3, 4 ]) e2,
+          entries_size (10, [ 0, 4, 0, 29, 0, 23 ]) e3, entries_size (51, key_share share) e4,
+          entries_size (13, signature_algorithms) e5, entries_size (16, protocols) [], named, keyed, short_name, short_key) in
+    hello_some fields (first_extensions name share) None fit refl small
+  where
+    size : (group : Group) → key_size group ≤ 65
+    size Group.X25519 = omega
+    size Group.Secp256r1 = omega
+
+-- ---- The second one: "the client MUST send the same ClientHello without modification, except as follows"
+
+-- The data of the extension with this number, and all numbers.
+abbrev pub data_of : List Written → ℕ → Option (List ℕ)
+data_of [] number = None
+data_of (x ∷ xs) number = cond (eqb x.0 number) (Some x.1) (data_of xs number)
+
+abbrev pub numbers_of : List Written → List ℕ
+numbers_of [] = []
+numbers_of (x ∷ xs) = x.0 ∷ numbers_of xs
+
+abbrev pub used : (first : KeyShare) → Option KeyShare → KeyShare
+used first None = first
+used first (Some share) = share
+
+abbrev pub cookie_data : Option Slice → Option (List ℕ)
+cookie_data None = None
+cookie_data (Some cookie) = Some (vector_of 2 cookie.now)
+
+share_kept : (share : Option KeyShare) (list : List Written) (number : ℕ) → number ≢ 51
+    → data_of (with_share share list) number ≡ data_of list number
+share_kept None list number _ = refl
+share_kept (Some share) [] number _ = refl
+share_kept (Some share) (x ∷ xs) number other = go (eqb x.0 51) refl (share_kept (Some share) xs number other)
+  where
+    go : (here : Bool) → eqb x.0 51 ≡ here → data_of (with_share (Some share) xs) number ≡ data_of xs number
+        → data_of (cond here (51, key_share share) x ∷ with_share (Some share) xs) number ≡ data_of (x ∷ xs) number
+    go true is more =
+        let no_new : eqb 51 number ≡ false = grind only other in
+        let no_old : eqb x.0 number ≡ false = grind only (other, is) in
+        ap (λ b. cond b (Some (key_share share)) (data_of (with_share (Some share) xs) number)) no_new ∙ more
+          ∙ ap (λ b. cond b (Some x.1) (data_of xs number)) (sym no_old)
+    go false _ more = ap (cond (eqb x.0 number) (Some x.1)) more
+
+cookie_kept : (cookie : Option Slice) (list : List Written) (number : ℕ) → number ≢ 44
+    → data_of (with_cookie cookie list) number ≡ data_of list number
+cookie_kept None [] number _ = refl
+cookie_kept (Some cookie) [] number other =
+    let no_cookie : eqb 44 number ≡ false = grind only other in
+    ap (λ b. cond b (Some (vector_of 2 cookie.now)) None) no_cookie
+cookie_kept cookie (x ∷ xs) number other = ap (cond (eqb x.0 number) (Some x.1)) (cookie_kept cookie xs number other)
+
+-- How the list of the second ClientHello differs from that of the first: the numbers are the same, in the same order, and
+-- then cookie (44) if there was one. The data is the same, but for key_share (51), which has the one key that was asked for,
+-- if any was, and cookie.
+abbrev pub Revised : (first : ClientFields) → RetryRequest → Option KeyShare → (list : List Written) → Type 0
+Revised first retry share list =
+  (numbers_of list ≡ offers_after_retry retry)
+    × ((number : ℕ) → number ≢ 51 → number ≢ 44
+      → data_of list number ≡ data_of (first_extensions first.name.now first.share) number)
+    × (data_of list 51 ≡ Some (key_share (used first.share share))) × (data_of list 44 ≡ cookie_data retry.cookie)
+
+revised : (first : ClientFields) (retry : RetryRequest) (share : Option KeyShare)
+    → Revised first retry share (second_extensions first retry share)
+revised first retry share =
+    let list = first_extensions first.name.now first.share in
+    (numbers share retry.cookie,
+      (λ number a b. cookie_kept retry.cookie (with_share share list) number b ∙ share_kept share list number a),
+      shares share retry.cookie, cookies share retry.cookie)
+  where
+    numbers : (share : Option KeyShare) (cookie : Option Slice)
+        → numbers_of (with_cookie cookie (with_share share (first_extensions first.name.now first.share)))
+          ≡ client_offers ++ elim cookie [ None ↦ [] | Some _ ↦ [ 44 ] ]
+    numbers None None = refl
+    numbers None (Some _) = refl
+    numbers (Some _) None = refl
+    numbers (Some _) (Some _) = refl
+    shares : (share : Option KeyShare) (cookie : Option Slice)
+        → data_of (with_cookie cookie (with_share share (first_extensions first.name.now first.share))) 51
+          ≡ Some (key_share (used first.share share))
+    shares None _ = refl
+    shares (Some _) _ = refl
+    cookies : (share : Option KeyShare) (cookie : Option Slice)
+        → data_of (with_cookie cookie (with_share share (first_extensions first.name.now first.share))) 44 ≡ cookie_data cookie
+    cookies None None = refl
+    cookies None (Some _) = refl
+    cookies (Some _) None = refl
+    cookies (Some _) (Some _) = refl
+
+-- The second ClientHello has the version, the random value, the session id, the suites and the compression of the first
+-- one: it is `client_hello_message` of the same `first`. Only the list differs, as `Revised` says. A new key is for the
+-- group that was asked for, and there is none if none was.
+pub second-client_hello : (first : ClientFields) (retry : RetryRequest) (share : Option KeyShare) (message : List ℕ)
+    → second_client_hello first retry share ≡ Some message
+    → (list : List Written) × (message ≡ client_hello_message first list) × Revised first retry share list
+      × (share_fits retry.group share ≡ true)
+unfolding second_client_hello
+second-client_hello first retry share message h =
+    let list = second_extensions first retry share in
+    let (fits, e1) = cond_true (share_fits retry.group share) _ message h in
+    let (_, e2) = cond_true (fields_fit first) _ message (sym (hello_is first list retry.cookie) ∙ e1) in
+    let (_, e3) = cond_true (cookie_fits retry.cookie) _ message e2 in
+    let (_, e4) = cond_some (leb (length (entries_of list)) 65535) (client_hello_message first list) message e3 in
+    (list, sym e4, revised first retry share, fits)

@@ -1,0 +1,93 @@
+//! The HelloRetryRequest of RFC 8448, section 5, what follows it, and the second ClientHello: `vectors/tls13/rfc8448.json`,
+//! id rfc8448-sec5-hello-retry-request.
+
+use super::{body_of, bytes, has_part, is_alert};
+use crate::*;
+
+const HELLO_RETRY_REQUEST: &[u8] = b"020000ac0303cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c001301000084003300020017002c0074007271dcd04bb88bc3189119398a00000000eefafc76c146b823b096f8aacad365dd0030953f4edf625636e5f21bb2e23fcc654b1b5b40318d10d137abcbb87574e36e8a1f025f7dfa5d6e50781b5eda4aa15b0c8be778257d16aa3030e9e7841dd9e4c0342267e8ca0caf571fb2b7cff0f934b0002b00020304";
+const SERVER_HELLO: &[u8] = b"020000770303bb341d847fd789c47c387172dc0c9bf147fccacb5043d86ca4c598d3ff571b9800130100004f003300450017004104583e054b7a66672ae020ad9d2686fcc85b5ad41a134a0f03ee72b893052bd85b4c8de6776f5b04ac07d83540eab3e3d9c547bc6528c4317d294686093a6cad7d002b00020304";
+
+/// The key in the second ClientHello of the trace.
+const SECOND_KEY: &[u8] = b"04a6da7392ec591e17abfd535964b99894d13befb221b3def2ebe3830eac8f0151812677c4d6d2237e85cf01d6910cfb83954e76ba7352830534159897e8065780";
+
+/// The extensions that the ClientHello has, and with cookie those of the second one.
+const OFFERED: &[u16] = &[0, 65281, 10, 51, 43, 13, 45, 28];
+const OFFERED_AGAIN: &[u16] = &[0, 65281, 10, 51, 43, 13, 44, 45, 28, 21];
+
+fn offered<'a>(extensions: &'a [u16]) -> Offered<'a> {
+    Offered { extensions, session_id: &[], groups: &[Group::X25519, Group::Secp256r1], shares: &[Group::X25519] }
+}
+
+fn second_key() -> Option<KeyShare> {
+    Some(KeyShare::Secp256r1(*bytes(SECOND_KEY)[..].as_array().unwrap()))
+}
+
+// It asks for secp256r1, and has a cookie of 114 bytes.
+#[test]
+fn request() {
+    match server_hello(&offered(OFFERED), &body_of(2, HELLO_RETRY_REQUEST)) {
+        Ok(Answer::Retry(request)) => {
+            assert!(request.suite == Suite::Aes128GcmSha256);
+            assert!(request.group == Some(Group::Secp256r1));
+            let Some(cookie) = request.cookie else { panic!() };
+            assert!(cookie.len() == 114);
+            assert!(has_part(&bytes(HELLO_RETRY_REQUEST), &joined_digits(b"002c00740072", &hex::encode(cookie))));
+        }
+        _ => panic!(),
+    }
+    // If no secp256r1 was offered, or a key was sent for it already, the request is wrong.
+    let body = body_of(2, HELLO_RETRY_REQUEST);
+    let mut other = offered(OFFERED);
+    other.groups = &[Group::X25519];
+    assert!(is_alert(server_hello(&other, &body), AlertDescription::IllegalParameter));
+    other = offered(OFFERED);
+    other.shares = &[Group::X25519, Group::Secp256r1];
+    assert!(is_alert(server_hello(&other, &body), AlertDescription::IllegalParameter));
+}
+
+fn joined_digits(first: &[u8], last: &[u8]) -> Vec<u8> {
+    super::joined(first, last)
+}
+
+// The answer of the trace has a key for secp256r1.
+#[test]
+fn answer() {
+    let request = body_of(2, HELLO_RETRY_REQUEST);
+    let Ok(Answer::Retry(retry)) = server_hello(&offered(OFFERED), &request) else { panic!() };
+    let hello = body_of(2, SERVER_HELLO);
+    assert!(hello.len() > 71);
+    match server_hello_after_retry(&offered(OFFERED_AGAIN), &retry, &hello) {
+        Ok((suite, KeyShare::Secp256r1(key))) => {
+            assert!(suite == Suite::Aes128GcmSha256);
+            assert!(has_part(&hello, &hex::encode(&key)));
+            assert!(key.to_vec() == hello[hello.len() - 71..hello.len() - 6].to_vec());
+        }
+        _ => panic!(),
+    }
+    // Without the request it answers a key that was not sent. And the request can't come twice.
+    assert!(is_alert(server_hello(&offered(OFFERED), &hello), AlertDescription::IllegalParameter));
+    let again = server_hello_after_retry(&offered(OFFERED_AGAIN), &retry, &request);
+    assert!(is_alert(again, AlertDescription::UnexpectedMessage));
+}
+
+// The fields that the second ClientHello of the trace has too: legacy_version, random and legacy_session_id, key_share and
+// cookie. The key of the first one is gone. As a whole the message is COMPUTED, as in `client_messages.rt`.
+#[test]
+fn second_hello() {
+    let request = body_of(2, HELLO_RETRY_REQUEST);
+    let Ok(Answer::Retry(retry)) = server_hello(&offered(OFFERED), &request) else { panic!() };
+    let random = bytes(b"b0b1c5a5aa37c5919f2ed1d5c6fff7fcb7849716945a2b8cee9258a346677b6f");
+    let key = bytes(b"e8e8e3f3b93a25ed97a14a7dcacb8a272c6288e585c6484d05262fcad062ad1f");
+    let first = ClientFields {
+        random: random[..].as_array().unwrap(),
+        session_id: &[],
+        name: b"server",
+        share: KeyShare::X25519(*key[..].as_array().unwrap()),
+    };
+    let hello = second_client_hello(&first, &retry, second_key()).unwrap();
+    assert!(has_part(&hello, b"0303b0b1c5a5aa37c5919f2ed1d5c6fff7fcb7849716945a2b8cee9258a346677b6f00"));
+    assert!(has_part(&hello, &joined_digits(b"00330047004500170041", SECOND_KEY)));
+    assert!(has_part(&hello, b"002c0074007271dcd04bb88bc3189119398a00000000eefafc76c146b823b096f8aacad365dd"));
+    assert!(!has_part(&hello, b"e8e8e3f3b93a25ed97a14a7dcacb8a272c6288e585c6484d05262fcad062ad1f"));
+    assert!(hello == bytes(b"010001390303b0b1c5a5aa37c5919f2ed1d5c6fff7fcb7849716945a2b8cee9258a346677b6f0000061301130213030100010a0000000b0009000006736572766572002b0003020304000a00060004001d00170033004700450017004104a6da7392ec591e17abfd535964b99894d13befb221b3def2ebe3830eac8f0151812677c4d6d2237e85cf01d6910cfb83954e76ba7352830534159897e8065780000d001400120403050308070804080508060401050106010010000b000908687474702f312e31002c0074007271dcd04bb88bc3189119398a00000000eefafc76c146b823b096f8aacad365dd0030953f4edf625636e5f21bb2e23fcc654b1b5b40318d10d137abcbb87574e36e8a1f025f7dfa5d6e50781b5eda4aa15b0c8be778257d16aa3030e9e7841dd9e4c0342267e8ca0caf571fb2b7cff0f934b0"));
+}

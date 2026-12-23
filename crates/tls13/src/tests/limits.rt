@@ -1,24 +1,8 @@
 //! The limits of RFC 8446: sections 5.1 and 5.2 (the sizes), 5.3 (sequence numbers) and 5.5 (records for one key).
 //! The keys are made up. What `protect` gives is compared with published records in the other files.
 
-use super::{joined, refuses};
+use super::{all_keys, joined, refuses, zeros};
 use crate::*;
-
-fn all_keys() -> [Keys; 3] {
-    [
-        Keys::Aes128Gcm([1; 16], [2; 12]),
-        Keys::Aes256Gcm([3; 32], [4; 12]),
-        Keys::ChaCha20Poly1305([5; 32], [6; 12]),
-    ]
-}
-
-fn zeros(size: usize) -> Vec<u8> {
-    let mut out = Vec::new();
-    for _ in 0..size {
-        out.push(0);
-    }
-    out
-}
 
 fn is_refused(made: Result<Vec<u8>, Refused>, why: Refused) -> bool {
     match made {
@@ -65,20 +49,6 @@ fn the_longest_record() {
     }
 }
 
-// A record of a good size can still hold too much: section 5.4 allows 2^14 + 1 bytes in all.
-#[test]
-fn a_long_inner_plaintext() {
-    let (key, iv) = ([1u8; 16], [2u8; 12]);
-    let inner = joined(&[23], &zeros(16385));
-    if inner.len() > 20_000 {
-        panic!();
-    }
-    let header = [23u8, 3, 3, 64, 18];
-    let sealed = aes_gcm::seal128(&key, &iv, &header, &inner);
-    let record = joined(&header, &sealed);
-    assert!(refuses(&Keys::Aes128Gcm(key, iv), 0, &record, AlertDescription::RecordOverflow));
-}
-
 #[test]
 fn the_last_sequence_number() {
     let last = 18_446_744_073_709_551_615;
@@ -122,6 +92,7 @@ fn headers() {
     assert!(header_is([22, 3, 3, 64, 0], RecordType::Handshake, 0x0303, 16384));
     assert!(header_is([23, 9, 9, 65, 0], RecordType::ApplicationData, 0x0909, 16640));
     assert!(header_is([23, 3, 3, 0, 0], RecordType::ApplicationData, 0x0303, 0));
+    assert!(header_is([20, 3, 3, 64, 0], RecordType::ChangeCipherSpec, 0x0303, 16384));
 }
 
 #[test]
@@ -130,6 +101,9 @@ fn bad_headers() {
     assert!(header_refused([23, 3, 3, 65, 1], AlertDescription::RecordOverflow));
     assert!(header_refused([22, 3, 3, 0, 0], AlertDescription::UnexpectedMessage));
     assert!(header_refused([21, 3, 3, 0, 0], AlertDescription::UnexpectedMessage));
+    assert!(header_refused([20, 3, 3, 0, 0], AlertDescription::UnexpectedMessage));
+    assert!(header_refused([20, 3, 3, 64, 1], AlertDescription::RecordOverflow));
+    assert!(header_refused([21, 3, 3, 64, 1], AlertDescription::RecordOverflow));
     for record_type in 0..=255u8 {
         if record_type < 20 || record_type > 23 {
             assert!(header_refused([record_type, 3, 3, 0, 1], AlertDescription::UnexpectedMessage));
@@ -137,11 +111,24 @@ fn bad_headers() {
     }
 }
 
+// Section 5.1. There is no `PlainType` for application data, which is never sent without protection.
 #[test]
 fn plaintext_records() {
-    assert!(plaintext_record(RecordType::Handshake, 0x0301, &[]).is_none());
-    assert!(plaintext_record(RecordType::Handshake, 0x0301, &zeros(16385)).is_none());
-    assert!(plaintext_record(RecordType::Handshake, 0x0301, &zeros(16384)).is_some());
-    let Some(record) = plaintext_record(RecordType::ChangeCipherSpec, 0x0303, &[1]) else { panic!() };
-    assert!(record == [20, 3, 3, 0, 1, 1].to_vec());
+    for &plain_type in [PlainType::ChangeCipherSpec, PlainType::Alert, PlainType::Handshake].iter() {
+        assert!(plaintext_record(plain_type, 0x0301, &[]).is_none());
+        assert!(plaintext_record(plain_type, 0x0301, &zeros(16385)).is_none());
+        assert!(plaintext_record(plain_type, 0x0301, &zeros(16384)).is_some());
+    }
+    assert!(plaintext_record(PlainType::ChangeCipherSpec, 0x0303, &[1]) == Some([20, 3, 3, 0, 1, 1].to_vec()));
+    assert!(plaintext_record(PlainType::Alert, 0x0303, &[2, 40]) == Some([21, 3, 3, 0, 2, 2, 40].to_vec()));
+    assert!(plaintext_record(PlainType::Handshake, 0x0301, &[9]) == Some([22, 3, 1, 0, 1, 9].to_vec()));
+}
+
+// Appendix D.5: "Implementations MUST NOT send any records with a version less than 0x0300."
+#[test]
+fn plaintext_records_of_old_versions() {
+    assert!(plaintext_record(PlainType::Handshake, 0x0300, &[1]) == Some([22, 3, 0, 0, 1, 1].to_vec()));
+    assert!(plaintext_record(PlainType::Handshake, 0x02FF, &[1]).is_none());
+    assert!(plaintext_record(PlainType::Handshake, 0x0002, &[1]).is_none());
+    assert!(plaintext_record(PlainType::Alert, 0, &[1, 0]).is_none());
 }

@@ -8,11 +8,20 @@
 use super::{bytes, has_part};
 use crate::*;
 
-/// The message for these fields.
+/// The message for these fields and an x25519 key.
 fn made(random: &[u8], session_id: &[u8], name: &[u8], key: &[u8]) -> Vec<u8> {
-    let (random, key) = (bytes(random), bytes(key));
-    client_hello(random[..].as_array().unwrap(), &bytes(session_id), name, key[..].as_array().unwrap()).unwrap()
+    let (random, session_id, key) = (bytes(random), bytes(session_id), bytes(key));
+    let share = KeyShare::X25519(*key[..].as_array().unwrap());
+    client_hello(&ClientFields { random: random[..].as_array().unwrap(), session_id: &session_id, name, share }).unwrap()
 }
+
+/// Fields that are made up.
+fn fields<'a>(session_id: &'a [u8], name: &'a [u8], share: KeyShare) -> ClientFields<'a> {
+    ClientFields { random: &[1; 32], session_id, name, share }
+}
+
+const X25519: KeyShare = KeyShare::X25519([3; 32]);
+const SECP256R1: KeyShare = KeyShare::Secp256r1([4; 65]);
 
 // rfc8448-sec3-simple-1rtt in `vectors/tls13/rfc8448.json`: legacy_version, random and an empty legacy_session_id, then
 // server_name, supported_versions and key_share.
@@ -55,7 +64,7 @@ fn whole() {
         b"server",
         b"99381de560e4bd43d23d8e435a7dbafeb3c06e51c13cae4d5413691e529aaf2c",
     );
-    assert!(hello == bytes(b"0100009e0303cb34ecb1e78163ba1c38c6dacb196a6dffa21a8d9912ec18a2ef6283024dece70000061301130213030100006f0000000b0009000006736572766572002b0003020304000a00040002001d003300260024001d002099381de560e4bd43d23d8e435a7dbafeb3c06e51c13cae4d5413691e529aaf2c000d001400120403050308070804080508060401050106010010000b000908687474702f312e31"));
+    assert!(hello == bytes(b"010000a00303cb34ecb1e78163ba1c38c6dacb196a6dffa21a8d9912ec18a2ef6283024dece7000006130113021303010000710000000b0009000006736572766572002b0003020304000a00060004001d0017003300260024001d002099381de560e4bd43d23d8e435a7dbafeb3c06e51c13cae4d5413691e529aaf2c000d001400120403050308070804080508060401050106010010000b000908687474702f312e31"));
 }
 
 // COMPUTED, with those of rfc8448-sec7-compatibility-mode and another name.
@@ -67,21 +76,95 @@ fn whole_with_session_id() {
         b"db.example.com",
         b"8e7292cf3056dbb0d25fcbe55c107dc9bbf83dd9708f39203ba341249a7d9b63",
     );
-    assert!(hello == bytes(b"010000c603034e640a3f2c2738f09c9418bd78edccd7559d0531199276d4d92a0e9ee9d77d0920a80c165581a8e0d06c0018d54d3a06dd32cfd4051eb026fad3fd0ba99269e6ef00061301130213030100007700000013001100000e64622e6578616d706c652e636f6d002b0003020304000a00040002001d003300260024001d00208e7292cf3056dbb0d25fcbe55c107dc9bbf83dd9708f39203ba341249a7d9b63000d001400120403050308070804080508060401050106010010000b000908687474702f312e31"));
+    assert!(hello == bytes(b"010000c803034e640a3f2c2738f09c9418bd78edccd7559d0531199276d4d92a0e9ee9d77d0920a80c165581a8e0d06c0018d54d3a06dd32cfd4051eb026fad3fd0ba99269e6ef00061301130213030100007900000013001100000e64622e6578616d706c652e636f6d002b0003020304000a00060004001d0017003300260024001d00208e7292cf3056dbb0d25fcbe55c107dc9bbf83dd9708f39203ba341249a7d9b63000d001400120403050308070804080508060401050106010010000b000908687474702f312e31"));
+}
+
+// COMPUTED: the first one with a key for secp256r1, the server's of rfc8448-sec5-hello-retry-request.
+#[test]
+fn whole_with_secp256r1() {
+    let random = bytes(b"cb34ecb1e78163ba1c38c6dacb196a6dffa21a8d9912ec18a2ef6283024dece7");
+    let key = bytes(&super::hellos::SHARE_P256[16..]);
+    let share = KeyShare::Secp256r1(*key[..].as_array().unwrap());
+    let fields = ClientFields { random: random[..].as_array().unwrap(), session_id: &[], name: b"server", share };
+    assert!(client_hello(&fields).unwrap() == bytes(b"010000c10303cb34ecb1e78163ba1c38c6dacb196a6dffa21a8d9912ec18a2ef6283024dece7000006130113021303010000920000000b0009000006736572766572002b0003020304000a00060004001d00170033004700450017004104583e054b7a66672ae020ad9d2686fcc85b5ad41a134a0f03ee72b893052bd85b4c8de6776f5b04ac07d83540eab3e3d9c547bc6528c4317d294686093a6cad7d000d001400120403050308070804080508060401050106010010000b000908687474702f312e31"));
+}
+
+// The numbers and the groups that go with the message. x25519 is 0x001D and secp256r1 is 0x0017 (section 4.2.7).
+#[test]
+fn offers() {
+    assert!(client_offers() == [0, 43, 10, 51, 13, 16]);
+    assert!(client_groups() == [Group::X25519, Group::Secp256r1]);
+    let hello = client_hello(&fields(&[], b"server", X25519)).unwrap();
+    assert!(has_part(&hello, b"000a00060004001d0017"));
+    let mut retry = RetryRequest { suite: Suite::Aes128GcmSha256, group: Some(Group::Secp256r1), cookie: None };
+    assert!(offers_after_retry(&retry) == [0, 43, 10, 51, 13, 16].to_vec());
+    retry.cookie = Some(&[1]);
+    assert!(offers_after_retry(&retry) == [0, 43, 10, 51, 13, 16, 44].to_vec());
 }
 
 #[test]
 fn limits() {
-    assert!(client_hello(&[1; 32], &[2; 32], &[97; 255], &[3; 32]).is_some());
-    assert!(client_hello(&[1; 32], &[2; 33], &[97; 255], &[3; 32]).is_none());
-    assert!(client_hello(&[1; 32], &[], &[97; 256], &[3; 32]).is_none());
-    assert!(client_hello(&[1; 32], &[], &[], &[3; 32]).is_none());
+    assert!(client_hello(&fields(&[2; 32], &[97; 255], X25519)).is_some());
+    assert!(client_hello(&fields(&[2; 32], &[97; 255], SECP256R1)).is_some());
+    assert!(client_hello(&fields(&[2; 33], &[97; 255], X25519)).is_none());
+    assert!(client_hello(&fields(&[], &[97; 256], X25519)).is_none());
+    assert!(client_hello(&fields(&[], &[], X25519)).is_none());
+}
+
+fn retry<'a>(group: Option<Group>, cookie: Option<&'a [u8]>) -> RetryRequest<'a> {
+    RetryRequest { suite: Suite::Aes128GcmSha256, group, cookie }
+}
+
+// Section 4.1.2: a new key exactly if the server asked for one, and for that group.
+#[test]
+fn keys_after_a_request() {
+    let first = fields(&[], b"server", X25519);
+    let asked = retry(Some(Group::Secp256r1), None);
+    assert!(second_client_hello(&first, &asked, Some(SECP256R1)).is_some());
+    assert!(second_client_hello(&first, &asked, Some(X25519)).is_none());
+    assert!(second_client_hello(&first, &asked, None).is_none());
+    let cookie = retry(None, Some(&[7]));
+    assert!(second_client_hello(&first, &cookie, None).is_some());
+    assert!(second_client_hello(&first, &cookie, Some(X25519)).is_none());
+    assert!(second_client_hello(&first, &cookie, Some(SECP256R1)).is_none());
+    // The other way round.
+    let other = fields(&[], b"server", SECP256R1);
+    assert!(second_client_hello(&other, &retry(Some(Group::X25519), None), Some(X25519)).is_some());
+}
+
+// Section 4.1.2: with a cookie alone, the message is the first one with cookie at its end, and other lengths.
+#[test]
+fn only_a_cookie() {
+    let first = fields(&[2; 32], b"server", X25519);
+    let hello = client_hello(&first).unwrap();
+    let second = second_client_hello(&first, &retry(None, Some(&[7])), None).unwrap();
+    assert!(hello.len() > 83 && second.len() == hello.len() + 7);
+    // The lengths are at 2 and 3, and at 81 and 82: after the header, 2 + 32 + 33 + 8 + 2 bytes.
+    assert!(second[4..81].to_vec() == hello[4..81].to_vec());
+    assert!(second[83..hello.len()].to_vec() == hello[83..].to_vec());
+    assert!(second[hello.len()..].to_vec() == [0, 44, 0, 3, 0, 1, 7].to_vec());
+}
+
+// The extensions have at most 2^16 - 1 bytes. The program that `whole` is from gives the same lengths.
+#[test]
+fn long_cookies() {
+    let first = fields(&[], b"a", X25519);
+    let longest = second_client_hello(&first, &retry(None, Some(&super::zeros(65421))), None).unwrap();
+    assert!(longest.len() == 65586);
+    assert!(longest[..4].to_vec() == [1, 1, 0, 46].to_vec());
+    assert!(second_client_hello(&first, &retry(None, Some(&super::zeros(65422))), None).is_none());
+    let other = fields(&[], &[97; 255], X25519);
+    let asked = Some(Group::Secp256r1);
+    assert!(second_client_hello(&other, &retry(asked, Some(&super::zeros(65134))), Some(SECP256R1)).is_some());
+    assert!(second_client_hello(&other, &retry(asked, Some(&super::zeros(65135))), Some(SECP256R1)).is_none());
+    assert!(second_client_hello(&first, &retry(None, Some(&super::zeros(70000))), None).is_none());
+    assert!(second_client_hello(&first, &retry(None, Some(&[])), None).is_none());
 }
 
 // The frame goes back through `next_message`, and the first record holds it.
 #[test]
 fn frame() {
-    let hello = client_hello(&[1; 32], &[], b"server", &[3; 32]).unwrap();
+    let hello = client_hello(&fields(&[], b"server", X25519)).unwrap();
     match next_message(&hello) {
         Ok(Some((message, rest))) => {
             assert!(message.kind == 1);
@@ -90,7 +173,7 @@ fn frame() {
         }
         _ => panic!(),
     }
-    assert!(plaintext_record(RecordType::Handshake, 0x0301, &hello).is_some());
+    assert!(plaintext_record(PlainType::Handshake, 0x0301, &hello).is_some());
 }
 
 // message 20 with the verify_data of the trace, and KeyUpdate (section 4.6.3).

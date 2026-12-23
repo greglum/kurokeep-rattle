@@ -1,0 +1,126 @@
+//! The key share of a ServerHello: RFC 8446, sections 4.2.8, 4.2.8.2 and 9.2.
+//!
+//! The key for x25519 is that of rfc8448-sec3-simple-1rtt in `vectors/tls13/rfc8448.json`, and the one for secp256r1 that of
+//! rfc8448-sec5-hello-retry-request. The others are handwritten, and an independent Python program that was written from the
+//! RFC gives the same alert for each.
+
+use super::hellos::*;
+use crate::*;
+
+/// The body with this key_share extension.
+fn body_with(extension: &[u8]) -> Vec<u8> {
+    hello_body(b"0303", PLAIN, b"00130100", &[extension, VERSION])
+}
+
+fn refused_share(sent: &[Group], extension: &[u8], alert: AlertDescription) -> bool {
+    super::is_alert(server_hello(&offered(sent), &body_with(extension)), alert)
+}
+
+/// Whether the extension is accepted, and the key is what follows the 8 bytes of numbers in it.
+fn accepted_share(sent: &[Group], extension: &[u8]) -> bool {
+    assert!(extension.len() > 16);
+    match server_hello(&offered(sent), &body_with(extension)) {
+        Ok(Answer::Chosen(suite, share)) => {
+            suite == Suite::Aes128GcmSha256
+                && is_share(&share, if extension.len() == 80 { 0x001D } else { 0x0017 }, &extension[16..])
+        }
+        _ => false,
+    }
+}
+
+// Section 4.2.8: for each group that a key was sent for.
+#[test]
+fn good_shares() {
+    assert!(accepted_share(&[Group::X25519], SHARE));
+    assert!(accepted_share(&[Group::Secp256r1], SHARE_P256));
+    assert!(accepted_share(&[Group::X25519, Group::Secp256r1], SHARE));
+    assert!(accepted_share(&[Group::X25519, Group::Secp256r1], SHARE_P256));
+}
+
+// Section 9.2: without key_share there is no key.
+#[test]
+fn no_share() {
+    assert!(refused_share(&[Group::X25519], b"", AlertDescription::MissingExtension));
+}
+
+// Section 4.2.8: a group that no key was sent for, even if it is in supported_groups, and x448 and secp384r1.
+#[test]
+fn shares_of_other_groups() {
+    assert!(refused_share(&[Group::X25519], SHARE_P256, AlertDescription::IllegalParameter));
+    assert!(refused_share(&[Group::Secp256r1], SHARE, AlertDescription::IllegalParameter));
+    assert!(refused_share(
+        &[Group::X25519, Group::Secp256r1],
+        b"0033003c001e00380101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+        AlertDescription::IllegalParameter,
+    ));
+    assert!(refused_share(
+        &[Group::X25519, Group::Secp256r1],
+        b"003300650018006104010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+        AlertDescription::IllegalParameter,
+    ));
+}
+
+// Section 4.2.8.2: 31, 33 and 65 bytes, and nothing.
+#[test]
+fn lengths_of_x25519() {
+    assert!(refused_share(
+        &[Group::X25519],
+        b"00330023001d001f01010101010101010101010101010101010101010101010101010101010101",
+        AlertDescription::IllegalParameter,
+    ));
+    assert!(refused_share(
+        &[Group::X25519],
+        b"00330025001d0021010101010101010101010101010101010101010101010101010101010101010101",
+        AlertDescription::IllegalParameter,
+    ));
+    assert!(refused_share(
+        &[Group::X25519],
+        b"00330045001d00410101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+        AlertDescription::IllegalParameter,
+    ));
+    assert!(refused_share(&[Group::X25519], b"00330004001d0000", AlertDescription::DecodeError));
+}
+
+// Section 4.2.8.2: 64 and 66 bytes, the 33 bytes of a compressed point, 32 bytes, and nothing.
+#[test]
+fn lengths_of_secp256r1() {
+    assert!(refused_share(
+        &[Group::Secp256r1],
+        b"003300440017004004010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+        AlertDescription::IllegalParameter,
+    ));
+    assert!(refused_share(
+        &[Group::Secp256r1],
+        b"0033004600170042040101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+        AlertDescription::IllegalParameter,
+    ));
+    assert!(refused_share(
+        &[Group::Secp256r1],
+        b"0033002500170021020101010101010101010101010101010101010101010101010101010101010101",
+        AlertDescription::IllegalParameter,
+    ));
+    assert!(refused_share(
+        &[Group::Secp256r1],
+        b"00330024001700200101010101010101010101010101010101010101010101010101010101010101",
+        AlertDescription::IllegalParameter,
+    ));
+    assert!(refused_share(&[Group::Secp256r1], b"0033000400170000", AlertDescription::DecodeError));
+}
+
+// A byte after the key, a key that is cut short, a group alone (as in a HelloRetryRequest), one byte, and nothing.
+#[test]
+fn malformed_shares() {
+    assert!(refused_share(
+        &[Group::X25519],
+        b"00330025001d0020010101010101010101010101010101010101010101010101010101010101010100",
+        AlertDescription::DecodeError,
+    ));
+    assert!(refused_share(
+        &[Group::X25519],
+        b"00330023001d002001010101010101010101010101010101010101010101010101010101010101",
+        AlertDescription::DecodeError,
+    ));
+    assert!(refused_share(&[Group::X25519], b"00330002001d", AlertDescription::DecodeError));
+    assert!(refused_share(&[Group::X25519], b"0033000100", AlertDescription::DecodeError));
+    assert!(refused_share(&[Group::X25519], b"00330000", AlertDescription::DecodeError));
+}

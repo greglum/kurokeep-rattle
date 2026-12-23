@@ -1,0 +1,104 @@
+//! COMPUTED records and keys, not published ones: records that `protect` never makes, for all three suites.
+//!
+//! The Python program that `computed_aes256.rt` describes made the values. The long records are too long for this file: they
+//! are sealed with the AEAD crates here, and the SHA-256 of each is that of the record that the program made.
+
+use super::{all_keys, are_keys, bytes, is_secret, joined, opens, refuses, secret, zeros};
+use crate::*;
+
+/// The record 0 for these keys, of an inner plaintext of `size` bytes: the content 1, 2, its type, and zeros.
+fn padded(which: usize, size: usize) -> Vec<u8> {
+    if size < 3 || size > 20_000 {
+        panic!();
+    }
+    let inner = joined(&[1, 2, 23], &zeros(size - 3));
+    if inner.len() > 20_000 {
+        panic!();
+    }
+    let length = ((size + 16) as u16).to_be_bytes();
+    let header = [23, 3, 3, length[0], length[1]];
+    let sealed = match &all_keys()[which % 3] {
+        Keys::Aes128Gcm(key, iv) => aes_gcm::seal128(key, iv, &header, &inner),
+        Keys::Aes256Gcm(key, iv) => aes_gcm::seal256(key, iv, &header, &inner),
+        Keys::ChaCha20Poly1305(key, iv) => chacha20poly1305::seal(key, iv, &header, &inner),
+    };
+    joined(&header, &sealed)
+}
+
+// Section 5.4: 2^14 + 1 bytes with the type and the padding, for all three suites.
+#[test]
+fn the_longest_padding() {
+    let expect = [
+        b"2566053ce992c9cf6fd3bd730c9c9d92f719de4e10cd35ee2aad238ac45909c9",
+        b"6bad8ef54e6e2fbf1a4c5daceefe122e791b2cbfc4c78de322d327cc1e492df0",
+        b"4caefd88ca16f8189bd6be621fb9be008c50b8e8f8246a0e842ada56d84ab8ab",
+    ];
+    for i in 0..3 {
+        let record = padded(i, 16385);
+        assert!(sha256::digest(&record).to_vec() == bytes(expect[i]));
+        let Ok((found, content)) = unprotect(&all_keys()[i], 0, &record) else { panic!() };
+        assert!(found == ContentType::ApplicationData && content == [1, 2].to_vec());
+    }
+}
+
+// One more is "record_overflow", though the header is good, the tag is right, and there are only 2 bytes of content.
+#[test]
+fn too_much_padding() {
+    let expect = [
+        b"929fd90b554b5e4be21cb49768a750ef95ceeea7f4eaa5af4c42e521d2cff8b8",
+        b"15695a132754967c883b0dbc58dc55bd9e7d141739f6caeb4b0a96ad7b6f063a",
+        b"6fc66e4996ef49be1201cbe02ff2607c5c41b65424324b2b0097ce7a10d11de5",
+    ];
+    for i in 0..3 {
+        let record = padded(i, 16386);
+        assert!(sha256::digest(&record).to_vec() == bytes(expect[i]));
+        assert!(refuses(&all_keys()[i], 0, &record, AlertDescription::RecordOverflow));
+    }
+}
+
+// Zeros inside the content and at its end stay. Only those after the type are padding.
+#[test]
+fn zeros_in_the_content() {
+    let keys = all_keys();
+    let data = ContentType::ApplicationData;
+    assert!(opens(&keys[0], 9, b"170303001ae1bb47682e83a4c7b4198a4984b6f11895ee4f0b4f27f0f353f3", data, b"0100000200"));
+    assert!(opens(&keys[0], 9, b"1703030014e0bb506a67774deb9ce23444de80e8917bbc7090", data, b"0000"));
+    assert!(opens(&keys[0], 9, b"1703030012e0acf2f434135f8dd44b92c56c40454be341", data, b"00"));
+    assert!(opens(&keys[1], 9, b"170303001a8af5073aa914462f4f46a371fea3e3ed879d75a872a162605199", data, b"0100000200"));
+    assert!(opens(&keys[1], 9, b"17030300148bf51038d79ae0f90ec774d86dbd24e41bfdf606", data, b"0000"));
+    assert!(opens(&keys[1], 9, b"17030300128be2746d5ff08a3e87c151e0f75f1559eeaf", data, b"00"));
+    assert!(opens(&keys[2], 9, b"170303001a58e7d7e758f203fa84cd5c11f50d6d94211e52b01696da59bcb6", data, b"0100000200"));
+    assert!(opens(&keys[2], 9, b"170303001459e7c0e55ded79b93c0aabd231b4e291a60872e4", data, b"0000"));
+    assert!(opens(&keys[2], 9, b"170303001259f02632caa42e8fb498e06b8174dea2ff71", data, b"00"));
+}
+
+// Section 5.2: 15 bytes are fewer than a tag, and 16 are a tag of nothing.
+#[test]
+fn fewer_bytes_than_a_tag() {
+    for keys in all_keys().iter() {
+        assert!(refuses(keys, 0, &joined(&[23, 3, 3, 0, 15], &zeros(15)), AlertDescription::BadRecordMac));
+        assert!(refuses(keys, 0, &joined(&[23, 3, 3, 0, 16], &zeros(16)), AlertDescription::BadRecordMac));
+    }
+}
+
+// Section 5.2: the version of a protected record is 0x0303. This one is sealed with 0x0301 in its header.
+#[test]
+fn another_version_in_the_header() {
+    let keys = traffic_keys(&secret(
+        Suite::Aes128GcmSha256,
+        b"9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5",
+    ));
+    assert!(refuses(&keys, 0, &bytes(b"1703010012a3295d1b0105c2cb9a0607bba535810b70b3"), AlertDescription::DecodeError));
+}
+
+// Section 7.2, from client_application_traffic_secret_0 of rfc8448-sec3-simple-1rtt. No trace has a key update.
+#[test]
+fn key_update_for_aes128() {
+    let traffic = secret(
+        Suite::Aes128GcmSha256,
+        b"9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5",
+    );
+    let next = next_traffic_secret(&traffic);
+    assert!(is_secret(&next, b"fcdfcc72725aaee48bf64e4fd8b749cdbdbab39d90da0b26e2245ca6ea167207"));
+    assert!(are_keys(&traffic_keys(&next), b"3879d82f5f14056e623f2ce5bfc66fce", b"5dfb2c5938c3379b6cc5d1f2"));
+}

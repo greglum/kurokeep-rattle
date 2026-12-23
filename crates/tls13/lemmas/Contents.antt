@@ -6,66 +6,169 @@ from RattleGenerated.Prelude use
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 from Rattle.core.specs.Numbers.Bits use big_endian
-from Rattle.tls13.specs.Hello use http_1_1, server_share, share_entry, version_problem
-from Rattle.tls13.specs.Lemmas.Exact use empty_is
+from Rattle.tls13.specs.ClientHello use http_1_1
+from Rattle.tls13.specs.Groups use
+    entry_with, group_number, group_numbered, has_group, key_size, retry_group, server_share, share_entry, share_group,
+    share_key, share_made
+from Rattle.tls13.specs.Hello use retry_cookie, version_problem
+from Rattle.tls13.specs.Lemmas.Exact use empty_is, some_is
 from Rattle.tls13.specs.Lemmas.Lists use Bytes
-from Rattle.tls13.specs.Lemmas.Steps use and_true, cond_some, cond_true, equal_number, same_bytes_is, then_some
+from Rattle.tls13.specs.Lemmas.Steps use
+    and_then_ok, and_true, cond_none, cond_ok, cond_some, cond_true, decode_ok, equal_number, fine_if, illegal_ok, same_bytes_is,
+    then_some
 from Rattle.tls13.specs.Lemmas.Written use sound-2, vector-sound-1, vector-sound-2
-from Rattle.tls13.specs.Messages use chosen_protocol, protocol_name
-from Rattle.tls13.specs.Reading use Slice, and_then, number, or_decode_error, same_bytes, vector, vector_of
+from Rattle.tls13.specs.Messages use chosen_protocol, groups_problem, name_problem, protocol_name
+from Rattle.tls13.specs.Reading use Slice, and_then, number, or_decode_error, same_bytes, then, vector, vector_of
 from Rattle.tls13.specs.Records use is_empty
-from Rattle.tls13.types use AlertDescription
+from Rattle.tls13.types use AlertDescription, Group, KeyShare
 from std.List use append-nil
-from std.Path use ap, subst, ◌∙◌
+from std.Path use ap, subst, sym, ◌∙◌
 
--- ---- What an extension holds
+-- ---- ServerHello
 
-pub version-sound : (content : Slice) → version_problem (Some content) ≡ None → content.now ≡ [ 3, 4 ]
-version-sound content h = go (eqb (length content.now) 2) (same_bytes content.now [ 3, 4 ]) refl h
-  where
-    go : (two right : Bool) → same_bytes content.now [ 3, 4 ] ≡ right
-        → cond two (cond right None (Some AlertDescription.IllegalParameter)) (Some AlertDescription.DecodeError) ≡ None
-        → content.now ≡ [ 3, 4 ]
-    go true true is _ = same_bytes_is content.now [ 3, 4 ] is
-    go true false _ e = absurd (cc only e)
-    go false right _ e = absurd (cc only e)
+pub version-sound : (selected : List ℕ) → version_problem selected ≡ None → selected ≡ [ 3, 4 ]
+version-sound selected h =
+    let (_, rest) = fine_if (eqb (length selected) 2) _ _ h in
+    let (same, _) = fine_if (same_bytes selected [ 3, 4 ]) _ _ rest in
+    same_bytes_is selected [ 3, 4 ] same
 
 entry-sound : (content : List ℕ) (it : ℕ × Slice) → Bytes content → share_entry content ≡ Some it
-    → content ≡ big_endian 2 it.0 ++ vector_of 2 it.1.now
+    → content ≡ entry_with it.0 it.1.now
+unfolding share_entry
 entry-sound content it bytes h =
     let (group, first, next) = then_some (number 2 content) _ it h in
     let (_, front, after) = sound-2 content group bytes first in
-    let (key, second, last) = then_some (vector 2 group.1.now) _ it next in
+    let (key, second, more) = then_some (vector 2 group.1.now) _ it next in
     let (_, back, _, _) = vector-sound-2 group.1.now key after second in
+    let (_, last) = cond_none (is_empty key.0.now) _ it more in
     let made : ℕ × Slice = (group.0, key.0) in
     let (none, is) = cond_some (is_empty key.1.now) made it last in
     let end : key.1.now ≡ [] = empty_is key.1.now none in
-    subst (λ (it : ℕ × Slice). content ≡ big_endian 2 it.0 ++ vector_of 2 it.1.now) is
+    subst (λ (it : ℕ × Slice). content ≡ entry_with it.0 it.1.now) is
       (front ∙ ap (λ l. big_endian 2 group.0 ++ l)
         (back ∙ ap (λ l. vector_of 2 key.0.now ++ l) end ∙ append-nil (vector_of 2 key.0.now)))
 
--- The key share of a server: one entry, for x25519 (29), with a key of 32 bytes.
-pub share-sound : (content key : Slice) → Bytes content.now → server_share (Some content) ≡ Ok key
-    → (content.now ≡ big_endian 2 29 ++ vector_of 2 key.now) × (length key.now ≡ 32)
-unfolding server_share
-share-sound content key bytes h = from_entry (share_entry content.now) refl h
+pub group_is : (number : ℕ) (group : Group) → group_numbered number ≡ Some group → number ≡ group_number group
+group_is number group h = go (eqb number 0x001D) (eqb number 0x0017) refl refl h
   where
-    from_test : (it : ℕ × Slice) → share_entry content.now ≡ Some it → (fine : Bool)
-        → (eqb it.0 29 && eqb (length it.1.now) 32) ≡ fine → cond fine (Ok it.1) (Err AlertDescription.IllegalParameter) ≡ Ok key
-        → (content.now ≡ big_endian 2 29 ++ vector_of 2 key.now) × (length key.now ≡ 32)
-    from_test it read false _ e = absurd (cc only e)
-    from_test it read true fine e =
-        let (group, long) = and_true (eqb it.0 29) (eqb (length it.1.now) 32) fine in
-        let same : it.1 ≡ key = cc only e in
-        subst (λ (key : Slice). (content.now ≡ big_endian 2 29 ++ vector_of 2 key.now) × (length key.now ≡ 32)) same
-          (entry-sound content.now it bytes read ∙ ap (λ n. big_endian 2 n ++ vector_of 2 it.1.now) (equal_number it.0 29 group),
-            equal_number (length it.1.now) 32 long)
-    from_entry : (read : Option (ℕ × Slice)) → share_entry content.now ≡ read
-        → and_then {A = ℕ × Slice} (or_decode_error read)
-            (λ it. cond (eqb it.0 29 && eqb (length it.1.now) 32) (Ok it.1) (Err AlertDescription.IllegalParameter)) ≡ Ok key
-        → (content.now ≡ big_endian 2 29 ++ vector_of 2 key.now) × (length key.now ≡ 32)
-    from_entry None _ e = absurd (cc only e)
-    from_entry (Some it) read e = from_test it read (eqb it.0 29 && eqb (length it.1.now) 32) refl e
+    go : (first second : Bool) → eqb number 0x001D ≡ first → eqb number 0x0017 ≡ second
+        → cond first (Some Group.X25519) (cond second (Some Group.Secp256r1) None) ≡ Some group → number ≡ group_number group
+    go true _ is _ e = (let same : Group.X25519 ≡ group = cc only e in equal_number number 0x001D is ∙ ap group_number same)
+    go false true _ is e = (let same : Group.Secp256r1 ≡ group = cc only e in equal_number number 0x0017 is ∙ ap group_number same)
+    go false false _ _ e = absurd (cc only e)
+
+-- The public key in a key_share extension: one entry, for one of these groups, with as many bytes as its group needs.
+abbrev pub ShareIs : (sent : List Group) (content : List ℕ) → KeyShare → Type 0
+ShareIs sent content share =
+  (content ≡ big_endian 2 (group_number (share_group share)) ++ vector_of 2 (share_key share))
+    × (length (share_key share) ≡ key_size (share_group share)) × (has_group sent (group_number (share_group share)) ≡ true)
+
+made_is : (sent : List Group) (group : Group) (key : List ℕ) → length key ≡ key_size group → has_group sent (group_number group) ≡ true
+    → ShareIs sent (entry_with (group_number group) key) (share_made group key)
+made_is sent Group.X25519 key long known = (refl, long, known)
+made_is sent Group.Secp256r1 key long known = (refl, long, known)
+
+pub share-sound : (sent : List Group) (content : Slice) (share : KeyShare) → Bytes content.now
+    → server_share sent (Some content) ≡ Ok share → ShareIs sent content.now share
+unfolding server_share
+share-sound sent content share bytes h =
+    let (it, read, next) = and_then_ok (or_decode_error (share_entry content.now)) _ share h in
+    let whole = entry-sound content.now it bytes (decode_ok (share_entry content.now) it read) in
+    let (known, made) = cond_ok (has_group sent it.0) _ _ share next in
+    let (group, numbered, last) = then_some (group_numbered it.0) _ share (illegal_ok _ share made) in
+    let number = group_is it.0 group numbered in
+    let (long, is) = cond_some (eqb (length it.1.now) (key_size group)) (share_made group it.1.now) share last in
+    subst (λ (share : KeyShare). ShareIs sent content.now share) is
+      (subst (λ (l : List ℕ). ShareIs sent l (share_made group it.1.now)) (sym (whole ∙ ap (λ n. entry_with n it.1.now) number))
+        (made_is sent group it.1.now (equal_number (length it.1.now) (key_size group) long)
+          (ap (has_group sent) (sym number) ∙ known)))
+
+-- ---- HelloRetryRequest
+
+-- The group that is asked for: it was offered, and no key was sent for it.
+abbrev pub GroupIs : (offered sent : List Group) → Option Slice → Option Group → Type 0
+GroupIs offered sent content None = content ≡ None
+GroupIs offered sent content (Some group) =
+  (inside : Slice) × (content ≡ Some inside) × (inside.now ≡ big_endian 2 (group_number group))
+    × (has_group offered (group_number group) ≡ true) × (has_group sent (group_number group) ≡ false)
+
+not_true : (t : Bool) → not t ≡ true → t ≡ false
+not_true true h = absurd (cc only h)
+not_true false h = refl
+
+pub group-sound : (offered sent : List Group) (content : Option Slice) (group : Option Group)
+    → ((inside : Slice) → content ≡ Some inside → Bytes inside.now) → retry_group offered sent content ≡ Ok group
+    → GroupIs offered sent content group
+unfolding retry_group
+group-sound offered sent None group _ h =
+    subst (λ (g : Option Group). GroupIs offered sent None g) (let same : None ≡ group = cc only h in same) refl
+group-sound offered sent (Some content) group bytes h =
+    let read : Option (ℕ × Slice) = then (number 2 content.now) (λ it. cond (is_empty it.1.now) (Some it) None) in
+    let (it, got, next) = and_then_ok (or_decode_error read) _ group h in
+    let (one, first, whole) = then_some (number 2 content.now) _ it (decode_ok read it got) in
+    let (none, is) = cond_some (is_empty one.1.now) one it whole in
+    let (_, front, _) = sound-2 content.now one (bytes content refl) first in
+    let written : content.now ≡ big_endian 2 it.0 =
+        front ∙ ap (λ l. big_endian 2 one.0 ++ l) (empty_is one.1.now none) ∙ append-nil (big_endian 2 one.0)
+          ∙ ap (λ (p : ℕ × Slice). big_endian 2 p.0) is in
+    let (test, more) = cond_ok (has_group offered it.0 && not (has_group sent it.0)) _ _ group next in
+    let (known, new) = and_true (has_group offered it.0) (not (has_group sent it.0)) test in
+    let (named, numbered, last) = then_some (group_numbered it.0) _ group (illegal_ok _ group more) in
+    let number = group_is it.0 named numbered in
+    let same : Some named ≡ group = cc only last in
+    subst (λ (g : Option Group). GroupIs offered sent (Some content) g) same
+      (content, refl, written ∙ ap (big_endian 2) number, ap (has_group offered) (sym number) ∙ known,
+        ap (has_group sent) (sym number) ∙ not_true (has_group sent it.0) new)
+
+-- The cookie that is sent: at least one byte.
+abbrev pub CookieIs : Option Slice → (cookie : Option Slice) → Type 0
+CookieIs content None = content ≡ None
+CookieIs content (Some cookie) =
+  (inside : Slice) × (content ≡ Some inside) × (inside.now ≡ vector_of 2 cookie.now) × (1 ≤ length cookie.now)
+
+pub cookie-sound : (content cookie : Option Slice) → ((inside : Slice) → content ≡ Some inside → Bytes inside.now)
+    → retry_cookie content ≡ Ok cookie → CookieIs content cookie
+unfolding retry_cookie
+cookie-sound None cookie _ h =
+    subst (λ (c : Option Slice). CookieIs None c) (let same : None ≡ cookie = cc only h in same) refl
+cookie-sound (Some content) cookie bytes h =
+    let (it, first, next) = then_some (vector 2 content.now) _ cookie (decode_ok _ cookie h) in
+    let (_, front, _, _) = vector-sound-2 content.now it (bytes content refl) first in
+    let (some, more) = cond_none (is_empty it.0.now) _ cookie next in
+    let (none, same) = cond_some (is_empty it.1.now) (Some it.0) cookie more in
+    subst (λ (c : Option Slice). CookieIs (Some content) c) same
+      (content, refl,
+        front ∙ ap (λ l. vector_of 2 it.0.now ++ l) (empty_is it.1.now none) ∙ append-nil (vector_of 2 it.0.now),
+        some_is it.0.now some)
+
+-- ---- EncryptedExtensions
+
+pub name_none : (content : Slice) → name_problem (Some content) ≡ None → content.now ≡ []
+name_none content h = empty_is content.now (fine_if (is_empty content.now) _ _ h).0
+
+-- supported_groups: one group or more, 2 bytes each, and nothing after them.
+pub groups-sound : (content : Slice) → Bytes content.now → groups_problem (Some content) ≡ None
+    → (list : List ℕ) × (content.now ≡ vector_of 2 list) × (2 ≤ length list) × (length list % 2 ≡ 0)
+unfolding groups_problem
+groups-sound content bytes h = go (vector 2 content.now) refl h
+  where
+    go : (read : Option (Slice × Slice)) → vector 2 content.now ≡ read
+        → elim read [
+              None ↦ Some AlertDescription.DecodeError
+            | Some (list, rest) ↦
+              cond (is_empty rest.now && (leb 2 (length list.now) && eqb (length list.now % 2) 0)) None
+                (Some AlertDescription.DecodeError)
+          ] ≡ None
+        → (list : List ℕ) × (content.now ≡ vector_of 2 list) × (2 ≤ length list) × (length list % 2 ≡ 0)
+    go None _ e = absurd (cc only e)
+    go (Some (list, rest)) read e =
+        let (test, _) = fine_if (is_empty rest.now && (leb 2 (length list.now) && eqb (length list.now % 2) 0)) _ _ e in
+        let (none, more) = and_true (is_empty rest.now) (leb 2 (length list.now) && eqb (length list.now % 2) 0) test in
+        let (some, even) = and_true (leb 2 (length list.now)) (eqb (length list.now % 2) 0) more in
+        let (_, front, _, _) = vector-sound-2 content.now (list, rest) bytes read in
+        (list.now,
+          front ∙ ap (λ l. vector_of 2 list.now ++ l) (empty_is rest.now none) ∙ append-nil (vector_of 2 list.now),
+          grind only some, equal_number (length list.now % 2) 0 even)
 
 pub name-sound : (content : List ℕ) (name : Slice) → Bytes content → protocol_name content ≡ Some name
     → content ≡ vector_of 2 (vector_of 1 name.now)

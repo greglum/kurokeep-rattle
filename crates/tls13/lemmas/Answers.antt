@@ -1,82 +1,180 @@
--- What a ServerHello must be to be accepted.
+-- What a ServerHello or a HelloRetryRequest must be to be accepted: RFC 8446, sections 4.1.3, 4.1.4, 4.2.1 and 4.2.8.
 
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
-from Rattle.tls13.specs.Extensions use extensions_problem, found
+from Rattle.tls13.specs.Extensions use extensions_of, extensions_problem, found, has_duplicate
+from Rattle.tls13.specs.Groups use group_number, server_share, share_group
 from Rattle.tls13.specs.Hello use
-    answered, hello, hello_problem, is_downgrade, is_older, place_of, server_hello, suite_numbered, version_problem
-from Rattle.tls13.specs.Lemmas.Steps use same_bytes_is
-from Rattle.tls13.specs.Reading use and_then, or_decode_error, same_bytes, unless
-from Rattle.tls13.types use AlertDescription, Answer, HelloFields, Place, Suite
+    answered, chosen_suite, hello, hello_of, hello_problem, is_absent, is_downgrade, is_retry, retried, retry_random,
+    retry_request, selected_problem, server_hello, server_hello_after_retry, shares_after, suite_number, suite_numbered
+from Rattle.tls13.specs.Lemmas.Contents use CookieIs, GroupIs, ShareIs, cookie-sound, group-sound, share-sound, version-sound
 from Rattle.tls13.specs.Lemmas.Frames use Passed, extensions-passed
+from Rattle.tls13.specs.Lemmas.Hello use HelloFits, hello-bytes, hello-sound
+from Rattle.tls13.specs.Lemmas.Inside use found_bytes
+from Rattle.tls13.specs.Lemmas.Lists use Bytes
+from Rattle.tls13.specs.Lemmas.Steps use
+    and_then_ok, cond_not_ok, cond_ok, decode_ok, equal_number, fine_both, fine_if, fine_unless, illegal_ok, same_bytes_is, unless_ok
+from Rattle.tls13.specs.Reading use Slice, or_decode_error, same_bytes
+from Rattle.tls13.types use AlertDescription, Answer, Group, HelloFields, KeyShare, Offered, Place, RetryRequest, Suite
+from std.Path use ap, subst, sym, ◌∙◌
 
--- ---- ServerHello
+-- ---- What both have to be
 
--- A server that knows TLS 1.3 but chose an older version is refused with "illegal_parameter".
-pub downgrade-refused : (offered session_id body : List ℕ) (h : HelloFields) → hello body ≡ Some h → is_older h ≡ true
-    → is_downgrade h.random.now ≡ true → server_hello offered session_id body ≡ Err AlertDescription.IllegalParameter
-unfolding server_hello hello_problem
-downgrade-refused offered session_id body h read older downgrade = grind
+-- The body is the encoding of these fields.
+abbrev pub Written : (body : List ℕ) → HelloFields → Type 0
+Written body h = HelloFits h × (body ≡ hello_of h)
 
-problem_none : (place : Place) (offered session_id : List ℕ) (h : HelloFields) → hello_problem place offered session_id h ≡ None
-    → (is_older h ≡ false) × (extensions_problem place offered h.extensions ≡ None) × (h.session_id.now ≡ session_id)
-      × (h.compression ≡ 0) × (version_problem (found h.extensions 43) ≡ None)
-unfolding hello_problem
-problem_none place offered session_id h none =
-    go (is_older h) (is_downgrade h.random.now) (extensions_problem place offered h.extensions)
-      (same_bytes h.session_id.now session_id) (eqb h.compression 0) refl refl refl refl none
+-- TLS 1.3 is selected, with only extensions that were asked for and are in their place, the legacy_session_id that was
+-- sent, no compression, and one of the three suites.
+abbrev pub Checked : Place → Offered → HelloFields → Suite → Type 0
+Checked place offered h suite =
+  (selected : Slice) × (found h.extensions 43 ≡ Some selected) × (selected.now ≡ [ 3, 4 ]) × (h.version ≢ 0x0300)
+    × Passed place offered.extensions.now h.extensions × (h.session_id.now ≡ offered.session_id.now) × (h.compression ≡ 0)
+    × (h.suite ≡ suite_number suite)
+
+suite_is : (number : ℕ) (suite : Suite) → suite_numbered number ≡ Some suite → number ≡ suite_number suite
+suite_is number suite h = go (eqb number 0x1301) (eqb number 0x1302) (eqb number 0x1303) refl refl refl h
   where
-    go : (older downgrade : Bool) (problem : Option AlertDescription) (echo plain : Bool) → is_older h ≡ older
-        → extensions_problem place offered h.extensions ≡ problem → same_bytes h.session_id.now session_id ≡ echo
-        → eqb h.compression 0 ≡ plain
-        → cond older
-            (cond downgrade (Some AlertDescription.IllegalParameter) (Some AlertDescription.ProtocolVersion))
-            (elim problem [
-                Some alert ↦ Some alert
-              | None ↦
-                cond echo (cond plain (version_problem (found h.extensions 43)) (Some AlertDescription.IllegalParameter))
-                  (Some AlertDescription.IllegalParameter)
-            ]) ≡ None
-        → (is_older h ≡ false) × (extensions_problem place offered h.extensions ≡ None) × (h.session_id.now ≡ session_id)
-          × (h.compression ≡ 0) × (version_problem (found h.extensions 43) ≡ None)
-    go true true problem echo plain _ _ _ _ e = absurd (cc only e)
-    go true false problem echo plain _ _ _ _ e = absurd (cc only e)
-    go false downgrade (Some alert) echo plain _ _ _ _ e = absurd (cc only e)
-    go false downgrade None false plain _ _ _ _ e = absurd (cc only e)
-    go false downgrade None true false _ _ _ _ e = absurd (cc only e)
-    go false downgrade None true true new clean echo plain e =
-        (new, clean, same_bytes_is h.session_id.now session_id echo, grind only plain, e)
+    go : (a b c : Bool) → eqb number 0x1301 ≡ a → eqb number 0x1302 ≡ b → eqb number 0x1303 ≡ c
+        → cond a (Some Suite.Aes128GcmSha256) (cond b (Some Suite.Aes256GcmSha384) (cond c (Some Suite.ChaCha20Poly1305Sha256) None))
+          ≡ Some suite
+        → number ≡ suite_number suite
+    go true _ _ is _ _ e =
+        (let same : Suite.Aes128GcmSha256 ≡ suite = cc only e in equal_number number 0x1301 is ∙ ap suite_number same)
+    go false true _ _ is _ e =
+        (let same : Suite.Aes256GcmSha384 ≡ suite = cc only e in equal_number number 0x1302 is ∙ ap suite_number same)
+    go false false true _ _ is e =
+        (let same : Suite.ChaCha20Poly1305Sha256 ≡ suite = cc only e in equal_number number 0x1303 is ∙ ap suite_number same)
+    go false false false _ _ _ e = absurd (cc only e)
 
--- What an accepted ServerHello or HelloRetryRequest must be: TLS 1.3, with only extensions that were asked for and are
--- in their place, the legacy_session_id that was sent, no compression, and one of the three suites.
-abbrev pub Accepted : (offered session_id body : List ℕ) (answer : Answer) → Type 0
-Accepted offered session_id body answer =
-  (h : HelloFields) × (suite : Suite) × (hello body ≡ Some h) × (is_older h ≡ false)
-    × Passed (place_of h) offered h.extensions × (h.session_id.now ≡ session_id) × (h.compression ≡ 0)
-    × (version_problem (found h.extensions 43) ≡ None) × (suite_numbered h.suite ≡ Some suite) × (answered h suite ≡ Ok answer)
-
-pub hello-accepted : (offered session_id body : List ℕ) (answer : Answer) → server_hello offered session_id body ≡ Ok answer
-    → Accepted offered session_id body answer
-unfolding server_hello
-hello-accepted offered session_id body answer is = from_fields (hello body) refl is
+checked : (place : Place) (offered : Offered) (h : HelloFields) (suite : Suite) → chosen_suite place offered h ≡ Ok suite
+    → Checked place offered h suite
+unfolding chosen_suite hello_problem
+checked place offered h suite is =
+    let (fine, named) = unless_ok (hello_problem place offered.extensions.now offered.session_id.now h) _ suite is in
+    go (found h.extensions 43) refl (suite_is h.suite suite (illegal_ok (suite_numbered h.suite) suite named)) fine
   where
-    from_suite : (h : HelloFields) → hello body ≡ Some h → (problem : Option AlertDescription) (suite : Option Suite)
-        → hello_problem (place_of h) offered session_id h ≡ problem → suite_numbered h.suite ≡ suite
-        → unless problem (elim suite [ None ↦ Err AlertDescription.IllegalParameter | Some suite ↦ answered h suite ]) ≡ Ok answer
-        → Accepted offered session_id body answer
-    from_suite h read (Some alert) suite _ _ e = absurd (cc only e)
-    from_suite h read None None _ _ e = absurd (cc only e)
-    from_suite h read None (Some suite) fine numbered e =
-        let (new, clean, same, plain, version) = problem_none (place_of h) offered session_id h fine in
-        (h, suite, read, new, extensions-passed (place_of h) offered h.extensions clean, same, plain, version, numbered, e)
-    from_fields : (fields : Option HelloFields) → hello body ≡ fields
-        → and_then (or_decode_error fields) (λ h. unless (hello_problem (place_of h) offered session_id h)
-            (elim (suite_numbered h.suite) [ None ↦ Err AlertDescription.IllegalParameter | Some suite ↦ answered h suite ]))
-          ≡ Ok answer
-        → Accepted offered session_id body answer
-    from_fields None _ e = absurd (cc only e)
-    from_fields (Some h) read e =
-        from_suite h read (hello_problem (place_of h) offered session_id h) (suite_numbered h.suite) refl refl e
+    go : (o : Option Slice) → found h.extensions 43 ≡ o → h.suite ≡ suite_number suite
+        → elim o [
+              None ↦
+              cond (is_downgrade h.random.now) (Some AlertDescription.IllegalParameter) (Some AlertDescription.ProtocolVersion)
+            | Some selected ↦ selected_problem place offered.extensions.now offered.session_id.now h selected.now
+          ] ≡ None
+        → Checked place offered h suite
+    go None _ _ e = absurd (cc only (fine_if (is_downgrade h.random.now) _ _ e).1)
+    go (Some selected) there named e =
+        let (version, e1) = fine_unless (eqb h.version 0x0300) _ _ e in
+        let (_, e2) = fine_unless (has_duplicate h.extensions) _ _ e1 in
+        let (new, e3) = fine_both _ _ e2 in
+        let (clean, e4) = fine_both (extensions_problem place offered.extensions.now h.extensions) _ e3 in
+        let (echo, e5) = fine_if (same_bytes h.session_id.now offered.session_id.now) _ _ e4 in
+        let (plain, _) = fine_if (eqb h.compression 0) _ _ e5 in
+        (selected, there, version-sound selected.now new, (λ same. grind only (version, same)),
+          extensions-passed place offered.extensions.now h.extensions clean,
+          same_bytes_is h.session_id.now offered.session_id.now echo, equal_number h.compression 0 plain, named)
+
+inside : (body : List ℕ) (h : HelloFields) (number : ℕ) → Bytes body → Written body h
+    → (content : Slice) → found h.extensions number ≡ Some content → Bytes content.now
+inside body h number bytes (fits, whole) content there =
+    found_bytes h.extensions number content (hello-bytes h fits (subst Bytes whole bytes)) there
+
+-- The key_share extension of a ServerHello has this public key and nothing else.
+abbrev pub ShareIn : (sent : List Group) → HelloFields → KeyShare → Type 0
+ShareIn sent h share = (content : Slice) × (found h.extensions 51 ≡ Some content) × ShareIs sent content.now share
+
+share_in : (sent : List Group) (h : HelloFields) (share : KeyShare)
+    → ((content : Slice) → found h.extensions 51 ≡ Some content → Bytes content.now)
+    → server_share sent (found h.extensions 51) ≡ Ok share → ShareIn sent h share
+unfolding server_share
+share_in sent h share bytes is = go (found h.extensions 51) refl is
+  where
+    go : (o : Option Slice) → found h.extensions 51 ≡ o → server_share sent o ≡ Ok share → ShareIn sent h share
+    go None _ e = absurd (cc only e)
+    go (Some content) there e = (content, there, share-sound sent content share (bytes content there) e)
+
+-- ---- The answer to the first ClientHello
+
+abbrev pub Accepted : Offered → (body : List ℕ) → Answer → Type 0
+Accepted offered body (Answer.Chosen suite share) =
+  (h : HelloFields) × Written body h × (h.random.now ≢ retry_random) × Checked Place.InServerHello offered h suite
+    × ShareIn offered.shares.now h share
+Accepted offered body (Answer.Retry request) =
+  (h : HelloFields) × Written body h × (h.random.now ≡ retry_random) × Checked Place.InRetry offered h request.suite
+    × CookieIs (found h.extensions 44) request.cookie
+    × GroupIs offered.groups.now offered.shares.now (found h.extensions 51) request.group
+    × ((is_absent request.cookie && is_absent request.group) ≡ false)
+
+not_retry : (h : HelloFields) → is_retry h ≡ false → h.random.now ≢ retry_random
+not_retry h no_retry same =
+    let yes_retry : is_retry h ≡ true = ap (λ l. same_bytes l retry_random) same in
+    absurd (cc only (no_retry, yes_retry))
+
+pub hello-accepted : (offered : Offered) (body : List ℕ) (answer : Answer) → Bytes body → server_hello offered body ≡ Ok answer
+    → Accepted offered body answer
+unfolding server_hello retry_request
+hello-accepted offered body answer bytes is =
+    let (h, got, next) = and_then_ok (or_decode_error (hello body)) _ answer is in
+    let written = hello-sound body h bytes (decode_ok (hello body) h got) in
+    go h written (is_retry h) refl next
+  where
+    go : (h : HelloFields) → Written body h → (retry : Bool) → is_retry h ≡ retry
+        → cond retry (retried offered h) (answered offered h) ≡ Ok answer → Accepted offered body answer
+    go h written true same e =
+        let (suite, fine, e1) = and_then_ok (chosen_suite Place.InRetry offered h) _ answer e in
+        let (request, asked, e2) =
+            and_then_ok (retry_request offered.groups.now offered.shares.now suite h.extensions) _ answer e1 in
+        let (cookie, one, e3) = and_then_ok _ _ request asked in
+        let (group, other, e4) = and_then_ok _ _ request e3 in
+        let (some, made) = cond_not_ok (is_absent cookie && is_absent group) _ _ request e4 in
+        let request_is : record { suite = suite; group = group; cookie = cookie } ≡ request = cc only made in
+        let answer_is : Answer.Retry request ≡ answer = cc only e2 in
+        subst (Accepted offered body) (ap Answer.Retry request_is ∙ answer_is)
+          (h, written, same_bytes_is h.random.now retry_random same, checked Place.InRetry offered h suite fine,
+            cookie-sound (found h.extensions 44) cookie (inside body h 44 bytes written) one,
+            group-sound offered.groups.now offered.shares.now (found h.extensions 51) group (inside body h 51 bytes written) other,
+            some)
+    go h written false other e =
+        let (suite, fine, e1) = and_then_ok (chosen_suite Place.InServerHello offered h) _ answer e in
+        let (share, sent, e2) = and_then_ok (server_share offered.shares.now (found h.extensions 51)) _ answer e1 in
+        let answer_is : Answer.Chosen suite share ≡ answer = cc only e2 in
+        subst (Accepted offered body) answer_is
+          (h, written, not_retry h other, checked Place.InServerHello offered h suite fine,
+            share_in offered.shares.now h share (inside body h 51 bytes written) sent)
+
+-- ---- The answer to the second ClientHello
+
+-- The suite is that of the HelloRetryRequest, and so is the group, if it asked for one.
+abbrev pub AcceptedAfter : Offered → RetryRequest → (body : List ℕ) → Suite → KeyShare → Type 0
+AcceptedAfter offered retry body suite share =
+  (h : HelloFields) × Written body h × (h.random.now ≢ retry_random) × Checked Place.InServerHello offered h suite
+    × (suite_number suite ≡ suite_number retry.suite) × ShareIn (shares_after offered.shares.now retry.group) h share
+
+pub hello-accepted-after_retry : (offered : Offered) (retry : RetryRequest) (body : List ℕ) (suite : Suite) (share : KeyShare)
+    → Bytes body → server_hello_after_retry offered retry body ≡ Ok (suite, share)
+    → AcceptedAfter offered retry body suite share
+unfolding server_hello_after_retry
+hello-accepted-after_retry offered retry body suite share bytes is =
+    let sent = shares_after offered.shares.now retry.group in
+    let (h, got, e0) = and_then_ok (or_decode_error (hello body)) _ (suite, share) is in
+    let written = hello-sound body h bytes (decode_ok (hello body) h got) in
+    let (other, e1) = cond_not_ok (is_retry h) _ _ (suite, share) e0 in
+    let (chosen, fine, e2) = and_then_ok (chosen_suite Place.InServerHello offered h) _ (suite, share) e1 in
+    let (same, e3) = cond_ok (eqb (suite_number chosen) (suite_number retry.suite)) _ _ (suite, share) e2 in
+    let (key, read, e4) = and_then_ok (server_share sent (found h.extensions 51)) _ (suite, share) e3 in
+    let pair : (chosen, key) ≡ (suite, share) = cc only e4 in
+    subst (λ (it : Suite × KeyShare). AcceptedAfter offered retry body it.0 it.1) pair
+      (h, written, not_retry h other, checked Place.InServerHello offered h chosen fine,
+        equal_number (suite_number chosen) (suite_number retry.suite) same, share_in sent h key (inside body h 51 bytes written) read)
+
+-- If a group was asked for, the public key is for that one.
+pub group-kept : (shares : List Group) (group : Group) (h : HelloFields) (share : KeyShare)
+    → ShareIn (shares_after shares (Some group)) h share → group_number (share_group share) ≡ group_number group
+group-kept shares group h share (_, _, (_, _, known)) = go (eqb (group_number group) (group_number (share_group share))) refl known
+  where
+    go : (same : Bool) → eqb (group_number group) (group_number (share_group share)) ≡ same → (same || false) ≡ true
+        → group_number (share_group share) ≡ group_number group
+    go true is _ = sym (equal_number (group_number group) (group_number (share_group share)) is)
+    go false _ e = absurd (cc only e)

@@ -1,0 +1,155 @@
+-- A ServerHello of an older version, with extensions or without them: RFC 8446, sections 4.1.3 and 4.2.1, and appendices
+-- D.1 and D.5.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.tls13.specs.Extensions use found
+from Rattle.tls13.specs.Groups use or_illegal
+from Rattle.tls13.specs.Hello use
+    answered, answered_after, chosen_suite, current_problem, fields_of, hello, hello_of, hello_problem, is_downgrade, is_retry, retried, retry_random,
+    selected_problem, server_hello, server_hello_after_retry, suite_numbered
+from Rattle.tls13.specs.Lemmas.Hello use HelloFits, hello-written
+from Rattle.tls13.specs.Lemmas.Steps use same_bytes_is
+from Rattle.tls13.specs.Reading use Slice, and_then, or_decode_error, ref, unless, vector_of
+from Rattle.tls13.types use AlertDescription, HelloFields, Offered, Place, RetryRequest
+from std.Path use ap, sym, ◌∙◌
+
+-- ---- An alert for the fields is the answer
+
+then_err : {A B : Type 0} (r : Result A AlertDescription) (next : A → Result B AlertDescription) (alert : AlertDescription)
+    → r ≡ Err alert → and_then r next ≡ Err alert
+then_err r next alert is = ap (λ r. and_then r next) is
+
+chosen_err : (place : Place) (offered : Offered) (h : HelloFields) (alert : AlertDescription)
+    → hello_problem place offered.extensions.now offered.session_id.now h ≡ Some alert → chosen_suite place offered h ≡ Err alert
+unfolding chosen_suite
+chosen_err place offered h alert is = ap (λ o. unless o (or_illegal (suite_numbered h.suite))) is
+
+refused : (offered : Offered) (body : List ℕ) (h : HelloFields) (alert : AlertDescription) → hello body ≡ Some h
+    → ((place : Place) → hello_problem place offered.extensions.now offered.session_id.now h ≡ Some alert)
+    → server_hello offered body ≡ Err alert
+unfolding server_hello
+refused offered body h alert read problem =
+    ap (λ o. and_then (or_decode_error o) (λ h. cond (is_retry h) (retried offered h) (answered offered h))) read ∙ go (is_retry h)
+  where
+    go : (retry : Bool) → cond retry (retried offered h) (answered offered h) ≡ Err alert
+    go true = then_err (chosen_suite Place.InRetry offered h) _ alert (chosen_err Place.InRetry offered h alert (problem Place.InRetry))
+    go false =
+        then_err (chosen_suite Place.InServerHello offered h) _ alert
+          (chosen_err Place.InServerHello offered h alert (problem Place.InServerHello))
+
+refused_after : (offered : Offered) (retry : RetryRequest) (body : List ℕ) (h : HelloFields) (alert : AlertDescription)
+    → hello body ≡ Some h → is_retry h ≡ false
+    → hello_problem Place.InServerHello offered.extensions.now offered.session_id.now h ≡ Some alert
+    → server_hello_after_retry offered retry body ≡ Err alert
+unfolding server_hello_after_retry
+refused_after offered retry body h alert read other problem =
+    ap (λ o. and_then (or_decode_error o)
+          (λ h. cond (is_retry h) (Err AlertDescription.UnexpectedMessage) (answered_after offered retry h))) read
+      ∙ ap (λ b. cond b (Err AlertDescription.UnexpectedMessage) (answered_after offered retry h)) other
+      ∙ then_err (chosen_suite Place.InServerHello offered h) _ alert (chosen_err Place.InServerHello offered h alert problem)
+
+-- ---- Without supported_versions
+
+-- The end of the random value decides which alert it is.
+abbrev pub older_alert : (random : List ℕ) → AlertDescription
+older_alert random = cond (is_downgrade random) AlertDescription.IllegalParameter AlertDescription.ProtocolVersion
+
+older_problem : (place : Place) (offered session_id : List ℕ) (h : HelloFields) → found h.extensions 43 ≡ None
+    → hello_problem place offered session_id h ≡ Some (older_alert h.random.now)
+unfolding hello_problem
+older_problem place offered session_id h none =
+    ap (λ (o : Option Slice). elim o [
+          None ↦ cond (is_downgrade h.random.now) (Some AlertDescription.IllegalParameter) (Some AlertDescription.ProtocolVersion)
+        | Some selected ↦ selected_problem place offered session_id h selected.now
+      ]) none ∙ go (is_downgrade h.random.now)
+  where
+    go : (down : Bool) → cond down (Some AlertDescription.IllegalParameter) (Some AlertDescription.ProtocolVersion)
+        ≡ Some (cond down AlertDescription.IllegalParameter AlertDescription.ProtocolVersion)
+    go true = refl
+    go false = refl
+
+-- Any body without supported_versions is refused, and the alert depends on the random value only.
+pub older-refused : (offered : Offered) (body : List ℕ) (h : HelloFields) → hello body ≡ Some h → found h.extensions 43 ≡ None
+    → server_hello offered body ≡ Err (older_alert h.random.now)
+older-refused offered body h read none =
+    refused offered body h (older_alert h.random.now) read
+      (λ place. older_problem place offered.extensions.now offered.session_id.now h none)
+
+-- "TLS 1.3 clients receiving a ServerHello indicating TLS 1.2 or below MUST check that the last 8 bytes are not equal to
+-- either of these values" and abort with "illegal_parameter" if they are.
+pub downgrade-refused : (offered : Offered) (body : List ℕ) (h : HelloFields) → hello body ≡ Some h
+    → found h.extensions 43 ≡ None → is_downgrade h.random.now ≡ true
+    → server_hello offered body ≡ Err AlertDescription.IllegalParameter
+downgrade-refused offered body h read none down =
+    older-refused offered body h read none
+      ∙ ap (λ b. Err (cond b AlertDescription.IllegalParameter AlertDescription.ProtocolVersion)) down
+
+-- The same after a HelloRetryRequest: a random value with that end is not the one of a HelloRetryRequest.
+pub downgrade-refused-after_retry : (offered : Offered) (retry : RetryRequest) (body : List ℕ) (h : HelloFields)
+    → hello body ≡ Some h → found h.extensions 43 ≡ None → is_downgrade h.random.now ≡ true
+    → server_hello_after_retry offered retry body ≡ Err AlertDescription.IllegalParameter
+downgrade-refused-after_retry offered retry body h read none down =
+    refused_after offered retry body h AlertDescription.IllegalParameter read (go (is_retry h) refl)
+      (older_problem Place.InServerHello offered.extensions.now offered.session_id.now h none
+        ∙ ap (λ b. Some (cond b AlertDescription.IllegalParameter AlertDescription.ProtocolVersion)) down)
+  where
+    go : (retry : Bool) → is_retry h ≡ retry → is_retry h ≡ false
+    go false is = is
+    go true is =
+        let plain : is_downgrade h.random.now ≡ false = ap is_downgrade (same_bytes_is h.random.now retry_random is) in
+        absurd (cc only (down, plain))
+
+-- A ServerHello of TLS 1.2 or less may end after the compression method (RFC 5246, section 7.4.1.3). Such a body is refused
+-- like any other without supported_versions, whatever its version is.
+pub extensionless-refused : (offered : Offered) (version suite compression : ℕ) (random session_id : List ℕ) → version < 65536
+    → length random ≡ 32 → length session_id ≤ 32 → suite < 65536 → compression < 256
+    → server_hello offered
+        (big_endian 2 version ++ (random ++ (vector_of 1 session_id ++ (big_endian 2 suite ++ big_endian 1 compression))))
+      ≡ Err (cond (is_downgrade random) AlertDescription.IllegalParameter AlertDescription.ProtocolVersion)
+extensionless-refused offered version suite compression random session_id fits1 fits2 fits3 fits4 fits5 =
+    let h = fields_of version (ref random) (ref session_id) suite compression false [] in
+    older-refused offered (hello_of h) h (hello-written h (fits1, fits2, fits3, fits4, fits5, ((λ _. refl), _, omega))) refl
+
+-- ---- With supported_versions
+
+chosen_is : (place : Place) (offered session_id : List ℕ) (h : HelloFields) (selected : Slice) → found h.extensions 43 ≡ Some selected
+    → hello_problem place offered session_id h ≡ selected_problem place offered session_id h selected.now
+unfolding hello_problem
+chosen_is place offered session_id h selected there =
+    ap (λ (o : Option Slice). elim o [
+          None ↦ cond (is_downgrade h.random.now) (Some AlertDescription.IllegalParameter) (Some AlertDescription.ProtocolVersion)
+        | Some selected ↦ selected_problem place offered session_id h selected.now
+      ]) there
+
+-- SSL 3.0 "MUST NOT be negotiated for any reason" (appendix D.5): the version 0x0300 is "protocol_version".
+pub ssl3-refused : (offered : Offered) (body : List ℕ) (h : HelloFields) (selected : Slice) → hello body ≡ Some h
+    → found h.extensions 43 ≡ Some selected → h.version ≡ 0x0300
+    → server_hello offered body ≡ Err AlertDescription.ProtocolVersion
+ssl3-refused offered body h selected read there old =
+    let test : eqb h.version 0x0300 ≡ true = grind only old in
+    refused offered body h AlertDescription.ProtocolVersion read (λ place.
+      chosen_is place offered.extensions.now offered.session_id.now h selected there
+        ∙ ap (λ b. cond b (Some AlertDescription.ProtocolVersion)
+              (current_problem place offered.extensions.now offered.session_id.now h selected.now)) test)
+
+-- The same fields with another legacy_version and another random value.
+abbrev pub with_legacy : (version : ℕ) (random : Slice) → HelloFields → HelloFields
+with_legacy version random h = fields_of version random h.session_id h.suite h.compression h.extended h.extensions
+
+-- "If this extension is present, clients MUST ignore the ServerHello.legacy_version value". So any other version than
+-- 0x0300 gives the same answer. And so does any random value, with the end that says "downgrade" or without it.
+pub legacy-ignored : (place : Place) (offered session_id : List ℕ) (h : HelloFields) (selected random : Slice) (version : ℕ)
+    → found h.extensions 43 ≡ Some selected → h.version ≢ 0x0300 → version ≢ 0x0300
+    → hello_problem place offered session_id (with_legacy version random h) ≡ hello_problem place offered session_id h
+legacy-ignored place offered session_id h selected random version there this other =
+    let one : eqb version 0x0300 ≡ false = grind only other in
+    let two : eqb h.version 0x0300 ≡ false = grind only this in
+    chosen_is place offered session_id (with_legacy version random h) selected there
+      ∙ ap (λ b. cond b (Some AlertDescription.ProtocolVersion) (current_problem place offered session_id h selected.now))
+          (one ∙ sym two)
+      ∙ sym (chosen_is place offered session_id h selected there)

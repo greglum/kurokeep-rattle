@@ -1,0 +1,143 @@
+//! The groups for the key exchange and their public keys (RFC 8446, sections 4.2.7 and 4.2.8). Whether a public key is a
+//! good one is for the caller to check.
+
+use crate::read::{number16, vector16};
+use crate::secrets::{bytes32, bytes65};
+use crate::{AlertDescription, Group, KeyShare};
+
+/// NamedGroup (section 4.2.7).
+#[total]
+pub(crate) fn group_number(group: Group) -> u16
+    ensures { result ≡ specs.group_number group }
+{
+    match group {
+        Group::X25519 => 0x001D,
+        Group::Secp256r1 => 0x0017,
+    }
+}
+
+#[total]
+fn group_numbered(number: u16) -> Option<Group>
+    ensures { result ≡ specs.group_numbered number }
+{
+    if number == 0x001D {
+        return Some(Group::X25519);
+    }
+    if number == 0x0017 {
+        return Some(Group::Secp256r1);
+    }
+    None
+}
+
+#[total]
+pub(crate) fn share_group(share: &KeyShare) -> Group
+    ensures { result ≡ specs.share_group share.now }
+{
+    match share {
+        KeyShare::X25519(_) => Group::X25519,
+        KeyShare::Secp256r1(_) => Group::Secp256r1,
+    }
+}
+
+#[total]
+pub(crate) fn share_key(share: &KeyShare) -> &[u8]
+    ensures { result.now ≡ specs.share_key share.now }
+    ensures short { length result.now ≤ 65 }
+{
+    match share {
+        KeyShare::X25519(key) => key,
+        KeyShare::Secp256r1(key) => key,
+    }
+}
+
+/// Whether the group with this number is in the list.
+#[total]
+fn has_group(list: &[Group], number: u16) -> bool
+    ensures { result ≡ specs.has_group list.now number }
+{
+    let mut i: usize = 0;
+    while i < list.len() {
+        if group_number(list[i]) == number {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// KeyShareEntry: the group and the key. The key has at least one byte, and nothing follows it.
+#[total]
+fn share_entry(content: &[u8]) -> Option<(u16, &[u8])>
+    ensures { result ≡ specs.share_entry content.now }
+{
+    let Some((group, rest)) = number16(content) else { return None };
+    let Some((key, rest)) = vector16(rest) else { return None };
+    if key.len() == 0 {
+        return None;
+    }
+    if rest.len() != 0 {
+        return None;
+    }
+    Some((group, key))
+}
+
+/// A key for this group, if it has the right length.
+#[total]
+fn share_of(group: Group, key: &[u8]) -> Option<KeyShare>
+    ensures { result ≡ specs.share_of group key.now }
+{
+    match group {
+        Group::X25519 => {
+            if key.len() != 32 {
+                return None;
+            }
+            Some(KeyShare::X25519(bytes32(key)))
+        }
+        Group::Secp256r1 => {
+            if key.len() != 65 {
+                return None;
+            }
+            Some(KeyShare::Secp256r1(bytes65(key)))
+        }
+    }
+}
+
+/// Section 4.2.8: the server's public key, which has to be for one of the groups that the client sent a key for.
+#[total]
+pub(crate) fn server_share(sent: &[Group], content: Option<&[u8]>) -> Result<KeyShare, AlertDescription>
+    ensures { result ≡ specs.server_share sent.now content }
+{
+    let Some(content) = content else { return Err(AlertDescription::MissingExtension) };
+    let Some((number, key)) = share_entry(content) else { return Err(AlertDescription::DecodeError) };
+    if !has_group(sent, number) {
+        return Err(AlertDescription::IllegalParameter);
+    }
+    let Some(group) = group_numbered(number) else { return Err(AlertDescription::IllegalParameter) };
+    let Some(share) = share_of(group, key) else { return Err(AlertDescription::IllegalParameter) };
+    Ok(share)
+}
+
+/// Section 4.2.8: the group that a HelloRetryRequest asks for. It has to be one that the client offered and sent no key
+/// for.
+#[total]
+pub(crate) fn retry_group(
+    offered: &[Group],
+    sent: &[Group],
+    content: Option<&[u8]>,
+) -> Result<Option<Group>, AlertDescription>
+    ensures { result ≡ specs.retry_group offered.now sent.now content }
+{
+    let Some(content) = content else { return Ok(None) };
+    let Some((number, rest)) = number16(content) else { return Err(AlertDescription::DecodeError) };
+    if rest.len() != 0 {
+        return Err(AlertDescription::DecodeError);
+    }
+    if !has_group(offered, number) {
+        return Err(AlertDescription::IllegalParameter);
+    }
+    if has_group(sent, number) {
+        return Err(AlertDescription::IllegalParameter);
+    }
+    let Some(group) = group_numbered(number) else { return Err(AlertDescription::IllegalParameter) };
+    Ok(Some(group))
+}

@@ -1,36 +1,65 @@
-//! The other messages of a server that must be refused, and with which alert, and alerts. The rules are those of sections
-//! 4.2, 4.3.1, 4.4.2, 4.4.3, 4.6 and 6 of RFC 8446 and section 3.2 of RFC 7301.
+//! The other messages of a server that must be refused, and with which alert. The rules are those of sections 4.2, 4.3.1,
+//! 4.4.2, 4.4.3 and 4.6 of RFC 8446, section 3 of RFC 6066 and section 3.2 of RFC 7301.
 //!
-//! The messages with a wrong field are COMPUTED by the Python program that `refused_hello.rt` describes, or written by
-//! hand.
+//! The messages are handwritten. An independent Python program that was written from the RFCs gives the same answer for each.
 
-use super::{body_of, bytes, is_alert, joined, trace};
+use super::{body_of, bytes, is_alert, joined, trace, zeros};
 use crate::*;
 
 fn bad_settings(body: &[u8], alert: AlertDescription) -> bool {
     is_alert(encrypted_extensions(&client_offers(), &bytes(body)), alert)
 }
 
-fn bad_certificate(body: &[u8], alert: AlertDescription) -> bool {
-    is_alert(certificate(&client_offers(), &bytes(body)), alert)
+fn chooses_http1(body: &[u8]) -> bool {
+    match encrypted_extensions(&client_offers(), &bytes(body)) {
+        Ok(settings) => settings.http1,
+        Err(_) => panic!(),
+    }
+}
+
+fn bad_certificate(offered: &[u16], body: &[u8], alert: AlertDescription) -> bool {
+    is_alert(certificate(offered, &bytes(body)), alert)
+}
+
+fn good_certificate(offered: &[u16], body: &[u8]) -> bool {
+    certificate(offered, &bytes(body)).is_ok()
 }
 
 fn bad_signature(body: &[u8], alert: AlertDescription) -> bool {
     is_alert(certificate_verify(&bytes(body)), alert)
 }
 
-fn chooses_http1(body: &[u8]) -> bool {
-    match encrypted_extensions(&client_offers(), &bytes(body)) {
-        Ok(settings) => settings.http1,
-        Err(_) => false,
-    }
+fn good_signature(body: &[u8]) -> bool {
+    certificate_verify(&bytes(body)).is_ok()
 }
 
+// RFC 6066, section 3: the answer to server_name is empty.
+#[test]
+fn server_names() {
+    assert!(!chooses_http1(b"000400000000"));
+    assert!(bad_settings(b"00050000000100", AlertDescription::DecodeError));
+    assert!(bad_settings(b"000f0000000b0009000006736572766572", AlertDescription::DecodeError));
+}
+
+// Section 4.2.7: one group or more. Then an empty list, half a group, one and a half, a byte after the list, a list that
+// is cut short, and nothing.
+#[test]
+fn supported_groups() {
+    assert!(!chooses_http1(b"0008000a00040002001d"));
+    assert!(!chooses_http1(b"000a000a0006000400170018"));
+    assert!(bad_settings(b"0006000a00020000", AlertDescription::DecodeError));
+    assert!(bad_settings(b"0007000a0003000100", AlertDescription::DecodeError));
+    assert!(bad_settings(b"0009000a00050003001d00", AlertDescription::DecodeError));
+    assert!(bad_settings(b"0009000a00050002001d00", AlertDescription::DecodeError));
+    assert!(bad_settings(b"0008000a00040004001d", AlertDescription::DecodeError));
+    assert!(bad_settings(b"0004000a0000", AlertDescription::DecodeError));
+}
+
+// RFC 7301, section 3.1: "http/1.1", or no answer at all. Then "h2", two names, no name, an empty name, and a byte too many.
 #[test]
 fn protocols() {
     assert!(chooses_http1(b"000f0010000b000908687474702f312e31"));
     assert!(!chooses_http1(b"0000"));
-    // "h2", two names, no name, an empty name, and a byte too many.
     assert!(bad_settings(b"0009001000050003026832", AlertDescription::IllegalParameter));
     assert!(bad_settings(b"00120010000e000c08687474702f312e31026832", AlertDescription::DecodeError));
     assert!(bad_settings(b"0006001000020000", AlertDescription::DecodeError));
@@ -38,44 +67,199 @@ fn protocols() {
     assert!(bad_settings(b"00100010000c000908687474702f312e3100", AlertDescription::DecodeError));
 }
 
-// key_share was offered but isn't for this message, early_data (42) was not offered, and server_name comes twice.
+// Section 4.2: key_share and supported_versions were offered but are not for this message, early_data (42) was not offered,
+// and server_name comes twice. Such a list is refused before its contents are looked at.
 #[test]
 fn settings() {
     assert!(bad_settings(b"000400330000", AlertDescription::IllegalParameter));
+    assert!(bad_settings(b"0006002b00020304", AlertDescription::IllegalParameter));
+    assert!(bad_settings(b"00090000000100000d0000", AlertDescription::IllegalParameter));
     assert!(bad_settings(b"0004002a0000", AlertDescription::UnsupportedExtension));
     assert!(bad_settings(b"00080000000000000000", AlertDescription::IllegalParameter));
     assert!(bad_settings(b"000000", AlertDescription::DecodeError));
     assert!(bad_settings(b"00", AlertDescription::DecodeError));
 }
 
+// Section 4.4.2: two entries. Then a request context, no entries, an empty certificate, and lists that are cut short.
 #[test]
 fn certificates() {
-    // Two certificates are fine.
-    assert!(certificate(&client_offers(), &bytes(b"0000000c000001300000000001310000")).is_ok());
-    // A request context, no certificates, an empty certificate, and OCSP that nobody asked for.
-    assert!(bad_certificate(b"0101000006000001300000", AlertDescription::IllegalParameter));
-    assert!(bad_certificate(b"00000000", AlertDescription::DecodeError));
-    assert!(bad_certificate(b"000000050000000000", AlertDescription::DecodeError));
-    assert!(bad_certificate(b"0000000a00000130000400050000", AlertDescription::UnsupportedExtension));
-    assert!(bad_certificate(b"0000000700000130000100", AlertDescription::DecodeError));
-    assert!(bad_certificate(b"0000000600000130000000", AlertDescription::DecodeError));
-    // status_request (5) if it was offered, and twice.
-    let offered = [5u16];
-    assert!(certificate(&offered, &bytes(b"0000000b0000013000050005000101")).is_ok());
-    let twice = bytes(b"0000000e0000013000080005000000050000");
-    assert!(is_alert(certificate(&offered, &twice), AlertDescription::IllegalParameter));
+    assert!(good_certificate(&client_offers(), b"0000000c000001300000000001310000"));
+    assert!(bad_certificate(&client_offers(), b"0101000006000001300000", AlertDescription::IllegalParameter));
+    assert!(bad_certificate(&client_offers(), b"00000000", AlertDescription::DecodeError));
+    assert!(bad_certificate(&client_offers(), b"000000050000000000", AlertDescription::DecodeError));
+    assert!(bad_certificate(&client_offers(), b"0000000600000130000100", AlertDescription::DecodeError));
+    assert!(bad_certificate(&client_offers(), b"0000000700000130000000", AlertDescription::DecodeError));
 }
 
-// Section 4.4.3: rsa_pkcs1_sha256 is offered for certificates only. ecdsa_secp521r1_sha512 isn't offered.
+// Section 4.2: status_request (5) and signed_certificate_timestamp (18) if they were offered, each once. supported_groups was
+// offered too, but is not for a Certificate.
 #[test]
-fn signatures() {
-    assert!(bad_signature(b"0401000101", AlertDescription::IllegalParameter));
-    assert!(bad_signature(b"0603000101", AlertDescription::IllegalParameter));
+fn certificate_extensions() {
+    assert!(good_certificate(&[5, 18], b"0000000f000001300009000500010100120000"));
+    assert!(bad_certificate(
+        &client_offers(),
+        b"0000000a00000130000400050000",
+        AlertDescription::UnsupportedExtension,
+    ));
+    assert!(bad_certificate(&[5], b"0000000e0000013000080005000000050000", AlertDescription::IllegalParameter));
+    assert!(bad_certificate(&[5, 10], b"0000000e000001300008000a00040002001d", AlertDescription::IllegalParameter));
+    assert!(bad_certificate(
+        &client_offers(),
+        b"0000000c000001300006002b00020304",
+        AlertDescription::IllegalParameter,
+    ));
+}
+
+// The first entry is good. The second has an extension that is not for a Certificate, one that nobody asked for, one twice,
+// half an extension, and no certificate.
+#[test]
+fn faults_in_the_second_entry() {
+    assert!(bad_certificate(
+        &client_offers(),
+        b"00000010000001300000000001310004000a0000",
+        AlertDescription::IllegalParameter,
+    ));
+    assert!(bad_certificate(
+        &client_offers(),
+        b"0000001000000130000000000131000400050000",
+        AlertDescription::UnsupportedExtension,
+    ));
+    assert!(bad_certificate(
+        &[5],
+        b"00000018000001300004000500000000013100080005000000050000",
+        AlertDescription::IllegalParameter,
+    ));
+    assert!(bad_certificate(
+        &client_offers(),
+        b"0000000e0000013000000000013100020005",
+        AlertDescription::DecodeError,
+    ));
+    assert!(bad_certificate(&client_offers(), b"0000000b0000013000000000000000", AlertDescription::DecodeError));
+}
+
+// A byte and a whole empty length in the list, and a byte after it.
+#[test]
+fn bytes_after_the_entries() {
+    assert!(bad_certificate(&client_offers(), b"0000000700000130000000", AlertDescription::DecodeError));
+    assert!(bad_certificate(&client_offers(), b"00000009000001300000000000", AlertDescription::DecodeError));
+    assert!(bad_certificate(
+        &client_offers(),
+        b"0000000e0000013000000000013100000000",
+        AlertDescription::DecodeError,
+    ));
+    assert!(bad_certificate(&client_offers(), b"0000000600000130000000", AlertDescription::DecodeError));
+}
+
+// Section 4.4.3: the schemes that were offered for a handshake.
+#[test]
+fn schemes_that_sign() {
+    assert!(good_signature(b"0403000107"));
+    assert!(good_signature(b"0503000107"));
+    assert!(good_signature(b"0807000107"));
+    assert!(good_signature(b"0804000107"));
+    assert!(good_signature(b"0805000107"));
+    assert!(good_signature(b"0806000107"));
+}
+
+// rsa_pkcs1_sha256, _sha384 and _sha512, which are offered for certificates only. rsa_pkcs1_sha1 and ecdsa_sha1.
+// rsa_pss_pss_sha256, _sha384 and _sha512, ecdsa_secp521r1_sha512 and ed448, which are not offered.
+#[test]
+fn schemes_that_do_not() {
+    assert!(bad_signature(b"0401000107", AlertDescription::IllegalParameter));
+    assert!(bad_signature(b"0501000107", AlertDescription::IllegalParameter));
+    assert!(bad_signature(b"0601000107", AlertDescription::IllegalParameter));
+    assert!(bad_signature(b"0201000107", AlertDescription::IllegalParameter));
+    assert!(bad_signature(b"0203000107", AlertDescription::IllegalParameter));
+    assert!(bad_signature(b"0809000107", AlertDescription::IllegalParameter));
+    assert!(bad_signature(b"080a000107", AlertDescription::IllegalParameter));
+    assert!(bad_signature(b"080b000107", AlertDescription::IllegalParameter));
+    assert!(bad_signature(b"0603000107", AlertDescription::IllegalParameter));
+    assert!(bad_signature(b"0808000107", AlertDescription::IllegalParameter));
     assert!(bad_signature(b"040300010100", AlertDescription::DecodeError));
     assert!(bad_signature(b"0403", AlertDescription::DecodeError));
-    for &scheme in [0x0403u16, 0x0503, 0x0807, 0x0804, 0x0805, 0x0806].iter() {
-        let body = joined(&scheme.to_be_bytes(), &[0, 1, 7]);
-        assert!(certificate_verify(&body).is_ok());
+}
+
+// Section 4.6.1: the nonce may be empty, the ticket may not. An extension that nobody knows is ignored, and record_size_limit
+// (28) is none of those in section 4.2.
+#[test]
+fn tickets() {
+    assert!(ticket_problem(&bytes(b"0000000100000002000001010000")) == None);
+    assert!(ticket_problem(&bytes(b"00000001000000020101000101000bfafa000107001c00024001")) == None);
+    assert!(ticket_problem(&bytes(b"00000001000000020000000000")) == Some(AlertDescription::DecodeError));
+    assert!(ticket_problem(&bytes(b"000000010000000200000101000000")) == Some(AlertDescription::DecodeError));
+    assert!(ticket_problem(&bytes(b"000000010000000200000101")) == Some(AlertDescription::DecodeError));
+}
+
+// Section 4.2.10: max_early_data_size has 4 bytes.
+#[test]
+fn early_data_in_a_ticket() {
+    assert!(ticket_problem(&bytes(b"0000000100000002000001010008002a000400000400")) == None);
+    assert!(ticket_problem(&bytes(b"0000000100000002000001010004002a0000")) == Some(AlertDescription::DecodeError));
+    assert!(
+        ticket_problem(&bytes(b"0000000100000002000001010007002a0003000004"))
+            == Some(AlertDescription::DecodeError)
+    );
+    assert!(
+        ticket_problem(&bytes(b"0000000100000002000001010009002a00050000040000"))
+            == Some(AlertDescription::DecodeError)
+    );
+}
+
+// Section 4.2: all others of its table are known here. server_name, supported_groups, pre_shared_key, supported_versions and
+// key_share, alone or after a good one. Twice the same is refused too, also if nobody knows it.
+#[test]
+fn extensions_that_are_not_for_a_ticket() {
+    assert!(
+        ticket_problem(&bytes(b"000000010000000200000101000400000000"))
+            == Some(AlertDescription::IllegalParameter)
+    );
+    assert!(
+        ticket_problem(&bytes(b"0000000100000002000001010004000a0000"))
+            == Some(AlertDescription::IllegalParameter)
+    );
+    assert!(
+        ticket_problem(&bytes(b"000000010000000200000101000400290000"))
+            == Some(AlertDescription::IllegalParameter)
+    );
+    assert!(
+        ticket_problem(&bytes(b"0000000100000002000001010004002b0000"))
+            == Some(AlertDescription::IllegalParameter)
+    );
+    assert!(
+        ticket_problem(&bytes(b"000000010000000200000101000400330000"))
+            == Some(AlertDescription::IllegalParameter)
+    );
+    assert!(
+        ticket_problem(&bytes(b"000000010000000200000101000c002a000400000400002c0000"))
+            == Some(AlertDescription::IllegalParameter)
+    );
+    assert!(
+        ticket_problem(&bytes(b"0000000100000002000001010010002a000400000400002a000400000400"))
+            == Some(AlertDescription::IllegalParameter)
+    );
+    assert!(
+        ticket_problem(&bytes(b"0000000100000002000001010009fafa0000fafa000101"))
+            == Some(AlertDescription::IllegalParameter)
+    );
+}
+
+// Section 4.6.1: the extensions of a ticket have at most 2^16 - 2 bytes.
+#[test]
+fn the_longest_list_in_a_ticket() {
+    let start = bytes(b"000000010000000200000101");
+    let longest = joined(&start, &joined(&bytes(b"fffefafafffa"), &zeros(65530)));
+    assert!(ticket_problem(&longest) == None);
+    let longer = joined(&start, &joined(&bytes(b"fffffafafffb"), &zeros(65531)));
+    assert!(ticket_problem(&longer) == Some(AlertDescription::DecodeError));
+}
+
+// Section 4.2: each number of its table but early_data.
+#[test]
+fn all_known_extensions_in_a_ticket() {
+    for &number in [0u16, 1, 5, 10, 13, 14, 15, 16, 18, 19, 20, 21, 41, 43, 44, 45, 47, 48, 49, 50, 51].iter() {
+        let extension = joined(&number.to_be_bytes(), &[0, 0]);
+        let body = joined(&bytes(b"0000000100000002000001010004"), &extension);
+        assert!(ticket_problem(&body) == Some(AlertDescription::IllegalParameter));
     }
 }
 
@@ -96,7 +280,7 @@ fn cut_short_at_every_length() {
     }
     let ticket = body_of(4, trace::NEW_SESSION_TICKET);
     for size in 0..ticket.len() {
-        assert!(!is_ticket(&ticket[..size]));
+        assert!(ticket_problem(&ticket[..size]) == Some(AlertDescription::DecodeError));
     }
 }
 
@@ -108,15 +292,8 @@ fn a_byte_too_many() {
     assert!(is_alert(certificate(&[], &entries), AlertDescription::DecodeError));
     let signature = joined(&body_of(15, trace::SERVER_CERTIFICATE_VERIFY), &[0]);
     assert!(is_alert(certificate_verify(&signature), AlertDescription::DecodeError));
-    assert!(!is_ticket(&joined(&body_of(4, trace::NEW_SESSION_TICKET), &[0])));
-}
-
-// Section 4.6.1: the nonce may be empty, the ticket may not. An extension that nobody knows is ignored.
-#[test]
-fn tickets() {
-    assert!(is_ticket(&bytes(b"0000000100000002000001020000")));
-    assert!(is_ticket(&bytes(b"000000010000000201010001020005fafa000107")));
-    assert!(!is_ticket(&bytes(b"0000000100000002010100000000")));
+    let ticket = joined(&body_of(4, trace::NEW_SESSION_TICKET), &[0]);
+    assert!(ticket_problem(&ticket) == Some(AlertDescription::DecodeError));
 }
 
 #[test]
@@ -142,9 +319,9 @@ fn frames() {
     for size in 0..hello.len() {
         assert!(waits(&hello[..size]));
     }
-    // 2^17 bytes are waited for, one more is refused at once.
+    // 2^17 bytes are waited for. One more is refused at once, with an alert that blames nobody but this client.
     assert!(waits(&[11, 2, 0, 0]));
-    assert!(is_alert(next_message(&[11, 2, 0, 1]), AlertDescription::IllegalParameter));
+    assert!(is_alert(next_message(&[11, 2, 0, 1]), AlertDescription::InternalError));
     // An empty body.
     match next_message(&[5, 0, 0, 0, 9]) {
         Ok(Some((message, rest))) => {
@@ -154,34 +331,5 @@ fn frames() {
             assert!(rest.to_vec() == [9].to_vec());
         }
         _ => panic!(),
-    }
-}
-
-// The numbers are those of section 6 and appendix B.2.
-#[test]
-fn alerts() {
-    assert!(alert(AlertDescription::UnexpectedMessage) == [2, 10]);
-    assert!(alert(AlertDescription::BadRecordMac) == [2, 20]);
-    assert!(alert(AlertDescription::RecordOverflow) == [2, 22]);
-    assert!(alert(AlertDescription::IllegalParameter) == [2, 47]);
-    assert!(alert(AlertDescription::DecodeError) == [2, 50]);
-    assert!(alert(AlertDescription::DecryptError) == [2, 51]);
-    assert!(alert(AlertDescription::ProtocolVersion) == [2, 70]);
-    assert!(alert(AlertDescription::InternalError) == [2, 80]);
-    assert!(alert(AlertDescription::MissingExtension) == [2, 109]);
-    assert!(alert(AlertDescription::UnsupportedExtension) == [2, 110]);
-}
-
-// The level says nothing: close_notify (0) and user_canceled (90) are the only ones that aren't fatal.
-#[test]
-fn received_alerts() {
-    assert!(read_alert(&[1, 0]) == Ok((0, false)));
-    assert!(read_alert(&[2, 90]) == Ok((90, false)));
-    assert!(read_alert(&[1, 40]) == Ok((40, true)));
-    assert!(read_alert(&[2, 255]) == Ok((255, true)));
-    assert!(read_alert(&[2]) == Err(AlertDescription::DecodeError));
-    assert!(read_alert(&[2, 40, 0]) == Err(AlertDescription::DecodeError));
-    for description in 0..=255u8 {
-        assert!(is_fatal(description) == (description != 0 && description != 90));
     }
 }

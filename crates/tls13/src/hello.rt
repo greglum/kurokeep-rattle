@@ -1,15 +1,17 @@
 //! What a ServerHello says (RFC 8446, sections 4.1.3 and 4.1.4).
 
-use crate::extensions::{extension_list, extensions_problem, found};
+use crate::extensions::{extension_list, extensions_problem, found, has_duplicate};
+use crate::groups::{retry_group, server_share};
 use crate::read::{number8, number16, same, split, vector8, vector16};
-use crate::secrets::bytes32;
-use crate::{AlertDescription, Answer, Extension, HelloFields, Place, Suite};
+use crate::{AlertDescription, Answer, Extension, Group, HelloFields, KeyShare, Offered, Place, RetryRequest, Suite};
 
-/// The fields of a ServerHello or a HelloRetryRequest, from the body of the message. Nothing may follow them.
+/// The fields of a ServerHello or a HelloRetryRequest, from the body of the message. Nothing may follow them. A
+/// ServerHello of TLS 1.2 or less may end after the compression method (RFC 5246, section 7.4.1.3), and is read as one
+/// without extensions.
 #[total]
 fn hello<'a>(body: &'a [u8]) -> Option<HelloFields<'a>>
     ensures { result ≡ specs.hello body.now }
-    ensures whole { (h : specs.Fields) → result ≡ Some h → length h.random.now ≡ 32 }
+    ensures whole { specs.random_size result ≡ 32 }
 {
     let Some((version, rest)) = number16(body) else { return None };
     let Some((random, rest)) = split(rest, 32) else { return None };
@@ -19,15 +21,30 @@ fn hello<'a>(body: &'a [u8]) -> Option<HelloFields<'a>>
     }
     let Some((suite, rest)) = number16(rest) else { return None };
     let Some((compression, rest)) = number8(rest) else { return None };
+    if rest.len() == 0 {
+        let extensions = Vec::new();
+        return Some(HelloFields { version, random, session_id, suite, compression, extended: false, extensions });
+    }
     let Some((list, rest)) = vector16(rest) else { return None };
     if rest.len() != 0 {
         return None;
     }
     let Some(extensions) = extension_list(list) else { return None };
-    Some(HelloFields { version, random, session_id, suite, compression, extensions })
+    Some(HelloFields { version, random, session_id, suite, compression, extended: true, extensions })
 }
 
 /// Section B.4.
+#[total]
+fn suite_number(suite: Suite) -> u16
+    ensures { result ≡ specs.suite_number suite }
+{
+    match suite {
+        Suite::Aes128GcmSha256 => 0x1301,
+        Suite::Aes256GcmSha384 => 0x1302,
+        Suite::ChaCha20Poly1305Sha256 => 0x1303,
+    }
+}
+
 #[total]
 fn suite_numbered(number: u16) -> Option<Suite>
     ensures { result ≡ specs.suite_numbered number }
@@ -69,38 +86,41 @@ fn is_downgrade(random: &[u8]) -> bool
         || same(end, &[0x44, 0x4F, 0x57, 0x4E, 0x47, 0x52, 0x44, 0x00])
 }
 
+/// supported_versions (section 4.2.1): the version that the server chose.
 #[total]
-fn is_older(hello: &HelloFields) -> bool
-    ensures { result ≡ specs.is_older hello.now }
+fn version_problem(selected: &[u8]) -> Option<AlertDescription>
+    ensures { result ≡ specs.version_problem selected.now }
 {
-    hello.version != 0x0303 || found(&hello.extensions, 43).is_none()
-}
-
-#[total]
-fn version_problem(selected: Option<&[u8]>) -> Option<AlertDescription>
-    ensures { result ≡ specs.version_problem selected }
-{
-    let Some(content) = selected else { return Some(AlertDescription::ProtocolVersion) };
-    if content.len() != 2 {
+    if selected.len() != 2 {
         return Some(AlertDescription::DecodeError);
     }
-    if !same(content, &[3, 4]) {
+    if !same(selected, &[3, 4]) {
         return Some(AlertDescription::IllegalParameter);
     }
     None
 }
 
-/// What is wrong with a ServerHello or a HelloRetryRequest, apart from its suite and its key share.
+/// What is wrong with a ServerHello or a HelloRetryRequest, apart from its suite and its key share. The version comes
+/// first (section 4.2.1): everything else depends on it.
 #[total]
 fn hello_problem(place: Place, offered: &[u16], session_id: &[u8], hello: &HelloFields) -> Option<AlertDescription>
     requires { length hello.now.random.now ≡ 32 }
     ensures { result ≡ specs.hello_problem place offered.now session_id.now hello.now }
 {
-    if is_older(hello) {
+    let Some(selected) = found(&hello.extensions, 43) else {
         if is_downgrade(hello.random) {
             return Some(AlertDescription::IllegalParameter);
         }
         return Some(AlertDescription::ProtocolVersion);
+    };
+    if hello.version == 0x0300 {
+        return Some(AlertDescription::ProtocolVersion);
+    }
+    if has_duplicate(&hello.extensions) {
+        return Some(AlertDescription::IllegalParameter);
+    }
+    if let Some(alert) = version_problem(selected) {
+        return Some(alert);
     }
     if let Some(alert) = extensions_problem(place, offered, &hello.extensions) {
         return Some(alert);
@@ -111,50 +131,133 @@ fn hello_problem(place: Place, offered: &[u16], session_id: &[u8], hello: &Hello
     if hello.compression != 0 {
         return Some(AlertDescription::IllegalParameter);
     }
-    version_problem(found(&hello.extensions, 43))
+    None
 }
 
-/// Section 4.2.8: the server's public key for x25519, the only group that is offered.
+/// The suite of a ServerHello or a HelloRetryRequest, if nothing is wrong so far.
 #[total]
-fn server_share<'a>(share: Option<&'a [u8]>) -> Result<&'a [u8], AlertDescription>
-    ensures { result ≡ specs.server_share share }
-    ensures whole { (key : specs.Slice) → result ≡ Ok key → length key.now ≡ 32 }
+fn chosen_suite(place: Place, offered: &Offered, hello: &HelloFields) -> Result<Suite, AlertDescription>
+    requires { length hello.now.random.now ≡ 32 }
+    ensures { result ≡ specs.chosen_suite place offered.now hello.now }
 {
-    let Some(content) = share else { return Err(AlertDescription::MissingExtension) };
-    let Some((group, rest)) = number16(content) else { return Err(AlertDescription::DecodeError) };
-    let Some((key, rest)) = vector16(rest) else { return Err(AlertDescription::DecodeError) };
-    if rest.len() != 0 {
-        return Err(AlertDescription::DecodeError);
-    }
-    if group != 29 {
-        return Err(AlertDescription::IllegalParameter);
-    }
-    if key.len() != 32 {
-        return Err(AlertDescription::IllegalParameter);
-    }
-    Ok(key)
-}
-
-/// The answer to a ClientHello, from the body of a ServerHello message, or the alert to send.
-///
-/// `offered` has the numbers of the extensions that the ClientHello had, and `session_id` is its legacy_session_id. For
-/// a ClientHello from `client_hello` the numbers are `client_offers()`.
-#[total]
-pub fn server_hello<'a>(offered: &[u16], session_id: &[u8], body: &'a [u8]) -> Result<Answer<'a>, AlertDescription>
-    ensures { result ≡ specs.server_hello offered.now session_id.now body.now }
-{
-    let Some(hello) = hello(body) else { return Err(AlertDescription::DecodeError) };
-    let retry = is_retry(hello.random);
-    let place = if retry { Place::InRetry } else { Place::InServerHello };
-    if let Some(alert) = hello_problem(place, offered, session_id, &hello) {
+    if let Some(alert) = hello_problem(place, offered.extensions, offered.session_id, hello) {
         return Err(alert);
     }
     let Some(suite) = suite_numbered(hello.suite) else { return Err(AlertDescription::IllegalParameter) };
-    if retry {
-        return Ok(Answer::Retry(suite, hello.extensions));
+    Ok(suite)
+}
+
+/// Section 4.2.2: the bytes in a cookie extension, of which there is at least one.
+#[total]
+fn retry_cookie<'a>(content: Option<&'a [u8]>) -> Result<Option<&'a [u8]>, AlertDescription>
+    ensures { result ≡ specs.retry_cookie content }
+{
+    let Some(content) = content else { return Ok(None) };
+    let Some((cookie, rest)) = vector16(content) else { return Err(AlertDescription::DecodeError) };
+    if cookie.len() == 0 {
+        return Err(AlertDescription::DecodeError);
     }
-    match server_share(found(&hello.extensions, 51)) {
-        Ok(key) => Ok(Answer::Chosen(suite, bytes32(key))),
+    if rest.len() != 0 {
+        return Err(AlertDescription::DecodeError);
+    }
+    Ok(Some(cookie))
+}
+
+/// Section 4.1.4: what a HelloRetryRequest asks for. If it asks for nothing, the second ClientHello would be the first
+/// one again.
+#[total]
+fn retry_request<'a>(
+    offered: &Offered,
+    suite: Suite,
+    extensions: &[Extension<'a>],
+) -> Result<RetryRequest<'a>, AlertDescription>
+    ensures { result ≡ specs.retry_request offered.now.groups.now offered.now.shares.now suite extensions.now }
+{
+    let cookie = match retry_cookie(found(extensions, 44)) {
+        Ok(cookie) => cookie,
+        Err(alert) => return Err(alert),
+    };
+    let group = match retry_group(offered.groups, offered.shares, found(extensions, 51)) {
+        Ok(group) => group,
+        Err(alert) => return Err(alert),
+    };
+    if cookie.is_none() && group.is_none() {
+        return Err(AlertDescription::IllegalParameter);
+    }
+    Ok(RetryRequest { suite, group, cookie })
+}
+
+/// The answer to the first ClientHello, from the body of a ServerHello message, or the alert to send.
+///
+/// For a ClientHello from `client_hello`, `offered.extensions` is `client_offers()`, the groups are x25519 and
+/// secp256r1, and the only share is that of `ClientFields::share`.
+#[total]
+pub fn server_hello<'a>(offered: &Offered, body: &'a [u8]) -> Result<Answer<'a>, AlertDescription>
+    ensures { result ≡ specs.server_hello offered.now body.now }
+{
+    let Some(hello) = hello(body) else { return Err(AlertDescription::DecodeError) };
+    if is_retry(hello.random) {
+        let suite = match chosen_suite(Place::InRetry, offered, &hello) {
+            Ok(suite) => suite,
+            Err(alert) => return Err(alert),
+        };
+        return match retry_request(offered, suite, &hello.extensions) {
+            Ok(request) => Ok(Answer::Retry(request)),
+            Err(alert) => Err(alert),
+        };
+    }
+    let suite = match chosen_suite(Place::InServerHello, offered, &hello) {
+        Ok(suite) => suite,
+        Err(alert) => return Err(alert),
+    };
+    match server_share(offered.shares, found(&hello.extensions, 51)) {
+        Ok(share) => Ok(Answer::Chosen(suite, share)),
+        Err(alert) => Err(alert),
+    }
+}
+
+/// The key share of a ServerHello that comes after a HelloRetryRequest.
+#[total]
+fn share_after_retry(
+    offered: &Offered,
+    group: Option<Group>,
+    content: Option<&[u8]>,
+) -> Result<KeyShare, AlertDescription>
+    ensures { result ≡ specs.server_share (specs.shares_after offered.now.shares.now group) content }
+{
+    match group {
+        Some(group) => server_share(&[group], content),
+        None => server_share(offered.shares, content),
+    }
+}
+
+/// The answer to the second ClientHello: the suite and the server's public key. They have to be those that `retry` said
+/// (sections 4.1.4 and 4.2.8), and there can't be a second HelloRetryRequest.
+///
+/// `offered` is what the second ClientHello offered. After `second_client_hello`, its extensions are
+/// `offers_after_retry(retry)`. If `retry` asked for a group, only a key for that one is accepted, whatever
+/// `offered.shares` says.
+#[total]
+pub fn server_hello_after_retry(
+    offered: &Offered,
+    retry: &RetryRequest,
+    body: &[u8],
+) -> Result<(Suite, KeyShare), AlertDescription>
+    ensures { result ≡ specs.server_hello_after_retry offered.now retry.now body.now }
+{
+    let Some(hello) = hello(body) else { return Err(AlertDescription::DecodeError) };
+    if is_retry(hello.random) {
+        return Err(AlertDescription::UnexpectedMessage);
+    }
+    let suite = match chosen_suite(Place::InServerHello, offered, &hello) {
+        Ok(suite) => suite,
+        Err(alert) => return Err(alert),
+    };
+    if suite_number(suite) != suite_number(retry.suite) {
+        return Err(AlertDescription::IllegalParameter);
+    }
+    match share_after_retry(offered, retry.group, found(&hello.extensions, 51)) {
+        Ok(share) => Ok((suite, share)),
         Err(alert) => Err(alert),
     }
 }

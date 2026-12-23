@@ -1,0 +1,131 @@
+-- The ClientHello, and the second one after a HelloRetryRequest: RFC 8446, sections 4.1.2 and 4.2.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.tls13.specs.Groups use group_number, share_group, share_written
+from Rattle.tls13.specs.Reading use Slice, all_of, vector_of
+from Rattle.tls13.types use ClientFields, Group, KeyShare, RetryRequest
+
+-- ---- The extensions
+
+-- An extension to write: its number and its data.
+abbrev pub Written : Type 0
+Written = ℕ × List ℕ
+
+abbrev pub extension_with : Written → List ℕ
+extension_with it = big_endian 2 it.0 ++ vector_of 2 it.1
+
+abbrev pub entries_of : List Written → List ℕ
+entries_of list = all_of extension_with list
+
+-- server_name (0), section 3 of RFC 6066: a list of one name, of the type host_name (0).
+abbrev pub server_name : (name : List ℕ) → List ℕ
+server_name name = vector_of 2 ([ 0 ] ++ vector_of 2 name)
+
+-- key_share (51): one key.
+abbrev pub key_share : KeyShare → List ℕ
+key_share share = vector_of 2 (share_written share)
+
+-- signature_algorithms (13): ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384, ed25519, rsa_pss_rsae_sha256, _sha384 and
+-- _sha512, and for certificates only rsa_pkcs1_sha256, _sha384 and _sha512.
+abbrev pub signature_algorithms : List ℕ
+signature_algorithms = vector_of 2 [ 4, 3, 5, 3, 8, 7, 8, 4, 8, 5, 8, 6, 4, 1, 5, 1, 6, 1 ]
+
+-- application_layer_protocol_negotiation (16), RFC 7301: "http/1.1".
+abbrev pub http_1_1 : List ℕ
+http_1_1 = [ 0x68, 0x74, 0x74, 0x70, 0x2F, 0x31, 0x2E, 0x31 ]
+
+abbrev pub protocols : List ℕ
+protocols = vector_of 2 (vector_of 1 http_1_1)
+
+-- Those of the first ClientHello. supported_versions (43) has TLS 1.3 only, and supported_groups (10) x25519 (29) and
+-- secp256r1 (23).
+abbrev pub first_extensions : (name : List ℕ) → KeyShare → List Written
+first_extensions name share =
+  [
+    (0, server_name name),
+    (43, [ 2, 3, 4 ]),
+    (10, [ 0, 4, 0, 29, 0, 23 ]),
+    (51, key_share share),
+    (13, signature_algorithms),
+    (16, protocols)
+  ]
+
+-- The numbers of the extensions above, and the groups.
+abbrev pub client_offers : List ℕ
+client_offers = [ 0, 43, 10, 51, 13, 16 ]
+
+abbrev pub client_groups : List Group
+client_groups = [ Group.X25519, Group.Secp256r1 ]
+
+-- ---- The message
+
+-- The body: legacy_version 0x0303, the random bytes, legacy_session_id, the suites, no compression, the extensions.
+abbrev pub client_hello_body : ClientFields → List Written → List ℕ
+client_hello_body fields list =
+  [ 3, 3 ] ++ fields.random.now ++ vector_of 1 fields.session_id.now ++ [ 0, 6, 0x13, 0x01, 0x13, 0x02, 0x13, 0x03 ]
+    ++ [ 1, 0 ] ++ vector_of 2 (entries_of list)
+
+abbrev pub client_hello_message : ClientFields → List Written → List ℕ
+client_hello_message fields list = [ 1 ] ++ vector_of 3 (client_hello_body fields list)
+
+abbrev pub fields_fit : ClientFields → Bool
+fields_fit fields =
+  leb (length fields.session_id.now) 32 && (leb 1 (length fields.name.now) && leb (length fields.name.now) 255)
+
+-- opaque cookie<1..2^16-1>, in an extension of at most 2^16 - 1 bytes.
+abbrev pub cookie_fits : Option Slice → Bool
+cookie_fits None = true
+cookie_fits (Some cookie) = leb 1 (length cookie.now) && leb (length cookie.now) 65533
+
+-- The bytes that there are.
+abbrev pub size_of : Option (List ℕ) → ℕ
+size_of None = 0
+size_of (Some bytes) = length bytes
+
+unfoldable pub hello_with : ClientFields → List Written → (cookie : Option Slice) → Option (List ℕ)
+hello_with fields list cookie =
+  cond (fields_fit fields)
+    (cond (cookie_fits cookie)
+      (cond (leb (length (entries_of list)) 65535) (Some (client_hello_message fields list)) None) None) None
+
+unfoldable pub client_hello : ClientFields → Option (List ℕ)
+client_hello fields = hello_with fields (first_extensions fields.name.now fields.share) None
+
+-- ---- Section 4.1.2: "the client MUST send the same ClientHello without modification, except as follows"
+
+-- "If a "key_share" extension was supplied in the HelloRetryRequest, replacing the list of shares with a list containing a
+-- single KeyShareEntry from the indicated group."
+abbrev pub with_share : Option KeyShare → List Written → List Written
+with_share None list = list
+with_share (Some share) [] = []
+with_share (Some share) (x ∷ xs) = cond (eqb x.0 51) (51, key_share share) x ∷ with_share (Some share) xs
+
+-- "Including a "cookie" extension if one was provided in the HelloRetryRequest."
+abbrev pub cookie_entries : Option Slice → List Written
+cookie_entries None = []
+cookie_entries (Some cookie) = [ (44, vector_of 2 cookie.now) ]
+
+abbrev pub with_cookie : Option Slice → List Written → List Written
+with_cookie cookie list = list ++ cookie_entries cookie
+
+abbrev pub share_fits : Option Group → Option KeyShare → Bool
+share_fits None None = true
+share_fits None (Some share) = false
+share_fits (Some group) None = false
+share_fits (Some group) (Some share) = eqb (group_number group) (group_number (share_group share))
+
+abbrev pub second_extensions : ClientFields → RetryRequest → Option KeyShare → List Written
+second_extensions first retry share =
+  with_cookie retry.cookie (with_share share (first_extensions first.name.now first.share))
+
+unfoldable pub second_client_hello : (first : ClientFields) → RetryRequest → Option KeyShare → Option (List ℕ)
+second_client_hello first retry share =
+  cond (share_fits retry.group share) (hello_with first (second_extensions first retry share) retry.cookie) None
+
+abbrev pub offers_after_retry : RetryRequest → List ℕ
+offers_after_retry retry = client_offers ++ elim retry.cookie [ None ↦ [] | Some _ ↦ [ 44 ] ]

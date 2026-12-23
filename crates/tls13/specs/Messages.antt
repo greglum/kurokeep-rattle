@@ -1,4 +1,4 @@
--- The other handshake messages of a server (RFC 8446, sections 4, 4.3 to 4.6), and alerts (section 6).
+-- The other handshake messages of a server (RFC 8446, sections 4, 4.3 to 4.6).
 
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
@@ -6,18 +6,19 @@ from RattleGenerated.Prelude use
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 from Rattle.core.specs.Numbers.Bits use big_endian
-from Rattle.tls13.specs.Extensions use extension_list, extensions_problem, found
-from Rattle.tls13.specs.Hello use http_1_1
+from Rattle.tls13.specs.Extensions use among, extension_list, extensions_problem, found, has_duplicate
+from Rattle.tls13.specs.ClientHello use http_1_1
 from Rattle.tls13.specs.Reading use
     Slice, all, all_of, and_then, number, or_decode_error, ref, same_bytes, split, then, unless, vector, vector_of
 from Rattle.tls13.specs.Records use is_empty
-from Rattle.tls13.specs.Schedule use digest_bytes
-from Rattle.tls13.types use AlertDescription, Digest, Entry, Extension, Message, Place, ServerSettings, Signed, Suite
+from Rattle.tls13.specs.Schedule use finished_data, fits, hash_length, hash_of
+from Rattle.tls13.types use AlertDescription, Digest, Entry, Extension, Message, Place, Secret, ServerSettings, Signed
 from native.List use replicate
 
 -- ---- Section 4: the frame of every message, its type and its length
 
--- More than this is refused. The RFC allows 2^24 - 1 and says nothing about a limit; this one is of this crate.
+-- More than this is refused. The RFC allows 2^24 - 1 and says nothing about a limit; this one is of this crate. So the
+-- alert is "internal_error", which is "unrelated to the peer or the correctness of the protocol" (section 6.2).
 abbrev pub max_message : ℕ
 max_message = 131072
 
@@ -34,7 +35,7 @@ next_message input =
   elim (message_start input) [
       None ↦ Ok None
     | Some (type, size, rest) ↦
-      cond (ltb max_message size) (Err AlertDescription.IllegalParameter)
+      cond (ltb max_message size) (Err AlertDescription.InternalError)
         (elim (split size rest.now) [
             None ↦ Ok None
           | Some (body, after) ↦ Ok (Some (record { kind = type; body = body; whole = ref (take (4 + size) input) }, after))
@@ -62,11 +63,33 @@ chosen_protocol (Some content) =
   and_then (or_decode_error (protocol_name content.now))
     (λ name. cond (same_bytes name.now http_1_1) (Ok true) (Err AlertDescription.IllegalParameter))
 
+-- "The "extension_data" field of this extension SHALL be empty" (RFC 6066, section 3).
+abbrev pub name_problem : Option Slice → Option AlertDescription
+name_problem None = None
+name_problem (Some content) = cond (is_empty content.now) None (Some AlertDescription.DecodeError)
+
+-- struct { NamedGroup named_group_list<2..2^16-1>; } NamedGroupList;
+unfoldable pub groups_problem : Option Slice → Option AlertDescription
+groups_problem None = None
+groups_problem (Some content) =
+  elim (vector 2 content.now) [
+      None ↦ Some AlertDescription.DecodeError
+    | Some (list, rest) ↦
+      cond (is_empty rest.now && (leb 2 (length list.now) && eqb (length list.now % 2) 0)) None
+        (Some AlertDescription.DecodeError)
+  ]
+
+-- What the data of the extensions must be. Only those that this client offers and reads are looked at.
+unfoldable pub settings : List Extension → Result ServerSettings AlertDescription
+settings list =
+  unless (name_problem (found list 0))
+    (unless (groups_problem (found list 10))
+      (and_then (chosen_protocol (found list 16)) (λ http1. Ok (record { http1 = http1; extensions = list }))))
+
 unfoldable pub encrypted_extensions : (offered body : List ℕ) → Result ServerSettings AlertDescription
 encrypted_extensions offered body =
   and_then (or_decode_error (whole_list body)) (λ list.
-    unless (extensions_problem Place.InEncryptedExtensions offered list)
-      (and_then (chosen_protocol (found list 16)) (λ http1. Ok (record { http1 = http1; extensions = list }))))
+    unless (extensions_problem Place.InEncryptedExtensions offered list) (settings list))
 
 -- ---- Section 4.4.2: Certificate
 
@@ -151,31 +174,51 @@ signed_content transcript = ((replicate 64 0x20 ++ server_context) ++ [ 0 ]) ++ 
 
 -- ---- Section 4.4.4: Finished
 
-abbrev pub digest_size : Digest → ℕ
-digest_size (Digest.Sha256 _) = 32
-digest_size (Digest.Sha384 _) = 48
-
--- A Finished has as many bytes as the hash function makes, so another count can't be read.
-abbrev pub finished_problem : (right : Bool) (expect : Digest) (body : List ℕ) → Option AlertDescription
-finished_problem right expect body =
-  cond (eqb (length body) (digest_size expect)) (cond right None (Some AlertDescription.DecryptError))
-    (Some AlertDescription.DecodeError)
+-- A Finished has as many bytes as the hash function makes, so another count can't be read. A digest of another hash
+-- function than the secret's is a mistake of the caller, and nothing that the server sent is right then.
+unfoldable pub finished_problem : (traffic : Secret) (transcript : Digest) (body : List ℕ) → Option AlertDescription
+finished_problem traffic transcript body =
+  cond (fits traffic transcript)
+    (cond (eqb (length body) (hash_length (hash_of traffic)))
+      (cond (same_bytes body (finished_data traffic transcript)) None (Some AlertDescription.DecryptError))
+      (Some AlertDescription.DecodeError))
+    (Some AlertDescription.InternalError)
 
 -- ---- Section 4.6.1: NewSessionTicket. It is read to see that it is well formed, and then ignored.
 
--- ticket_lifetime and ticket_age_add take 8 bytes. The nonce may be empty, the ticket may not.
-abbrev pub ticket_extensions : List ℕ → Option (List Extension)
+-- ticket_lifetime and ticket_age_add take 8 bytes. The nonce may be empty, the ticket may not. The extensions take at most
+-- 2^16 - 2 bytes.
+unfoldable pub ticket_extensions : List ℕ → Option (List Extension)
 ticket_extensions body =
   then (split 8 body) (λ times.
     then (vector 1 times.1.now) (λ nonce.
       then (vector 2 nonce.1.now) (λ ticket.
-        cond (is_empty ticket.0.now) None (whole_list ticket.1.now))))
+        cond (is_empty ticket.0.now) None
+          (then (vector 2 ticket.1.now) (λ list.
+            cond (is_empty list.1.now && leb (length list.0.now) 65534) (extension_list list.0.now) None)))))
 
-unfoldable pub is_ticket : List ℕ → Bool
-is_ticket body =
+-- The extensions in the table of section 4.2: all of ExtensionType.
+abbrev pub table : List ℕ
+table = [ 0, 1, 5, 10, 13, 14, 15, 16, 18, 19, 20, 21, 41, 42, 43, 44, 45, 47, 48, 49, 50, 51 ]
+
+-- "If an implementation receives an extension which it recognizes and which is not specified for the message in which it
+-- appears, it MUST abort the handshake with an "illegal_parameter" alert." Only early_data (42) is, with a uint32. "Clients
+-- MUST ignore unrecognized extensions."
+abbrev pub ticket_extension_problem : (number : ℕ) (content : List ℕ) → Option AlertDescription
+ticket_extension_problem number content =
+  cond (eqb number 42) (cond (eqb (length content) 4) None (Some AlertDescription.DecodeError))
+    (cond (among table number) (Some AlertDescription.IllegalParameter) None)
+
+abbrev pub ticket_list_problem : List Extension → Option AlertDescription
+ticket_list_problem [] = None
+ticket_list_problem (x ∷ xs) =
+  elim (ticket_extension_problem x.number x.content.now) [ Some alert ↦ Some alert | None ↦ ticket_list_problem xs ]
+
+unfoldable pub ticket_problem : List ℕ → Option AlertDescription
+ticket_problem body =
   elim (ticket_extensions body) [
-      None ↦ false
-    | Some _ ↦ true
+      None ↦ Some AlertDescription.DecodeError
+    | Some list ↦ cond (has_duplicate list) (Some AlertDescription.IllegalParameter) (ticket_list_problem list)
   ]
 
 -- ---- Section 4.6.3: KeyUpdate
@@ -189,36 +232,3 @@ key_update [] = Err AlertDescription.DecodeError
 key_update (x ∷ []) =
   cond (eqb x 0) (Ok false) (cond (eqb x 1) (Ok true) (Err AlertDescription.IllegalParameter))
 key_update (_ ∷ _ ∷ _) = Err AlertDescription.DecodeError
-
--- ---- Section 6: alerts
-
-abbrev pub alert_number : AlertDescription → ℕ
-alert_number AlertDescription.UnexpectedMessage = 10
-alert_number AlertDescription.BadRecordMac = 20
-alert_number AlertDescription.RecordOverflow = 22
-alert_number AlertDescription.IllegalParameter = 47
-alert_number AlertDescription.DecodeError = 50
-alert_number AlertDescription.DecryptError = 51
-alert_number AlertDescription.ProtocolVersion = 70
-alert_number AlertDescription.InternalError = 80
-alert_number AlertDescription.MissingExtension = 109
-alert_number AlertDescription.UnsupportedExtension = 110
-
--- Level fatal (2), and the description.
-abbrev pub alert_of : AlertDescription → List ℕ
-alert_of alert = [ 2, alert_number alert ]
-
--- The description in an alert that was received. "All the alerts listed in Section 6.2 MUST be sent with
--- AlertLevel=fatal and MUST be treated as error alerts when received regardless of the AlertLevel in the message.
--- Unknown Alert types MUST be treated as error alerts." So only close_notify (0) and user_canceled (90) aren't fatal.
-abbrev pub is_fatal : (description : ℕ) → Bool
-is_fatal description = not (eqb description 0 || eqb description 90)
-
-abbrev pub read_alert : List ℕ → Result (ℕ × Bool) AlertDescription
-read_alert content =
-  cond (eqb (length content) 2)
-    (elim (number 1 (drop 1 content)) [
-        None ↦ Err AlertDescription.DecodeError
-      | Some description ↦ Ok (description.0, is_fatal description.0)
-    ])
-    (Err AlertDescription.DecodeError)

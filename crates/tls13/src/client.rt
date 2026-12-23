@@ -1,0 +1,187 @@
+//! The ClientHello, and the second one after a HelloRetryRequest (RFC 8446, sections 4.1.2 and 4.2).
+
+use crate::groups::{group_number, share_group, share_key};
+use crate::record::append;
+use crate::write::{message, with_size8, with_size16};
+use crate::{ClientFields, Group, KeyShare, RetryRequest};
+
+/// The numbers of the extensions that `client_hello` writes: server_name, supported_versions, supported_groups,
+/// key_share, signature_algorithms and application_layer_protocol_negotiation.
+#[total]
+pub fn client_offers() -> [u16; 6]
+    ensures { result ≡ specs.client_offers }
+{
+    [0, 43, 10, 51, 13, 16]
+}
+
+/// The numbers of the extensions that `second_client_hello` writes: with cookie (44) if the server sent one.
+#[total]
+pub fn offers_after_retry(retry: &RetryRequest) -> Vec<u16>
+    ensures { result ≡ specs.offers_after_retry retry.now }
+{
+    let mut out = Vec::new();
+    out.push(0);
+    out.push(43);
+    out.push(10);
+    out.push(51);
+    out.push(13);
+    out.push(16);
+    if retry.cookie.is_some() {
+        out.push(44);
+    }
+    out
+}
+
+/// The groups in supported_groups: x25519 and secp256r1.
+#[total]
+pub fn client_groups() -> [Group; 2]
+    ensures { result ≡ specs.client_groups }
+{
+    [Group::X25519, Group::Secp256r1]
+}
+
+#[total]
+fn extension_with(number: u16, content: &[u8]) -> Vec<u8>
+    requires { length content.now < 65536 }
+    ensures { result ≡ specs.extension_with (number, content.now) }
+{
+    let mut out = Vec::new();
+    append(&mut out, &number.to_be_bytes());
+    append(&mut out, &with_size16(content));
+    out
+}
+
+/// Section 3 of RFC 6066.
+#[total]
+fn server_name(name: &[u8]) -> Vec<u8>
+    requires { length name.now ≤ 255 }
+    ensures { result ≡ specs.extension_with (0, specs.server_name name.now) }
+{
+    let mut entry = Vec::new();
+    entry.push(0);
+    append(&mut entry, &with_size16(name));
+    extension_with(0, &with_size16(&entry))
+}
+
+/// Section 4.2.8.
+#[total]
+fn key_share(share: &KeyShare) -> Vec<u8>
+    ensures { result ≡ specs.extension_with (51, specs.key_share share.now) }
+    ensures short { length result ≤ 80 }
+{
+    let mut entry = Vec::new();
+    append(&mut entry, &group_number(share_group(share)).to_be_bytes());
+    append(&mut entry, &with_size16(share_key(share)));
+    extension_with(51, &with_size16(&entry))
+}
+
+/// The extensions of the first ClientHello.
+#[total]
+fn client_extensions(name: &[u8], share: &KeyShare) -> Vec<u8>
+    requires { length name.now ≤ 255 }
+    ensures { result ≡ specs.entries_of (specs.first_extensions name.now share.now) }
+    ensures short { length result ≤ 500 }
+{
+    let mut out = server_name(name);
+    append(&mut out, &extension_with(43, &[2, 3, 4]));
+    append(&mut out, &extension_with(10, &[0, 4, 0, 29, 0, 23]));
+    append(&mut out, &key_share(share));
+    append(&mut out, &extension_with(13, &with_size16(&[4, 3, 5, 3, 8, 7, 8, 4, 8, 5, 8, 6, 4, 1, 5, 1, 6, 1])));
+    append(&mut out, &extension_with(16, &with_size16(&with_size8(b"http/1.1"))));
+    out
+}
+
+/// Section 4.2.2: the cookie extension, or nothing. `None` if the cookie is empty or doesn't fit in an extension.
+#[total]
+fn cookie_extension(cookie: Option<&[u8]>) -> Option<Vec<u8>>
+    ensures { result ≡ cond (specs.cookie_fits cookie) (Some (specs.entries_of (specs.cookie_entries cookie))) None }
+    ensures short { specs.size_of result ≤ 65539 }
+{
+    let Some(cookie) = cookie else { return Some(Vec::new()) };
+    if cookie.len() < 1 {
+        return None;
+    }
+    if cookie.len() > 65533 {
+        return None;
+    }
+    Some(extension_with(44, &with_size16(cookie)))
+}
+
+/// A ClientHello with these fields, this key share and this cookie.
+#[total]
+fn hello_with(fields: &ClientFields, share: &KeyShare, cookie: Option<&[u8]>) -> Option<Vec<u8>>
+    ensures {
+        result
+            ≡ specs.hello_with fields.now
+                (specs.with_cookie cookie (specs.first_extensions fields.now.name.now share.now)) cookie
+    }
+{
+    if fields.session_id.len() > 32 {
+        return None;
+    }
+    if fields.name.len() < 1 {
+        return None;
+    }
+    if fields.name.len() > 255 {
+        return None;
+    }
+    let Some(last) = cookie_extension(cookie) else { return None };
+    let mut extensions = client_extensions(fields.name, share);
+    append(&mut extensions, &last);
+    if extensions.len() > 65535 {
+        return None;
+    }
+    let mut body = Vec::new();
+    append(&mut body, &[3, 3]);
+    append(&mut body, fields.random);
+    append(&mut body, &with_size8(fields.session_id));
+    append(&mut body, &[0, 6, 0x13, 0x01, 0x13, 0x02, 0x13, 0x03]);
+    append(&mut body, &[1, 0]);
+    append(&mut body, &with_size16(&extensions));
+    Some(message(1, &body))
+}
+
+/// Section 4.1.2: the ClientHello message, with its type and length. It offers the three suites (0x1301, 0x1302,
+/// 0x1303), TLS 1.3 only, x25519 and secp256r1, a key for the group of `fields.share`, and "http/1.1".
+///
+/// `None` if `session_id` has more than 32 bytes, or `name` has none or more than 255. Nothing else is asked of the
+/// name: it should be a DNS name without a dot at its end, and no IP address (section 3 of RFC 6066).
+#[total]
+pub fn client_hello(fields: &ClientFields) -> Option<Vec<u8>>
+    ensures { result ≡ specs.client_hello fields.now }
+{
+    hello_with(fields, &fields.share, None)
+}
+
+/// Whether there is a new key exactly if the server asked for a group, and for that group.
+#[total]
+fn share_fits(group: Option<Group>, share: Option<KeyShare>) -> bool
+    ensures { result ≡ specs.share_fits group share }
+{
+    match group {
+        None => share.is_none(),
+        Some(group) => {
+            let Some(share) = share else { return false };
+            group_number(group) == group_number(share_group(&share))
+        }
+    }
+}
+
+/// Section 4.1.2: the ClientHello that answers a HelloRetryRequest. It is the first one again, from the same `first`, but
+/// for two extensions. If the server asked for a group, key_share has `share` and nothing else. If the server sent a
+/// cookie, it comes last.
+///
+/// `None` if `share` is not a key for `retry.group` (or is there though the server asked for no group), if the first
+/// ClientHello could not be written, or if the cookie is so long that the extensions don't fit in 2^16 - 1 bytes.
+#[total]
+pub fn second_client_hello(first: &ClientFields, retry: &RetryRequest, share: Option<KeyShare>) -> Option<Vec<u8>>
+    ensures { result ≡ specs.second_client_hello first.now retry.now share }
+{
+    if !share_fits(retry.group, share) {
+        return None;
+    }
+    match share {
+        Some(share) => hello_with(first, &share, retry.cookie),
+        None => hello_with(first, &first.share, retry.cookie),
+    }
+}

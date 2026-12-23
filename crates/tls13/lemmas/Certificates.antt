@@ -1,0 +1,109 @@
+-- What a Certificate and a CertificateVerify must be to be accepted: RFC 8446, sections 4.4.2 and 4.4.3.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.tls13.specs.Extensions use extension_list, extensions_of, extensions_problem
+from Rattle.tls13.specs.Lemmas.Exact use EntryFits, ExtensionFits, empty_is, extensions-sound
+from Rattle.tls13.specs.Lemmas.Frames use Passed, extensions-passed
+from Rattle.tls13.specs.Lemmas.Inside use bytes_back, bytes_front, bytes_vector
+from Rattle.tls13.specs.Lemmas.Lists use Bytes, Each
+from Rattle.tls13.specs.Lemmas.Messages use SignedFits, certificate-sound, signed-sound
+from Rattle.tls13.specs.Lemmas.Steps use
+    and_then_ok, cond_not_ok, cond_ok, decode_ok, equal_number, fine_both, unless_ok
+from Rattle.tls13.specs.Messages use
+    certificate, certificate_of, certificate_parts, certificate_verify, certificate_verify_of, entries_problem, entry_of,
+    entry_problem, signed_parts, signs_handshake
+from Rattle.tls13.specs.Reading use Slice, all_of, or_decode_error, vector_of
+from Rattle.tls13.specs.Records use is_empty
+from Rattle.tls13.types use AlertDescription, Entry, Extension, Place, Signed
+from std.Path use ap, subst, ◌∙◌
+
+-- ---- Certificate
+
+-- The extensions of an entry are the encoding of a list, whose extensions were all asked for and may be in a Certificate.
+abbrev pub EntryPassed : (offered : List ℕ) → Entry → Type 0
+EntryPassed offered x =
+  (list : List Extension) × Each ExtensionFits list × (x.extensions.now ≡ extensions_of list)
+    × Passed Place.InCertificate offered list
+
+entry_passed : (offered : List ℕ) (x : Entry) → Bytes x.extensions.now → entry_problem offered x.extensions.now ≡ None
+    → EntryPassed offered x
+unfolding entry_problem
+entry_passed offered x bytes h = go (extension_list x.extensions.now) refl h
+  where
+    go : (read : Option (List Extension)) → extension_list x.extensions.now ≡ read
+        → elim read [ None ↦ Some AlertDescription.DecodeError | Some list ↦ extensions_problem Place.InCertificate offered list ] ≡ None
+        → EntryPassed offered x
+    go None _ e = absurd (cc only e)
+    go (Some list) read e =
+        let (each, whole) = extensions-sound x.extensions.now list bytes read in
+        (list, each, whole, extensions-passed Place.InCertificate offered list e)
+
+entries_passed : (offered : List ℕ) (entries : List Entry) → Bytes (all_of entry_of entries) → entries_problem offered entries ≡ None
+    → Each (EntryPassed offered) entries
+entries_passed offered [] _ _ = _
+entries_passed offered (x ∷ xs) bytes h =
+    let (this, others) = fine_both (entry_problem offered x.extensions.now) (entries_problem offered xs) h in
+    let here : Bytes (entry_of x) = bytes_front (entry_of x) (all_of entry_of xs) bytes in
+    let list : Bytes x.extensions.now =
+        bytes_vector 2 x.extensions.now (bytes_back (vector_of 3 x.certificate.now) (vector_of 2 x.extensions.now) here) in
+    (entry_passed offered x list this, entries_passed offered xs (bytes_back (entry_of x) (all_of entry_of xs) bytes) others)
+
+not_none : (entries : List Entry) → eqb (length entries) 0 ≡ false → 1 ≤ length entries
+not_none [] h = absurd (cc only h)
+not_none (_ ∷ xs) _ = omega
+
+-- The body is the encoding of these entries with an empty context. There is at least one, each with a certificate that is
+-- not empty and with extensions that pass.
+pub certificate-accepted : (offered body : List ℕ) (entries : List Entry) → Bytes body → certificate offered body ≡ Ok entries
+    → (body ≡ certificate_of [] entries) × (1 ≤ length entries) × (length (all_of entry_of entries) < 16777216)
+      × Each EntryFits entries × Each (EntryPassed offered) entries
+unfolding certificate
+certificate-accepted offered body entries bytes h =
+    let (it, got, e0) = and_then_ok (or_decode_error (certificate_parts body)) _ entries h in
+    let ((_, each, short), whole) = certificate-sound body it bytes (decode_ok (certificate_parts body) it got) in
+    let (none, e1) = cond_ok (is_empty it.0.now) _ _ entries e0 in
+    let (some, e2) = cond_not_ok (eqb (length it.1) 0) _ _ entries e1 in
+    let (fine, e3) = unless_ok (entries_problem offered it.1) _ entries e2 in
+    let written : body ≡ certificate_of [] it.1 = whole ∙ ap (λ l. certificate_of l it.1) (empty_is it.0.now none) in
+    let list = all_of entry_of it.1 in
+    let inside : Bytes list = bytes_vector 3 list (bytes_back (vector_of 1 []) (vector_of 3 list) (subst Bytes written bytes)) in
+    let same : it.1 ≡ entries = cc only e3 in
+    subst (λ (entries : List Entry). (body ≡ certificate_of [] entries) × (1 ≤ length entries)
+        × (length (all_of entry_of entries) < 16777216) × Each EntryFits entries × Each (EntryPassed offered) entries) same
+      (written, not_none it.1 some, short, each, entries_passed offered it.1 inside fine)
+
+-- ---- CertificateVerify
+
+-- ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384, ed25519, and rsa_pss_rsae_sha256, _sha384 and _sha512. No other scheme
+-- signs a handshake here: none of PKCS #1 v1.5, of SHA-1, or of rsa_pss_pss.
+abbrev pub HandshakeScheme : ℕ → Type 0
+HandshakeScheme scheme =
+  (scheme ≡ 0x0403) ⊎ ((scheme ≡ 0x0503) ⊎ ((scheme ≡ 0x0807) ⊎ ((scheme ≡ 0x0804) ⊎ ((scheme ≡ 0x0805) ⊎ (scheme ≡ 0x0806)))))
+
+one_or : (a b : Bool) {P Q : Type 0} → (a ≡ true → P) → (b ≡ true → Q) → (a || b) ≡ true → P ⊎ Q
+one_or true b first second _ = inl (first refl)
+one_or false b first second h = inr (second h)
+
+pub scheme_is : (scheme : ℕ) → signs_handshake scheme ≡ true → HandshakeScheme scheme
+scheme_is s h =
+    one_or (eqb s 0x0403) _ (equal_number s 0x0403)
+      (one_or (eqb s 0x0503) _ (equal_number s 0x0503)
+        (one_or (eqb s 0x0807) _ (equal_number s 0x0807)
+          (one_or (eqb s 0x0804) _ (equal_number s 0x0804)
+            (one_or (eqb s 0x0805) (eqb s 0x0806) (equal_number s 0x0805) (equal_number s 0x0806))))) h
+
+pub certificate_verify-accepted : (body : List ℕ) (it : Signed) → Bytes body → certificate_verify body ≡ Ok it
+    → SignedFits it × (body ≡ certificate_verify_of it) × HandshakeScheme it.scheme
+unfolding certificate_verify
+certificate_verify-accepted body it bytes h =
+    let (read, got, next) = and_then_ok (or_decode_error (signed_parts body)) _ it h in
+    let (fits, whole) = signed-sound body read bytes (decode_ok (signed_parts body) read got) in
+    let (known, last) = cond_ok (signs_handshake read.scheme) _ _ it next in
+    let same : read ≡ it = cc only last in
+    subst (λ (it : Signed). SignedFits it × (body ≡ certificate_verify_of it) × HandshakeScheme it.scheme) same
+      (fits, whole, scheme_is read.scheme known)

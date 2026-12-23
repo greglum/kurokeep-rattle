@@ -1,0 +1,323 @@
+//! HelloRetryRequest, and the ServerHello that follows it: RFC 8446, sections 4.1.4, 4.2.2 and 4.2.8. The messages are
+//! handwritten, with the keys of `shares.rt`, and an independent Python program that was written from the RFC gives the same
+//! answer for each. For published ones see `rfc8448_retry_messages.rt`.
+
+use super::hellos::*;
+use super::{bytes, is_alert, joined};
+use crate::*;
+
+/// The SHA-256 of "HelloRetryRequest" (section 4.1.3).
+const RETRY: &[u8] = b"cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c";
+
+fn retry_body(middle: &[u8], extensions: &[&[u8]]) -> Vec<u8> {
+    let start = joined(&bytes(b"0303"), &joined(&bytes(RETRY), &bytes(middle)));
+    joined(&start, &block(extensions))
+}
+
+fn refused_retry(sent: &[Group], middle: &[u8], extensions: &[&[u8]], alert: AlertDescription) -> bool {
+    is_alert(server_hello(&offered(sent), &retry_body(middle, extensions)), alert)
+}
+
+/// Whether the request is accepted, with this group and this cookie.
+fn asks(sent: &[Group], middle: &[u8], extensions: &[&[u8]], group: Option<Group>, cookie: Option<&[u8]>) -> bool {
+    let body = retry_body(middle, extensions);
+    match server_hello(&offered(sent), &body) {
+        Ok(Answer::Retry(request)) => {
+            let same_cookie = match (request.cookie, cookie) {
+                (Some(found), Some(expect)) => found.to_vec() == bytes(expect),
+                (None, None) => true,
+                _ => false,
+            };
+            request.group == group && same_cookie
+        }
+        _ => false,
+    }
+}
+
+fn retry<'a>(suite: Suite, group: Option<Group>, cookie: Option<&'a [u8]>) -> RetryRequest<'a> {
+    RetryRequest { suite, group, cookie }
+}
+
+/// The answer after the request, if the first ClientHello had a key for x25519 only.
+fn refused_after(retry: &RetryRequest, body: &[u8], alert: AlertDescription) -> bool {
+    let numbers = offers_after_retry(retry);
+    is_alert(server_hello_after_retry(&offered_with(&numbers, &[Group::X25519]), retry, body), alert)
+}
+
+fn accepted_after(retry: &RetryRequest, body: &[u8], group: u16, key: &[u8]) -> bool {
+    let numbers = offers_after_retry(retry);
+    match server_hello_after_retry(&offered_with(&numbers, &[Group::X25519]), retry, body) {
+        Ok((suite, share)) => suite == retry.suite && is_share(&share, group, key),
+        Err(_) => false,
+    }
+}
+
+// Section 4.1.4: another group, a cookie, or both, in any order. The last asks for x25519 where only a secp256r1 key was sent.
+#[test]
+fn good_requests() {
+    assert!(asks(&[Group::X25519], b"00130100", &[VERSION, b"003300020017"], Some(Group::Secp256r1), None));
+    assert!(asks(&[Group::X25519], b"00130100", &[VERSION, b"002c0003000107"], None, Some(b"07")));
+    assert!(asks(
+        &[Group::X25519],
+        b"00130200",
+        &[b"003300020017", b"002c0005000300ff10", VERSION],
+        Some(Group::Secp256r1),
+        Some(b"00ff10"),
+    ));
+    assert!(asks(&[Group::Secp256r1], b"00130300", &[VERSION, b"00330002001d"], Some(Group::X25519), None));
+}
+
+// Section 4.1.4: "if the HelloRetryRequest would not result in any change in the ClientHello".
+#[test]
+fn nothing_asked() {
+    assert!(refused_retry(&[Group::X25519], b"00130100", &[VERSION], AlertDescription::IllegalParameter));
+}
+
+// Section 4.2.2: an empty cookie, a byte after it, one that is cut short, and no vector at all.
+#[test]
+fn cookies() {
+    assert!(refused_retry(&[Group::X25519], b"00130100", &[VERSION, b"002c00020000"], AlertDescription::DecodeError));
+    assert!(refused_retry(
+        &[Group::X25519],
+        b"00130100",
+        &[VERSION, b"002c000400010700"],
+        AlertDescription::DecodeError,
+    ));
+    assert!(refused_retry(
+        &[Group::X25519],
+        b"00130100",
+        &[VERSION, b"002c0003000207"],
+        AlertDescription::DecodeError,
+    ));
+    assert!(refused_retry(&[Group::X25519], b"00130100", &[VERSION, b"002c0000"], AlertDescription::DecodeError));
+    assert!(refused_retry(&[Group::X25519], b"00130100", &[VERSION, b"002c000100"], AlertDescription::DecodeError));
+}
+
+// Section 4.2.8: a group that a key was sent for, one that is not in supported_groups, and both.
+#[test]
+fn groups() {
+    assert!(refused_retry(
+        &[Group::X25519],
+        b"00130100",
+        &[VERSION, b"00330002001d"],
+        AlertDescription::IllegalParameter,
+    ));
+    assert!(refused_retry(
+        &[Group::Secp256r1],
+        b"00130100",
+        &[VERSION, b"003300020017"],
+        AlertDescription::IllegalParameter,
+    ));
+    assert!(refused_retry(
+        &[Group::X25519, Group::Secp256r1],
+        b"00130100",
+        &[VERSION, b"003300020017"],
+        AlertDescription::IllegalParameter,
+    ));
+    assert!(refused_retry(
+        &[Group::X25519],
+        b"00130100",
+        &[VERSION, b"00330002001e"],
+        AlertDescription::IllegalParameter,
+    ));
+    assert!(refused_retry(
+        &[Group::X25519],
+        b"00130100",
+        &[VERSION, b"003300020018", b"002c0003000107"],
+        AlertDescription::IllegalParameter,
+    ));
+}
+
+// Section 4.2.8: exactly one group. A whole key share is not that.
+#[test]
+fn sizes_of_groups() {
+    assert!(refused_retry(&[Group::X25519], b"00130100", &[VERSION, b"00330000"], AlertDescription::DecodeError));
+    assert!(refused_retry(&[Group::X25519], b"00130100", &[VERSION, b"0033000100"], AlertDescription::DecodeError));
+    assert!(refused_retry(
+        &[Group::X25519],
+        b"00130100",
+        &[VERSION, b"00330003001700"],
+        AlertDescription::DecodeError,
+    ));
+    assert!(refused_retry(
+        &[Group::X25519],
+        b"00130100",
+        &[VERSION, b"003300040017001e"],
+        AlertDescription::DecodeError,
+    ));
+    assert!(refused_retry(&[Group::X25519], b"00130100", &[VERSION, SHARE_P256], AlertDescription::DecodeError));
+}
+
+// The rules for a ServerHello hold too: no version, another version, an extension twice, one that is not for this message, one
+// that nobody asked for, another suite, compression, and a session id that nobody sent.
+#[test]
+fn other_rules() {
+    assert!(refused_retry(&[Group::X25519], b"00130100", &[b"002c0003000107"], AlertDescription::ProtocolVersion));
+    assert!(refused_retry(
+        &[Group::X25519],
+        b"00130100",
+        &[b"002b00020303", b"003300020017"],
+        AlertDescription::IllegalParameter,
+    ));
+    assert!(refused_retry(
+        &[Group::X25519],
+        b"00130100",
+        &[VERSION, b"003300020017", VERSION],
+        AlertDescription::IllegalParameter,
+    ));
+    assert!(refused_retry(
+        &[Group::X25519],
+        b"00130100",
+        &[VERSION, b"003300020017", b"00000000"],
+        AlertDescription::IllegalParameter,
+    ));
+    assert!(refused_retry(
+        &[Group::X25519],
+        b"00130100",
+        &[VERSION, b"003300020017", b"00290000"],
+        AlertDescription::UnsupportedExtension,
+    ));
+    assert!(refused_retry(
+        &[Group::X25519],
+        b"00130400",
+        &[VERSION, b"003300020017"],
+        AlertDescription::IllegalParameter,
+    ));
+    assert!(refused_retry(
+        &[Group::X25519],
+        b"00130101",
+        &[VERSION, b"003300020017"],
+        AlertDescription::IllegalParameter,
+    ));
+    assert!(refused_retry(
+        &[Group::X25519],
+        b"0107130100",
+        &[VERSION, b"003300020017"],
+        AlertDescription::IllegalParameter,
+    ));
+}
+
+// Sections 4.1.4 and 4.2.8: a key for the group that was asked for. If it was only a cookie, for the group of the first key.
+#[test]
+fn good_answers() {
+    assert!(accepted_after(
+        &retry(Suite::Aes128GcmSha256, Some(Group::Secp256r1), None),
+        &hello_body(b"0303", PLAIN, b"00130100", &[SHARE_P256, VERSION]),
+        0x0017,
+        &SHARE_P256[16..],
+    ));
+    assert!(accepted_after(
+        &retry(Suite::Aes128GcmSha256, Some(Group::Secp256r1), Some(&[7])),
+        &hello_body(b"0303", PLAIN, b"00130100", &[SHARE_P256, VERSION]),
+        0x0017,
+        &SHARE_P256[16..],
+    ));
+    assert!(accepted_after(
+        &retry(Suite::Aes128GcmSha256, None, Some(&[7])),
+        &hello_body(b"0303", PLAIN, b"00130100", &[SHARE, VERSION]),
+        0x001D,
+        &SHARE[16..],
+    ));
+    assert!(accepted_after(
+        &retry(Suite::ChaCha20Poly1305Sha256, None, Some(&[7])),
+        &hello_body(b"0303", PLAIN, b"00130300", &[SHARE, VERSION]),
+        0x001D,
+        &SHARE[16..],
+    ));
+    assert!(accepted_after(
+        &retry(Suite::Aes128GcmSha256, Some(Group::Secp256r1), None),
+        &hello_body(b"0303", FROM_13, b"00130100", &[SHARE_P256, VERSION]),
+        0x0017,
+        &SHARE_P256[16..],
+    ));
+}
+
+// Section 4.1.4: "unexpected_message", even if the rest of it is wrong.
+#[test]
+fn a_second_request() {
+    assert!(refused_after(
+        &retry(Suite::Aes128GcmSha256, Some(Group::Secp256r1), None),
+        &retry_body(b"00130100", &[VERSION, b"002c0003000107"]),
+        AlertDescription::UnexpectedMessage,
+    ));
+    assert!(refused_after(
+        &retry(Suite::Aes128GcmSha256, None, Some(&[7])),
+        &retry_body(b"00130200", &[]),
+        AlertDescription::UnexpectedMessage,
+    ));
+}
+
+// Section 4.1.4: the suite is that of the HelloRetryRequest.
+#[test]
+fn another_suite() {
+    assert!(refused_after(
+        &retry(Suite::Aes128GcmSha256, Some(Group::Secp256r1), None),
+        &hello_body(b"0303", PLAIN, b"00130200", &[SHARE_P256, VERSION]),
+        AlertDescription::IllegalParameter,
+    ));
+    assert!(refused_after(
+        &retry(Suite::Aes128GcmSha256, Some(Group::Secp256r1), None),
+        &hello_body(b"0303", PLAIN, b"00130300", &[SHARE_P256, VERSION]),
+        AlertDescription::IllegalParameter,
+    ));
+    assert!(refused_after(
+        &retry(Suite::Aes256GcmSha384, None, Some(&[7])),
+        &hello_body(b"0303", PLAIN, b"00130100", &[SHARE, VERSION]),
+        AlertDescription::IllegalParameter,
+    ));
+}
+
+// Section 4.2.8: the group is that of the HelloRetryRequest, not the one of the first key.
+#[test]
+fn another_group() {
+    assert!(refused_after(
+        &retry(Suite::Aes128GcmSha256, Some(Group::Secp256r1), None),
+        &hello_body(b"0303", PLAIN, b"00130100", &[SHARE, VERSION]),
+        AlertDescription::IllegalParameter,
+    ));
+    assert!(refused_after(
+        &retry(Suite::Aes128GcmSha256, None, Some(&[7])),
+        &hello_body(b"0303", PLAIN, b"00130100", &[SHARE_P256, VERSION]),
+        AlertDescription::IllegalParameter,
+    ));
+    assert!(refused_after(
+        &retry(Suite::Aes128GcmSha256, Some(Group::Secp256r1), None),
+        &hello_body(b"0303", PLAIN, b"00130100", &[VERSION]),
+        AlertDescription::MissingExtension,
+    ));
+    assert!(refused_after(
+        &retry(Suite::Aes128GcmSha256, Some(Group::Secp256r1), None),
+        &hello_body(b"0303", PLAIN, b"00130100", &[b"003300020017", VERSION]),
+        AlertDescription::DecodeError,
+    ));
+}
+
+// Another version, a downgrade, TLS 1.2 without extensions, and a cookie, which may not be in a ServerHello.
+#[test]
+fn other_rules_after_a_request() {
+    assert!(refused_after(
+        &retry(Suite::Aes128GcmSha256, Some(Group::Secp256r1), None),
+        &hello_body(b"0303", PLAIN, b"00130100", &[SHARE_P256, b"002b00020303"]),
+        AlertDescription::IllegalParameter,
+    ));
+    assert!(refused_after(
+        &retry(Suite::Aes128GcmSha256, Some(Group::Secp256r1), None),
+        &front(b"0303", FROM_13, b"00c02f00"),
+        AlertDescription::IllegalParameter,
+    ));
+    assert!(refused_after(
+        &retry(Suite::Aes128GcmSha256, Some(Group::Secp256r1), None),
+        &front(b"0303", PLAIN, b"00c02f00"),
+        AlertDescription::ProtocolVersion,
+    ));
+    assert!(refused_after(
+        &retry(Suite::Aes128GcmSha256, Some(Group::Secp256r1), None),
+        &hello_body(b"0303", PLAIN, b"00130100", &[SHARE_P256, VERSION, b"002c0003000107"]),
+        AlertDescription::UnsupportedExtension,
+    ));
+    assert!(refused_after(
+        &retry(Suite::Aes128GcmSha256, Some(Group::Secp256r1), Some(&[7])),
+        &hello_body(b"0303", PLAIN, b"00130100", &[SHARE_P256, VERSION, b"002c0003000107"]),
+        AlertDescription::IllegalParameter,
+    ));
+}

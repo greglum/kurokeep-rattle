@@ -1,0 +1,82 @@
+-- The groups for the key exchange, and public keys: RFC 8446, sections 4.2.7 and 4.2.8.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.tls13.specs.Reading use Slice, and_then, number, or_decode_error, then, vector, vector_of
+from Rattle.tls13.specs.Records use is_empty
+from Rattle.tls13.types use AlertDescription, Group, KeyShare
+
+-- NamedGroup: secp256r1(0x0017), x25519(0x001D).
+abbrev pub group_number : Group → ℕ
+group_number Group.X25519 = 0x001D
+group_number Group.Secp256r1 = 0x0017
+
+abbrev pub group_numbered : ℕ → Option Group
+group_numbered number =
+  cond (eqb number 0x001D) (Some Group.X25519) (cond (eqb number 0x0017) (Some Group.Secp256r1) None)
+
+-- "For P-256, this means that each of X and Y use 32 octets", after the byte 4. "32 bytes for X25519."
+abbrev pub key_size : Group → ℕ
+key_size Group.X25519 = 32
+key_size Group.Secp256r1 = 65
+
+abbrev pub share_group : KeyShare → Group
+share_group (KeyShare.X25519 _) = Group.X25519
+share_group (KeyShare.Secp256r1 _) = Group.Secp256r1
+
+abbrev pub share_key : KeyShare → List ℕ
+share_key (KeyShare.X25519 key) = key
+share_key (KeyShare.Secp256r1 key) = key
+
+abbrev pub has_group : List Group → ℕ → Bool
+has_group [] number = false
+has_group (x ∷ xs) number = eqb (group_number x) number || has_group xs number
+
+-- struct { NamedGroup group; opaque key_exchange<1..2^16-1>; } KeyShareEntry;
+unfoldable pub share_entry : List ℕ → Option (ℕ × Slice)
+share_entry content =
+  then (number 2 content) (λ group.
+    then (vector 2 group.1.now) (λ key.
+      cond (is_empty key.0.now) None (cond (is_empty key.1.now) (Some (group.0, key.0)) None)))
+
+abbrev pub entry_with : (group : ℕ) (key : List ℕ) → List ℕ
+entry_with group key = big_endian 2 group ++ vector_of 2 key
+
+abbrev pub share_written : KeyShare → List ℕ
+share_written share = entry_with (group_number (share_group share)) (share_key share)
+
+abbrev pub share_made : Group → List ℕ → KeyShare
+share_made Group.X25519 key = KeyShare.X25519 key
+share_made Group.Secp256r1 key = KeyShare.Secp256r1 key
+
+abbrev pub share_of : Group → List ℕ → Option KeyShare
+share_of group key = cond (eqb (length key) (key_size group)) (Some (share_made group key)) None
+
+abbrev pub or_illegal : {A : Type 0} → Option A → Result A AlertDescription
+or_illegal None = Err AlertDescription.IllegalParameter
+or_illegal (Some a) = Ok a
+
+-- key_share in a ServerHello: "a single KeyShareEntry value that is in the same group as one of the client's shares".
+unfoldable pub server_share : (sent : List Group) → Option Slice → Result KeyShare AlertDescription
+server_share sent None = Err AlertDescription.MissingExtension
+server_share sent (Some content) =
+  and_then {A = ℕ × Slice} (or_decode_error (share_entry content.now)) (λ it.
+    cond (has_group sent it.0)
+      (or_illegal (then (group_numbered it.0) (λ group. share_of group it.1.now)))
+      (Err AlertDescription.IllegalParameter))
+
+-- key_share in a HelloRetryRequest: "the client MUST verify that (1) the selected_group field corresponds to a group which
+-- was provided in the "supported_groups" extension in the original ClientHello and (2) the selected_group field does not
+-- correspond to a group which was provided in the "key_share" extension in the original ClientHello."
+unfoldable pub retry_group : (offered sent : List Group) → Option Slice → Result (Option Group) AlertDescription
+retry_group offered sent None = Ok None
+retry_group offered sent (Some content) =
+  and_then {A = ℕ × Slice}
+    (or_decode_error (then (number 2 content.now) (λ it. cond (is_empty it.1.now) (Some it) None)))
+    (λ it.
+      cond (has_group offered it.0 && not (has_group sent it.0))
+        (or_illegal (then (group_numbered it.0) (λ group. Some (Some group)))) (Err AlertDescription.IllegalParameter))

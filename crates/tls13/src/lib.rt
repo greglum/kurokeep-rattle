@@ -4,7 +4,9 @@
 #![targets("x86_64-linux")]
 
 mod alerts;
+mod client;
 mod extensions;
+mod groups;
 mod hello;
 mod messages;
 mod read;
@@ -16,9 +18,11 @@ mod write;
 
 pub use alerts::{alert, is_fatal, read_alert};
 pub use extensions::{extensions_problem, found};
-pub use hello::server_hello;
+pub use client::{client_groups, client_hello, client_offers, offers_after_retry, second_client_hello};
+pub use hello::{server_hello, server_hello_after_retry};
 pub use messages::{
-    certificate, certificate_verify, encrypted_extensions, finished_problem, is_ticket, key_update, next_message,
+    certificate, certificate_verify, encrypted_extensions, finished_problem, key_update, next_message,
+    ticket_problem,
 };
 pub use record::{
     next_sequence, parse_header, plaintext_record, protect, unprotect, usage_limit,
@@ -29,7 +33,7 @@ pub use schedule::{
     server_application_traffic_secret, server_handshake_traffic_secret, traffic_keys, verify_data, verify_finished,
 };
 pub use secrets::suite_of;
-pub use write::{client_hello, client_offers, finished, key_update_message, signed_content};
+pub use write::{finished, key_update_message, signed_content};
 
 /// The three cipher suites of this client (section B.4).
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -51,7 +55,8 @@ pub enum Secret {
     ChaCha20([u8; 32]),
 }
 
-/// A digest: the hash of a transcript, or the `verify_data` of a Finished message.
+/// A digest: the hash of a transcript, or the `verify_data` of a Finished message. No function takes a digest together
+/// with a secret of another hash function: they give `None`, `false` or `internal_error`.
 #[derive(Copy, Clone)]
 pub enum Digest {
     Sha256([u8; 32]),
@@ -90,6 +95,14 @@ pub enum RecordType {
     ApplicationData,
 }
 
+/// The types of the records that may be sent without protection. Application data may not (section 5.1).
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum PlainType {
+    ChangeCipherSpec,
+    Alert,
+    Handshake,
+}
+
 /// The first 5 bytes of a record.
 #[derive(Copy, Clone)]
 pub struct Header {
@@ -111,19 +124,32 @@ pub enum Refused {
     SequenceEnded,
 }
 
-/// The alerts of section 6 that this crate gives as errors.
+/// The alerts of section 6 that a client can send. Those that only a server sends, by their description there, are
+/// not here.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum AlertDescription {
+    CloseNotify,
     UnexpectedMessage,
     BadRecordMac,
     RecordOverflow,
+    HandshakeFailure,
+    BadCertificate,
+    UnsupportedCertificate,
+    CertificateRevoked,
+    CertificateExpired,
+    CertificateUnknown,
     IllegalParameter,
+    UnknownCa,
+    AccessDenied,
     DecodeError,
     DecryptError,
     ProtocolVersion,
+    InsufficientSecurity,
     InternalError,
+    UserCanceled,
     MissingExtension,
     UnsupportedExtension,
+    BadCertificateStatusResponse,
 }
 
 /// An extension as it was sent (section 4.2).
@@ -143,6 +169,48 @@ pub enum Place {
     InCertificate,
 }
 
+/// The groups for the key exchange that this client knows (section 4.2.7).
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Group {
+    /// 0x001D
+    X25519,
+    /// 0x0017
+    Secp256r1,
+}
+
+/// A public key for the key exchange (section 4.2.8.2). The bytes are as they are sent, and nobody has checked them.
+#[derive(Copy, Clone)]
+pub enum KeyShare {
+    X25519([u8; 32]),
+    /// An uncompressed point: 4, and then x and y with 32 bytes each.
+    Secp256r1([u8; 65]),
+}
+
+/// What a caller decides about a ClientHello.
+#[derive(Copy, Clone)]
+pub struct ClientFields<'a> {
+    pub random: &'a [u8; 32],
+    /// legacy_session_id, at most 32 bytes.
+    pub session_id: &'a [u8],
+    /// The name of the server, from 1 to 255 bytes.
+    pub name: &'a [u8],
+    /// The public key of the first ClientHello: x25519, unless there is a reason to start with another group.
+    pub share: KeyShare,
+}
+
+/// What a ClientHello offered, as far as the answer of the server has to fit it.
+#[derive(Copy, Clone)]
+pub struct Offered<'a> {
+    /// The numbers of its extensions.
+    pub extensions: &'a [u16],
+    /// Its legacy_session_id.
+    pub session_id: &'a [u8],
+    /// The groups in its supported_groups.
+    pub groups: &'a [Group],
+    /// The groups in its key_share.
+    pub shares: &'a [Group],
+}
+
 /// The fields of a ServerHello, before anything is asked of them.
 #[derive(Drop)]
 struct HelloFields<'a> {
@@ -151,16 +219,28 @@ struct HelloFields<'a> {
     session_id: &'a [u8],
     suite: u16,
     compression: u8,
+    /// Whether there is a list of extensions at all. A server of TLS 1.2 may leave it out.
+    extended: bool,
     extensions: Vec<Extension<'a>>,
 }
 
+/// What a HelloRetryRequest asks for (section 4.1.4): another group, or a cookie, or both.
+#[derive(Copy, Clone)]
+pub struct RetryRequest<'a> {
+    pub suite: Suite,
+    /// The group that the second ClientHello needs a key for.
+    pub group: Option<Group>,
+    /// The bytes that the second ClientHello has to send back, without their length.
+    pub cookie: Option<&'a [u8]>,
+}
+
 /// What a server says to a ClientHello.
-#[derive(Drop)]
+#[derive(Copy, Clone)]
 pub enum Answer<'a> {
-    /// The suite, and the server's public key for x25519.
-    Chosen(Suite, [u8; 32]),
-    /// A HelloRetryRequest, with its extensions. This crate goes no further with it.
-    Retry(Suite, Vec<Extension<'a>>),
+    /// The suite and the server's public key.
+    Chosen(Suite, KeyShare),
+    /// A HelloRetryRequest.
+    Retry(RetryRequest<'a>),
 }
 
 /// One handshake message (section 4).
