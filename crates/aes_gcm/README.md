@@ -73,40 +73,52 @@ proves that the computed S-box equals it for all 256 bytes, and `inverse-is` tha
 
 - The S-box is a circuit of `^` and `&` on 16 bytes at once, with one bit of each byte in each of eight
   `u128` numbers. It inverts in GF((2^4)^2). There is no table.
-- MixColumns doubles a byte with a product and a xor, not with a branch.
+- MixColumns doubles a byte with a shift and a xor with a mask made from the top bit, not with a branch.
 - The product in GF(2^128) is algorithm 1 of the standard: always 128 steps of a shift and a xor
   with a mask made from one bit.
+- Both masks pass through `std::hint::black_box`, so the compiler can't learn that a mask has only two
+  values. `black_box` changes no value, and the proofs use just that.
 - `seal` and `open` copy the associated data and the ciphertext once, to lay out what the tag covers.
-- `open` compares the tags with a private function, `same`, that always reads all 16 bytes. Its contract
-  is that of `ct::equal`, and it should be replaced by that function.
+- `open` compares the tags with `ct::equal`, which always reads all 16 bytes.
 
 ## Cost
 
-One text of 64 KiB, with no associated data, on an x86-64 build that ran under emulation on an ARM
-laptop while the machine was busy. Each number is the middle one of three rounds, so take it as a rough size:
+One text of 64 KiB with 20 bytes of associated data, built with `o3`, on an x86-64 build that ran under
+emulation on an ARM laptop. Each number is the middle one of seven rounds, and single rounds differed by
+up to about 40%, so take it as a rough size. The three columns ran in turns:
 
-| Function | Default build | `o3` and `whole_program` |
-| --- | --- | --- |
-| `seal128` | 5.1 ms (12 MiB/s) | 2.2 ms (29 MiB/s) |
-| `seal256` | 6.7 ms (9 MiB/s) | 2.8 ms (22 MiB/s) |
-| `ghash` | 0.8 ms (77 MiB/s) | 0.5 ms (136 MiB/s) |
+| Function | No barrier (`(b >> 7) * 0x1b`, own comparison) | Barrier in `double` and `ct::equal` only | As it is, with the barrier in `select` too |
+| --- | --- | --- | --- |
+| `seal128` | 2.8 ms (22 MiB/s) | 2.7 ms (23 MiB/s) | 3.1 ms (20 MiB/s) |
+| `seal256` | 3.5 ms (18 MiB/s) | 3.5 ms (18 MiB/s) | 3.9 ms (16 MiB/s) |
+| `ghash` | 0.59 ms (105 MiB/s) | 0.56 ms (112 MiB/s) | 0.91 ms (68 MiB/s) |
+
+The barrier in `double` and the comparison cost nothing that could be measured. The barrier in `select`
+makes GHASH take about 60% longer and `seal` about 12% longer: the mask goes through memory, and the loop
+is no longer unrolled. A second build, without this barrier, was read too: its GHASH, on its own and
+inlined into `tag`, had no conditional jump or move on a secret either. The barrier is kept as the safer
+form, and it can be taken out if the speed matters more.
 
 A processor's own AES instructions are far faster. Most of the time goes to the block cipher, whose
-S-box circuit runs once for each round of each block. Each call of `seal` or `open` also makes the key schedule again.
+S-box circuit runs once for each round of each block. Each call of `seal` or `open` also makes the key
+schedule again.
 
 ## Checked
 
 - `bazel build //crates/aes_gcm:all` exits 0 with no axioms.
-- `bazel test //crates/aes_gcm:aes_gcm_test` runs 55 tests:
+- `bazel test //crates/aes_gcm:aes_gcm_test` runs 61 tests:
   - every case of `vectors/aes/aes128-block.json` (33) and `aes256-block.json` (25);
   - every case of `vectors/aes/aes-gcm.json` (112), of which 50 have to be refused. All have nonces of 96
     bits. Two, `nist-gcm-aes128-ex6` and `nist-gcm-aes256-ex6`, have tags of 12 bytes. The tests compare
     those with the start of what `seal` makes. `open` takes only whole tags, so they don't cover it;
   - 38 cases of `vectors/wycheproof/aes_gcm_test.json`, with empty plaintexts, associated data alone
     and changed tags. The refused cases there with 96-bit nonces change only the tag;
-  - 26 changes to two of those cases, in `src/tests/changed.rt`: another key, nonce, associated data or
+  - 28 changes to two of those cases, in `src/tests/changed.rt`: another key, nonce, associated data or
     ciphertext, or too few bytes. These are handwritten, and not published cases;
-  - one published value of GHASH, and the edges of the three checks. The edges are handwritten.
+  - the key schedules of FIPS 197, appendix A.1 and A.3: the first and last words of the key, and the
+    first and last words made;
+  - one published value of GHASH, two handwritten ones from algorithm 2 (no block, and `H` = 0), and
+    the handwritten edges of the three checks.
 - The build refuses each of these broken bodies:
   - `aes128_encrypt_block` that encrypts the key in the place of the block, and `aes256_encrypt_block`
     that encrypts zeros;
@@ -115,8 +127,10 @@ S-box circuit runs once for each round of each block. Each call of `seal` or `op
   - `seal128`, `seal256`, `open128` and `open256` that use a nonce of zeros;
   - sealing that counts from 1 and not from 2, or leaves the associated data out of the tag;
   - opening that answers a wrong tag with an empty text;
-  - the comparison of tags turned around, `within_limits` and `within_open_limits`
-    that allow one byte more, and `is_whole_blocks` for blocks of 8 bytes.
+  - opening that compares the tag with the first 16 bytes of the input, and `double` with the
+    complement of its mask;
+  - `within_limits` and `within_open_limits` that allow one byte more, and `is_whole_blocks` for blocks
+    of 8 bytes.
 
 ## Not proved
 
@@ -129,12 +143,27 @@ S-box circuit runs once for each round of each block. Each call of `seal` or `op
   says no. The caller sees that answer anyway. `open` also returns early for fewer than 16 bytes. Other
   branches and indexes depend on lengths, on the key size and on counters. All of this is a property of
   how the source is written, and the contracts don't cover it.
-  The compiled functions of one default build were read too. Their conditional jumps depend only on
-  lengths, counters, the key size, the stack limit and the answer about the tag, and their divisions
-  only on places in the key schedule. An earlier version took the lowest bit with `x % 2`, which that
-  build made a division of secret numbers, so `low_bit` masks it. With `o3` and `whole_program`, only the
-  functions that were not merged into their caller were read, and `open` was not one of them. Other
-  builds may differ, and no timing was measured for leaks.
+
+  The machine code of one build was read by hand: a program built with `o3`, without `whole_program`,
+  that called `seal128`, `open128`, `seal256`, `open256` and `ghash` with inputs hidden by `black_box`.
+  Read were the functions of this crate and `ct::equal`, with what was inlined into them, and the program
+  itself, into which `seal128` and `seal256` were inlined.
+  - The conditional jumps, moves and sets depend on lengths and capacities, loop counters, the key size
+    and the number of a word in the key schedule, the state of the allocator, the stack limit, and the
+    one answer about the tag.
+  - In GHASH there is also a conditional move inside each shift of `x` by `127 - i`. It depends on the
+    step number `i`, not on `x`.
+  - The S-box circuit has no conditional jump or move at all. `double` and `select` became shifts,
+    negations and `and`.
+  - `ct::equal` was not inlined. Its loops end on counts alone, so it does not stop at the first
+    difference, and there is no call to `memcmp`.
+  - The only division instruction, in the key schedule, divides a constant by the key size in words.
+
+  An earlier version took the lowest bit with `x % 2`, which one build made a division of secret
+  numbers, so `low_bit` masks it. Default builds, `whole_program` builds and other compiler versions were
+  not read for this version and may differ. How long single instructions take on a processor was not
+  checked, and no timing was measured for leaks. So this is not a claim that the crate runs in constant
+  time.
 - **Wiping.** Keys, key schedules and key streams are not erased from memory after use.
 - **Other forms.** Nonces of other lengths, tags shorter than 16 bytes, AES-192 and the inverse cipher
   are not here.
