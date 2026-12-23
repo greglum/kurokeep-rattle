@@ -66,7 +66,9 @@ Protocol shape lists (every file under `http1/`, `json/rfc8259.json`, `json/json
 
 ## Corpus Table
 
-Total: 53 JSON files, 6,658 cases (6,310 machine-verified, 348 not machine-verified).
+Total: 58 JSON files, 6,847 cases (6,308 machine-verified, 539 not machine-verified).
+
+`rsa/rsa-pkcs1v15-verify.json` leaves out two records of `SigVer15_186-3.rsp` (`2048-sha256-3` and `2048-sha512-51`, both expected invalid). NIST publishes each `Msg` with 255 hex digits, so it is no byte string, and neither signature decodes to a form that would show which digit is missing. The other case ids keep their numbers.
 
 | File | Source | License | Cases | Verification |
 | --- | --- | --- | ---: | --- |
@@ -101,7 +103,7 @@ Total: 53 JSON files, 6,658 cases (6,310 machine-verified, 348 not machine-verif
 | `kdf/hkdf.json` | RFC 5869 Appendix A (Test Cases 1-7) | BSD-2-Clause (IETF TLP / BCP 78) | 7 | machine-verified |
 | `kdf/pbkdf2-hmac-sha256.json` | RFC 7914 Section 11 (Test Vectors for PBKDF2 with HMAC-SHA-256) | BSD-2-Clause (IETF TLP / BCP 78) | 2 | machine-verified |
 | `pgwire/scram-sha256.json` | RFC 7677 Section 3 (SCRAM-SHA-256 Authentication Exchange Example) | BSD-2-Clause (IETF TLP / BCP 78) | 1 | machine-verified |
-| `rsa/rsa-pkcs1v15-verify.json` | FIPS 186-3 / NIST CAVP RSA PKCS#1 v1.5 (`SigVer15_186-3.rsp`, 2048/3072-bit, SHA-256/384/512) | Public Domain (17 U.S.C. 105) | 108 | machine-verified |
+| `rsa/rsa-pkcs1v15-verify.json` | FIPS 186-3 / NIST CAVP RSA PKCS#1 v1.5 (`SigVer15_186-3.rsp`, 2048/3072-bit, SHA-256/384/512) | Public Domain (17 U.S.C. 105) | 106 | machine-verified |
 | `rsa/rsa-pss-verify.json` | FIPS 186-3 / NIST CAVP RSASSA-PSS (`SigVerPSS_186-3.rsp`, 2048/3072-bit, SHA-256/384/512) | Public Domain (17 U.S.C. 105) | 108 | machine-verified |
 | `sig/ed25519.json` | RFC 8032 Section 7.1 (Test Vectors for Ed25519) | BSD-2-Clause (IETF TLP / BCP 78) | 5 | machine-verified |
 | `tls13/rfc8448.json` | RFC 8448 Sections 3-7 (all 5 TLS 1.3 traces with every intermediate secret as its own field) | BSD-2-Clause (IETF TLP / BCP 78) | 5 | machine-verified |

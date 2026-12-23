@@ -91,8 +91,6 @@ a request has no probe that expects a value, or can refuse and has no probe that
   GCM tags that are not 128 bits are not offered by the crates. In the ECDH file with
   SubjectPublicKeyInfo keys, only the plain named-curve P-256 form is read, by its fixed start; the
   rest, mostly unusual DER encodings, is skipped.
-- **A defect in a file.** Two cases of `rsa/rsa-pkcs1v15-verify.json` have a message with an odd
-  number of hex digits. They are skipped.
 - **X25519.** 31 Wycheproof cases expect an all-zero shared secret. The function is right to return
   it. A protocol must refuse it, which this tool does not test.
 - **JSON.** The files publish no expected print; this tool's own printing rule stands in. The parser

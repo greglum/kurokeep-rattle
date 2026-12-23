@@ -10,7 +10,6 @@ from der_check import two_integers
 
 HASHES = {"SHA-256": "sha256", "SHA-384": "sha384", "SHA-512": "sha512"}
 HASH_BYTES = {"sha256": 32, "sha384": 48, "sha512": 64}
-ODD_HEX = "the file's msg or signature has an odd number of hex digits, so it is no byte string"
 SMALL_ORDER ="small-order public key, which verify_strict refuses by design"
 ED25519_LENGTH = "not 64 bytes; the API takes exactly 64, so vecrun refuses before the call"
 
@@ -141,9 +140,6 @@ def cavp_rsa(scheme: str) -> Callable[[dict[str, Any]], Iterator[Case]]:
     def cases(doc: dict[str, Any]) -> Iterator[Case]:
         op = f"rsa-{scheme}-verify"
         for c in doc["cases"]:
-            if len(c["msg"]) % 2 or len(c["signature"]) % 2:
-                yield Case(c["id"], skip=ODD_HEX)
-                continue
             size = HASH_BYTES[c["hash"]]
             other_salt = scheme == "pss" and c["salt_len"] != size
             fields = (c["hash"], magnitude(c["n"]), magnitude(c["e"]), c["msg"], c["signature"])
