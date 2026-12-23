@@ -92,7 +92,7 @@ limb beside that of its type.
 ## Checked
 
 - `bazel build //crates/p256:all` passes and lists no axiom, so each contract above is proved.
-- `bazel test //crates/p256:p256_test` passes 171 tests. Those from published vectors name theirs:
+- `bazel test //crates/p256:p256_test` passes 174 tests. Those from published vectors name theirs:
   - NIST's vectors for key agreement (5) and signatures with SHA-256 (8).
   - Wycheproof's `ecdh_secp256r1_ecpoint_test`, for shared secrets at the edges and refused points, and
     `ecdsa_secp256r1_sha256_test` and `ecdsa_secp256r1_sha256_p1363_test`, for r and s that are 0, out of range or
@@ -105,6 +105,9 @@ limb beside that of its type.
     program gives the state after a candidate that does not serve, which no published case reaches.
   - Refused: the private keys 0, n, n + 1 and 2^256 - 1, nonces out of range, and an s of 0. When one bit of the digest
     changes, the signature is another, and neither digest takes the signature of the other.
+  - Also for signing: the equation gives nothing for a nonce of 0 or n. A digest of n signs as a digest of 0 does, and
+    n - 1 does not. A first candidate that gives s = 0 is passed over and the second one signs. That case is built
+    with the crate's own generator, as `sign` does not reach it.
   - Our own: the multiples of G by 0 and by n are refused, and so is a signature when one bit of the digest changes.
   - Built by hand: a coordinate that only the range check refuses (p for x = 0, and y + p for a small y),
     `decode_point` on other forms and lengths, `verify` with refused keys, a hash above n, r = n, and a private
@@ -170,11 +173,13 @@ refuses the theorem that signatures verify: `accepted` in `lemmas/Signing.antt` 
   constant time.
   - **Inspected**, once, by `objdump` on x86-64, in a small program that calls both, with the default optimizer level
     and with `o3`: every conditional jump, conditional move, set and division, and every load and store with an index
-    register, in the functions of `p256`, `kdf`, `sha256` and `ct`. The conditional jumps that a secret decides are
-    the range check of the private key, the range check of a candidate, and the test for r, s or the point being 0,
-    whose outcome the result tells. With `o3` that last test has two conditional moves before its one jump. All other
-    jumps are on stack limits, loop counters, lengths, the allocator's state, and whether a result is `None`. Each
-    index is a loop counter, a length, how full a buffer of SHA-256 is, or the allocator's. There is no division.
+    register, in the functions of `p256`, `kdf`, `sha256` and `ct`. The conditional jumps that a secret decides are the
+    range check of the private key, the range check of a candidate, and the test for r, s or the point being 0. In
+    `public_key` the result tells the outcome of that test. In `sign` a candidate that fails it is passed over, so the
+    result does not tell it. Only the time does. This happens for r or s with a chance of about 2^-255, and it shows
+    nothing about the candidate that is used. With `o3` that last test has two conditional moves before its one jump.
+    All other jumps are on stack limits, loop counters, lengths, the allocator's state, and whether a result is `None`.
+    Each index is a loop counter, a length, how full a buffer of SHA-256 is, or the allocator's. There is no division.
   - **Not inspected:** the same as above.
 - **What branches on data.** `decode_point`, `verify` and `verify_message` return early, so their time depends on
   their inputs. All of these are public in TLS.
