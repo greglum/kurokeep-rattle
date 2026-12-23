@@ -39,7 +39,7 @@ from .rsa import verify_rsa_pkcs1v15, verify_rsa_pss
 from .shapes import NOT_MACHINE_VERIFIED, verify_shape_list
 from .tls13 import verify_tls13_rfc8448
 from .wycheproof import verify_wycheproof
-from .x509 import verify_x509
+from .x509 import verify_limbo, verify_x509, verify_x509_fields
 
 DISPATCH = {
     "hash/sha256.json": lambda d: verify_hash(d, "sha256"),
@@ -72,6 +72,10 @@ DISPATCH = {
     "rsa/rsa-pss-verify.json": verify_rsa_pss,
     "tls13/rfc8448.json": verify_tls13_rfc8448,
     "x509/certificates.json": verify_x509,
+    "x509/fields.json": verify_x509_fields,
+    "x509/limbo-rfc5280.json": verify_limbo,
+    "x509/limbo-other.json": verify_limbo,
+    "x509/limbo-bettertls.json": verify_limbo,
 }
 
 __all__ = [

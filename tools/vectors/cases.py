@@ -16,6 +16,7 @@ import cases_ecdh as ecdh
 import cases_kdf as kdf
 import cases_sig as sig
 import cases_text as text
+import cases_x509 as x509
 from cases_tls13 import rfc8448
 from core import Case
 from probes import probes
@@ -71,6 +72,11 @@ FILES: dict[str, Mapping] = {
     "wycheproof/ecdh_secp384r1_test.json": ecdh.wycheproof_ecdh_spki,
     "rsa/rsa-pkcs1v15-verify.json": sig.cavp_rsa("pkcs1v15"),
     "rsa/rsa-pss-verify.json": sig.cavp_rsa("pss"),
+    "x509/certificates.json": x509.own,
+    "x509/fields.json": x509.fields,
+    "x509/limbo-rfc5280.json": x509.limbo,
+    "x509/limbo-other.json": x509.limbo,
+    "x509/limbo-bettertls.json": x509.limbo,
 }
 
 for _bits, _hash in (("2048", "sha256"), ("2048", "sha384"), ("3072", "sha256"), ("4096", "sha256")):

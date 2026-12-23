@@ -11,6 +11,7 @@ mod p384_ops;
 mod requests;
 mod signatures;
 mod text;
+mod x509_ops;
 
 use std::io::{self, BufRead, Write};
 

@@ -1,0 +1,240 @@
+"""Mappings for certificates and chains: the repository's own cases, the fields of their certificates,
+and the cases converted from x509-limbo.
+
+A limbo case is classified before it is run, from its own fields and certificates and never from an
+answer. It is skipped only where the crate has to refuse, or cannot be asked, for a reason apart from
+the point of the case. Constraints that only a trust anchor carries do not skip it: the crate takes
+just the name and key of an anchor, so those cases run.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Iterator
+
+from core import Case, Check, accepted, check, line, refused
+from x509_known import KNOWN
+
+VECTORS = Path(__file__).resolve().parent.parent.parent / "vectors"
+
+CLIENT = "client authentication; the crate validates servers only"
+NO_NAME = "no server name; validate_chain requires one"
+CRL = "needs CRL or OCSP, which the crate does not do"
+ALGORITHM = "unsupported key or signature algorithm (P-384, ECDSA with SHA-384, ML-DSA, DSA and others)"
+CONSTRAINTS = "needs name constraints, in the leaf or an intermediate, which the crate refuses"
+PATH = "needs path building; the given order is not a chain, and another one is"
+
+KEYS = {
+    "300d06092a864886f70d0101010500",  # rsaEncryption
+    "301306072a8648ce3d020106082a8648ce3d030107",  # P-256
+    "300506032b6570",  # Ed25519
+}
+SIGNATURES = {
+    "300d06092a864886f70d01010b0500",  # RSA PKCS#1 v1.5 with SHA-256, SHA-384, SHA-512
+    "300d06092a864886f70d01010c0500",
+    "300d06092a864886f70d01010d0500",
+    "300a06082a8648ce3d040302",  # ECDSA with SHA-256
+    "300506032b6570",  # Ed25519
+}
+NAME_CONSTRAINTS = bytes.fromhex("551d1e")
+
+
+def parts(data: bytes) -> list[tuple[int, bytes, bytes]]:
+    """The elements that fill `data`: tag, contents and all bytes of each. Lengths are not checked for
+    their form; this only sorts cases."""
+    out, at = [], 0
+    while at < len(data):
+        size, start = data[at + 1], at + 2
+        if size >= 128:
+            count = size - 128
+            size, start = int.from_bytes(data[start : start + count], "big"), start + count
+        if start + size > len(data):
+            raise ValueError("an element ends after its input")
+        out.append((data[at], data[start : start + size], data[at : start + size]))
+        at = start + size
+    return out
+
+
+def outline(der: bytes) -> dict[str, Any] | None:
+    """What the classification reads from a certificate, or None for one that has another shape."""
+    try:
+        outer = parts(parts(der)[0][1])
+        tbs = parts(outer[0][1])
+        if tbs[0][0] != 0xA0:
+            tbs.insert(0, (0, b"", b""))
+        identifiers = set()
+        for tag, content, _ in tbs[7:]:
+            if tag == 0xA3:
+                for _, extension, _ in parts(parts(content)[0][1]):
+                    identifiers.add(parts(extension)[0][1])
+        return {
+            "signature": outer[1][2].hex(),
+            "issuer": tbs[3][2],
+            "subject": tbs[5][2],
+            "key": parts(tbs[6][1])[0][2].hex(),
+            "extensions": identifiers,
+        }
+    except (IndexError, ValueError):
+        return None
+
+
+def links(leaf: dict[str, Any], middle: list[dict[str, Any]], anchors: list[dict[str, Any]]) -> bool:
+    """Whether the certificates, in this order, are a chain by their names up to an anchor."""
+    below = leaf
+    for certificate in middle:
+        if below["issuer"] != certificate["subject"]:
+            return False
+        below = certificate
+    return any(below["issuer"] == anchor["subject"] for anchor in anchors)
+
+
+def some_path(leaf: dict[str, Any], middle: list[dict[str, Any]], anchors: list[dict[str, Any]]) -> bool:
+    """Whether some of the intermediates, in some order, lead by their names to an anchor."""
+    seen: set[bytes] = set()
+    wanted = [leaf["issuer"]]
+    while wanted:
+        name = wanted.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        if any(anchor["subject"] == name for anchor in anchors):
+            return True
+        wanted += [c["issuer"] for c in middle if c["subject"] == name]
+    return False
+
+
+def classify(case: dict[str, Any], pool: dict[str, bytes]) -> str | None:
+    """Why the case is not run, or None. The first reason that fits is given."""
+    if case["validation_kind"] != "SERVER":
+        return CLIENT
+    if case["expected_peer_name"] is None:
+        return NO_NAME
+    if case["crls"]:
+        return CRL
+    leaf = outline(pool[case["peer_certificate"]])
+    middle = [outline(pool[n]) for n in case["untrusted_intermediates"]]
+    anchors = [outline(pool[n]) for n in case["trusted_certs"]]
+    if leaf is None or None in middle or None in anchors:
+        return None
+    if any(c["key"] not in KEYS for c in [leaf, *middle, *anchors]):
+        return ALGORITHM
+    if any(c["signature"] not in SIGNATURES for c in [leaf, *middle]):
+        return ALGORITHM
+    if any(NAME_CONSTRAINTS in c["extensions"] for c in [leaf, *middle]):
+        return CONSTRAINTS
+    if not links(leaf, middle, anchors) and some_path(leaf, middle, anchors):
+        return PATH
+    return None
+
+
+def most_of(case: dict[str, Any], pool: dict[str, bytes]) -> int:
+    """`most` for validate_chain, which counts every certificate below the anchor. limbo's
+    max_chain_depth counts intermediates that are not self-issued. Without one, the limit is set so
+    that it cannot be the reason."""
+    middle = case["untrusted_intermediates"]
+    if case["max_chain_depth"] is None:
+        return len(middle) + 1
+    outlines = [outline(pool[n]) for n in middle]
+    self_issued = sum(1 for c in outlines if c is not None and c["issuer"] == c["subject"])
+    return case["max_chain_depth"] + 1 + self_issued
+
+
+def limbo_request(case: dict[str, Any], doc: dict[str, Any]) -> str:
+    pool = doc["certificates"]
+    when = datetime.fromisoformat(case["validation_time"] or doc["null_time"])
+    peer = case["expected_peer_name"]
+    if peer["kind"] == "IP":
+        kind, name = "ip", ipaddress.ip_address(peer["value"]).packed
+    elif peer["kind"] == "DNS":
+        kind, name = "dns", peer["value"].encode("utf-8")
+    else:
+        raise ValueError(f"{case['id']}: unexpected kind of name {peer['kind']}")
+    ders = {n: bytes.fromhex(h) for n, h in pool.items()}
+    return line(
+        "x509-chain",
+        int(when.timestamp() // 1),
+        most_of(case, ders),
+        kind,
+        name.hex(),
+        len(case["untrusted_intermediates"]),
+        pool[case["peer_certificate"]],
+        *(pool[n] for n in case["untrusted_intermediates"]),
+        *(pool[n] for n in case["trusted_certs"]),
+    )
+
+
+def limbo(doc: dict[str, Any]) -> Iterator[Case]:
+    ders = {name: bytes.fromhex(text) for name, text in doc["certificates"].items()}
+    for c in doc["cases"]:
+        reason = classify(c, ders)
+        if reason is not None:
+            if c["id"] in KNOWN:
+                raise ValueError(f"{c['id']}: a known disagreement that is not run")
+            yield Case(c["id"], skip=reason)
+            continue
+        request = limbo_request(c, doc)
+        if c["id"] in KNOWN:
+            finding, answer = KNOWN[c["id"]]
+            if (answer == "ok") == (c["expect"] == "accept"):
+                raise ValueError(f"{c['id']}: the known answer {answer} is no disagreement")
+            yield Case(c["id"], [Check(request, answer)], known=finding)
+        elif c["expect"] == "accept":
+            yield Case(c["id"], [Check(request, "ok")])
+        else:
+            yield Case(c["id"], [Check(request, how="refused-any")])
+    left = doc.get("left_out")
+    if left:
+        ids = [f"bettertls::{part}::tc{number}"
+               for result in ("accept", "refuse")
+               for part, numbers in left[result].items()
+               for number in numbers]
+        if len(set(ids) | {c["id"] for c in doc["cases"]}) != len(ids) + len(doc["cases"]):
+            raise ValueError("a case is there twice")
+        for label in ids:
+            yield Case(label, skip=CONSTRAINTS)
+
+
+def own_chain(c: dict[str, Any], pool: dict[str, str]) -> Case:
+    """A chain case of certificates.json. An accepted one also checks every signature on its own and
+    the name of the leaf; a WrongName one, that the name does not match."""
+    if "ip" in c:
+        kind, name, match = "ip", ipaddress.ip_address(c["ip"]).packed.hex(), "x509-match-ip"
+    else:
+        kind, name, match = "dns", c["host"].encode().hex(), "x509-match-dns"
+    chain = [c["leaf"], *c["intermediates"]]
+    fields = (c["now"], c["most"], kind, name, len(c["intermediates"]),
+              *(pool[n] for n in chain), *(pool[n] for n in c["anchors"]))
+    if c["expect"] != "OK":
+        checks = [refused(c["expect"], "x509-chain", *fields)]
+        if c["expect"] == "WrongName":
+            checks.append(refused("no-match", match, pool[c["leaf"]], name))
+        return Case(c["id"], checks)
+    checks = [check("ok", "x509-chain", *fields), check("true", match, pool[c["leaf"]], name)]
+    checks += [check("ok", "x509-verify", pool[low], pool[high]) for low, high in zip(chain, chain[1:])]
+    if len(c["anchors"]) == 1:
+        checks.append(check("ok", "x509-verify", pool[chain[-1]], pool[c["anchors"][0]]))
+    return Case(c["id"], checks)
+
+
+def own(doc: dict[str, Any]) -> Iterator[Case]:
+    pool = doc["certificates"]
+    for c in doc["cases"]:
+        if c["kind"] == "chain":
+            yield own_chain(c, pool)
+        elif c["kind"] == "reading":
+            der = pool[c["certificate"]]
+            if c["expect"] == "OK":
+                yield Case(c["id"], [accepted("x509-parse", der)])
+            else:
+                yield Case(c["id"], [refused(f"certificate:{c['expect']}", "x509-parse", der)])
+        else:
+            raise ValueError(f"{c['id']}: unknown kind {c['kind']}")
+
+
+def fields(doc: dict[str, Any]) -> Iterator[Case]:
+    pool = json.loads((VECTORS / "x509/certificates.json").read_text(encoding="utf-8"))["certificates"]
+    for c in doc["cases"]:
+        yield Case(c["id"], [check(c["expect"], "x509-parse", pool[c["id"]])])

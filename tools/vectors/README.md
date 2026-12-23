@@ -22,7 +22,8 @@ the container at `/work/<name of the repository folder>`.
 ## What the numbers mean
 
 One line per file: `N cases, passed, failed, skipped`, and `informational` when the file has such
-cases. The four add up to `N`, or the run stops. A last block adds up all files.
+cases and `known disagreements` when it has those. They add up to `N`, or the run stops. A last
+block adds up all files.
 
 - **passed:** every check of the case held. One case can need several requests (seal and open, or a
   whole SCRAM exchange), and it still counts once.
@@ -39,6 +40,9 @@ cases. The four add up to `N`, or the run stops. A last block adds up all files.
 
 A `protocol-error` answer (an unknown request, a wrong field count, bad hex) fails every check,
 also one that expects a refusal. A refusal passes only where the case names that exact reason.
+
+- **known disagreements:** x509 cases that get an answer the suite does not accept, listed in
+  [x509_known.py](x509_known.py).
 
 The exit status is 1 if anything failed, crashed or is uncovered. The last line, `total failures`,
 adds failed cases, crashes and uncovered requests, so one crashing request can count twice there.
@@ -72,9 +76,34 @@ adds failed cases, crashes and uncovered requests, so one crashing request can c
 | `encoding/base64.json`, `encoding/base16.json` | encode and decode. The RFC's hex is uppercase and the crate is lowercase, so the text is lowercased first |
 | `json/rfc8259.json`, `json/jsontestsuite.json` | `json-parse-print`: an accepted text must give the canonical print that [json_canon.py](json_canon.py) works out, and that print must give itself; a refused one `invalid-syntax`, and the two that nest 100,000 deep `depth-limit` |
 | `json/rfc8259.json#utf8`, `json/jsontestsuite.json#utf8` | `utf8-validate`: `ok` for every accepted text, `not-utf8` for the 12 cases listed in [cases_text.py](cases_text.py) |
+| `x509/certificates.json` | `x509-chain` or `x509-parse` with the exact error name; for an accepted chain also `x509-verify` for each signature and `x509-match-*` for the leaf |
+| `x509/fields.json` | `x509-parse`, compared with the fields that `cryptography` reads |
+| `x509/limbo-*.json` | `x509-chain` for the cases of x509-limbo: see below |
 | `handwritten self-check` | not a file: see below |
 
 Files under `vectors/` that are not named above are not run: those under `http1/`.
+
+## x509-limbo
+
+[cases_x509.py](cases_x509.py) sorts each case before it is run, from the case and its
+certificates, into run or one of these skips: client authentication, no server name, CRL,
+unsupported key or signature algorithm, name constraints below the anchor, or path building (the
+given order is not a chain by names and another order is). Name constraints, dates or other fields
+that only a trust anchor carries do not skip a case, because the crate takes just the name and key
+of an anchor.
+
+The suite says only accept or refuse, so any refusal agrees with a refusal, and the run counts the
+crate's reasons. A case on which the crate and the suite differ is listed in
+[x509_known.py](x509_known.py) with the crate's answer and the number of a finding. It is run, must
+get that answer, and is counted as a known disagreement, not as passed. The run exits 0 with such
+cases, so read that count.
+
+The suite's `extended_key_usage`, `key_usage` and `signature_algorithms` options are not carried.
+Six cases that run set one of the first two, to `serverAuth` or `digitalSignature`, which the crate
+always requires when the extension is there. None sets the third.
+
+To move to another commit of the suite, change the constants of
+[limbo_convert.py](limbo_convert.py) and run it.
 
 ## Self-check
 

@@ -1,8 +1,8 @@
 //! The line protocol: parsing of fields, and the table of requests. The handlers are in
-//! `aes`, `ciphers`, `keys`, `p384_ops`, `signatures` and `text`. The crate's README describes the
-//! protocol.
+//! `aes`, `ciphers`, `keys`, `p384_ops`, `signatures`, `text` and `x509_ops`. The crate's README
+//! describes the protocol.
 
-use crate::{aes, ciphers, keys, p384_ops, signatures, text};
+use crate::{aes, ciphers, keys, p384_ops, signatures, text, x509_ops};
 
 const MAX_LINE: usize = 4 * 1024 * 1024;
 
@@ -13,6 +13,8 @@ pub enum Stop {
     Protocol(&'static str),
     /// The request was understood and refused.
     Refused(&'static str),
+    /// The same, with the part of the input that was refused: `<place>:<reason>`.
+    RefusedAt(&'static str, &'static str),
 }
 
 pub type Answer = Result<Vec<u8>, Stop>;
@@ -66,6 +68,12 @@ const OPS: &[(&str, bool, Handler)] = &[
     ("rsa-pkcs1v15-verify", true, signatures::rsa_pkcs1v15_verify),
     ("rsa-pss-verify", true, signatures::rsa_pss_verify),
     ("der-two-integers", true, signatures::der_two_integers),
+    ("x509-parse", true, x509_ops::parse),
+    ("x509-verify", true, x509_ops::verify),
+    ("x509-host-name", true, x509_ops::host_name),
+    ("x509-match-dns", true, x509_ops::match_dns),
+    ("x509-match-ip", true, x509_ops::match_ip),
+    ("x509-chain", true, x509_ops::chain),
     ("base64-encode", false, text::base64_encode),
     ("base64-decode", true, text::base64_decode),
     ("base64url-encode", false, text::base64url_encode),
@@ -81,6 +89,12 @@ pub fn answer(line: &[u8]) -> Vec<u8> {
         Ok(answer) => answer,
         Err(Stop::Protocol(reason)) => prefixed(b"protocol-error ", reason),
         Err(Stop::Refused(reason)) => prefixed(b"refused ", reason),
+        Err(Stop::RefusedAt(place, reason)) => {
+            let mut answer = prefixed(b"refused ", place);
+            answer.push(b':');
+            answer.extend_from_slice(reason.as_bytes());
+            answer
+        }
     }
 }
 

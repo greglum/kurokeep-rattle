@@ -55,12 +55,21 @@ input and `:-` if not, with spaces between. It comes from the same table that di
 | `p384-decode-point <bytes>` | x, then y | `point` |
 | `rsa-pkcs1v15-verify <hash> <n> <e> <msg> <signature>`, `rsa-pss-verify ...` | `ok`. `<hash>` is the word `sha256`, `sha384` or `sha512` | `signature` |
 | `der-two-integers <bytes>` | the two numbers, with a space between | `der` |
+| `x509-parse <der>` | the fields of the certificate, as one line of `name=value` | `certificate:<Error>` |
+| `x509-verify <child> <issuer>` | `ok` if the issuer's key signed the child | `child:<Error>`, `issuer:<Error>`, `signature` |
+| `x509-host-name <name>` | `true` | `not-a-host-name` |
+| `x509-match-dns <der> <name>`, `x509-match-ip <der> <address>` | `true` | `certificate:<Error>`, `no-match` |
+| `x509-chain <now> <most> <kind> <name> <count> <leaf> <intermediates> <anchors>` | `ok`. `<kind>` is the word `dns` or `ip`, and `<count>` the number of intermediates. The rest are certificates | a `ChainError`, `leaf:<Error>`, `intermediate:<Error>`, `anchor:<Error>` |
 | `base64-encode <bytes>`, `base64url-encode <bytes>` | the text, as hex. The URL-safe one has no padding | |
 | `base64-decode <text>`, `base64url-decode <text>` | bytes | `not-base64`, `not-base64url` |
 | `hex-encode <bytes>` | the text, as hex | |
 | `hex-decode <text>` | bytes | `not-hex` |
 | `utf8-validate <bytes>` | `ok` | `not-utf8` |
 | `json-parse-print <text>` | the canonical print as hex | `invalid-syntax`, `depth-limit` (over 128), `size-limit` (over 1 MiB) |
+
+`<Error>` is the name of the crate's `Error` variant and a `ChainError` the name of that variant.
+An anchor that cannot be read is left out of `x509-chain`; the `anchor:` answer is given only if
+then no anchor signed the chain.
 
 Where a function takes a fixed number of bytes, a field of another length never reaches it.
 `vecrun` itself answers `refused` with `key-length`, `nonce-length`, `signature-length`,

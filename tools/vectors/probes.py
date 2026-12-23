@@ -11,9 +11,11 @@ from core import Case
 from probes_keys import kdf_probes
 from probes_signatures import signature_probes
 from probes_text import text_probes
+from probes_x509 import x509_probes
 
 
 def probes() -> Iterator[Case]:
     yield from kdf_probes()
     yield from signature_probes()
     yield from text_probes()
+    yield from x509_probes()

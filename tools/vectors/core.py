@@ -17,10 +17,11 @@ PROTOCOL_ERROR = "protocol-error"
 class Check:
     """One request line and what its answer must be.
 
-    `how` is `equal`, `not-equal`, `prefix` (the answer starts with `expected`), `not-prefix` or
-    `accepted` (any answer but a refusal). A refusal is expected only by `equal` with the exact
-    `refused <reason>`, and `why` then says why the case expects it. A `protocol-error` answer and a
-    missing answer fail every check.
+    `how` is `equal`, `not-equal`, `prefix` (the answer starts with `expected`), `not-prefix`,
+    `accepted` (any answer but a refusal) or `refused-any` (any refusal). A vector that gives a
+    reason expects a refusal by `equal` with the exact `refused <reason>`, and `why` then says why
+    the case expects it. `refused-any` is for a suite that only says no; the run counts the reasons
+    it got. A `protocol-error` answer and a missing answer fail every check.
     """
 
     request: str
@@ -33,6 +34,8 @@ class Check:
             return False
         if self.how == "equal":
             return answer == self.expected
+        if self.how == "refused-any":
+            return answer.startswith(REFUSED)
         if answer.startswith(REFUSED):
             return False
         if self.how == "accepted":
@@ -59,6 +62,7 @@ class Check:
             "prefix": f"an answer starting with {self.expected}",
             "not-prefix": f"an answer not starting with {self.expected}, and no refusal",
             "accepted": "any answer but a refusal",
+            "refused-any": "any refusal",
         }[self.how]
 
 
@@ -80,7 +84,8 @@ class Case:
     """A vector case passes when all its checks hold, those of `follow` included.
 
     `follow` is called with the answers to `checks`, once they all hold. It yields further batches.
-    An informational case fails only on a `protocol-error` or a missing answer.
+    An informational case fails only on a `protocol-error` or a missing answer. `known` names the
+    finding of a case whose check expects an answer that the vector does not accept.
     """
 
     id: str
@@ -89,6 +94,7 @@ class Case:
     informational: bool = False
     note: str | None = None
     follow: Callable[[list[str]], Steps] | None = None
+    known: str | None = None
 
     def steps(self) -> Steps:
         answers = yield self.checks

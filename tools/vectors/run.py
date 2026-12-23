@@ -36,6 +36,7 @@ class Totals:
     failed: int = 0
     crashes: int = 0
     informational: int = 0
+    known: list[tuple[str, str]] = dataclasses.field(default_factory=list)  # (finding, case id)
     skipped: collections.Counter = dataclasses.field(default_factory=collections.Counter)
     refusals: collections.Counter = dataclasses.field(default_factory=collections.Counter)
 
@@ -155,23 +156,28 @@ def run_file(container: str, name: str, verbose: bool, totals: Totals) -> None:
         sys.exit(f"{name}: no case")
     results, crashes = run_cases(container, [case for case in cases if case.skip is None])
 
-    passed, failures, informational = 0, [], []
+    passed, failures, informational, known = 0, [], [], []
     refusals: collections.Counter = collections.Counter()
     for result in results:
         if result.bad:
             failures.append(result)
         elif result.case.informational:
             informational.append(result)
+        elif result.case.known is not None:
+            known.append(result)
         else:
             passed += 1
             refusals.update({c.refusal for c in result.checks if c.refusal is not None})
+            refusals.update(a for c, a in zip(result.checks, result.answers) if c.how == "refused-any")
 
     skipped = collections.Counter(case.skip for case in cases if case.skip is not None)
-    total = passed + len(failures) + len(informational) + sum(skipped.values())
+    total = passed + len(failures) + len(informational) + len(known) + sum(skipped.values())
     if total != len(cases):
         sys.exit(f"{name}: counted {total} cases of {len(cases)}")
 
     extra = f", informational {len(informational)}" if informational else ""
+    if known:
+        extra += f", known disagreements {len(known)}"
     print(
         f"{name}: {len(cases)} cases, passed {passed}, failed {len(failures)}, "
         f"skipped {sum(skipped.values())}{extra}"
@@ -180,6 +186,8 @@ def run_file(container: str, name: str, verbose: bool, totals: Totals) -> None:
         print(f"  skipped {count}: {reason}")
     for label, count in sorted(refusals.items()):
         print(f"  expected refusal {count}: {label}")
+    for result in known:
+        print(f"  KNOWN {result.case.known} {result.case.id}: {shorten(result.answers[0], 80)}")
     for result in informational:
         answers = [shorten(a, 80) for a in result.answers]
         print(f"  informational {result.case.id}: {answers}")
@@ -203,6 +211,7 @@ def run_file(container: str, name: str, verbose: bool, totals: Totals) -> None:
     totals.failed += len(failures)
     totals.crashes += len(crashes)
     totals.informational += len(informational)
+    totals.known.extend((result.case.known, result.case.id) for result in known)
     totals.skipped.update(skipped)
     totals.refusals.update(refusals)
 
@@ -210,8 +219,11 @@ def run_file(container: str, name: str, verbose: bool, totals: Totals) -> None:
 def report(totals: Totals) -> None:
     print(
         f"all files: {totals.cases} cases, passed {totals.passed}, failed {totals.failed}, "
-        f"skipped {sum(totals.skipped.values())}, informational {totals.informational}"
+        f"skipped {sum(totals.skipped.values())}, informational {totals.informational}, "
+        f"known disagreements {len(totals.known)}"
     )
+    for finding, count in sorted(collections.Counter(f for f, _ in totals.known).items()):
+        print(f"  known disagreement {count}: {finding}")
     for reason, count in sorted(totals.skipped.items()):
         print(f"  skipped {count}: {reason}")
     print(f"  cases with an expected refusal, by reason (a case can have more than one):")
