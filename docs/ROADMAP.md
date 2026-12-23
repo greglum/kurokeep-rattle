@@ -42,8 +42,9 @@ machines, certificate checks, and interoperation tests.
 **M5, HTTP.** The `http1` parsers are proved, reviewed twice and committed. Remaining: server and
 client shells and SSE.
 
-**M6, PostgreSQL.** `pgwire` and `scram` are proved and committed. Remaining: a run against real
-PostgreSQL 16 to 18 servers (in progress), and storage on top.
+**M6, PostgreSQL.** `pgwire` and `scram` are proved and committed. `pgclient` logs in and runs
+69 scenarios against PostgreSQL 16, 17 and 18 (`tools/pglive/run.sh`). Remaining: channel binding
+over TLS once the handshake exists, and storage on top.
 
 **Wire, other.** `jwt` is proved, reviewed and committed. MCP framing is not started.
 
