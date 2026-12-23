@@ -1,0 +1,255 @@
+//! The rows of a state, made from its number. `oracle/sweeps.py` makes the same ones.
+
+use super::*;
+
+pub const FILES: &[u8] = b"files";
+pub const READ: &[u8] = b"read";
+const OTHER: u128 = 21;
+
+/// The next digit of `n`, the lowest first.
+pub fn digit(n: &mut u32, base: u32) -> u32 {
+    if base == 0 {
+        return 0;
+    }
+    let low = *n % base;
+    *n = *n / base;
+    low
+}
+
+pub fn yes(n: &mut u32) -> bool {
+    digit(n, 2) == 1
+}
+
+pub fn nth(index: u32) -> Operation {
+    match index {
+        0 => Operation::SqlQuery,
+        1 => Operation::VectorSearch,
+        2 => Operation::SearchQuery,
+        3 => Operation::ModelGenerate,
+        4 => Operation::ModelEmbed,
+        5 => Operation::ModelDecide,
+        _ => Operation::McpCall,
+    }
+}
+
+/// The next one, and after the last the first.
+fn after(operation: Operation) -> Operation {
+    match operation {
+        Operation::SqlQuery => Operation::VectorSearch,
+        Operation::VectorSearch => Operation::SearchQuery,
+        Operation::SearchQuery => Operation::ModelGenerate,
+        Operation::ModelGenerate => Operation::ModelEmbed,
+        Operation::ModelEmbed => Operation::ModelDecide,
+        Operation::ModelDecide => Operation::McpCall,
+        Operation::McpCall => Operation::SqlQuery,
+    }
+}
+
+fn person(principal: u128, group: &[u8]) -> Member {
+    Member { group: text(group), principal }
+}
+
+/// 0 is no row, 1 the row of someone else, 2 a disabled one, and 3 an enabled one.
+fn person_row(state: u32) -> Option<Principal> {
+    match state {
+        0 => None,
+        1 => Some(Principal { id: OTHER, enabled: true }),
+        2 => Some(Principal { id: PERSON, enabled: false }),
+        _ => Some(Principal { id: PERSON, enabled: true }),
+    }
+}
+
+fn app_row(state: u32) -> Option<App> {
+    match state {
+        0 => None,
+        1 => Some(App { id: text(b"shop"), enabled: true }),
+        2 => Some(App { id: text(APP), enabled: false }),
+        _ => Some(App { id: text(APP), enabled: true }),
+    }
+}
+
+/// Three bits of who may open the app, with rows of other apps, groups and people beside them.
+pub fn around(bits: &mut u32, person_state: u32, app_state: u32) -> Facts {
+    let mut grants = Vec::new();
+    grants.push(Grant::UserApp { principal: OTHER, app: text(APP) });
+    grants.push(Grant::UserApp { principal: PERSON, app: text(b"shop") });
+    grants.push(Grant::GroupApp { group: text(b"night"), app: text(b"shop") });
+    grants.push(Grant::Publisher { principal: PERSON, app: text(APP) });
+    if yes(bits) {
+        grants.push(Grant::UserApp { principal: PERSON, app: text(APP) });
+    }
+    if yes(bits) {
+        grants.push(Grant::GroupApp { group: text(b"crew"), app: text(APP) });
+    }
+    let mut members = Vec::new();
+    members.push(person(OTHER, b"crew"));
+    members.push(person(PERSON, b"night"));
+    if yes(bits) {
+        members.push(person(PERSON, b"crew"));
+    }
+    Facts {
+        key: None,
+        principal: person_row(person_state),
+        app: app_row(app_state),
+        members,
+        grants,
+        resources: Vec::new(),
+        tools: Vec::new(),
+    }
+}
+
+/// Six more bits of grants on the model. `guild` and `crew` are two groups with the same grant.
+pub fn grant_resource(facts: &mut Facts, bits: &mut u32, operation: Operation) {
+    let spare = b"spare";
+    let another = after(operation);
+    facts.grants.push(Grant::AppResource { app: text(b"shop"), target: on(MODEL, operation) });
+    facts.grants.push(Grant::AppResource { app: text(APP), target: on(spare, operation) });
+    facts.grants.push(Grant::UserResource { principal: PERSON, target: on(MODEL, another) });
+    facts.grants.push(Grant::UserResource { principal: OTHER, target: on(MODEL, operation) });
+    facts.grants.push(Grant::UserResource { principal: PERSON, target: on(spare, operation) });
+    facts.grants.push(Grant::GroupResource { group: text(b"night"), target: on(MODEL, another) });
+    facts.grants.push(Grant::GroupResource { group: text(b"night"), target: on(spare, operation) });
+    if yes(bits) {
+        facts.grants.push(Grant::AppResource { app: text(APP), target: on(MODEL, operation) });
+    }
+    if yes(bits) {
+        facts.grants.push(Grant::AppResource { app: text(APP), target: on(MODEL, another) });
+    }
+    if yes(bits) {
+        facts.grants.push(Grant::UserResource { principal: PERSON, target: on(MODEL, operation) });
+    }
+    if yes(bits) {
+        facts.grants.push(Grant::GroupResource { group: text(b"guild"), target: on(MODEL, operation) });
+    }
+    if yes(bits) {
+        facts.members.push(person(PERSON, b"guild"));
+    }
+    if yes(bits) {
+        facts.grants.push(Grant::GroupResource { group: text(b"crew"), target: on(MODEL, operation) });
+    }
+}
+
+/// 0 is no row, 1 to 3 is a disabled one of each kind, and 4 to 6 an enabled one.
+pub fn put_resource(facts: &mut Facts, state: u32) {
+    facts.resources.push(Resource { id: text(b"spare"), kind: Kind::Model, enabled: true });
+    let kind = match state {
+        0 => return,
+        1 => Kind::Sql,
+        4 => Kind::Sql,
+        2 => Kind::Vector,
+        5 => Kind::Vector,
+        _ => Kind::Model,
+    };
+    facts.resources.push(Resource { id: text(MODEL), kind, enabled: state > 3 });
+}
+
+pub fn call(upstream: &[u8], tool: &[u8]) -> Target {
+    Target::Call { upstream: text(upstream), tool: text(tool) }
+}
+
+/// Four more bits of grants on the tool.
+pub fn grant_tool(facts: &mut Facts, bits: &mut u32) {
+    let write = b"write";
+    facts.grants.push(Grant::AppResource { app: text(b"shop"), target: call(FILES, READ) });
+    facts.grants.push(Grant::AppResource { app: text(APP), target: call(b"spare", READ) });
+    facts.grants.push(Grant::UserResource { principal: PERSON, target: call(FILES, write) });
+    facts.grants.push(Grant::UserResource { principal: OTHER, target: call(FILES, READ) });
+    facts.grants.push(Grant::UserResource { principal: PERSON, target: call(b"spare", READ) });
+    facts.grants.push(Grant::GroupResource { group: text(b"night"), target: call(FILES, write) });
+    if yes(bits) {
+        facts.grants.push(Grant::AppResource { app: text(APP), target: call(FILES, READ) });
+    }
+    if yes(bits) {
+        facts.grants.push(Grant::AppResource { app: text(APP), target: call(FILES, write) });
+    }
+    if yes(bits) {
+        facts.grants.push(Grant::UserResource { principal: PERSON, target: call(FILES, READ) });
+    }
+    if yes(bits) {
+        facts.grants.push(Grant::GroupResource { group: text(b"crew"), target: call(FILES, READ) });
+    }
+}
+
+fn good_tool(upstream: &[u8], name: &[u8], upstream_enabled: bool) -> Tool {
+    Tool {
+        upstream: text(upstream),
+        name: text(name),
+        upstream_enabled,
+        approved: true,
+        removed: false,
+        approved_hash: Some(text(b"new")),
+        definition_hash: text(b"new"),
+        schema_bytes: 2,
+        annotations: Annotations::Absent,
+    }
+}
+
+/// 0 is no row. Of a row: whether its upstream is enabled, it is approved, and it was removed. Then the approved hash:
+/// none, an old one, or the one of the definition. Then the sizes, up to their caps and one byte more.
+pub fn put_tool(facts: &mut Facts, state: u32) {
+    let mut rest = state.wrapping_sub(1);
+    if state == 0 {
+        rest = 0;
+    }
+    let enabled = yes(&mut rest);
+    facts.tools.push(good_tool(FILES, b"write", enabled));
+    facts.tools.push(good_tool(b"spare", READ, true));
+    if state == 0 {
+        return;
+    }
+    let mut tool = good_tool(FILES, READ, enabled);
+    tool.approved = yes(&mut rest);
+    tool.removed = yes(&mut rest);
+    tool.approved_hash = match digit(&mut rest, 3) {
+        0 => None,
+        1 => Some(text(b"old")),
+        _ => Some(text(b"new")),
+    };
+    tool.schema_bytes = if yes(&mut rest) { 65537 } else { 65536 };
+    tool.annotations = match digit(&mut rest, 3) {
+        0 => Annotations::Absent,
+        1 => Annotations::Bytes(8192),
+        _ => Annotations::Bytes(8193),
+    };
+    facts.tools.push(tool);
+}
+
+/// A key with the needed scope or all but this one.
+pub fn key_with(scoped: bool, needed: Operation) -> Key {
+    let mut scopes = Vec::new();
+    for index in 0..7u32 {
+        if scoped || nth(index) != needed {
+            scopes.push(nth(index));
+        }
+    }
+    Key { id: KEY, principal: PERSON, app: text(APP), scopes, revoked: false, expiry: KeyExpiry::Never }
+}
+
+pub fn end(state: u32) -> KeyExpiry {
+    match state {
+        0 => KeyExpiry::Never,
+        1 => KeyExpiry::At(i64::MIN),
+        2 => KeyExpiry::At(NOW - 1),
+        3 => KeyExpiry::At(NOW),
+        4 => KeyExpiry::At(NOW + 1),
+        _ => KeyExpiry::At(i64::MAX),
+    }
+}
+
+pub fn origin(state: u32) -> RequestOrigin {
+    match state {
+        0 => RequestOrigin::Management,
+        1 => RequestOrigin::OfApp(text(APP)),
+        2 => RequestOrigin::OfApp(text(b"shop")),
+        _ => RequestOrigin::Preview,
+    }
+}
+
+/// No grants, the app alone, or all that is needed.
+pub fn grant_bits(state: u32) -> u32 {
+    match state {
+        0 => 0,
+        1 => 1,
+        _ => 41,
+    }
+}

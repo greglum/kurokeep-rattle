@@ -2,12 +2,16 @@
 
 from Rattle.authorize.specs.Basics use same_bytes
 from Rattle.authorize.specs.Matching use app_knows, app_may, can_open, has_scope, is_ready, needed, person_may
+from Rattle.authorize.specs.Scopes use is_for_keys
 from Rattle.authorize.types use
-    Allow, App, Caller, Decision, Deny, DisabledApp, DisabledPrincipal, ExpiredKey, Facts, Key, MissingAppGrant,
-    MissingScope, MissingUserGrant, NoAppAccess, Principal, Reason, RevokedKey, Target, Unavailable, UngrantedTarget,
-    UnknownKey, WrongOrigin
+    Allow, App, AppLacksGrant, AppOff, At, Caller, Decision, Deny, DisabledApp, DisabledPrincipal, ExpiredKey, Facts,
+    Gateway, Key, KeyExpiry, Management, Mcp, MissingAppGrant, MissingScope, MissingUserGrant, Never, NoAccess,
+    NoAppAccess, OfApp, Operate, Operation, Permit, PersonLacksGrant, PersonOff, Preview, PreviewOrigin, Principal,
+    Reason, Refuse, RequestOrigin, ResourceOff, RevokedKey, SessionDecision, SessionReason, Surface, Target,
+    Unavailable, UngrantedResource, UngrantedTarget, UnknownKey, WrongOrigin
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, eqb, false, ltb, not, true, ℕ, ◌&&◌, ◌++◌, ◌∷◌
+    Bool, List, None, Option, Some, [], cond, eqb, false, not, true, ℕ, ℤ, ◌&&◌, ◌++◌, ◌∷◌
+from RattleIntegers.Integer use ltb_ℤ
 
 abbrev pub principal_there : Option Principal → (who : ℕ) → Bool
 principal_there None who = false
@@ -28,68 +32,84 @@ app_enabled (Some app) id = same_bytes app.id id && app.enabled
 abbrev pub is_known : Facts → Key → (id : ℕ) → Bool
 is_known facts key id = eqb key.id id && (principal_there facts.principal key.principal && app_there facts.app key.app)
 
--- A key without an end does not expire.
-abbrev pub is_current : Option ℕ → (now : ℕ) → Bool
-is_current None now = true
-is_current (Some end) now = ltb now end
+abbrev pub is_current : KeyExpiry → (now : ℤ) → Bool
+is_current Never now = true
+is_current (At end) now = ltb_ℤ now end
 
-abbrev pub fits_origin : Option (List ℕ) → (app : List ℕ) → Bool
-fits_origin None app = true
-fits_origin (Some id) app = same_bytes id app
+-- No request with a key is served on the origin for previews.
+abbrev pub takes_keys : RequestOrigin → Bool
+takes_keys Management = true
+takes_keys (OfApp id) = true
+takes_keys Preview = false
+
+abbrev pub fits_origin : RequestOrigin → (app : List ℕ) → Bool
+fits_origin Management app = true
+fits_origin (OfApp id) app = same_bytes id app
+fits_origin Preview app = false
+
+-- `model.decide` is no scope for a key, whatever its row says.
+abbrev pub has_needed_scope : Key → Target → Bool
+has_needed_scope key target = is_for_keys (needed target) && has_scope key.scopes (needed target)
 
 -- ---- One check for each reason
 
--- Of a principal in an app, with a key or without.
-abbrev pub use_check : Reason → Facts → (who : ℕ) → (app : List ℕ) → Target → Bool
-use_check DisabledPrincipal facts who app target = principal_enabled facts.principal who
-use_check DisabledApp facts who app target = app_enabled facts.app app
-use_check NoAppAccess facts who app target = can_open facts.members facts.grants who app
-use_check UngrantedTarget facts who app target = app_knows facts.grants app target
-use_check MissingAppGrant facts who app target = app_may facts.grants app target
-use_check MissingUserGrant facts who app target = person_may facts.members facts.grants who target
-use_check Unavailable facts who app target = is_ready facts.resources facts.tools target
-use_check _ facts who app target = true
+-- Of a person in an app, without a key.
+abbrev pub use_check : SessionReason → Facts → (who : ℕ) → (app : List ℕ) → Target → Bool
+use_check PersonOff facts who app target = principal_enabled facts.principal who
+use_check AppOff facts who app target = app_enabled facts.app app
+use_check NoAccess facts who app target = can_open facts.members facts.grants who app
+use_check UngrantedResource facts who app target = app_knows facts.grants app target
+use_check AppLacksGrant facts who app target = app_may facts.grants app target
+use_check PersonLacksGrant facts who app target = person_may facts.members facts.grants who target
+use_check ResourceOff facts who app target = is_ready facts.resources facts.tools target
 
 -- Of the key alone.
-abbrev pub key_check : Reason → Facts → Key → Caller → (now : ℕ) → Bool
+abbrev pub key_check : Reason → Facts → Key → Caller → (now : ℤ) → Bool
+key_check PreviewOrigin facts key caller now = takes_keys caller.origin
 key_check UnknownKey facts key caller now = is_known facts key caller.key
 key_check RevokedKey facts key caller now = not key.revoked
-key_check ExpiredKey facts key caller now = is_current key.expires_at now
+key_check ExpiredKey facts key caller now = is_current key.expiry now
 key_check DisabledPrincipal facts key caller now = principal_enabled facts.principal key.principal
 key_check DisabledApp facts key caller now = app_enabled facts.app key.app
 key_check WrongOrigin facts key caller now = fits_origin caller.origin key.app
 key_check _ facts key caller now = true
 
 -- Of a request with a key.
-abbrev pub check : Reason → Facts → Key → Caller → Target → (now : ℕ) → Bool
+abbrev pub check : Reason → Facts → Key → Caller → Target → (now : ℤ) → Bool
+check PreviewOrigin facts key caller target now = key_check PreviewOrigin facts key caller now
 check UnknownKey facts key caller target now = key_check UnknownKey facts key caller now
 check RevokedKey facts key caller target now = key_check RevokedKey facts key caller now
 check ExpiredKey facts key caller target now = key_check ExpiredKey facts key caller now
 check DisabledPrincipal facts key caller target now = key_check DisabledPrincipal facts key caller now
 check DisabledApp facts key caller target now = key_check DisabledApp facts key caller now
 check WrongOrigin facts key caller target now = key_check WrongOrigin facts key caller now
-check MissingScope facts key caller target now = has_scope key.scopes (needed target)
-check NoAppAccess facts key caller target now = use_check NoAppAccess facts key.principal key.app target
-check UngrantedTarget facts key caller target now = use_check UngrantedTarget facts key.principal key.app target
-check MissingAppGrant facts key caller target now = use_check MissingAppGrant facts key.principal key.app target
-check MissingUserGrant facts key caller target now = use_check MissingUserGrant facts key.principal key.app target
-check Unavailable facts key caller target now = use_check Unavailable facts key.principal key.app target
+check MissingScope facts key caller target now = has_needed_scope key target
+check NoAppAccess facts key caller target now = use_check NoAccess facts key.principal key.app target
+check UngrantedTarget facts key caller target now = use_check UngrantedResource facts key.principal key.app target
+check MissingAppGrant facts key caller target now = use_check AppLacksGrant facts key.principal key.app target
+check MissingUserGrant facts key caller target now = use_check PersonLacksGrant facts key.principal key.app target
+check Unavailable facts key caller target now = use_check ResourceOff facts key.principal key.app target
 
 -- ---- The order
 
 abbrev pub key_order : List Reason
-key_order = [ UnknownKey, RevokedKey, ExpiredKey, DisabledPrincipal, DisabledApp, WrongOrigin ]
+key_order = [ PreviewOrigin, UnknownKey, RevokedKey, ExpiredKey, DisabledPrincipal, DisabledApp, WrongOrigin ]
 
-abbrev pub use_order : List Reason
-use_order = [ NoAppAccess, UngrantedTarget, MissingAppGrant, MissingUserGrant, Unavailable ]
+abbrev pub entry_order : Surface → List Reason
+entry_order Gateway = [ MissingScope, NoAppAccess ]
+entry_order Mcp = [ NoAppAccess, MissingScope ]
 
-abbrev pub order : List Reason
-order = key_order ++ (MissingScope ∷ use_order)
+abbrev pub grant_order : List Reason
+grant_order = [ UngrantedTarget, MissingAppGrant, MissingUserGrant, Unavailable ]
 
-abbrev pub session_order : List Reason
-session_order = DisabledPrincipal ∷ (DisabledApp ∷ use_order)
+abbrev pub order : Surface → List Reason
+order surface = key_order ++ (entry_order surface ++ grant_order)
 
-abbrev pub first_failing : (Reason → Bool) → List Reason → Option Reason
+abbrev pub session_order : List SessionReason
+session_order =
+  [ PersonOff, AppOff, NoAccess, UngrantedResource, AppLacksGrant, PersonLacksGrant, ResourceOff ]
+
+abbrev pub first_failing : {R : Type 0} → (R → Bool) → List R → Option R
 first_failing passes [] = None
 first_failing passes (x ∷ xs) = cond (passes x) (first_failing passes xs) (Some x)
 
@@ -99,29 +119,58 @@ abbrev pub verdict : Option Reason → Decision
 verdict None = Allow
 verdict (Some reason) = Deny reason
 
-abbrev pub key_refusal : Facts → Key → Caller → (now : ℕ) → Option Reason
+abbrev pub key_refusal : Facts → Key → Caller → (now : ℤ) → Option Reason
 key_refusal facts key caller now = first_failing (λ x. key_check x facts key caller now) key_order
 
-abbrev pub use_refusal : Facts → (who : ℕ) → (app : List ℕ) → Target → Option Reason
-use_refusal facts who app target = first_failing (λ x. use_check x facts who app target) use_order
+abbrev pub entry_check : Reason → Facts → Key → Target → Bool
+entry_check MissingScope facts key target = has_needed_scope key target
+entry_check NoAppAccess facts key target = can_open facts.members facts.grants key.principal key.app
+entry_check _ facts key target = true
 
-abbrev pub check_with : Option Key → Facts → Caller → (now : ℕ) → Option Reason
-check_with None facts caller now = Some UnknownKey
+abbrev pub entry_refusal : Surface → Facts → Key → Target → Option Reason
+entry_refusal surface facts key target = first_failing (λ x. entry_check x facts key target) (entry_order surface)
+
+abbrev pub grant_check : Reason → Facts → Key → Target → Bool
+grant_check UngrantedTarget facts key target = app_knows facts.grants key.app target
+grant_check MissingAppGrant facts key target = app_may facts.grants key.app target
+grant_check MissingUserGrant facts key target = person_may facts.members facts.grants key.principal target
+grant_check Unavailable facts key target = is_ready facts.resources facts.tools target
+grant_check _ facts key target = true
+
+abbrev pub grant_refusal : Facts → Key → Target → Option Reason
+grant_refusal facts key target = first_failing (λ x. grant_check x facts key target) grant_order
+
+-- The reason if there is no row for the key.
+abbrev pub without_key : Caller → Reason
+without_key caller = cond (takes_keys caller.origin) UnknownKey PreviewOrigin
+
+abbrev pub check_with : Option Key → Facts → Caller → (now : ℤ) → Option Reason
+check_with None facts caller now = Some (without_key caller)
 check_with (Some key) facts caller now = key_refusal facts key caller now
 
-abbrev pub check_key : Facts → Caller → (now : ℕ) → Option Reason
+abbrev pub check_key : Facts → Caller → (now : ℤ) → Option Reason
 check_key facts caller now = check_with facts.key facts caller now
 
-abbrev pub authorize_with : Option Key → Facts → Caller → Target → (now : ℕ) → Decision
-authorize_with None facts caller target now = Deny UnknownKey
-authorize_with (Some key) facts caller target now =
-  verdict (first_failing (λ x. check x facts key caller target now) order)
+abbrev pub authorize_with : Surface → Option Key → Facts → Caller → Target → (now : ℤ) → Decision
+authorize_with surface None facts caller target now = Deny (without_key caller)
+authorize_with surface (Some key) facts caller target now =
+  verdict (first_failing (λ x. check x facts key caller target now) (order surface))
 
-abbrev pub authorize : Facts → Caller → Target → (now : ℕ) → Decision
-authorize facts caller target now = authorize_with facts.key facts caller target now
+abbrev pub authorize : Surface → Facts → Caller → Target → (now : ℤ) → Decision
+authorize surface facts caller target now = authorize_with surface facts.key facts caller target now
 
-abbrev pub authorize_session : Facts → (who : ℕ) → (app : List ℕ) → Target → Decision
-authorize_session facts who app target = verdict (first_failing (λ x. use_check x facts who app target) session_order)
+abbrev pub session_verdict : Option SessionReason → SessionDecision
+session_verdict None = Permit
+session_verdict (Some reason) = Refuse reason
+
+abbrev pub session_refusal : Facts → (who : ℕ) → (app : List ℕ) → Target → Option SessionReason
+session_refusal facts who app target = first_failing (λ x. use_check x facts who app target) session_order
+
+abbrev pub authorize_session : Facts → (who : ℕ) → (app resource : List ℕ) → Operation → SessionDecision
+authorize_session facts who app resource operation =
+  session_verdict (session_refusal facts who app (Operate resource operation))
 
 abbrev pub has_app_access : Facts → (who : ℕ) → (app : List ℕ) → Bool
-has_app_access facts who app = app_enabled facts.app app && can_open facts.members facts.grants who app
+has_app_access facts who app =
+  principal_enabled facts.principal who
+    && (app_enabled facts.app app && can_open facts.members facts.grants who app)

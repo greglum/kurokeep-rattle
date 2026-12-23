@@ -1,8 +1,13 @@
 //! The decision, as a chain of checks. The first that fails gives the reason.
 
 use crate::matching::{needed, same};
+use crate::names::owned;
 use crate::rows::{app_knows, app_may, can_open, has_scope, is_ready, person_may};
-use crate::{App, Caller, Decision, Facts, Key, Principal, Reason, Target};
+use crate::scopes::is_for_keys;
+use crate::{
+    App, Caller, Decision, Facts, Key, KeyExpiry, Operation, Principal, Reason, RequestOrigin, SessionDecision,
+    SessionReason, Surface, Target,
+};
 
 #[total]
 fn principal_there(row: &Option<Principal>, who: u128) -> bool
@@ -56,33 +61,53 @@ fn is_known(facts: &Facts, key: &Key, id: u128) -> bool
 }
 
 #[total]
-fn is_current(expires_at: Option<u64>, now: u64) -> bool
-    ensures { result ≡ specs.is_current expires_at now }
+fn is_current(expiry: KeyExpiry, now: i64) -> bool
+    ensures { result ≡ specs.is_current expiry now }
 {
-    let Some(end) = expires_at else { return true };
-    now < end
+    match expiry {
+        KeyExpiry::Never => return true,
+        KeyExpiry::At(end) => return now < end,
+    }
+}
+
+/// Whether requests with a key are served on the origin at all.
+#[total]
+fn takes_keys(origin: &RequestOrigin) -> bool
+    ensures { result ≡ specs.takes_keys origin.now }
+{
+    match origin {
+        RequestOrigin::Management => return true,
+        RequestOrigin::OfApp(_) => return true,
+        RequestOrigin::Preview => return false,
+    }
 }
 
 #[total]
-fn fits_origin(origin: &Option<Vec<u8>>, app: &[u8]) -> bool
+fn fits_origin(origin: &RequestOrigin, app: &[u8]) -> bool
     ensures { result ≡ specs.fits_origin origin.now app.now }
 {
-    let Some(id) = origin else { return true };
-    same(id, app)
+    match origin {
+        RequestOrigin::Management => return true,
+        RequestOrigin::OfApp(id) => return same(id, app),
+        RequestOrigin::Preview => return false,
+    }
 }
 
 /// The checks on the key itself.
 #[total]
-fn key_refusal(facts: &Facts, key: &Key, caller: &Caller, now: u64) -> Option<Reason>
+fn key_refusal(facts: &Facts, key: &Key, caller: &Caller, now: i64) -> Option<Reason>
     ensures { result ≡ specs.key_refusal facts.now key.now caller.now now }
 {
+    if !takes_keys(&caller.origin) {
+        return Some(Reason::PreviewOrigin);
+    }
     if !is_known(facts, key, caller.key) {
         return Some(Reason::UnknownKey);
     }
     if key.revoked {
         return Some(Reason::RevokedKey);
     }
-    if !is_current(key.expires_at, now) {
+    if !is_current(key.expiry, now) {
         return Some(Reason::ExpiredKey);
     }
     if !principal_enabled(&facts.principal, key.principal) {
@@ -97,89 +122,211 @@ fn key_refusal(facts: &Facts, key: &Key, caller: &Caller, now: u64) -> Option<Re
     None
 }
 
+/// Whether the key has the scope for the target, and it is one that a key can have.
+#[total]
+fn has_needed_scope(key: &Key, target: &Target, work: &mut u64) -> bool
+    ensures { result ≡ specs.has_needed_scope key.now target.now }
+    ensures bounded { work.new ≤ work.old + length key.now.scopes }
+{
+    let scope = needed(target);
+    if is_for_keys(scope) {
+        return has_scope(&key.scopes, scope, work);
+    }
+    false
+}
+
+/// The scope and the access to the app. Which one is checked first depends on the interface.
+#[total]
+fn entry_refusal(surface: Surface, facts: &Facts, key: &Key, target: &Target, work: &mut u64) -> Option<Reason>
+    ensures { result ≡ specs.entry_refusal surface facts.now key.now target.now }
+    ensures bounded { work.new ≤ work.old + specs.entry_work facts.now key.now }
+{
+    match surface {
+        Surface::Gateway => {
+            if !has_needed_scope(key, target, work) {
+                return Some(Reason::MissingScope);
+            }
+            if !can_open(&facts.members, &facts.grants, key.principal, &key.app, work) {
+                return Some(Reason::NoAppAccess);
+            }
+            return None;
+        }
+        Surface::Mcp => {
+            if !can_open(&facts.members, &facts.grants, key.principal, &key.app, work) {
+                return Some(Reason::NoAppAccess);
+            }
+            if !has_needed_scope(key, target, work) {
+                return Some(Reason::MissingScope);
+            }
+            return None;
+        }
+    }
+}
+
 /// The checks on the grants and on the target. Its row is looked at last.
 #[total]
-fn use_refusal(facts: &Facts, who: u128, app: &[u8], target: &Target) -> Option<Reason>
-    ensures { result ≡ specs.use_refusal facts.now who app.now target.now }
+fn grant_refusal(facts: &Facts, key: &Key, target: &Target, work: &mut u64) -> Option<Reason>
+    ensures { result ≡ specs.grant_refusal facts.now key.now target.now }
+    ensures bounded { work.new ≤ work.old + specs.grant_work facts.now }
 {
-    if !can_open(&facts.members, &facts.grants, who, app) {
-        return Some(Reason::NoAppAccess);
-    }
-    if !app_knows(&facts.grants, app, target) {
+    if !app_knows(&facts.grants, &key.app, target, work) {
         return Some(Reason::UngrantedTarget);
     }
-    if !app_may(&facts.grants, app, target) {
+    if !app_may(&facts.grants, &key.app, target, work) {
         return Some(Reason::MissingAppGrant);
     }
-    if !person_may(&facts.members, &facts.grants, who, target) {
+    if !person_may(&facts.members, &facts.grants, key.principal, target, work) {
         return Some(Reason::MissingUserGrant);
     }
-    if !is_ready(&facts.resources, &facts.tools, target) {
+    if !is_ready(&facts.resources, &facts.tools, target, work) {
         return Some(Reason::Unavailable);
     }
     None
 }
 
+/// The reason if there is no row for the key.
 #[total]
-fn verdict(refusal: Option<Reason>) -> Decision
-    ensures { result ≡ specs.verdict refusal }
+fn without_key(caller: &Caller) -> Reason
+    ensures { result ≡ specs.without_key caller.now }
 {
-    match refusal {
+    if takes_keys(&caller.origin) {
+        return Reason::UnknownKey;
+    }
+    Reason::PreviewOrigin
+}
+
+/// The checks on the key alone, for a caller that does not know the target yet. `None` if they pass.
+///
+/// These are the first seven checks of `authorize`. Passing them allows nothing.
+#[total]
+pub fn check_key(facts: &Facts, caller: &Caller, now: i64) -> Option<Reason>
+    ensures { result ≡ specs.check_key facts.now caller.now now }
+{
+    let Some(key) = &facts.key else { return Some(without_key(caller)) };
+    key_refusal(facts, key, caller, now)
+}
+
+/// `authorize`, and in `work` how many rows and scopes were looked at.
+#[total]
+pub fn decide(surface: Surface, facts: &Facts, caller: &Caller, target: &Target, now: i64, work: &mut u64) -> Decision
+    ensures { result ≡ specs.authorize surface facts.now caller.now target.now now }
+    ensures bounded { work.new ≤ work.old + specs.work_bound facts.now }
+{
+    let Some(key) = &facts.key else { return Decision::Deny(without_key(caller)) };
+    match key_refusal(facts, key, caller, now) {
+        Some(reason) => return Decision::Deny(reason),
+        None => {}
+    }
+    match entry_refusal(surface, facts, key, target, work) {
+        Some(reason) => return Decision::Deny(reason),
+        None => {}
+    }
+    match grant_refusal(facts, key, target, work) {
         Some(reason) => return Decision::Deny(reason),
         None => return Decision::Allow,
     }
 }
 
-/// The checks on the key alone, for a caller that does not know the target yet. `None` if they pass.
-///
-/// These are the first six checks of `authorize`. Passing them allows nothing.
+/// `authorize_session`, and in `work` how many rows were looked at.
 #[total]
-pub fn check_key(facts: &Facts, caller: &Caller, now: u64) -> Option<Reason>
-    ensures { result ≡ specs.check_key facts.now caller.now now }
+pub fn decide_session(facts: &Facts, who: u128, app: &[u8], target: &Target, work: &mut u64) -> SessionDecision
+    ensures { result ≡ specs.session_verdict (specs.session_refusal facts.now who app.now target.now) }
+    ensures bounded { work.new ≤ work.old + specs.work_bound facts.now }
 {
-    let Some(key) = &facts.key else { return Some(Reason::UnknownKey) };
-    key_refusal(facts, key, caller, now)
+    if !principal_enabled(&facts.principal, who) {
+        return SessionDecision::Refuse(SessionReason::PersonOff);
+    }
+    if !app_enabled(&facts.app, app) {
+        return SessionDecision::Refuse(SessionReason::AppOff);
+    }
+    if !can_open(&facts.members, &facts.grants, who, app, work) {
+        return SessionDecision::Refuse(SessionReason::NoAccess);
+    }
+    if !app_knows(&facts.grants, app, target, work) {
+        return SessionDecision::Refuse(SessionReason::UngrantedResource);
+    }
+    if !app_may(&facts.grants, app, target, work) {
+        return SessionDecision::Refuse(SessionReason::AppLacksGrant);
+    }
+    if !person_may(&facts.members, &facts.grants, who, target, work) {
+        return SessionDecision::Refuse(SessionReason::PersonLacksGrant);
+    }
+    if !is_ready(&facts.resources, &facts.tools, target, work) {
+        return SessionDecision::Refuse(SessionReason::ResourceOff);
+    }
+    SessionDecision::Permit
+}
+
+#[total]
+fn scope_count(row: &Option<Key>) -> usize
+    ensures { result ≡ specs.scope_count row.now }
+{
+    let Some(key) = row else { return 0 };
+    key.scopes.len()
+}
+
+/// Whether there are few enough rows for one decision. The other functions ask for this. If it is false, answer as if
+/// the store could not be read.
+#[total]
+pub fn rows_fit(facts: &Facts) -> bool
+    ensures { result ≡ specs.rows_fit facts.now }
+{
+    if facts.members.len() > 512 {
+        return false;
+    }
+    if facts.grants.len() > 4096 {
+        return false;
+    }
+    if facts.resources.len() > 16 {
+        return false;
+    }
+    if facts.tools.len() > 16 {
+        return false;
+    }
+    scope_count(&facts.key) <= 64
 }
 
 /// Whether a request with a key may use the target.
 #[total]
-pub fn authorize(facts: &Facts, caller: &Caller, target: &Target, now: u64) -> Decision
-    ensures { result ≡ specs.authorize facts.now caller.now target.now now }
+pub fn authorize(surface: Surface, facts: &Facts, caller: &Caller, target: &Target, now: i64) -> Decision
+    requires { specs.rows_fit facts.now ≡ true }
+    ensures { result ≡ specs.authorize surface facts.now caller.now target.now now }
 {
-    let Some(key) = &facts.key else { return Decision::Deny(Reason::UnknownKey) };
-    match key_refusal(facts, key, caller, now) {
-        Some(reason) => return Decision::Deny(reason),
-        None => {}
-    }
-    if !has_scope(&key.scopes, needed(target)) {
-        return Decision::Deny(Reason::MissingScope);
-    }
-    verdict(use_refusal(facts, key.principal, &key.app, target))
+    let mut work: u64 = 0;
+    decide(surface, facts, caller, target, now, &mut work)
 }
 
-/// Whether a principal who is signed in to the app, without a key, may use the target. `facts.key` is not looked at.
+/// Whether a principal who is signed in to the app, without a key, may use the resource. `facts.key` is not looked at.
 ///
 /// The session itself is checked before this: that it is not over, and that it belongs to this app and origin.
 #[total]
-pub fn authorize_session(facts: &Facts, who: u128, app: &[u8], target: &Target) -> Decision
-    ensures { result ≡ specs.authorize_session facts.now who app.now target.now }
+pub fn authorize_session(
+    facts: &Facts,
+    who: u128,
+    app: &[u8],
+    resource: &[u8],
+    operation: Operation,
+) -> SessionDecision
+    requires { specs.rows_fit facts.now ≡ true }
+    ensures { result ≡ specs.authorize_session facts.now who app.now resource.now operation }
 {
-    if !principal_enabled(&facts.principal, who) {
-        return Decision::Deny(Reason::DisabledPrincipal);
-    }
-    if !app_enabled(&facts.app, app) {
-        return Decision::Deny(Reason::DisabledApp);
-    }
-    verdict(use_refusal(facts, who, app, target))
+    let mut work: u64 = 0;
+    let target = Target::Operate { resource: owned(resource), operation };
+    decide_session(facts, who, app, &target, &mut work)
 }
 
-/// Whether the principal may open the app, and the app is enabled. This allows no use of a resource.
+/// Whether the principal is enabled and may open the app, and the app is enabled. This allows no use of a resource.
 #[total]
 pub fn has_app_access(facts: &Facts, who: u128, app: &[u8]) -> bool
+    requires { specs.rows_fit facts.now ≡ true }
     ensures { result ≡ specs.has_app_access facts.now who app.now }
 {
-    if app_enabled(&facts.app, app) {
-        return can_open(&facts.members, &facts.grants, who, app);
+    if principal_enabled(&facts.principal, who) {
+        if app_enabled(&facts.app, app) {
+            let mut work: u64 = 0;
+            return can_open(&facts.members, &facts.grants, who, app, &mut work);
+        }
+        return false;
     }
     false
 }

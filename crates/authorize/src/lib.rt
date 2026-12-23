@@ -10,12 +10,16 @@ mod matching;
 mod names;
 mod rows;
 mod scopes;
+mod tools;
+mod words;
 
-pub use answers::{answer, http_status, session_answer};
-pub use decide::{authorize, authorize_session, check_key, has_app_access};
+pub use answers::{gateway_answer, http_status, mcp_answer, mcp_code, mcp_status, session_answer};
+pub use decide::{authorize, authorize_session, check_key, has_app_access, rows_fit};
 pub use grant_text::{is_valid_id, parse_grant, print_grant};
+pub use matching::serves;
 pub use names::{operation_name, parse_operation};
 pub use scopes::parse_scopes;
+pub use words::{code, message};
 
 /// What a grant and a key scope let someone do.
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -64,6 +68,15 @@ pub enum Grant {
     GroupResource { group: Vec<u8>, target: Target },
 }
 
+/// When a key ends. A time that could not be read is neither of the two: the request is refused.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum KeyExpiry {
+    /// The store says that the key has no end.
+    Never,
+    /// In the same unit as `now`. The key works before this moment, and not at it.
+    At(i64),
+}
+
 /// The row of an API key. Its secret has been checked before: this crate never sees it.
 #[derive(Drop)]
 pub struct Key {
@@ -74,8 +87,7 @@ pub struct Key {
     pub app: Vec<u8>,
     pub scopes: Vec<Operation>,
     pub revoked: bool,
-    /// In the same unit as `now`. The key works before this moment, and not at it.
-    pub expires_at: Option<u64>,
+    pub expiry: KeyExpiry,
 }
 
 #[derive(Drop)]
@@ -104,13 +116,31 @@ pub struct Resource {
     pub enabled: bool,
 }
 
-/// A tool of an upstream.
+/// The annotations of a tool.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Annotations {
+    /// The store says that the tool has none.
+    Absent,
+    /// Their size, counted like `Tool.schema_bytes`.
+    Bytes(u64),
+}
+
+/// The row of a tool, and whether its upstream is enabled.
 #[derive(Drop)]
 pub struct Tool {
     pub upstream: Vec<u8>,
     pub name: Vec<u8>,
-    /// The upstream is enabled and still lists the tool, and the tool is approved as it is now.
-    pub available: bool,
+    pub upstream_enabled: bool,
+    pub approved: bool,
+    /// The upstream no longer lists the tool.
+    pub removed: bool,
+    /// The hash of the definition that was approved. Without one the tool can't be called.
+    pub approved_hash: Option<Vec<u8>>,
+    /// The hash of the definition that the tool has now.
+    pub definition_hash: Vec<u8>,
+    /// The size of the input schema, with every number written out in full.
+    pub schema_bytes: u64,
+    pub annotations: Annotations,
 }
 
 /// What is known. A row that is not here does not count, so leaving one out never allows more.
@@ -125,18 +155,39 @@ pub struct Facts {
     pub tools: Vec<Tool>,
 }
 
+/// Which of the origins of the gateway a request came to. A host that is none of them is refused before this.
+#[derive(Drop)]
+pub enum RequestOrigin {
+    Management,
+    /// The own origin of the app with this id.
+    OfApp(Vec<u8>),
+    /// The origin for previews of releases. It serves no request with a key.
+    Preview,
+}
+
 /// Who sent a request with a key.
 #[derive(Drop)]
 pub struct Caller {
     /// The id of the key whose secret fits.
     pub key: u128,
-    /// The app whose own origin the request came to. `None` on the management origin.
-    pub origin: Option<Vec<u8>>,
+    pub origin: RequestOrigin,
 }
 
-/// Why a request is refused. The checks are made in this order, and the first that fails gives the reason.
+/// The two interfaces that take a key. They check the scope and the access to the app in a different order.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Surface {
+    /// The HTTP interfaces for models.
+    Gateway,
+    /// JSON-RPC on `/mcp`.
+    Mcp,
+}
+
+/// Why a request with a key is refused. The first check that fails gives the reason. The checks are made in this
+/// order, but on `/mcp` `NoAppAccess` comes before `MissingScope`.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum Reason {
+    /// The request came to the origin for previews.
+    PreviewOrigin,
     /// There is no such key, or the row of its principal or of its app is missing.
     UnknownKey,
     RevokedKey,
@@ -145,7 +196,7 @@ pub enum Reason {
     DisabledApp,
     /// The request came to the origin of another app than the key's.
     WrongOrigin,
-    /// The key does not have the scope.
+    /// The key does not have the scope, or no key can have it.
     MissingScope,
     /// The principal may not open the app, neither directly nor through a group.
     NoAppAccess,
@@ -155,7 +206,7 @@ pub enum Reason {
     MissingAppGrant,
     /// Neither the principal nor a group of theirs has the grant.
     MissingUserGrant,
-    /// No enabled resource of the right kind has this id, or the tool is not available.
+    /// No enabled resource of the right kind has this id, or the tool can't be called as it is now.
     Unavailable,
 }
 
@@ -165,9 +216,36 @@ pub enum Decision {
     Deny(Reason),
 }
 
+/// Why a signed-in person is refused, who uses a resource without a key. The checks are made in this order.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum SessionReason {
+    /// The person is disabled, or their row is missing.
+    PersonOff,
+    /// The app is disabled, or its row is missing.
+    AppOff,
+    /// They may not open the app, neither directly nor through a group.
+    NoAccess,
+    /// The app has no grant on the resource, for no operation.
+    UngrantedResource,
+    /// The app has a grant on the resource, but for other operations only.
+    AppLacksGrant,
+    /// Neither the person nor a group of theirs has the grant.
+    PersonLacksGrant,
+    /// No enabled resource of the right kind has this id.
+    ResourceOff,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum SessionDecision {
+    Permit,
+    Refuse(SessionReason),
+}
+
 /// What the caller is told.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum Answer {
+    /// Only on the origin for previews: nothing is served there.
+    NotFound,
     InvalidApiKey,
     ApiKeyRevoked,
     ApiKeyExpired,
@@ -180,14 +258,23 @@ pub enum Answer {
     Forbidden,
     /// Refused, naming the scope that the key lacks.
     ForbiddenScope,
-    /// Refused, saying that the app lacks a grant.
+    /// Only in a session: refused, saying that the app lacks a grant.
     ForbiddenAppGrant,
-    /// Refused, saying that the principal lacks a grant.
+    /// Only in a session: refused, saying that the principal lacks a grant.
     ForbiddenUserGrant,
-    /// Refused, saying that the resource is disabled or does not serve the operation.
+    /// Only in a session: refused, saying that the resource is disabled or does not serve the operation.
     ForbiddenResource,
-    /// The same for every tool that can't be called, whether it exists or not.
+    /// Only on `/mcp`: the principal may not open the app.
+    AppRefused,
+    /// Only on `/mcp`: the same for every tool that can't be called, whether it exists or not.
     UnknownTool,
+}
+
+/// The two ways to speak MCP. A request in the way of revision `2026-07-28` is modern, and all others are legacy.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum McpEra {
+    Legacy,
+    Modern,
 }
 
 /// A grant on an app or on a resource as an operator writes it: the type, and the fields that this type uses.

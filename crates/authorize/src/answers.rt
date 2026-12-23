@@ -1,6 +1,6 @@
-//! What a refused caller is told.
+//! What a refused caller is told. With a key, no answer says which grant is missing or that a resource is disabled.
 
-use crate::{Answer, Reason, Target};
+use crate::{Answer, McpEra, Reason, SessionReason, Target};
 
 #[total]
 fn is_tool(target: &Target) -> bool
@@ -12,80 +12,137 @@ fn is_tool(target: &Target) -> bool
     }
 }
 
-/// The answer for a request with a key on a resource.
+/// The answer if the reason is about the key alone, and `None` for the other reasons.
 #[total]
-fn told(reason: Reason) -> Answer
-    ensures { result ≡ specs.told reason }
+fn key_answer(reason: Reason) -> Option<Answer>
+    ensures { result ≡ specs.key_answer reason }
 {
     match reason {
-        Reason::UnknownKey => return Answer::InvalidApiKey,
-        Reason::RevokedKey => return Answer::ApiKeyRevoked,
-        Reason::ExpiredKey => return Answer::ApiKeyExpired,
-        Reason::DisabledPrincipal => return Answer::PrincipalDisabled,
-        Reason::DisabledApp => return Answer::AppDisabled,
-        Reason::WrongOrigin => return Answer::OriginMismatch,
+        Reason::PreviewOrigin => return Some(Answer::NotFound),
+        Reason::UnknownKey => return Some(Answer::InvalidApiKey),
+        Reason::RevokedKey => return Some(Answer::ApiKeyRevoked),
+        Reason::ExpiredKey => return Some(Answer::ApiKeyExpired),
+        Reason::DisabledPrincipal => return Some(Answer::PrincipalDisabled),
+        Reason::DisabledApp => return Some(Answer::AppDisabled),
+        Reason::WrongOrigin => return Some(Answer::OriginMismatch),
+        _ => return None,
+    }
+}
+
+/// What a caller with a key is told on the interfaces for models.
+#[total]
+pub fn gateway_answer(reason: Reason) -> Answer
+    ensures { result ≡ specs.gateway_answer reason }
+{
+    match key_answer(reason) {
+        Some(answer) => return answer,
+        None => {}
+    }
+    match reason {
         Reason::MissingScope => return Answer::ForbiddenScope,
-        Reason::NoAppAccess => return Answer::Forbidden,
-        Reason::UngrantedTarget => return Answer::Forbidden,
-        Reason::MissingAppGrant => return Answer::ForbiddenAppGrant,
-        Reason::MissingUserGrant => return Answer::ForbiddenUserGrant,
-        Reason::Unavailable => return Answer::ForbiddenResource,
+        _ => return Answer::Forbidden,
     }
 }
 
-/// Whether the reason is about the key alone, and so the same for every target.
+/// What a caller with a key is told on `/mcp`. A tool of an upstream that can't be called gives one answer for every
+/// reason, once the principal may open the app.
 #[total]
-fn is_about_key(reason: Reason) -> bool
-    ensures { result ≡ specs.is_about_key reason }
+pub fn mcp_answer(target: &Target, reason: Reason) -> Answer
+    ensures { result ≡ specs.mcp_answer target.now reason }
 {
+    match key_answer(reason) {
+        Some(answer) => return answer,
+        None => {}
+    }
+    let tool = is_tool(target);
     match reason {
-        Reason::UnknownKey => return true,
-        Reason::RevokedKey => return true,
-        Reason::ExpiredKey => return true,
-        Reason::DisabledPrincipal => return true,
-        Reason::DisabledApp => return true,
-        Reason::WrongOrigin => return true,
-        _ => return false,
-    }
-}
-
-/// What a caller with a key is told. A tool that can't be called gives one answer for every reason.
-#[total]
-pub fn answer(target: &Target, reason: Reason) -> Answer
-    ensures { result ≡ specs.answer target.now reason }
-{
-    if is_tool(target) {
-        if !is_about_key(reason) {
-            return Answer::UnknownTool;
+        Reason::NoAppAccess => return Answer::AppRefused,
+        Reason::MissingScope => {
+            if tool {
+                return Answer::UnknownTool;
+            }
+            return Answer::ForbiddenScope;
+        }
+        _ => {
+            if tool {
+                return Answer::UnknownTool;
+            }
+            return Answer::Forbidden;
         }
     }
-    told(reason)
 }
 
 /// What a signed-in person is told who uses a resource without a key. The session of a disabled person counts for
 /// nothing, so they are told to sign in. That the app is disabled is not said.
 #[total]
-pub fn session_answer(reason: Reason) -> Answer
+pub fn session_answer(reason: SessionReason) -> Answer
     ensures { result ≡ specs.session_answer reason }
 {
     match reason {
-        Reason::DisabledPrincipal => return Answer::Unauthenticated,
-        Reason::DisabledApp => return Answer::Forbidden,
-        _ => return told(reason),
+        SessionReason::PersonOff => return Answer::Unauthenticated,
+        SessionReason::AppOff => return Answer::Forbidden,
+        SessionReason::NoAccess => return Answer::Forbidden,
+        SessionReason::UngrantedResource => return Answer::Forbidden,
+        SessionReason::AppLacksGrant => return Answer::ForbiddenAppGrant,
+        SessionReason::PersonLacksGrant => return Answer::ForbiddenUserGrant,
+        SessionReason::ResourceOff => return Answer::ForbiddenResource,
     }
 }
 
-/// The HTTP status. `UnknownTool` has none: it is an error inside a JSON-RPC response.
+/// The HTTP status on the interfaces for models and in a session. `None` for the two answers that only `/mcp` gives.
 #[total]
 pub fn http_status(answer: Answer) -> Option<u16>
     ensures { result ≡ specs.http_status answer }
 {
     match answer {
+        Answer::NotFound => return Some(404),
         Answer::InvalidApiKey => return Some(401),
         Answer::ApiKeyRevoked => return Some(401),
         Answer::ApiKeyExpired => return Some(401),
         Answer::Unauthenticated => return Some(401),
+        Answer::AppRefused => return None,
         Answer::UnknownTool => return None,
         _ => return Some(403),
+    }
+}
+
+/// The HTTP status on `/mcp`. After the checks on the key, every refusal is an error inside a response with status 200.
+#[total]
+pub fn mcp_status(answer: Answer) -> u16
+    ensures { result ≡ specs.mcp_status answer }
+{
+    match answer {
+        Answer::NotFound => return 404,
+        Answer::InvalidApiKey => return 401,
+        Answer::ApiKeyRevoked => return 401,
+        Answer::ApiKeyExpired => return 401,
+        Answer::Unauthenticated => return 401,
+        Answer::PrincipalDisabled => return 403,
+        Answer::AppDisabled => return 403,
+        Answer::OriginMismatch => return 403,
+        _ => return 200,
+    }
+}
+
+/// The code of the JSON-RPC error on `/mcp`. `None` if the body has to be empty.
+#[total]
+pub fn mcp_code(era: McpEra, answer: Answer) -> Option<i64>
+    ensures { result ≡ specs.mcp_code era answer }
+{
+    match mcp_status(answer) {
+        404 => return Some(-32601),
+        401 => return Some(-32001),
+        403 => match era {
+            McpEra::Legacy => return Some(-32002),
+            McpEra::Modern => return None,
+        },
+        _ => {}
+    }
+    match answer {
+        Answer::UnknownTool => return Some(-32602),
+        _ => match era {
+            McpEra::Legacy => return Some(-32002),
+            McpEra::Modern => return Some(-32602),
+        },
     }
 }

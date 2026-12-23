@@ -1,225 +1,304 @@
-//! Every combination of the facts that matter, against the answers of the earlier gateway. A separate program ran that
-//! gateway's own SQL statements on the same rows. The answers are compared as one checksum over all of them, and as
-//! the number of times that each was given.
+//! Every combination of the states that matter, against the answers of the earlier gateway. `oracle/sweeps.py` makes
+//! the same rows from the same number, asks a translation of that gateway's own SQL and checks, and prints the numbers
+//! that the tests expect. They are a checksum over everything that a caller sees, and how often each answer came.
 
+use super::states::{
+    FILES, READ, around, call, digit, end, grant_bits, grant_resource, grant_tool, key_with, nth, origin, put_resource,
+    put_tool, yes,
+};
 use super::*;
 
-const MANY: &[u8] = b"files";
-const READ: &[u8] = b"read";
-const OTHER: u128 = 21;
-
-fn code(answer: Answer) -> usize {
-    match answer {
-        Answer::InvalidApiKey => 1,
-        Answer::ApiKeyRevoked => 2,
-        Answer::ApiKeyExpired => 3,
-        Answer::PrincipalDisabled => 4,
-        Answer::AppDisabled => 5,
-        Answer::OriginMismatch => 6,
-        Answer::ForbiddenScope => 7,
-        Answer::Forbidden => 8,
-        Answer::ForbiddenAppGrant => 9,
-        Answer::ForbiddenUserGrant => 10,
-        Answer::ForbiddenResource => 11,
-        Answer::UnknownTool => 12,
-        Answer::Unauthenticated => 13,
-    }
-}
-
-/// The checksum, and how often each code came.
+/// The checksum, and the counts: `Allow` first, then the answers in the order of the type.
 #[derive(Drop)]
 struct Tally {
     sum: u64,
-    counts: [u32; 14],
+    counts: [u32; 16],
 }
 
-fn note(tally: &mut Tally, code: usize) {
-    tally.sum = tally.sum.wrapping_mul(31).wrapping_add(code as u64).wrapping_add(1);
-    if code < 14 {
-        tally.counts[code] = tally.counts[code].wrapping_add(1);
-    }
+fn new_tally() -> Tally {
+    Tally { sum: 0, counts: [0; 16] }
 }
 
-fn person(principal: u128, group: &[u8]) -> Member {
-    Member { group: text(group), principal }
-}
-
-/// Access to the app, with rows of other apps, groups and people beside it.
-fn around(user_app: bool, group_app: bool, member: bool, off: bool, closed: bool) -> Facts {
-    let mut grants = Vec::new();
-    grants.push(Grant::UserApp { principal: OTHER, app: text(APP) });
-    grants.push(Grant::UserApp { principal: PERSON, app: text(b"shop") });
-    grants.push(Grant::GroupApp { group: text(b"night"), app: text(b"shop") });
-    grants.push(Grant::Publisher { principal: PERSON, app: text(APP) });
-    if user_app {
-        grants.push(Grant::UserApp { principal: PERSON, app: text(APP) });
-    }
-    if group_app {
-        grants.push(Grant::GroupApp { group: text(b"crew"), app: text(APP) });
-    }
-    let mut members = Vec::new();
-    members.push(person(OTHER, b"crew"));
-    members.push(person(PERSON, b"night"));
-    if member {
-        members.push(person(PERSON, b"crew"));
-    }
-    Facts {
-        key: None,
-        principal: Some(Principal { id: PERSON, enabled: !off }),
-        app: Some(App { id: text(APP), enabled: !closed }),
-        members,
-        grants,
-        resources: Vec::new(),
-        tools: Vec::new(),
+fn place(answer: Answer) -> usize {
+    match answer {
+        Answer::NotFound => 1,
+        Answer::InvalidApiKey => 2,
+        Answer::ApiKeyRevoked => 3,
+        Answer::ApiKeyExpired => 4,
+        Answer::PrincipalDisabled => 5,
+        Answer::AppDisabled => 6,
+        Answer::OriginMismatch => 7,
+        Answer::Unauthenticated => 8,
+        Answer::Forbidden => 9,
+        Answer::ForbiddenScope => 10,
+        Answer::ForbiddenAppGrant => 11,
+        Answer::ForbiddenUserGrant => 12,
+        Answer::ForbiddenResource => 13,
+        Answer::AppRefused => 14,
+        Answer::UnknownTool => 15,
     }
 }
 
-/// Bits 0 to 8 of `n`, and whether the person and the app are disabled.
-fn with_resource(n: u32, off: bool, closed: bool) -> Facts {
-    let mut facts = around(n % 2 == 1, n / 2 % 2 == 1, n / 4 % 2 == 1, off, closed);
-    let spare = b"spare";
-    facts.grants.push(Grant::AppResource { app: text(b"shop"), target: chat() });
-    facts.grants.push(Grant::AppResource { app: text(APP), target: on(spare, Operation::ModelGenerate) });
-    facts.grants.push(Grant::UserResource { principal: PERSON, target: on(MODEL, Operation::ModelEmbed) });
-    facts.grants.push(Grant::UserResource { principal: OTHER, target: chat() });
-    facts.grants.push(Grant::UserResource { principal: PERSON, target: on(spare, Operation::ModelGenerate) });
-    facts.grants.push(Grant::GroupResource { group: text(b"night"), target: on(MODEL, Operation::ModelEmbed) });
-    facts.grants.push(Grant::GroupResource { group: text(b"night"), target: on(spare, Operation::ModelGenerate) });
-    if n / 8 % 2 == 1 {
-        facts.grants.push(Grant::AppResource { app: text(APP), target: chat() });
-    }
-    if n / 16 % 2 == 1 {
-        facts.grants.push(Grant::AppResource { app: text(APP), target: on(MODEL, Operation::ModelEmbed) });
-    }
-    if n / 32 % 2 == 1 {
-        facts.grants.push(Grant::UserResource { principal: PERSON, target: chat() });
-    }
-    if n / 64 % 2 == 1 {
-        facts.grants.push(Grant::GroupResource { group: text(b"crew"), target: chat() });
-    }
-    let kind = if n / 256 % 2 == 1 { Kind::Vector } else { Kind::Model };
-    facts.resources.push(Resource { id: text(spare), kind: Kind::Model, enabled: true });
-    facts.resources.push(Resource { id: text(MODEL), kind, enabled: n / 128 % 2 == 0 });
-    facts
-}
-
-/// A key that ends at `NOW` or right after it, and has the scope or all others.
-fn key_with(revoked: bool, expired: bool, bare: bool, needed: Operation) -> Key {
-    let mut scopes = Vec::new();
-    scopes.push(Operation::ModelEmbed);
-    scopes.push(Operation::SqlQuery);
-    if !bare {
-        scopes.push(needed);
-    }
-    let end = if expired { NOW } else { NOW + 1 };
-    Key { id: KEY, principal: PERSON, app: text(APP), scopes, revoked, expires_at: Some(end) }
-}
-
-fn caller(astray: bool) -> Caller {
-    if astray {
-        return Caller { key: KEY, origin: Some(text(b"shop")) };
-    }
-    Caller { key: KEY, origin: Some(text(APP)) }
-}
-
-fn result_code(decision: Decision, target: &Target) -> usize {
-    match decision {
-        Decision::Allow => 0,
-        Decision::Deny(reason) => code(answer(target, reason)),
+fn came(tally: &mut Tally, place: usize) {
+    if place < 16 {
+        tally.counts[place] = tally.counts[place].wrapping_add(1);
     }
 }
 
-/// 32,768 combinations: the nine of `with_resource`, a disabled person, a disabled app, a revoked key, an expired
-/// key, another app's origin, and a missing scope.
+fn number(tally: &mut Tally, value: u64) {
+    tally.sum = tally.sum.wrapping_mul(31).wrapping_add(value).wrapping_add(1);
+}
+
+fn words(tally: &mut Tally, bytes: &[u8]) {
+    for &byte in bytes {
+        number(tally, byte as u64);
+    }
+}
+
+fn allowed(tally: &mut Tally) {
+    came(tally, 0);
+    number(tally, 0);
+}
+
+/// Status, code and message.
+fn on_gateway(tally: &mut Tally, decision: Decision, operation: Operation) {
+    let Decision::Deny(reason) = decision else { return allowed(tally) };
+    let answer = gateway_answer(reason);
+    came(tally, place(answer));
+    let Some(status) = http_status(answer) else { panic!() };
+    number(tally, status as u64);
+    words(tally, &code(answer));
+    words(tally, &message(Surface::Gateway, answer, operation));
+}
+
+/// Status, the code of the error, the code in `data` if the key is refused, and message, for one way to speak. The code
+/// is below zero, and counts without its sign.
+fn in_era(tally: &mut Tally, era: McpEra, answer: Answer, operation: Operation) {
+    let status = mcp_status(answer);
+    number(tally, status as u64);
+    let Some(rpc) = mcp_code(era, answer) else { return number(tally, 0) };
+    number(tally, 0i64.wrapping_sub(rpc) as u64);
+    if status != 200 {
+        words(tally, &code(answer));
+    }
+    words(tally, &message(Surface::Mcp, answer, operation));
+}
+
+fn on_mcp(tally: &mut Tally, target: &Target, decision: Decision, operation: Operation) {
+    let Decision::Deny(reason) = decision else { return allowed(tally) };
+    let answer = mcp_answer(target, reason);
+    came(tally, place(answer));
+    in_era(tally, McpEra::Legacy, answer, operation);
+    in_era(tally, McpEra::Modern, answer, operation);
+}
+
+/// Status, code, and which hint.
+fn in_session(tally: &mut Tally, decision: SessionDecision) {
+    let SessionDecision::Refuse(reason) = decision else { return allowed(tally) };
+    let answer = session_answer(reason);
+    came(tally, place(answer));
+    let Some(status) = http_status(answer) else { panic!() };
+    number(tally, status as u64);
+    words(tally, &code(answer));
+    let hint = match answer {
+        Answer::ForbiddenAppGrant => 1,
+        Answer::ForbiddenUserGrant => 2,
+        Answer::ForbiddenResource => 3,
+        _ => 0,
+    };
+    number(tally, hint);
+}
+
+fn is_as_expected(tally: &Tally, sum: u64, counts: [u32; 16]) -> bool {
+    tally.sum == sum && tally.counts == counts
+}
+
+/// 13,824 states, three times: the row of the key and whether the secret fits, the origin, the person, the app, a
+/// revoked key, six ends, the scope, and the grants.
 #[test]
-fn every_request_with_a_key() {
-    let mut tally = Tally { sum: 0, counts: [0; 14] };
-    let target = chat();
-    for n in 0..32768u32 {
-        let mut facts = with_resource(n, n / 512 % 2 == 1, n / 1024 % 2 == 1);
-        let bare = n / 16384 % 2 == 1;
-        facts.key = Some(key_with(n / 2048 % 2 == 1, n / 4096 % 2 == 1, bare, Operation::ModelGenerate));
-        let decision = authorize(&facts, &caller(n / 8192 % 2 == 1), &target, NOW);
-        note(&mut tally, result_code(decision, &target));
-    }
-    assert!(tally.counts == [26, 0, 16384, 8192, 4096, 2048, 1024, 512, 272, 80, 56, 78, 0, 0]);
-    assert!(tally.sum == 13410928349209664718);
-}
+fn every_state_of_a_key() {
+    let mut chat_on_gateway = new_tally();
+    let mut chat_on_mcp = new_tally();
+    let mut tool_on_mcp = new_tally();
+    let generate = Operation::ModelGenerate;
+    let read = call(FILES, READ);
+    for state in 0..13824u32 {
+        let mut n = state;
+        let key = digit(&mut n, 3);
+        let caller = Caller { key: if key == 2 { KEY } else { KEY + 1 }, origin: origin(digit(&mut n, 4)) };
+        let person_state = digit(&mut n, 4);
+        let app_state = digit(&mut n, 4);
+        let revoked = yes(&mut n);
+        let expiry = end(digit(&mut n, 6));
+        let scoped = yes(&mut n);
+        let bits = grant_bits(n);
 
-/// 2,048 combinations: the nine of `with_resource`, a disabled person and a disabled app.
-#[test]
-fn every_request_in_a_session() {
-    let mut tally = Tally { sum: 0, counts: [0; 14] };
-    let target = chat();
-    for n in 0..2048u32 {
-        let facts = with_resource(n, n / 512 % 2 == 1, n / 1024 % 2 == 1);
-        match authorize_session(&facts, PERSON, APP, &target) {
-            Decision::Allow => note(&mut tally, 0),
-            Decision::Deny(reason) => note(&mut tally, code(session_answer(reason))),
+        let mut grants = bits;
+        let mut facts = around(&mut grants, person_state, app_state);
+        grant_resource(&mut facts, &mut grants, generate);
+        put_resource(&mut facts, 6);
+        if key > 0 {
+            let mut row = key_with(scoped, generate);
+            row.revoked = revoked;
+            row.expiry = expiry;
+            facts.key = Some(row);
         }
+        on_gateway(&mut chat_on_gateway, decide_at(Surface::Gateway, &facts, &caller, &chat(), NOW), generate);
+        on_mcp(&mut chat_on_mcp, &chat(), decide_at(Surface::Mcp, &facts, &caller, &chat(), NOW), generate);
+
+        let mut grants = bits;
+        let mut facts = around(&mut grants, person_state, app_state);
+        grant_tool(&mut facts, &mut grants);
+        put_tool(&mut facts, 20);
+        if key > 0 {
+            let mut row = key_with(scoped, Operation::McpCall);
+            row.revoked = revoked;
+            row.expiry = expiry;
+            facts.key = Some(row);
+        }
+        on_mcp(&mut tool_on_mcp, &read, decide_at(Surface::Mcp, &facts, &caller, &read, NOW), Operation::McpCall);
     }
-    assert!(tally.counts == [26, 0, 0, 0, 0, 0, 0, 0, 784, 80, 56, 78, 0, 1024]);
-    assert!(tally.sum == 10368102229678718158);
+    assert!(is_as_expected(
+        &chat_on_gateway,
+        15548735610242320358,
+        [6, 3456, 9504, 432, 216, 108, 54, 18, 0, 12, 18, 0, 0, 0, 0, 0]
+    ));
+    assert!(is_as_expected(
+        &chat_on_mcp,
+        12686942898431090726,
+        [6, 3456, 9504, 432, 216, 108, 54, 18, 0, 6, 12, 0, 0, 0, 12, 0]
+    ));
+    assert!(is_as_expected(
+        &tool_on_mcp,
+        1749564944112317738,
+        [6, 3456, 9504, 432, 216, 108, 54, 18, 0, 0, 0, 0, 0, 0, 12, 18]
+    ));
 }
 
-fn read() -> Target {
-    Target::Call { upstream: text(MANY), tool: text(READ) }
+/// 50,176 states on both interfaces for keys: nine bits of grants, seven states of the row, seven operations, and the
+/// scope.
+#[test]
+fn every_use_of_a_resource() {
+    let mut gateway = new_tally();
+    let mut mcp = new_tally();
+    for state in 0..50176u32 {
+        let mut n = state;
+        let mut grants = digit(&mut n, 512);
+        let row = digit(&mut n, 7);
+        let operation = nth(digit(&mut n, 7));
+        let mut facts = around(&mut grants, 3, 3);
+        grant_resource(&mut facts, &mut grants, operation);
+        put_resource(&mut facts, row);
+        facts.key = Some(key_with(n == 1, operation));
+        let target = on(MODEL, operation);
+        on_gateway(&mut gateway, decide_at(Surface::Gateway, &facts, &holder(), &target, NOW), operation);
+        on_mcp(&mut mcp, &target, decide_at(Surface::Mcp, &facts, &holder(), &target, NOW), operation);
+    }
+    assert!(is_as_expected(
+        &gateway,
+        14553675591437204448,
+        [590, 0, 0, 0, 0, 0, 0, 0, 0, 20914, 28672, 0, 0, 0, 0, 0]
+    ));
+    assert!(is_as_expected(
+        &mcp,
+        10374143358386662968,
+        [590, 0, 0, 0, 0, 0, 0, 0, 0, 12850, 17920, 0, 0, 0, 18816, 0]
+    ));
 }
 
-fn call(upstream: &[u8], tool: &[u8]) -> Target {
-    Target::Call { upstream: text(upstream), tool: text(tool) }
+/// 25,088 states: the same without the scope.
+#[test]
+fn every_use_in_a_session() {
+    let mut tally = new_tally();
+    for state in 0..25088u32 {
+        let mut n = state;
+        let mut grants = digit(&mut n, 512);
+        let row = digit(&mut n, 7);
+        let operation = nth(n);
+        let mut facts = around(&mut grants, 3, 3);
+        grant_resource(&mut facts, &mut grants, operation);
+        put_resource(&mut facts, row);
+        in_session(&mut tally, ask(&facts, PERSON, APP, MODEL, operation));
+    }
+    assert!(is_as_expected(
+        &tally,
+        10294404978101333750,
+        [708, 0, 0, 0, 0, 0, 0, 0, 0, 13328, 0, 3920, 2058, 5074, 0, 0]
+    ));
 }
 
-/// Bits 0 to 7 of `n`, and whether the person and the app are disabled.
-fn with_tool(n: u32, off: bool, closed: bool) -> Facts {
-    let mut facts = around(n % 2 == 1, n / 2 % 2 == 1, n / 4 % 2 == 1, off, closed);
-    facts.grants.push(Grant::AppResource { app: text(b"shop"), target: read() });
-    facts.grants.push(Grant::AppResource { app: text(APP), target: call(b"spare", READ) });
-    facts.grants.push(Grant::UserResource { principal: PERSON, target: call(MANY, b"write") });
-    facts.grants.push(Grant::UserResource { principal: OTHER, target: read() });
-    facts.grants.push(Grant::UserResource { principal: PERSON, target: call(b"spare", READ) });
-    facts.grants.push(Grant::GroupResource { group: text(b"night"), target: call(MANY, b"write") });
-    if n / 8 % 2 == 1 {
-        facts.grants.push(Grant::AppResource { app: text(APP), target: read() });
+/// 384 states: the person, the app, three grants, and the row of the model.
+#[test]
+fn every_state_of_a_session() {
+    let mut tally = new_tally();
+    let generate = Operation::ModelGenerate;
+    for state in 0..384u32 {
+        let mut n = state;
+        let person_state = digit(&mut n, 4);
+        let app_state = digit(&mut n, 4);
+        let mut opens = digit(&mut n, 2);
+        let mut facts = around(&mut opens, person_state, app_state);
+        let app_may = yes(&mut n);
+        let person_may = yes(&mut n);
+        let mut grants = match (app_may, person_may) {
+            (false, false) => 0,
+            (true, false) => 1,
+            (false, true) => 4,
+            (true, true) => 5,
+        };
+        grant_resource(&mut facts, &mut grants, generate);
+        put_resource(&mut facts, if n < 3 { 3 * n } else { 0 });
+        in_session(&mut tally, ask(&facts, PERSON, APP, MODEL, generate));
     }
-    if n / 16 % 2 == 1 {
-        facts.grants.push(Grant::AppResource { app: text(APP), target: call(MANY, b"write") });
-    }
-    if n / 32 % 2 == 1 {
-        facts.grants.push(Grant::UserResource { principal: PERSON, target: read() });
-    }
-    if n / 64 % 2 == 1 {
-        facts.grants.push(Grant::GroupResource { group: text(b"crew"), target: read() });
-    }
-    facts.tools.push(Tool { upstream: text(MANY), name: text(READ), available: n / 128 % 2 == 0 });
-    facts.tools.push(Tool { upstream: text(MANY), name: text(b"write"), available: true });
-    facts.tools.push(Tool { upstream: text(b"spare"), name: text(READ), available: true });
-    facts
+    assert!(is_as_expected(
+        &tally,
+        213233758102857874,
+        [1, 0, 0, 0, 0, 0, 0, 0, 288, 90, 0, 0, 3, 2, 0, 0]
+    ));
 }
 
-/// 16,384 combinations: the eight of `with_tool`, a disabled person, a disabled app, a revoked key, an expired key,
-/// another app's origin, and a missing scope.
+/// 37,120 states: seven bits of grants, 145 states of the row, and the scope.
 #[test]
 fn every_call_of_a_tool() {
-    let mut tally = Tally { sum: 0, counts: [0; 14] };
-    let target = read();
-    for n in 0..16384u32 {
-        let mut facts = with_tool(n, n / 256 % 2 == 1, n / 512 % 2 == 1);
-        let bare = n / 8192 % 2 == 1;
-        facts.key = Some(key_with(n / 1024 % 2 == 1, n / 2048 % 2 == 1, bare, Operation::McpCall));
-        let decision = authorize(&facts, &caller(n / 4096 % 2 == 1), &target, NOW);
-        note(&mut tally, result_code(decision, &target));
+    let mut tally = new_tally();
+    let read = call(FILES, READ);
+    for state in 0..37120u32 {
+        let mut n = state;
+        let mut grants = digit(&mut n, 128);
+        let row = digit(&mut n, 145);
+        let mut facts = around(&mut grants, 3, 3);
+        grant_tool(&mut facts, &mut grants);
+        put_tool(&mut facts, row);
+        facts.key = Some(key_with(n == 1, Operation::McpCall));
+        on_mcp(&mut tally, &read, decide_at(Surface::Mcp, &facts, &holder(), &read, NOW), Operation::McpCall);
     }
-    assert!(tally.counts == [26, 0, 8192, 4096, 2048, 1024, 512, 0, 0, 0, 0, 0, 486, 0]);
-    assert!(tally.sum == 13696124386379312216);
+    assert!(is_as_expected(
+        &tally,
+        14606621173919487360,
+        [52, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 13920, 23148]
+    ));
 }
 
-/// A person's grant, a group's grant, a membership, and a disabled app. Access needs 1, or 2 and 4, and not 8.
+/// 128 states: a person's grant, a group's grant, a membership, and the rows of the person and the app.
 #[test]
 fn every_way_into_an_app() {
-    for n in 0..16u32 {
-        let facts = around(n % 2 == 1, n / 2 % 2 == 1, n / 4 % 2 == 1, false, n / 8 % 2 == 1);
-        let wanted = n == 1 || n == 3 || n == 5 || n == 6 || n == 7;
-        assert!(has_app_access(&facts, PERSON, APP) == wanted);
+    let mut tally = new_tally();
+    for state in 0..128u32 {
+        let mut n = state;
+        let mut access = digit(&mut n, 8);
+        let person_state = digit(&mut n, 4);
+        let facts = around(&mut access, person_state, n);
+        if opens(&facts, PERSON, APP) {
+            came(&mut tally, 0);
+            number(&mut tally, 1);
+        } else {
+            came(&mut tally, 9);
+            number(&mut tally, 0);
+        }
     }
+    assert!(is_as_expected(
+        &tally,
+        12847667424239378083,
+        [5, 0, 0, 0, 0, 0, 0, 0, 0, 123, 0, 0, 0, 0, 0, 0]
+    ));
 }

@@ -1,17 +1,20 @@
--- A refusal does not say whether a resource or a tool exists.
+-- A decision to refuse does not depend on whether a resource or a tool exists. `Outside.antt` is about what is told.
 
-from Rattle.authorize.specs.Answers use answer, is_about_key, told
 from Rattle.authorize.specs.Basics use In
 from Rattle.authorize.specs.Decide use
-    authorize, authorize_with, check, first_failing, key_order, order, use_order, verdict
+    authorize, authorize_session, authorize_with, check, first_failing, order, session_order, session_verdict,
+    use_check, verdict
 from Rattle.authorize.specs.Lemmas.Order use
-    Agree, deny_some, every, fails_first, order_goes_up, same_until, some_fails
+    Agree, deny_some, every, every_session, fails_first, order_goes_up, refuse_some, same_until,
+    session_order_goes_up, some_fails
 from Rattle.authorize.specs.Matching use app_knows, has_scope, needed
-from Rattle.authorize.specs.Written use place
+from Rattle.authorize.specs.Scopes use is_for_keys
+from Rattle.authorize.specs.Written use place, session_place
 from Rattle.authorize.types use
-    Allow, Call, Caller, Deny, DisabledApp, DisabledPrincipal, ExpiredKey, Facts, Forbidden, Key, MissingAppGrant,
-    MissingScope, MissingUserGrant, NoAppAccess, Operate, Operation, Reason, Resource, RevokedKey, Target, Tool,
-    Unavailable, UngrantedTarget, UnknownKey, UnknownTool, WrongOrigin
+    AppLacksGrant, AppOff, Caller, Deny, DisabledApp, DisabledPrincipal, ExpiredKey, Facts, Gateway, Key, Mcp,
+    MissingAppGrant, MissingScope, MissingUserGrant, NoAccess, NoAppAccess, Operate, Operation, PersonLacksGrant,
+    PersonOff, PreviewOrigin, Reason, Refuse, Resource, ResourceOff, RevokedKey, SessionReason, Surface, Target, Tool,
+    Unavailable, UngrantedResource, UngrantedTarget, UnknownKey, WrongOrigin
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -20,50 +23,85 @@ from RattleGenerated.Prelude use
 from std.List use append-nil, append_assoc
 from std.Path use ap, subst, sym, ◌∙◌
 
+-- ---- Two targets without a grant
+
 -- Two targets on which the app has no grant get the same decision. So a caller can't tell an id that exists from one
 -- that does not, whatever rows there are.
-pub ungranted_targets_look_alike : (facts : Facts) (key : Key) (caller : Caller) (one other : Target) (now : ℕ)
+pub ungranted_targets_look_alike : (surface : Surface) (facts : Facts) (key : Key) (caller : Caller)
+    (one other : Target) (now : ℤ)
     → facts.key ≡ Some key → needed one ≡ needed other
     → app_knows facts.grants key.app one ≡ false → app_knows facts.grants key.app other ≡ false
-    → authorize facts caller one now ≡ authorize facts caller other now
-ungranted_targets_look_alike facts key caller one other now at same fails none =
-    ap (λ (o : Option Key). authorize_with o facts caller one now) at
-      ∙ ap verdict (same_until p q before [ MissingAppGrant, MissingUserGrant, Unavailable ] UngrantedTarget fails none agree)
-      ∙ sym (ap (λ (o : Option Key). authorize_with o facts caller other now) at)
+    → authorize surface facts caller one now ≡ authorize surface facts caller other now
+ungranted_targets_look_alike surface facts key caller one other now at same fails none =
+    ap (λ (o : Option Key). authorize_with surface o facts caller one now) at
+      ∙ ap verdict (go surface)
+      ∙ sym (ap (λ (o : Option Key). authorize_with surface o facts caller other now) at)
   where
     p : Reason → Bool
     p x = check x facts key caller one now
     q : Reason → Bool
     q x = check x facts key caller other now
-    before : List Reason
-    before =
-        [ UnknownKey, RevokedKey, ExpiredKey, DisabledPrincipal, DisabledApp, WrongOrigin, MissingScope, NoAppAccess ]
-    agree : Agree p q before
-    agree = (refl, (refl, (refl, (refl, (refl, (refl, (ap (has_scope key.scopes) same, (refl, tt))))))))
+    after : List Reason
+    after = [ MissingAppGrant, MissingUserGrant, Unavailable ]
+    scoped : p MissingScope ≡ q MissingScope
+    scoped = ap (λ (scope : Operation). is_for_keys scope && has_scope key.scopes scope) same
+    go : (s : Surface) → first_failing p (order s) ≡ first_failing q (order s)
+    go Gateway =
+        same_until p q
+          [ PreviewOrigin, UnknownKey, RevokedKey, ExpiredKey, DisabledPrincipal, DisabledApp, WrongOrigin,
+            MissingScope, NoAppAccess ]
+          after UngrantedTarget fails none
+          (refl, (refl, (refl, (refl, (refl, (refl, (refl, (scoped, (refl, tt)))))))))
+    go Mcp =
+        same_until p q
+          [ PreviewOrigin, UnknownKey, RevokedKey, ExpiredKey, DisabledPrincipal, DisabledApp, WrongOrigin,
+            NoAppAccess, MissingScope ]
+          after UngrantedTarget fails none
+          (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (scoped, tt)))))))))
 
--- `Unavailable` is the only reason that depends on the rows of resources and tools, and it is the last: every grant is
--- there by then. With any other reason, the answer is the same for all rows.
-pub rows_stay_hidden : (facts : Facts) (resources : List Resource) (tools : List Tool) (caller : Caller)
-    (target : Target) (now : ℕ) (x : Reason) → x ≢ Unavailable → authorize facts caller target now ≡ Deny x
-    → authorize (record facts { resources = resources; tools = tools }) caller target now ≡ Deny x
-rows_stay_hidden facts resources tools caller target now x other = go facts.key
+-- The same without a key, for any two operations.
+pub ungranted_targets_look_alike-session : (facts : Facts) (who : ℕ) (app one other : List ℕ)
+    (reading writing : Operation)
+    → app_knows facts.grants app (Operate one reading) ≡ false
+    → app_knows facts.grants app (Operate other writing) ≡ false
+    → authorize_session facts who app one reading ≡ authorize_session facts who app other writing
+ungranted_targets_look_alike-session facts who app one other reading writing fails none =
+    ap session_verdict
+      (same_until (λ x. use_check x facts who app (Operate one reading))
+        (λ x. use_check x facts who app (Operate other writing))
+        [ PersonOff, AppOff, NoAccess ] [ AppLacksGrant, PersonLacksGrant, ResourceOff ] UngrantedResource fails none
+        (refl, (refl, (refl, tt))))
+
+-- ---- The rows of resources and tools
+
+-- `Unavailable` is the only reason that depends on the rows of resources and tools. With any other reason, the decision
+-- is the same for all rows. That it is only given to someone who has every grant is in `Decided.deny_iff`.
+pub rows_stay_hidden : (surface : Surface) (facts : Facts) (resources : List Resource) (tools : List Tool)
+    (caller : Caller) (target : Target) (now : ℤ) (x : Reason)
+    → x ≢ Unavailable → authorize surface facts caller target now ≡ Deny x
+    → authorize surface (record facts { resources = resources; tools = tools }) caller target now ≡ Deny x
+rows_stay_hidden surface facts resources tools caller target now x other = go facts.key
   where
-    early : (y : Reason) → y ≢ Unavailable → place y < 11
-    early UnknownKey _ = omega
-    early RevokedKey _ = omega
-    early ExpiredKey _ = omega
-    early DisabledPrincipal _ = omega
-    early DisabledApp _ = omega
-    early WrongOrigin _ = omega
-    early MissingScope _ = omega
-    early NoAppAccess _ = omega
-    early UngrantedTarget _ = omega
-    early MissingAppGrant _ = omega
-    early MissingUserGrant _ = omega
-    early Unavailable not = absurd (not refl)
-    alike : (key : Key) (y : Reason) → place y < 11
+    early : (s : Surface) (y : Reason) → y ≢ Unavailable → place s y < 12
+    early _ PreviewOrigin _ = omega
+    early _ UnknownKey _ = omega
+    early _ RevokedKey _ = omega
+    early _ ExpiredKey _ = omega
+    early _ DisabledPrincipal _ = omega
+    early _ DisabledApp _ = omega
+    early _ WrongOrigin _ = omega
+    early Gateway MissingScope _ = omega
+    early Gateway NoAppAccess _ = omega
+    early Mcp MissingScope _ = omega
+    early Mcp NoAppAccess _ = omega
+    early _ UngrantedTarget _ = omega
+    early _ MissingAppGrant _ = omega
+    early _ MissingUserGrant _ = omega
+    early _ Unavailable not = absurd (not refl)
+    alike : (key : Key) (y : Reason) → place surface y < 12
         → check y (record facts { resources = resources; tools = tools }) key caller target now
           ≡ check y facts key caller target now
+    alike key PreviewOrigin _ = refl
     alike key UnknownKey _ = refl
     alike key RevokedKey _ = refl
     alike key ExpiredKey _ = refl
@@ -76,25 +114,46 @@ rows_stay_hidden facts resources tools caller target now x other = go facts.key
     alike key MissingAppGrant _ = refl
     alike key MissingUserGrant _ = refl
     alike key Unavailable less = absurd omega
-    go : (o : Option Key) → authorize_with o facts caller target now ≡ Deny x
-        → authorize_with o (record facts { resources = resources; tools = tools }) caller target now ≡ Deny x
+    go : (o : Option Key) → authorize_with surface o facts caller target now ≡ Deny x
+        → authorize_with surface o (record facts { resources = resources; tools = tools }) caller target now ≡ Deny x
     go None h = h
     go (Some key) h =
-        let it = some_fails 0 (λ y. check y facts key caller target now) order order_goes_up x (deny_some _ x h) in
-        let small = early x other in
-        ap verdict (fails_first 0
+        let it = some_fails (place surface) 0 (λ y. check y facts key caller target now) (order surface)
+              (order_goes_up surface) x (deny_some _ x h) in
+        let small = early surface x other in
+        ap verdict (fails_first (place surface) 0
           (λ y. check y (record facts { resources = resources; tools = tools }) key caller target now)
-          order order_goes_up x (every x) (alike key x small ∙ it.1)
+          (order surface) (order_goes_up surface) x (every surface x) (alike key x small ∙ it.1)
           (λ y there less. alike key y (omega only (less, small)) ∙ it.2 y there less))
 
--- ---- What is said
-
--- No access to the app and no grant of the app on the resource sound the same.
-pub no_access_and_no_grant_sound_alike : (id : List ℕ) (operation : Operation)
-    → (answer (Operate id operation) NoAppAccess ≡ Forbidden) × (answer (Operate id operation) UngrantedTarget ≡ Forbidden)
-no_access_and_no_grant_sound_alike id operation = (refl, refl)
-
--- Every refusal of a tool that is not about the key sounds the same, a missing scope too.
-pub tools_sound_alike : (upstream tool : List ℕ) (x : Reason) → is_about_key x ≡ false
-    → answer (Call upstream tool) x ≡ UnknownTool
-tools_sound_alike upstream tool x fails = ap (λ (b : Bool). cond (not b) UnknownTool (told x)) fails
+-- The same without a key.
+pub rows_stay_hidden-session : (facts : Facts) (resources : List Resource) (tools : List Tool) (who : ℕ)
+    (app resource : List ℕ) (operation : Operation) (x : SessionReason)
+    → x ≢ ResourceOff → authorize_session facts who app resource operation ≡ Refuse x
+    → authorize_session (record facts { resources = resources; tools = tools }) who app resource operation ≡ Refuse x
+rows_stay_hidden-session facts resources tools who app resource operation x other h =
+    let it = some_fails session_place 0 p session_order session_order_goes_up x (refuse_some _ x h) in
+    let small = early x other in
+    ap session_verdict (fails_first session_place 0 q session_order session_order_goes_up x (every_session x)
+      (alike x small ∙ it.1) (λ y there less. alike y (omega only (less, small)) ∙ it.2 y there less))
+  where
+    p : SessionReason → Bool
+    p y = use_check y facts who app (Operate resource operation)
+    q : SessionReason → Bool
+    q y = use_check y (record facts { resources = resources; tools = tools }) who app (Operate resource operation)
+    early : (y : SessionReason) → y ≢ ResourceOff → session_place y < 6
+    early PersonOff _ = omega
+    early AppOff _ = omega
+    early NoAccess _ = omega
+    early UngrantedResource _ = omega
+    early AppLacksGrant _ = omega
+    early PersonLacksGrant _ = omega
+    early ResourceOff not = absurd (not refl)
+    alike : (y : SessionReason) → session_place y < 6 → q y ≡ p y
+    alike PersonOff _ = refl
+    alike AppOff _ = refl
+    alike NoAccess _ = refl
+    alike UngrantedResource _ = refl
+    alike AppLacksGrant _ = refl
+    alike PersonLacksGrant _ = refl
+    alike ResourceOff less = absurd omega

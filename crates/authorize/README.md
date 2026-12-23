@@ -4,51 +4,108 @@ The one decision on whether a request may use a resource or a tool.
 
 > Access is granted only if the app, a grant and the key scope all allow it. Any missing fact denies.
 
-It does no IO, reads no clock and holds no state. The facts, the request and the time are arguments. The answer is `Allow`
-or one reason. Loading the facts, and checking the secret of a key or a session, is the work of the caller.
+It does no IO, reads no clock and holds no state. The facts, the request and the time are arguments. The answer is yes, or
+one reason. Loading the facts, and checking the secret of a key or a session, is the work of the caller.
 
 ## Functions
 
 | Function | Answer |
 | --- | --- |
-| `authorize(facts, caller, target, now)` | `Allow`, or `Deny` with the first reason, for a request with a key |
-| `authorize_session(facts, who, app, target)` | the same for a person who is signed in to the app, without a key |
-| `check_key(facts, caller, now)` | the first six checks alone, before the target is known. Passing them allows nothing |
-| `has_app_access(facts, who, app)` | whether the person may open the app. This allows no use of a resource |
-| `answer(target, reason)`, `session_answer(reason)` | what the caller is told |
-| `http_status(answer)` | 401, 403, or `None` for an error inside a JSON-RPC response |
-| `parse_grant(spec)`, `print_grant(grant)` | a grant from the fields that an operator writes, and back |
-| `parse_scopes(names)` | the scopes of a new key |
-| `parse_operation(name)`, `operation_name(operation)`, `is_valid_id(text)` | the names and ids in them |
+| `authorize(surface, facts, caller, target, now)` | `Allow`, or `Deny` with the first reason, for a request with a key |
+| `authorize_session(facts, who, app, resource, operation)` | `Permit`, or `Refuse` with the first reason, for a person who is signed in to the app, without a key |
+| `check_key(facts, caller, now)` | the seven checks on the key alone, before the target is known. Passing them allows nothing |
+| `has_app_access(facts, who, app)` | whether the person is enabled and may open the app. This allows no use of a resource |
+| `rows_fit(facts)` | whether there are few enough rows. The three functions that decide ask for it |
+| `gateway_answer(reason)`, `mcp_answer(target, reason)`, `session_answer(reason)` | what the caller is told, on each surface |
+| `http_status(answer)`, `mcp_status(answer)`, `mcp_code(era, answer)` | the status, and the code of the JSON-RPC error |
+| `code(answer)`, `message(surface, answer, operation)` | the words in the body |
+| `serves(kind, operation)` | which kind of resource carries out what |
+| `parse_grant`, `print_grant`, `parse_scopes`, `parse_operation`, `operation_name`, `is_valid_id` | grants, scopes, names and ids as an operator writes them |
 
 A `Target` is one operation on one resource, or one tool of one upstream. A request over several resources, such as a
 route, is several decisions.
 
-## The facts that a request needs
+## A read that fails is a refusal, never a default
 
-All of them can be read in one query, so that they come from one moment:
+If a row or a field can't be read, or its value is none that the type has, **refuse the request** as if the store were
+down: 503, `unavailable` (`api_key_auth.rs:240-248`). Don't put another value in its place. No type here has a case that
+an error could fall into by accident, so these are the ones to watch:
 
-| Field | Rows |
+| Field | The value that a failed read must never become |
 | --- | --- |
-| `key` | the row that the prefix of the key finds, after its secret was compared. `Caller.key` is the `id` of that row |
-| `principal` | the owner of the key, or the person who is signed in |
-| `app` | the app of the key, or of the session |
-| `members` | the groups that this principal is in |
-| `grants` | access to this app, for this principal and those groups; grants of this app on the resource, **for every operation**; grants of this principal and those groups on the resource. For a tool, the same on the tool |
-| `resources` | the row of the resource, also if it is disabled |
-| `tools` | the row of the tool. `available` means: the upstream is enabled, it still lists the tool, and the tool is approved with the definition that it has now |
+| `Key.expiry` | `Never`. It is only for a stored null |
+| `Caller.origin` | `Management`. A host that is none of the configured ones is refused before this |
+| `Key.revoked`, `Tool.removed` | `false` |
+| `Principal.enabled`, `App.enabled`, `Resource.enabled`, `Tool.upstream_enabled`, `Tool.approved` | `true` |
+| `Tool.approved_hash` | the hash of the definition. A stored null is `None`, and denies |
+| `Tool.schema_bytes`, `Tool.annotations` | 0, or `Absent`. `Absent` is only for a stored null |
+| `Key.scopes`, `Grant` | another operation than the stored one |
+| `Resource.kind` | the kind that fits the request |
 
-Rows about others do no harm. They are compared here again and don't count. A row that was left out never allows more.
-But these are not rows, and the loader has to get them right:
+**A row that is left out is safe.** So is a stored scope with an unknown name that is left out, as v0.5 does
+(`api_key_auth.rs:390-394`). `FailClosed.fewer_facts_allow_no_more` proves it for any number of rows and scopes. It also
+covers a row or a request that is worse than the true one: revoked, disabled, not approved, removed, an earlier end, no
+approved hash, a larger size, or the origin for previews. A wrong id, kind, operation or hash of a definition is not
+covered.
 
-- **`expires_at: None` means that the key never ends**, and `origin: None` means the management origin. A value that
-  could not be read must be an error, and never `None`.
-- `revoked`, `enabled` and `available` have to be what the store says.
-- `now` and `expires_at` have the same unit. Use the one of the store. If they are cut to seconds, a key can end up to a
-  second early.
-- A stored scope with an unknown name is left out.
-- Without the grants of the app for other operations, `MissingAppGrant` becomes `UngrantedTarget`. Nothing more is
-  allowed, but the person is told less.
+`At` takes an `i64` and compares with `now`, in one unit. Use the one of PostgreSQL's binary format: microseconds since
+2000-01-01. Every time that the store can hold is one, with both infinities, so no conversion can fail or round. A loader
+that uses another unit, and meets a time that has no value in it, refuses the request.
+
+## What the caller does
+
+The lines are of the earlier gateway, Kurokeep v0.5 at `bc347fc9`, below `crates/` if nothing else is said.
+
+**Before the decision**
+
+1. Refuse a host that is no configured origin. Give the kind of the origin that it is: `Management`, `OfApp` with the id
+   of the app, or `Preview` (`kernel/src/config/limits.rs:121-127`, `server/src/origin_paths.rs:36-42`).
+2. For a request with a key: refuse `Preview` before you look for the key (`access/src/api_key_auth.rs:192-199`).
+   `check_key` with facts without a key gives this answer too.
+3. On `/mcp`: refuse an `Origin` header that is not this origin, with an empty 403 (`api_key_auth.rs:163-173`, `205`).
+4. Find the key by its prefix, which is unique (`migrations/0004_api_keys.sql:8`). Compare the hash of the whole secret in
+   constant time (`api_key_auth.rs:267`). Only if it fits is `Caller.key` the `id` of that row. If there is no row, or the
+   secret does not fit, leave `Facts.key` empty.
+5. For a session: check that it is not revoked or over, and that it is of this host, this kind and this app
+   (`access/src/session.rs:138-153`, `kernel/src/context.rs:342-356`). For a change, check the CSRF token too
+   (`session.rs:188`, `239`).
+
+**The facts**
+
+6. Read them in one statement or one snapshot, so that they are of one moment.
+7. `now` comes from one clock, in the unit of the ends, and is never rounded. v0.5 uses the clock of the program for the
+   key (`api_key_auth.rs:289`) and that of the database for a tool (`resources/src/mcp/upstream_tools.rs:84`).
+8. `members`: the groups of this principal and of no one else (`migrations/2018_groups.sql:20`).
+9. `grants`: only those that name this principal or one of these groups with this app, this app with this resource **for
+   every operation**, and this principal or one of these groups with this resource. For a tool, the same with the tool.
+   The operation comes from the row, never from the request.
+10. `resources`, `tools`: the row with this id, also if it is disabled. There is at most one, because the ids are primary
+    keys. The searches here take any row that fits, so two rows with one id would count as the better of the two.
+11. Ask `rows_fit`. If it says no, answer 503 as for a failed read.
+
+Rows about others do no harm to the decision, because they are compared here again. **They do harm to the time it takes.**
+Without the grants of the app for other operations, `MissingAppGrant` becomes `UngrantedTarget`: nothing more is allowed,
+but a person in a session is told less.
+
+**Between the checks**
+
+12. The rate limit is not here. v0.5 counts a request after the checks on the key and before the others
+    (`api_key_auth.rs:344-379`). So call `check_key`, take from the limit, then call `authorize`.
+13. A route: whether it is enabled and belongs to the app (`resources/src/routing/runtime.rs:59-67`). Then one decision
+    for each of its targets.
+14. Whether the revision of the resource has the capability (`resources/src/requests.rs:84-90`).
+
+**After it**
+
+15. Put the `Reason` in the audit record, and send only the `Answer`. **Never send a reason.**
+16. Before **each** step to an upstream, load the facts again and decide again, and go on only if it still says `Allow`.
+    v0.5 does so before the first request, before a fallback `initialize`, before `notifications/initialized` and before
+    `tools/call` (`resources/src/mcp/upstream_call.rs:249`, `259`, `265`, `267`, with `306-320`). What this crate does not
+    see has to be the same as at first: the definition of the tool with its hash, and the registration, which is the
+    endpoint, the credential, the private network setting and the time of the last change (`upstream_call.rs:285-301`,
+    `upstream_tools.rs:102`).
+17. When a grant is written, check that `serves(kind, operation)` (`access/src/admin_grants.rs:44-52`). Without this a grant
+    can be stored that never allows anything.
 
 ## What it promises
 
@@ -57,124 +114,177 @@ name in `specs/`. These theorems are about the definitions. "Exactly when" is pr
 
 | Theorem in `lemmas/` | It says |
 | --- | --- |
-| `Decided.allow_iff` | `authorize` allows exactly when `Allowed` of `specs/Written.antt` holds: the key is there and is the caller's, is not revoked, has not ended, and is used on no other app's origin; its principal and its app are there and enabled; it has the scope; the principal may open the app; the app has this very grant; the principal or a group of theirs has it; and the resource is there, enabled and of the right kind |
-| `Decided.deny_iff` | with a key row, it denies with a reason exactly when the condition of that reason fails and those of all reasons before it hold. So there is one reason, and it depends on nothing else |
-| `Decided.no_key` | without a key row it is `UnknownKey` |
-| `Decided.session_allow_iff`, `Decided.session_deny_iff` | the same two for `authorize_session` |
-| `Exact.access_iff` | `has_app_access` says yes exactly when the row of the app is there and enabled, and the principal or a group of theirs has access to it |
-| `FailClosed.fewer_facts_allow_no_more`, `-session` | what is allowed with some rows and scopes is allowed with more of them. So taking rows or scopes away never turns a refusal into `Allow` |
-| `FailClosed.empty_denies`, `-session` | without any facts, everything is refused |
-| `FailClosed.no_grants_no_use` | without any grants, nothing can be used |
+| `Decided.allow_iff` | on both surfaces, `authorize` allows exactly when `Allowed` of `specs/Written.antt` holds: the key is there and is the caller's, is not revoked, has not ended, and is used on the management origin or the one of its app; its principal and its app are there and enabled; it has the scope, and that is one for keys; the principal may open the app; the app has this very grant; the principal or a group of theirs has it; and the resource is there, enabled and of the right kind, or the tool can be called |
+| `Decided.deny_iff` | with a key row, it denies with a reason exactly when the condition of that reason fails and those of all reasons before it hold, in the order of the surface |
+| `Decided.no_key`, `preview_refuses` | without a key row it is `UnknownKey`, and on the origin for previews it is always `PreviewOrigin` |
+| `Decided.session_allow_iff`, `session_deny_iff` | the same two for `authorize_session` |
+| `Exact.access_iff` | `has_app_access` says yes exactly when the rows of the principal and of the app are there and enabled, and the principal or a group of theirs has access to the app |
+| `Told.orders`, `order_in_a_session` | the three orders of the checks, by name |
+| `FailClosed.fewer_facts_allow_no_more`, `-session`, `fewer_facts_open_no_more` | what is allowed with facts that are fewer or worse, and for a worse origin, is allowed with the true ones |
 | `FailClosed.later_allows_no_more` | with the same facts, a key never gets more by waiting |
-| `Narrow.key_and_scope_and_grants` | a request with a key is allowed exactly when the key passes its checks, has the scope, **and** its owner would be allowed without it |
-| `Narrow.scopes_add_nothing` | so no scope gives a key more than its owner has in that app |
-| `Narrow.key_refused_for_every_target` | what `check_key` refuses, `authorize` refuses with the same reason, whatever the target is |
+| `FailClosed.empty_denies`, `-session`, `no_grants_no_use` | without any facts everything is refused, and without any grants nothing can be used |
+| `Outside.gateway_tells_no_more` | take any two sets of facts with the same rows for the key, its principal and its app, and two targets that need the same scope. If the holder of the key is refused in both, they are told the same |
+| `Outside.mcp_tells_no_more` | the same on `/mcp`, if the two also agree on whether the principal may open the app, and both targets are resources or both are tools |
+| `Outside.no_hint_with_a_key` | with a key, no answer is one of the three hints |
+| `Outside.tools_sound_alike` | once the principal may open the app, every refusal of a tool is `UnknownTool`, a missing scope too |
+| `Private.ungranted_targets_look_alike`, `-session` | two targets that the app has no grant on get the same decision |
+| `Private.rows_stay_hidden`, `-session` | every refusal but the last stays the same whatever resources and tools there are |
+| `Narrow.key_and_scope_and_grants` | a request with a key is allowed exactly when the key passes its checks, has the scope, **and** its owner may do it in that app |
+| `Narrow.scopes_add_nothing` | so no scope gives a key more than a session of its owner has |
+| `Narrow.no_key_decides` | a key is never allowed `model.decide`, whatever its row lists |
+| `Narrow.key_refused_for_every_target` | what `check_key` refuses, `authorize` refuses with the same reason, whatever the target and the surface |
 | `Narrow.no_call_on_a_resource` | `mcp.call` on a resource is never allowed, whatever is granted |
-| `Narrow.publishers_get_nothing`, `-key` | a publisher grant changes no decision |
-| `Private.ungranted_targets_look_alike` | two targets that need the same scope, and that the app has no grant on, get the same decision |
-| `Private.rows_stay_hidden` | every refusal but `Unavailable` stays the same whatever resources and tools there are. `Unavailable` is only said to someone who has every grant |
-| `Private.no_access_and_no_grant_sound_alike` | no access to the app and no grant on the resource are both told as `Forbidden` |
-| `Private.tools_sound_alike` | every refusal of a tool that is not about the key itself is told as `UnknownTool` |
-| `Rows.same_target_is`, `Rows.same_target_itself` | a grant fits a target exactly when it names the same resource and operation, or the same tool, byte for byte |
+| `Narrow.publishers_get_nothing`, `-key`, `publishers_open_nothing` | a publisher grant changes no decision |
+| `Tools.called_iff`, `approved_iff` | a tool can be called exactly when each of its conditions holds. No approved hash fits no definition |
+| `Work.bound_in_rows`, `bound_with_caps` | how much one decision looks at. See below |
+| `Rows.same_target_is`, `same_target_itself` | a grant fits a target exactly when it names the same resource and operation, or the same tool, byte for byte |
 | `Rows.scope_iff`, `open_iff`, `knows_iff`, `app_iff`, `person_iff`, `ready_iff` | each search finds something exactly when there is such a row |
-| `GrantText.print_parsed` | what `parse_grant` accepts, `print_grant` writes with the same fields |
-| `GrantText.parse_printed` | what `print_grant` writes, `parse_grant` reads as the same grant |
-| `GrantText.refused_is_no_grant` | fields that `parse_grant` refuses are those of no grant |
-| `GrantWords.*_words` | the fields of each of the six types, one by one |
-| `GrantWords.no_grant_of_calls` | fields with the operation `mcp.call` are never accepted |
-| `Names.parse_name`, `Names.only_the_name` | each operation has one name, and no other text is read as it |
-| `Scopes.scopes_are_those_named` | the accepted scopes are those in the list, each once, and never `model.decide` |
-| `Scopes.parse_written_scopes` | a list with at least one scope, without repeats and without `model.decide`, is kept as it is |
-| `Tables.*` | the answers, the status codes, the names, and which kind serves what, one by one |
+| `GrantText.print_parsed`, `parse_printed`, `refused_is_no_grant` | what `parse_grant` accepts, `print_grant` writes with the same fields, and back. Fields that it refuses are those of no grant |
+| `GrantWords.*_words`, `no_grant_of_calls` | the fields of each of the six types. `mcp.call` is never accepted |
+| `Names.parse_name`, `only_the_name` | each operation has one name, and no other text is read as it |
+| `Scopes.scopes_are_those_named`, `parse_written_scopes` | the accepted scopes are those in the list, each once, and never `model.decide` |
+| `Told.*`, `Tables.*` | the answers, statuses, codes, messages, names, and which kind serves what, one by one |
 
-`Tables` and `GrantWords` name every entry. So they fail if someone changes a table, even if the code is changed in the
-same way.
+`Told`, `Tables` and `GrantWords` name every entry. So they fail if someone changes a table, even if the code is changed in
+the same way.
 
 Matching is equality. **There are no patterns**: `*` in a grant is an id that no resource can have.
 
-Each check goes once through its list. A grant of a group also goes through `members` when it fits the target or the app.
-So the work is at most the number of grants times the number of memberships. The number of steps is not proved.
+That `Unavailable` is only given to someone who has every grant follows from `deny_iff`, not from `rows_stay_hidden`.
+
+### What someone with a key can learn
+
+From a refusal on the interfaces for models: the state of their own key, person and app, and whether the key has the scope.
+On `/mcp` also whether they may open the app. Nothing else: not whether the resource exists or is disabled, who has a grant,
+or which one is missing. This is what `gateway_tells_no_more` and `mcp_tells_no_more` say. That a request is allowed is of
+course visible, and so is the time that it takes.
+
+### How much one decision looks at
+
+For G grants, M memberships, S scopes, R resources and T tools it is at most S + 2 × G × (2 + M) + R + T rows. The code
+counts each row that it looks at, and its contract keeps the count within `work_bound` (`src/decide.rt`). `rows_fit` allows
+512 memberships, 4,096 grants, 16 resources, 16 tools and 64 scopes, so the most is 4,210,784. Looking at a row compares a
+constant number of numbers and strings, each once over its length.
+
+**Load by the rules above and it is far less**, because only grants of groups cost memberships, and each of those is about
+one app or one target. The count could be too low without a proof failing, if a loop forgot to count. A test compares it
+with exact numbers.
 
 ## The order of the checks, and what is told
 
-The first check that fails gives the reason. The status is 401 where a better key would help, and else 403.
+The first check that fails gives the reason. With a key, on the interfaces for models:
 
-| | Reason | Told on a resource | Status | Told on a tool | In a session |
+| | Reason | Answer | Status | `code` | Source |
 | --- | --- | --- | --- | --- | --- |
-| 1 | `UnknownKey` | `InvalidApiKey` | 401 | the same | |
-| 2 | `RevokedKey` | `ApiKeyRevoked` | 401 | the same | |
-| 3 | `ExpiredKey` | `ApiKeyExpired` | 401 | the same | |
-| 4 | `DisabledPrincipal` | `PrincipalDisabled` | 403 | the same | `Unauthenticated`, 401 |
-| 5 | `DisabledApp` | `AppDisabled` | 403 | the same | `Forbidden` |
-| 6 | `WrongOrigin` | `OriginMismatch` | 403 | the same | |
-| 7 | `MissingScope` | `ForbiddenScope` | 403 | `UnknownTool` | |
-| 8 | `NoAppAccess` | `Forbidden` | 403 | `UnknownTool` | `Forbidden` |
-| 9 | `UngrantedTarget` | `Forbidden` | 403 | `UnknownTool` | `Forbidden` |
-| 10 | `MissingAppGrant` | `ForbiddenAppGrant` | 403 | (not possible) | `ForbiddenAppGrant` |
-| 11 | `MissingUserGrant` | `ForbiddenUserGrant` | 403 | `UnknownTool` | `ForbiddenUserGrant` |
-| 12 | `Unavailable` | `ForbiddenResource` | 403 | `UnknownTool` | `ForbiddenResource` |
+| 1 | `PreviewOrigin` | `NotFound` | 404 | `not_found` | `access/src/api_key_auth.rs:192-199` |
+| 2 | `UnknownKey` | `InvalidApiKey` | 401 | `invalid_api_key` | `252-258`, `267-273` |
+| 3 | `RevokedKey` | `ApiKeyRevoked` | 401 | `api_key_revoked` | `277-285` |
+| 4 | `ExpiredKey` | `ApiKeyExpired` | 401 | `api_key_expired` | `289-297` |
+| 5 | `DisabledPrincipal` | `PrincipalDisabled` | 403 | `principal_disabled` | `301-311` |
+| 6 | `DisabledApp` | `AppDisabled` | 403 | `app_disabled` | `315-325` |
+| 7 | `WrongOrigin` | `OriginMismatch` | 403 | `origin_mismatch` | `329-339` |
+| 8 | `MissingScope` | `ForbiddenScope` | 403 | `forbidden` | `resources/src/openai_gateway/chat.rs:51-52`, `anthropic_gateway/mod.rs:113-114` |
+| 9 to 13 | `NoAppAccess`, `UngrantedTarget`, `MissingAppGrant`, `MissingUserGrant`, `Unavailable` | `Forbidden` | 403 | `forbidden` | `openai_gateway/mod.rs:35-92`, `anthropic_gateway/mod.rs:41-73` |
 
-The row of the resource is looked at last. So whoever guesses ids learns nothing: an id that does not exist, and one that
-the app has no grant on, are both `Forbidden`. Only the holder of all grants hears that a resource is disabled.
+With a key on `/mcp`. The first seven are the same, and keep their status. All others are an error inside a 200:
 
-`ForbiddenAppGrant`, `ForbiddenUserGrant` and `ForbiddenResource` say more than `Forbidden`. The app API shows this as a
-hint. The interfaces for models leave the hint out and say `Forbidden` for all of them.
+| | Reason | On a resource | On a tool | Status | Legacy code | Modern code | Source |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | `PreviewOrigin` | `NotFound` | the same | 404 | -32601 | -32601 | `kernel/src/api_key.rs:110-116` |
+| 2 to 4 | the key | as above | the same | 401 | -32001 | -32001 | the same |
+| 5 to 7 | the key | as above | the same | 403 | -32002 | empty body | the same, `76-78` |
+| 8 | `NoAppAccess` | `AppRefused` | `AppRefused` | 200 | -32002 | -32602 | `resources/src/mcp/mod.rs:202-210`, `mcp/wire.rs:304-312` |
+| 9 | `MissingScope` | `ForbiddenScope` | `UnknownTool` | 200 | -32002, tool -32602 | -32602 | `mcp/tools.rs:296-297`, `upstream_call.rs:66`, `81` |
+| 10 to 13 | the grants and the row | `Forbidden` | `UnknownTool` | 200 | -32002, tool -32602 | -32602 | `mcp/tools.rs:103-107`, `upstream_call.rs:87` |
 
-## Where the rules come from
+In a session. The three hints are shown here and nowhere else (`kernel/src/authz.rs:129-177`):
 
-The rules are those of Kurokeep `v0.5`. Paths and lines are of its source at `bc347fc9`.
+| | Reason | Answer | Status | Source |
+| --- | --- | --- | --- | --- |
+| 1 | `PersonOff` | `Unauthenticated` | 401 | `access/src/session.rs:143` |
+| 2 | `AppOff` | `Forbidden` | 403 | `kernel/src/authz.rs:148`, `174` |
+| 3 | `NoAccess` | `Forbidden` | 403 | `149-152`, `174` |
+| 4 | `UngrantedResource` | `Forbidden` | 403 | `153`, `174` |
+| 5 | `AppLacksGrant` | `ForbiddenAppGrant` | 403 | `165` |
+| 6 | `PersonLacksGrant` | `ForbiddenUserGrant` | 403 | `168` |
+| 7 | `ResourceOff` | `ForbiddenResource` | 403 | `171` |
+
+With a key, a client sees the same status, code and message as from v0.5 for these refusals, if the caller of this crate
+builds the body around them. **In a session only the status and the code are here.** The message and the text of the three
+hints are for the caller to write (`kernel/src/authz.rs:165-173`). Three places on `/mcp` have words of their own that are
+not here either:
+
+- A tool for searches takes `search.query` or `vector.search`. Ask for each. If both are `MissingScope`, v0.5 says "This API
+  key lacks search.query or vector.search scope." (`mcp/tools.rs:323-329`).
+- `resources/read` looks at the grants before the scope, and has its own messages (`mcp/mod.rs:376-410`).
+- The listings leave out what the key can't use (`mcp/tools.rs:145-214`, `mcp/mod.rs:324-327`).
+
+## Where the other rules come from
 
 | Rule | Source |
 | --- | --- |
-| The operations, their names, and which kind serves them | `crates/kernel/src/authz.rs:10-68` |
-| All conditions on app, grants and resource in one conjunction | `crates/kernel/src/authz.rs:84-127` |
-| Which refusal says what, and when nothing more is said | `crates/kernel/src/authz.rs:129-177` |
-| Access to an app | `crates/kernel/src/authz.rs:179-199` |
-| No row for the key, its principal or its app: 401 | `crates/access/src/api_key_auth.rs:222-260` |
-| Revoked, ended (at the moment itself too), principal disabled, app disabled, other origin, in this order | `crates/access/src/api_key_auth.rs:277-341` |
-| Unknown stored scopes are left out | `crates/access/src/api_key_auth.rs:390-394` |
-| A key has the scopes that it lists, and no others | `crates/kernel/src/api_key.rs:151-155` |
-| The scope is checked before the grants | `crates/resources/src/openai_gateway/chat.rs:49` |
-| The session of a disabled person is no session | `crates/access/src/session.rs:129-143` |
-| Tools: the grants, and when a tool is available | `crates/resources/src/mcp/upstream_tools.rs:76-105` |
-| Tools: one answer for every refusal | `crates/resources/src/mcp/upstream_call.rs:24-25`, `81-91` |
-| The fields of each type of grant, without `mcp.call` | `crates/access/src/grant_spec.rs:11-115` |
-| The form of an id | `crates/kernel/src/id.rs:10-17` |
-| The scopes of a new key | `crates/access/src/api_keys.rs:144-171` |
+| The operations, their names, and which kind serves them | `kernel/src/authz.rs:10-68` |
+| All conditions on app, grants and resource in one conjunction | `kernel/src/authz.rs:84-127` |
+| Access to an app, after the check on the person | `kernel/src/authz.rs:179-199`, `access/src/session.rs:143`, `api_key_auth.rs:301` |
+| No scope `model.decide` for a key | `access/src/api_keys.rs:147-168`, `resources/src/decide/mod.rs:71`, `76` |
+| When a tool can be called | `resources/src/mcp/upstream_tools.rs:50-57`, `76-104`, `170-171` |
+| The caps on a definition, 64 KiB and 8 KiB, with every number written in full | `resources/src/mcp/schema_check.rs:24-26`, `schema_check/validate.rs:73-87` |
+| The fields of each type of grant, without `mcp.call` | `access/src/grant_spec.rs:11-115` |
+| The form of an id | `kernel/src/id.rs:10-17` |
+| The scopes of a new key | `access/src/api_keys.rs:144-171` |
 
 ### What differs
 
-- `v0.5` runs one statement for the decision and a second one for the reason, so a change in between could give a
-  reason that never was true. Here both come from the same facts.
-- `v0.5` checks a key and a grant in separate statements. If the facts are loaded in one query, a key that is revoked in
-  between is seen.
+- **There are caps.** Someone in more than 512 groups, or a decision with more rows than `rows_fit` allows, gets 503. v0.5
+  has no such cap. The one on grants is never met before the one on groups: a kind has at most three operations, so someone
+  in 512 groups has at most 1 + 512 + 3 + 3 × (1 + 512) = 2,055 grants for one resource, loaded by the rules above.
+- v0.5 runs one statement for the decision and a second one for the reason, so a change in between could give a reason
+  that never was true. Here both come from the same facts.
+- v0.5 checks a key and a grant in separate statements. If the facts are loaded in one, a key that is revoked in between
+  is seen.
+- `model.decide` with a key is a missing scope here. v0.5 has no interface where a key could ask for it.
 - In a list of scopes with several faults, the first fault in this order is named: an unknown name, an empty list,
-  `model.decide`. In `v0.5` an unknown name fails while the body is read, with the message of that reader.
-
-A client sees the same status codes and error codes, provided that the caller of this crate words the answers as above.
+  `model.decide`. In v0.5 an unknown name fails while the body is read, with the message of that reader.
 
 ## Decisions
 
-- **`Reason` and `Answer` are two types.** The reason is for the audit record and names the check. The answer is for the
-  caller and says no more than they may know. Never send a reason.
-- **`UngrantedTarget` is its own reason**, though it is told like `NoAppAccess`. An operator who reads the audit record
-  needs the difference.
-- **The rate limit is not here.** `v0.5` counts a request between checks 6 and 7
-  (`crates/access/src/api_key_auth.rs:343-379`). So call `check_key`, take from the limit, then call `authorize`.
-- **Don't offer `authorize_session` for tools.** `v0.5` has no such way in. The function answers for any target, by the
-  grants alone.
-- **A grant on a tool has no written form here.** `print_grant` answers `None` for it. In `v0.5` it has its own body.
-- **Three kinds**, as in `v0.5`. A new kind is a new row in `serves` and in `Tables.served_only`.
+- **Reasons and answers are different types.** The reason is for the audit record and names the check. The answer is for
+  the caller and says no more than they may know.
+- **A session has its own reasons.** So `session_answer` has an answer for each, and none is about a key.
+- **`authorize_session` takes a resource and no tool**, because v0.5 has no such way in.
+- **`has_app_access` is a bool.** Its callers in v0.5 only ask yes or no, after a check on the session or the key.
+- **A grant on a tool has no written form here.** `print_grant` answers `None` for it. In v0.5 it has its own body.
+- **Three kinds**, as in v0.5. A new kind is a new row in `serves` and in `Tables.served_only`.
 
 ## Checked
 
 - `bazel build //crates/authorize:all` exits 0 with no axioms. `BUILD.bazel` turns no check off.
-- `bazel test //crates/authorize:authorize_test` passes 39 tests.
-- Four of them go through **every combination** of the facts that matter: 32,768 requests with a key, 2,048 in a session,
-  16,384 calls of a tool, and 16 ways into an app. Rows of other apps, people, groups and resources lie beside them. The
-  expected answers come from the SQL statements of `v0.5`, run by a separate program on the same rows. A checksum over all
-  answers in order has to agree, and so does the number of times that each answer was given.
-- The others replay conformance cases:
+- `bazel test //crates/authorize:authorize_test` passes 53 tests in about 20 seconds.
+- Six of them go through **every combination** of the states below. What a caller sees is compared with v0.5: the status,
+  the code and the message, on `/mcp` for both ways to speak, and in a session which hint. Rows of other apps, people,
+  groups and resources lie beside the ones that matter.
+
+| Test | States | What varies |
+| --- | --- | --- |
+| `every_state_of_a_key` | 13,824, three times: chat, chat on `/mcp`, a tool | no key row, a wrong secret or the right one; 4 origins; principal and app each missing, of someone else, disabled or enabled; revoked; 6 ends, with the smallest and the largest number; the scope; no grants, the app alone, or all |
+| `every_use_of_a_resource` | 50,176, on both interfaces for keys | 9 bits of grants with two groups; no row, or each kind disabled or enabled; all 7 operations; the scope |
+| `every_use_in_a_session` | 25,088 | the same without the scope |
+| `every_state_of_a_session` | 384 | principal, app, three grants, and the row |
+| `every_call_of_a_tool` | 37,120 | 7 bits of grants; no row, or each of the 144 states of its upstream, approval, removal, hash and two sizes; the scope |
+| `every_way_into_an_app` | 128 | 3 bits of access, principal, app |
+
+**Where the expected numbers come from.** `oracle/reference.py` is a translation by hand of the SQL and the Rust checks of
+v0.5, for SQLite and Python, with the lines beside each rule. It is not v0.5 itself: a mistake in the translation would be
+one here too. `oracle/sweeps.py` prints a checksum and the counts for each test, and never sees an answer of this crate:
+
+```
+python3 crates/authorize/oracle/sweeps.py          # prints the numbers
+python3 crates/authorize/oracle/sweeps.py --check  # compares them with those in src/tests/every.rt
+```
+
+The refusal of `model.decide` with a key is the one rule there that no single line of v0.5 states.
+
+The other tests compare the counts and caps with exact numbers, and replay conformance cases:
 
 | Area | Cases |
 | --- | --- |
@@ -191,96 +301,70 @@ nothing was dispatched, and that a row is really gone after a change need the HT
 
 ### What the build refuses
 
-Each of these changes was made alone in a copy. The code no longer gave the answer of its definition:
+Each of these changes was made alone in a copy without tests, so that only a proof could refuse it. First in the code
+alone, where it no longer gives the answer of its definition:
 
 | Change | Open goal |
 | --- | --- |
-| a key still works at the moment it ends | `decide-is_current-returns` |
-| a revoked key that has also ended is said to be ended | `decide-key_refusal-returns-then-not-is_current` |
-| a resource that the app has no grant on is said to need an app grant | `decide-use_refusal-returns-then-not-app_knows` |
-| a missing grant of the person is said to be one of the app | `decide-use_refusal-returns-then-not-person_may` |
-| the scope is not checked | `decide-authorize-returns` |
-| a session works in a disabled app | `decide-authorize_session-returns` |
-| a disabled app can be opened | `decide-has_app_access-returns` |
-| without a key row, `check_key` finds nothing wrong | `decide-check_key-returns-else-key` |
-| a key works on every origin | `decide-fits_origin-returns` |
-| the row of another key counts | `decide-is_known-returns-then-principal_there` |
-| everyone is a member of every group that has one | `rows-is_this_member-returns` |
-| a publisher may open the app | `rows-opens-returns-then-principal-who-2` |
-| a grant of any app counts | `rows-lets_app-returns-in-AppResource` |
-| a disabled resource is ready | `rows-carries_out-returns-then-serves` |
-| a tool that is not available is ready | `rows-is_this_tool-returns-then-same` |
-| a tool of another upstream counts | `rows-is_this_tool-returns` |
-| a grant for one operation counts for all | `matching-same_target-returns-then-same_thing` |
-| a vector resource serves `model.embed` | `matching-serves-returns-in-ModelEmbed` |
-| a tool needs the scope `model.generate` | `matching-needed-returns-in-Call` |
-| the reason for refusing a tool is told | `answers-answer-returns` |
-| a signed-in person is told that the app is disabled | `answers-session_answer-returns-in_default` |
-| `UnknownTool` has the status 404 | `answers-http_status-returns-in-UnknownTool` |
-| an id can have 41 bytes | `grant_text-is_valid_id-returns-then-starts_with_letter` |
-| an id can have a `:` | `grant_text-is_id_byte-returns` |
-| `mcp.call` can be granted on a resource | `grant_text-is_grantable-returns-in-McpCall` |
-| a grant of a person may name a group too | `grant_text-user_resource-returns-in-Ok` |
-| a missing group is said to be a missing app | `grant_text-group_app-returns-in-Err` |
-| a publisher grant is written as access to the app | `grant_text-print_grant-returns-in-Publisher` |
-| `model.embed` is read as `model.generate` | `names-parse_operation-returns-then-same-5` |
-| `model.embed` is written as `model.decide` | `names-operation_name-returns-in-ModelEmbed` |
-| a scope is kept twice | `scopes-with_scope-returns` |
-| a key may have `model.decide` | `scopes-is_for_keys-returns-in-ModelDecide` |
-| an empty list of scopes is accepted | `scopes-parse_scopes-returns` |
+| a key with an end never ends | `decide-is_current-returns-in-At` |
+| a key is served on the origin for previews | `decide-takes_keys-returns-in-Preview` |
+| the origin for previews fits every app | `decide-fits_origin-returns-in-Preview` |
+| a disabled person can open an app | `decide-has_app_access-returns-then-app_enabled` |
+| with a key, a missing grant of the person is told | `answers-gateway_answer-returns-in-MissingUserGrant` |
+| the scope is checked first on `/mcp` | `decide-entry_refusal-returns-then-not-has_needed_scope-2` |
+| a missing grant has the status 403 on `/mcp` | `answers-mcp_status-returns-in-Forbidden` |
+| a tool without an approved hash can be called | `tools-is_as_approved-returns-else-approved` |
+| a tool of a disabled upstream, one that was removed, or one with a schema over the cap can be called (three changes) | `tools-can_be_called-returns` |
+| a key may have the scope `model.decide` | `decide-has_needed_scope-returns` |
+| 5,000 grants fit | `decide-rows_fit-returns` |
+| a row counts twice | `rows-count-returns` |
 
-These were made in the code **and** in the definitions, so that the two still agree. Each makes a theorem false, and its
-proof fails, or that of a step to it:
+Then in the code **and** in the definition, so that the two still agree. Each makes a theorem false, and its proof fails,
+or that of a step to it:
 
 | Change | Where it fails |
 | --- | --- |
-| an ended key is seen before a revoked one | `order_goes_up` in `Order.antt` |
-| the scope is not checked | `order_goes_up` in `Order.antt`, `key_refused_for_every_target` in `Narrow.antt` |
-| access to the app is checked before the scope | `order_goes_up` in `Order.antt` |
-| `UngrantedTarget` is never said, so a missing app grant is named to everyone | `order_goes_up` and `session_order_goes_up` in `Order.antt`, `session_allow_iff` in `Decided.antt` |
-| without a key row, everything is allowed | `allow_iff` and `no_key` in `Decided.antt`, `empty_denies` in `FailClosed.antt` |
-| a key still works at the moment it ends | `current_iff` in `Exact.antt` |
-| a grant of any group counts for everyone | `person_iff` in `Rows.antt` |
-| a grant for one operation counts for all | `same_target_is` in `Rows.antt` |
-| a publisher may open the app | `open_iff` in `Rows.antt`, `publishers_get_nothing` in `Narrow.antt` |
-| a disabled app can be opened | `access_iff` in `Exact.antt` |
-| a disabled resource is ready | `ready_iff` in `Rows.antt` |
-| a tool that is not available is ready | `ready_iff` in `Rows.antt` |
-| an SQL resource serves `mcp.call` | `serves_no_call` in `Narrow.antt`, `served_only` in `Tables.antt` |
-| `UngrantedTarget` is told as a missing app grant | `no_access_and_no_grant_sound_alike` in `Private.antt`, and `Tables.antt` |
-| the reason for refusing a tool is told | `tools_sound_alike` in `Private.antt` |
-| an unknown key has the status 403 | `statuses` in `Tables.antt` |
-| `mcp.call` can be granted on a resource | `no_call` in `GrantWords.antt`, `for_grants` in `Tables.antt` |
-| a publisher grant is written as access to the app | `parse_printed` in `GrantText.antt`, `publisher_words` in `GrantWords.antt` |
-| two operations have the same name | `parse_name` in `Names.antt`, `names` in `Tables.antt` |
-| a scope is kept twice | `with_once` in `Scopes.antt` |
+| a key with an end never ends | `current_iff` in `Exact.antt` |
+| a key is served on the origin for previews | `served_iff` and `origin_iff` in `Exact.antt`, `preview_refuses` in `Decided.antt` |
+| a disabled person can open an app | `access_iff` in `Exact.antt` |
+| with a key, a missing grant of the person is told | `gateway_tells_no_more` at its step `after_scope`, and `no_hint_with_a_key`, in `Outside.antt`; `refusals_on_the_gateway` in `Told.antt` |
+| the scope is checked first on `/mcp` | `order_goes_up` in `Order.antt`, `mcp_tells_no_more` in `Outside.antt`, `orders` in `Told.antt` |
+| a missing grant has the status 403 on `/mcp` | `statuses_on_mcp` in `Told.antt` |
+| a tool without an approved hash can be called | `approved_iff` in `Tools.antt` |
+| a tool of a disabled upstream can be called | `called_iff` in `Tools.antt` |
+| a tool with a schema over the cap can be called | `called_iff` in `Tools.antt` |
+| a key may have the scope `model.decide` | `needed_iff` in `Exact.antt` |
+| 5,000 grants fit | `bound_with_caps` in `Work.antt` |
 
-Two such changes make no theorem false, and only a test refuses them: ids of 41 bytes (the test of `ADMIN-005`), and a
-missing group that is said to be a missing app (`a_missing_field_is_named`).
+`src/grant_text.rt` and `src/names.rt` are as in the first version of this crate, and `src/scopes.rt` but for a counter. The
+breaks that were made in them then were not made again.
 
 ## Not proved
 
 - **The definitions themselves.** That `specs/Written.antt` says what an operator expects is for a reader to judge. It is
   short, and it is the file to read.
-- **The facts.** Nothing is said about whether the rows are true, complete or fresh. See the list above for what the
-  loader has to get right.
+- **The facts.** Nothing is said about whether the rows are true, complete or fresh.
 - **The secret of a key, and the session.** Both are checked before.
 - **Changes in between.** The decision holds for the moment at which the facts were read.
-- **Timing.** The time depends on the grants of the caller, on the ids, and on which check fails. So it can tell a
-  careful observer more than the answer does. What the caller loads for an id that does not exist weighs more.
-- **The number of steps.** Every function terminates, and no bound on its work is proved.
+- **Timing.** The time depends on the grants of the caller, on the ids, and on which check fails. So it can tell a careful
+  observer more than the answer does. What the caller loads for an id that does not exist weighs more.
+- **That the count is exact.** It is proved to be small enough, and compared in a test.
+- **The bytes compared.** The bound is on rows. `rows_fit` has no cap on the length of an id, a name or a hash. The bound is
+  stated for the two functions that decide, not for `has_app_access`.
 - **The form of an id.** No theorem says which bytes or lengths `is_valid_id` accepts. The definition does, and a test.
-- **Which error a refused grant or list of scopes gets.** The theorems say that no good grant is refused and that no bad
-  one is accepted. That a missing group is `BadGroup`, that an unused field is seen before a missing one, and the order
-  of the `ScopeError`s rest on the definitions and on tests.
-- **Grants on collections and documents.** `v0.5` has more grants below a vector resource
-  (`crates/resources/src/search/execute.rs:305-324`). They are not here.
+- **Which error a refused grant or list of scopes gets.** That a missing group is `BadGroup`, that an unused field is seen
+  before a missing one, and the order of the `ScopeError`s rest on the definitions and on tests.
+- **Grants on collections and documents.** v0.5 has more grants below a vector resource
+  (`resources/src/search/execute.rs:305-324`). They are not here.
 
 ## The files
 
 - [specs/Written.antt](specs/Written.antt): what has to hold, as statements. **Read this one first.**
-- [specs/Matching.antt](specs/Matching.antt), [specs/Decide.antt](specs/Decide.antt),
-  [specs/Answers.antt](specs/Answers.antt): how it is computed.
+- [specs/Matching.antt](specs/Matching.antt), [specs/Tools.antt](specs/Tools.antt),
+  [specs/Decide.antt](specs/Decide.antt), [specs/Answers.antt](specs/Answers.antt),
+  [specs/Words.antt](specs/Words.antt), [specs/Work.antt](specs/Work.antt): how it is computed.
 - [specs/Names.antt](specs/Names.antt), [specs/Scopes.antt](specs/Scopes.antt),
   [specs/GrantText.antt](specs/GrantText.antt): names, scopes and written grants.
 - `lemmas/`: the theorems above and the steps to them. `proofs/`: the invariants of the loops.
+- [oracle/reference.py](oracle/reference.py), [oracle/sweeps.py](oracle/sweeps.py): where the expected numbers of the large
+  tests come from.

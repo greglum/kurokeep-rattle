@@ -1,0 +1,107 @@
+//! What the two interfaces for keys and a session tell apart: MCP-006 and MCP-007, and the conditions of a tool.
+
+use super::states::{FILES, READ, call};
+use super::*;
+
+/// The words that a caller on `/mcp` gets for a reason about chat.
+fn told(reason: Reason) -> Vec<u8> {
+    message(Surface::Mcp, mcp_answer(&chat(), reason), Operation::ModelGenerate)
+}
+
+/// The scope is missing: status 200, and the code of the way to speak.
+#[test]
+fn mcp_007_a_missing_scope_is_an_error_inside_a_200() {
+    let mut facts = working();
+    let mut key = usual_key();
+    key.scopes = Vec::new();
+    facts.key = Some(key);
+    assert!(is_denied(decide_at(Surface::Mcp, &facts, &holder(), &chat(), NOW), Reason::MissingScope));
+    let answer = mcp_answer(&chat(), Reason::MissingScope);
+    assert!(mcp_status(answer) == 200);
+    assert!(mcp_code(McpEra::Legacy, answer) == Some(-32002));
+    assert!(mcp_code(McpEra::Modern, answer) == Some(-32602));
+    assert!(ct::equal(&told(Reason::MissingScope), b"This API key lacks the model.generate scope."));
+}
+
+/// No grant of the app, none of the person, and a disabled model: one answer.
+#[test]
+fn mcp_006_a_key_is_not_told_what_is_missing() {
+    for reason in [Reason::UngrantedTarget, Reason::MissingAppGrant, Reason::MissingUserGrant, Reason::Unavailable] {
+        assert!(mcp_answer(&chat(), reason) == Answer::Forbidden);
+        assert!(gateway_answer(reason) == Answer::Forbidden);
+        assert!(ct::equal(&told(reason), b"Access denied."));
+    }
+}
+
+/// A person without the app, and a key without the scope: `/mcp` looks at the app first, and the others at the scope.
+#[test]
+fn the_interfaces_differ_in_what_comes_first() {
+    let mut facts = working();
+    facts.grants = Vec::new();
+    let mut key = usual_key();
+    key.scopes = Vec::new();
+    facts.key = Some(key);
+    assert!(is_denied(decide_at(Surface::Gateway, &facts, &holder(), &chat(), NOW), Reason::MissingScope));
+    assert!(is_denied(decide_at(Surface::Mcp, &facts, &holder(), &chat(), NOW), Reason::NoAppAccess));
+    assert!(ct::equal(&told(Reason::NoAppAccess), b"You do not have access to this application."));
+    let read = call(FILES, READ);
+    assert!(is_denied(decide_at(Surface::Mcp, &facts, &holder(), &read, NOW), Reason::NoAppAccess));
+    assert!(mcp_answer(&read, Reason::NoAppAccess) == Answer::AppRefused);
+    assert!(mcp_answer(&read, Reason::MissingScope) == Answer::UnknownTool);
+}
+
+/// A refusal of the key itself keeps its status on `/mcp`. A modern 403 has no body.
+#[test]
+fn a_refused_key_keeps_its_status_on_mcp() {
+    let revoked = mcp_answer(&chat(), Reason::RevokedKey);
+    assert!(mcp_status(revoked) == 401);
+    assert!(mcp_code(McpEra::Legacy, revoked) == Some(-32001));
+    assert!(mcp_code(McpEra::Modern, revoked) == Some(-32001));
+    let astray = mcp_answer(&chat(), Reason::WrongOrigin);
+    assert!(mcp_status(astray) == 403);
+    assert!(mcp_code(McpEra::Legacy, astray) == Some(-32002));
+    assert!(mcp_code(McpEra::Modern, astray) == None);
+    let preview = mcp_answer(&chat(), Reason::PreviewOrigin);
+    assert!(mcp_status(preview) == 404);
+    assert!(mcp_code(McpEra::Legacy, preview) == Some(-32601));
+}
+
+fn calling() -> Facts {
+    let read = call(FILES, READ);
+    let mut facts = working();
+    let mut key = usual_key();
+    key.scopes.push(Operation::McpCall);
+    facts.key = Some(key);
+    facts.grants.push(Grant::AppResource { app: text(APP), target: call(FILES, READ) });
+    facts.grants.push(Grant::UserResource { principal: PERSON, target: read });
+    facts
+}
+
+fn tool(approved_hash: Option<Vec<u8>>, definition: &[u8]) -> Tool {
+    Tool {
+        upstream: text(FILES),
+        name: text(READ),
+        upstream_enabled: true,
+        approved: true,
+        removed: false,
+        approved_hash,
+        definition_hash: text(definition),
+        schema_bytes: 100,
+        annotations: Annotations::Absent,
+    }
+}
+
+fn may_call(tool: Tool) -> bool {
+    let mut facts = calling();
+    facts.tools.push(tool);
+    is_allowed(decide_at(Surface::Mcp, &facts, &holder(), &call(FILES, READ), NOW))
+}
+
+/// The upstream changed the definition after it was approved, or no approved hash is stored.
+#[test]
+fn a_tool_is_called_only_as_it_was_approved() {
+    assert!(may_call(tool(Some(text(b"hash one")), b"hash one")));
+    assert!(!may_call(tool(Some(text(b"hash one")), b"hash two")));
+    assert!(!may_call(tool(None, b"hash one")));
+    assert!(!may_call(tool(None, b"")));
+}

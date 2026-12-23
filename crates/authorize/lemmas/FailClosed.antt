@@ -1,12 +1,17 @@
--- Leaving out facts never allows more.
+-- Facts that are left out, or are worse than the true ones, never allow more.
 
 from Rattle.authorize.specs.Basics use In
-from Rattle.authorize.specs.Decide use authorize, authorize_session
-from Rattle.authorize.specs.Lemmas.Decided use allow_iff, no_key, session_allow_iff
-from Rattle.authorize.specs.Written use Allowed, CanOpen, IsMember, IsReady, PersonMay, UseAllowed, UseHolds
+from Rattle.authorize.specs.Decide use authorize, authorize_session, has_app_access
+from Rattle.authorize.specs.Lemmas.Decided use allow_iff, session_allow_iff
+from Rattle.authorize.specs.Lemmas.Exact use access_iff
+from Rattle.authorize.specs.Matching use serves
+from Rattle.authorize.specs.Written use
+    Allowed, AnnotationsFit, AppEnabled, CanBeCalled, CanOpen, Current, FitsOrigin, HasNeededScope, IsMember, IsReady,
+    PersonMay, PrincipalEnabled, UseAllowed
 from Rattle.authorize.types use
-    Allow, App, AppResource, Caller, Deny, DisabledApp, DisabledPrincipal, Facts, Grant, Key, Operate, Operation, Call, Principal,
-    Target, UnknownKey
+    Absent, Allow, Annotations, App, AppResource, At, Bytes, Call, Caller, Deny, Facts, Grant, Key, KeyExpiry,
+    Kind, Management, Never, OfApp, Operate, Operation, Permit, PersonOff, Preview, Principal, Refuse, RequestOrigin,
+    Resource, Surface, Target, Tool, UnknownKey
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -15,31 +20,119 @@ from RattleGenerated.Prelude use
 from std.List use append-nil, append_assoc
 from std.Path use ap, subst, sym, ◌∙◌
 
+-- ---- What is worse
+
 abbrev pub Within : {A : Type 0} → List A → List A → Type 0
 Within {A} xs ys = (x : A) → In x xs → In x ys
 
--- `fewer` has no row that `facts` does not have. Its key can lack scopes too.
+-- Each row of the first list has one in the second that it is worse than.
+abbrev pub EachWorse : {A : Type 0} → (A → A → Type 0) → List A → List A → Type 0
+EachWorse {A} Worse xs ys = (x : A) → In x xs → (y : A) × In y ys × Worse x y
+
+-- A flag that has to be on may be off, and one that has to be off may be on.
+abbrev pub OnlyOff : (worse flag : Bool) → Type 0
+OnlyOff worse flag = worse ≡ true → flag ≡ true
+
+abbrev pub OnlyOn : (worse flag : Bool) → Type 0
+OnlyOn worse flag = worse ≡ false → flag ≡ false
+
+-- The first ends no later than the second. What never ends is worse than nothing else.
+abbrev pub EndsNoLater : (worse expiry : KeyExpiry) → Type 0
+EndsNoLater worse Never = ⊤
+EndsNoLater Never (At end) = ⊥
+EndsNoLater (At sooner) (At end) = sooner ≤ℤ end
+
+-- The preview origin is worse than all, and the management origin is worse than nothing else.
+abbrev pub NoBetterOrigin : (worse origin : RequestOrigin) → Type 0
+NoBetterOrigin worse origin = (worse ≡ Preview) ⊎ ((worse ≡ origin) ⊎ (origin ≡ Management))
+
+abbrev pub WorseKey : (worse key : Key) → Type 0
+WorseKey worse key =
+  (worse.id ≡ key.id) × (worse.principal ≡ key.principal) × (worse.app ≡ key.app) × Within worse.scopes key.scopes
+    × OnlyOn worse.revoked key.revoked × EndsNoLater worse.expiry key.expiry
+
+abbrev pub WorsePrincipal : (worse row : Principal) → Type 0
+WorsePrincipal worse row = (worse.id ≡ row.id) × OnlyOff worse.enabled row.enabled
+
+abbrev pub WorseApp : (worse row : App) → Type 0
+WorseApp worse row = (worse.id ≡ row.id) × OnlyOff worse.enabled row.enabled
+
+abbrev pub WorseResource : (worse row : Resource) → Type 0
+WorseResource worse row = (worse.id ≡ row.id) × (worse.kind ≡ row.kind) × OnlyOff worse.enabled row.enabled
+
+-- The first is no smaller than the second, or the second has none.
+abbrev pub NoSmaller : (worse size : Annotations) → Type 0
+NoSmaller worse Absent = ⊤
+NoSmaller Absent (Bytes size) = ⊥
+NoSmaller (Bytes larger) (Bytes size) = size ≤ larger
+
+abbrev pub WorseTool : (worse tool : Tool) → Type 0
+WorseTool worse tool =
+  (worse.upstream ≡ tool.upstream) × (worse.name ≡ tool.name)
+    × OnlyOff worse.upstream_enabled tool.upstream_enabled × OnlyOff worse.approved tool.approved
+    × OnlyOn worse.removed tool.removed
+    × ((worse.approved_hash ≡ None) ⊎ (worse.approved_hash ≡ tool.approved_hash))
+    × (worse.definition_hash ≡ tool.definition_hash)
+    × (tool.schema_bytes ≤ worse.schema_bytes) × NoSmaller worse.annotations tool.annotations
+
+-- `fewer` has no row without one in `facts`, and each of its rows is the same or worse.
 abbrev pub Fewer : (fewer facts : Facts) → Type 0
 Fewer fewer facts =
-  ((key : Key) → fewer.key ≡ Some key
-      → (scopes : List Operation) × (facts.key ≡ Some (record key { scopes = scopes })) × Within key.scopes scopes)
-    × ((row : Principal) → fewer.principal ≡ Some row → facts.principal ≡ Some row)
-    × ((row : App) → fewer.app ≡ Some row → facts.app ≡ Some row)
+  ((row : Key) → fewer.key ≡ Some row → (key : Key) × (facts.key ≡ Some key) × WorseKey row key)
+    × ((row : Principal) → fewer.principal ≡ Some row
+      → (principal : Principal) × (facts.principal ≡ Some principal) × WorsePrincipal row principal)
+    × ((row : App) → fewer.app ≡ Some row → (app : App) × (facts.app ≡ Some app) × WorseApp row app)
     × Within fewer.members facts.members
     × Within fewer.grants facts.grants
-    × Within fewer.resources facts.resources
-    × Within fewer.tools facts.tools
+    × EachWorse WorseResource fewer.resources facts.resources
+    × EachWorse WorseTool fewer.tools facts.tools
+
+abbrev pub WorseCaller : (worse caller : Caller) → Type 0
+WorseCaller worse caller = (worse.key ≡ caller.key) × NoBetterOrigin worse.origin caller.origin
+
+-- ---- Each part
+
+principal_more : (fewer facts : Facts) (who : ℕ) → Fewer fewer facts → PrincipalEnabled fewer who
+    → PrincipalEnabled facts who
+principal_more fewer facts who less (row, at, is, on) =
+    let it = less.1 row at in
+    (it.0, it.1, sym it.2.0 ∙ is, it.2.1 on)
+
+app_more : (fewer facts : Facts) (app : List ℕ) → Fewer fewer facts → AppEnabled fewer app → AppEnabled facts app
+app_more fewer facts app less (row, at, is, on) =
+    let it = less.2 row at in
+    (it.0, it.1, sym it.2.0 ∙ is, it.2.1 on)
 
 member_more : (fewer facts : Facts) (group : List ℕ) (who : ℕ) → Within fewer.members facts.members
     → IsMember fewer group who → IsMember facts group who
 member_more fewer facts group who more (member, there, is, named) = (member, more member there, is, named)
 
-ready_more : (fewer facts : Facts) (target : Target) → Within fewer.resources facts.resources
-    → Within fewer.tools facts.tools → IsReady fewer target → IsReady facts target
-ready_more fewer facts (Operate id operation) rows tools (row, there, rest0, rest1, rest2) =
-    (row, rows row there, rest0, rest1, rest2)
-ready_more fewer facts (Call upstream name) rows tools (tool, there, rest0, rest1, rest2) =
-    (tool, tools tool there, rest0, rest1, rest2)
+fit_more : (worse size : Annotations) → NoSmaller worse size → AnnotationsFit worse → AnnotationsFit size
+fit_more worse Absent less fits = tt
+fit_more Absent (Bytes size) less fits = absurd less
+fit_more (Bytes larger) (Bytes size) less fits = omega only (less, fits)
+
+called_more : (worse tool : Tool) → WorseTool worse tool → CanBeCalled worse → CanBeCalled tool
+called_more worse tool less (on, approved, listed, hash, small, fits) =
+    ( less.2 on, less.3 approved, less.4 listed, same_hash less.5
+    , (let bound : tool.schema_bytes ≤ worse.schema_bytes = less.7 in
+       let cap : worse.schema_bytes ≤ 65536 = small in
+       omega only (bound, cap))
+    , fit_more worse.annotations tool.annotations less.8 fits )
+  where
+    same_hash : (worse.approved_hash ≡ None) ⊎ (worse.approved_hash ≡ tool.approved_hash)
+        → tool.approved_hash ≡ Some tool.definition_hash
+    same_hash (inl none) = absurd (cc only (none, hash))
+    same_hash (inr same) = sym same ∙ hash ∙ ap (λ (x : List ℕ). Some x) less.6
+
+ready_more : (fewer facts : Facts) (target : Target) → EachWorse WorseResource fewer.resources facts.resources
+    → EachWorse WorseTool fewer.tools facts.tools → IsReady fewer target → IsReady facts target
+ready_more fewer facts (Operate id operation) rows tools (row, there, is, on, able) =
+    let it = rows row there in
+    (it.0, it.1, sym it.2.0 ∙ is, it.2.2 on, subst (λ (kind : Kind). serves kind operation ≡ true) it.2.1 able)
+ready_more fewer facts (Call upstream name) rows tools (tool, there, is, named, ready) =
+    let it = tools tool there in
+    (it.0, it.1, sym it.2.0 ∙ is, sym it.2.1 ∙ named, called_more tool it.0 it.2 ready)
 
 open_more : (fewer facts : Facts) (who : ℕ) (app : List ℕ) → Within fewer.members facts.members
     → Within fewer.grants facts.grants → CanOpen fewer who app → CanOpen facts who app
@@ -55,44 +148,81 @@ person_more fewer facts who target members grants (inr (group, there, member)) =
 
 use_more : (fewer facts : Facts) (who : ℕ) (app : List ℕ) (target : Target) → Fewer fewer facts
     → UseAllowed fewer who app target → UseAllowed facts who app target
-use_more fewer facts who app target (key, principal, row, members, grants, resources, tools) all =
-    ( (all.0.0, principal all.0.0 all.0.1, all.0.2, all.0.3)
-    , (all.1.0, row all.1.0 all.1.1, all.1.2, all.1.3)
-    , open_more fewer facts who app members grants all.2
-    , grants _ all.3
-    , person_more fewer facts who target members grants all.4
-    , ready_more fewer facts target resources tools all.5 )
+use_more fewer facts who app target less all =
+    ( principal_more fewer facts who less all.0
+    , app_more fewer facts app less all.1
+    , open_more fewer facts who app less.3 less.4 all.2
+    , less.4 _ all.3
+    , person_more fewer facts who target less.3 less.4 all.4
+    , ready_more fewer facts target less.5 less.6 all.5 )
 
--- What is allowed with fewer facts is allowed with more.
-pub fewer_facts_allow_no_more : (fewer facts : Facts) (caller : Caller) (target : Target) (now : ℕ)
-    → Fewer fewer facts → authorize fewer caller target now ≡ Allow → authorize facts caller target now ≡ Allow
-fewer_facts_allow_no_more fewer facts caller target now less h =
-    let all = (allow_iff fewer caller target now).0 h in
-    let key = all.0 in
-    let more = less.0 key all.1 in
-    let does = use_more fewer facts key.principal key.app target less all.7 in
-    (allow_iff facts caller target now).1
-      ( record key { scopes = more.0 }, more.1, all.2, all.3, all.4, all.5, more.2 _ all.6
-      , does )
+current_more : (worse expiry : KeyExpiry) (now : ℤ) → EndsNoLater worse expiry → Current worse now → Current expiry now
+current_more worse Never now less timely end is = absurd (cc only is)
+current_more Never (At last) now less timely end is = absurd less
+current_more (At sooner) (At last) now less timely end is =
+    let same : last ≡ end = cc only is in
+    let before : now <ℤ sooner = timely sooner refl in
+    let after : sooner ≤ℤ last = less in
+    subst (λ (x : ℤ). now <ℤ x) same (grind only (before, after))
 
-pub fewer_facts_allow_no_more-session : (fewer facts : Facts) (who : ℕ) (app : List ℕ) (target : Target)
-    → Fewer fewer facts → authorize_session fewer who app target ≡ Allow
-    → authorize_session facts who app target ≡ Allow
-fewer_facts_allow_no_more-session fewer facts who app target less h =
-    (session_allow_iff facts who app target).1
-      (use_more fewer facts who app target less ((session_allow_iff fewer who app target).0 h))
+origin_more : (worse origin : RequestOrigin) (app : List ℕ) → NoBetterOrigin worse origin → FitsOrigin worse app
+    → FitsOrigin origin app
+origin_more worse origin app (inl preview) (inl is) = absurd (cc only (preview, is))
+origin_more worse origin app (inl preview) (inr is) = absurd (cc only (preview, is))
+origin_more worse origin app (inr (inl same)) (inl is) = inl (sym same ∙ is)
+origin_more worse origin app (inr (inl same)) (inr is) = inr (sym same ∙ is)
+origin_more worse origin app (inr (inr home)) fits = inl home
+
+-- ---- The decisions
+
+-- What is allowed with worse facts, and for a worse caller, is allowed with the true ones.
+pub fewer_facts_allow_no_more : (surface : Surface) (fewer facts : Facts) (worse caller : Caller) (target : Target)
+    (now : ℤ)
+    → Fewer fewer facts → WorseCaller worse caller
+    → authorize surface fewer worse target now ≡ Allow → authorize surface facts caller target now ≡ Allow
+fewer_facts_allow_no_more surface fewer facts worse caller target now less from h =
+    let all = (allow_iff surface fewer worse target now).0 h in
+    let row = all.0 in
+    let it = less.0 row all.1 in
+    let key = it.0 in
+    let is = it.2 in
+    let own : FitsOrigin caller.origin row.app = origin_more worse.origin caller.origin row.app from.1 all.5 in
+    let does = use_more fewer facts row.principal row.app target less all.7 in
+    (allow_iff surface facts caller target now).1
+      ( key, it.1, sym is.0 ∙ all.2 ∙ from.0, is.4 all.3, current_more row.expiry key.expiry now is.5 all.4
+      , subst (λ (app : List ℕ). FitsOrigin caller.origin app) is.2 own
+      , (all.6.0, is.3 _ all.6.1)
+      , subst (λ (app : List ℕ). UseAllowed facts key.principal app target) is.2
+          (subst (λ (who : ℕ). UseAllowed facts who row.app target) is.1 does) )
+
+pub fewer_facts_allow_no_more-session : (fewer facts : Facts) (who : ℕ) (app resource : List ℕ) (operation : Operation)
+    → Fewer fewer facts → authorize_session fewer who app resource operation ≡ Permit
+    → authorize_session facts who app resource operation ≡ Permit
+fewer_facts_allow_no_more-session fewer facts who app resource operation less h =
+    (session_allow_iff facts who app resource operation).1
+      (use_more fewer facts who app (Operate resource operation) less
+        ((session_allow_iff fewer who app resource operation).0 h))
+
+pub fewer_facts_open_no_more : (fewer facts : Facts) (who : ℕ) (app : List ℕ) → Fewer fewer facts
+    → has_app_access fewer who app ≡ true → has_app_access facts who app ≡ true
+fewer_facts_open_no_more fewer facts who app less h =
+    let all = (access_iff fewer who app).0 h in
+    (access_iff facts who app).1
+      ( principal_more fewer facts who less all.0, app_more fewer facts app less all.1
+      , open_more fewer facts who app less.3 less.4 all.2 )
 
 -- ---- Later, nothing more is allowed
 
 -- With the same facts, what is allowed at a time was allowed at every time before. So a key that is refused because it
 -- has expired never works again by waiting.
-pub later_allows_no_more : (facts : Facts) (caller : Caller) (target : Target) (now later : ℕ) → now ≤ later
-    → authorize facts caller target later ≡ Allow → authorize facts caller target now ≡ Allow
-later_allows_no_more facts caller target now later less h =
-    let all = (allow_iff facts caller target later).0 h in
-    (allow_iff facts caller target now).1
+pub later_allows_no_more : (surface : Surface) (facts : Facts) (caller : Caller) (target : Target) (now later : ℤ)
+    → now ≤ℤ later
+    → authorize surface facts caller target later ≡ Allow → authorize surface facts caller target now ≡ Allow
+later_allows_no_more surface facts caller target now later less h =
+    let all = (allow_iff surface facts caller target later).0 h in
+    (allow_iff surface facts caller target now).1
       ( all.0, all.1, all.2, all.3
-      , λ end is. (let before : later < end = all.4 end is in omega only (less, before))
+      , λ end is. (let before : later <ℤ end = all.4 end is in grind only (less, before))
       , all.5, all.6, all.7 )
 
 -- ---- Nothing known, nothing allowed
@@ -108,12 +238,12 @@ empty =
       key = None; principal = None; app = None; members = []; grants = []; resources = []; tools = [];
     }
 
-pub empty_denies : (caller : Caller) (target : Target) (now : ℕ)
-    → authorize empty caller target now ≡ Deny UnknownKey
+pub empty_denies : (surface : Surface) (id : ℕ) (target : Target) (now : ℤ)
+    → authorize surface empty (record { key = id; origin = Management; }) target now ≡ Deny UnknownKey
 unfolding empty
-empty_denies caller target now = refl
+empty_denies surface id target now = refl
 
-pub empty_denies-session : (who : ℕ) (app : List ℕ) (target : Target)
-    → authorize_session empty who app target ≡ Deny DisabledPrincipal
+pub empty_denies-session : (who : ℕ) (app resource : List ℕ) (operation : Operation)
+    → authorize_session empty who app resource operation ≡ Refuse PersonOff
 unfolding empty
-empty_denies-session who app target = refl
+empty_denies-session who app resource operation = refl

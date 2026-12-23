@@ -3,7 +3,7 @@
 use super::*;
 
 fn decide(facts: &Facts, target: &Target) -> Decision {
-    authorize(facts, &holder(), target, NOW)
+    decide_at(Surface::Gateway, facts, &holder(), target, NOW)
 }
 
 fn with_key(key: Key) -> Facts {
@@ -24,7 +24,7 @@ fn auth_002_a_wrong_secret_is_no_key() {
     let mut facts = working();
     facts.key = None;
     assert!(is_denied(decide(&facts, &chat()), Reason::UnknownKey));
-    assert!(answer(&chat(), Reason::UnknownKey) == Answer::InvalidApiKey);
+    assert!(gateway_answer(Reason::UnknownKey) == Answer::InvalidApiKey);
     assert!(http_status(Answer::InvalidApiKey) == Some(401));
 }
 
@@ -35,7 +35,7 @@ fn auth_004_a_revoked_key_stops_working() {
     key.revoked = true;
     let facts = with_key(key);
     assert!(is_denied(decide(&facts, &chat()), Reason::RevokedKey));
-    assert!(answer(&chat(), Reason::RevokedKey) == Answer::ApiKeyRevoked);
+    assert!(gateway_answer(Reason::RevokedKey) == Answer::ApiKeyRevoked);
     assert!(http_status(Answer::ApiKeyRevoked) == Some(401));
 }
 
@@ -44,7 +44,7 @@ fn auth_005_a_key_of_a_disabled_app_waits_for_it() {
     let mut facts = working();
     facts.app = Some(App { id: text(APP), enabled: false });
     assert!(is_denied(decide(&facts, &chat()), Reason::DisabledApp));
-    assert!(answer(&chat(), Reason::DisabledApp) == Answer::AppDisabled);
+    assert!(gateway_answer(Reason::DisabledApp) == Answer::AppDisabled);
     assert!(http_status(Answer::AppDisabled) == Some(403));
     facts.app = Some(App { id: text(APP), enabled: true });
     assert!(is_allowed(decide(&facts, &chat())));
@@ -52,18 +52,18 @@ fn auth_005_a_key_of_a_disabled_app_waits_for_it() {
 
 #[test]
 fn auth_006_a_key_is_refused_on_the_origin_of_another_app() {
-    let astray = Caller { key: KEY, origin: Some(text(b"shop")) };
+    let astray = Caller { key: KEY, origin: RequestOrigin::OfApp(text(b"shop")) };
     assert!(check_key(&working(), &astray, NOW) == Some(Reason::WrongOrigin));
-    assert!(is_denied(authorize(&working(), &astray, &chat(), NOW), Reason::WrongOrigin));
-    assert!(answer(&chat(), Reason::WrongOrigin) == Answer::OriginMismatch);
+    assert!(is_denied(decide_at(Surface::Gateway, &working(), &astray, &chat(), NOW), Reason::WrongOrigin));
+    assert!(gateway_answer(Reason::WrongOrigin) == Answer::OriginMismatch);
     assert!(http_status(Answer::OriginMismatch) == Some(403));
 }
 
 #[test]
 fn auth_007_a_key_works_on_the_origin_of_its_app() {
-    let home = Caller { key: KEY, origin: Some(text(APP)) };
+    let home = Caller { key: KEY, origin: RequestOrigin::OfApp(text(APP)) };
     assert!(check_key(&working(), &home, NOW) == None);
-    assert!(is_allowed(authorize(&working(), &home, &chat(), NOW)));
+    assert!(is_allowed(decide_at(Surface::Gateway, &working(), &home, &chat(), NOW)));
 }
 
 /// AUTH-010, GW-ANTH-017 and MCP-007: chat with a key for embeddings only.
@@ -72,7 +72,7 @@ fn auth_010_a_key_needs_the_scope() {
     let mut scopes = Vec::new();
     scopes.push(Operation::ModelEmbed);
     assert!(is_denied(decide(&with_scopes(scopes), &chat()), Reason::MissingScope));
-    assert!(answer(&chat(), Reason::MissingScope) == Answer::ForbiddenScope);
+    assert!(gateway_answer(Reason::MissingScope) == Answer::ForbiddenScope);
     assert!(http_status(Answer::ForbiddenScope) == Some(403));
 }
 
@@ -110,12 +110,12 @@ fn no_scope_allows_nothing() {
 #[test]
 fn a_key_ends_at_its_end() {
     let mut key = usual_key();
-    key.expires_at = Some(NOW);
+    key.expiry = KeyExpiry::At(NOW);
     let facts = with_key(key);
-    assert!(is_allowed(authorize(&facts, &holder(), &chat(), NOW - 1)));
-    assert!(is_denied(authorize(&facts, &holder(), &chat(), NOW), Reason::ExpiredKey));
-    assert!(is_denied(authorize(&facts, &holder(), &chat(), NOW + 1), Reason::ExpiredKey));
-    assert!(answer(&chat(), Reason::ExpiredKey) == Answer::ApiKeyExpired);
+    assert!(is_allowed(decide_at(Surface::Gateway, &facts, &holder(), &chat(), NOW - 1)));
+    assert!(is_denied(decide_at(Surface::Gateway, &facts, &holder(), &chat(), NOW), Reason::ExpiredKey));
+    assert!(is_denied(decide_at(Surface::Gateway, &facts, &holder(), &chat(), NOW + 1), Reason::ExpiredKey));
+    assert!(gateway_answer(Reason::ExpiredKey) == Answer::ApiKeyExpired);
     assert!(http_status(Answer::ApiKeyExpired) == Some(401));
 }
 
@@ -124,7 +124,7 @@ fn a_disabled_person_has_no_working_key() {
     let mut facts = working();
     facts.principal = Some(Principal { id: PERSON, enabled: false });
     assert!(is_denied(decide(&facts, &chat()), Reason::DisabledPrincipal));
-    assert!(answer(&chat(), Reason::DisabledPrincipal) == Answer::PrincipalDisabled);
+    assert!(gateway_answer(Reason::DisabledPrincipal) == Answer::PrincipalDisabled);
     assert!(http_status(Answer::PrincipalDisabled) == Some(403));
 }
 
@@ -148,7 +148,7 @@ fn rows_that_belong_elsewhere_do_not_count() {
 /// repair uncovers the next reason.
 #[test]
 fn the_first_reason_is_given() {
-    let astray = Caller { key: KEY, origin: Some(text(b"shop")) };
+    let astray = Caller { key: KEY, origin: RequestOrigin::OfApp(text(b"shop")) };
     let mut facts = working();
     facts.grants = Vec::new();
     facts.principal = Some(Principal { id: PERSON, enabled: false });
@@ -156,23 +156,51 @@ fn the_first_reason_is_given() {
     let mut key = usual_key();
     key.scopes = Vec::new();
     key.revoked = true;
-    key.expires_at = Some(NOW);
+    key.expiry = KeyExpiry::At(NOW);
     facts.key = Some(key);
-    assert!(is_denied(authorize(&facts, &astray, &chat(), NOW), Reason::RevokedKey));
+    assert!(is_denied(decide_at(Surface::Gateway, &facts, &astray, &chat(), NOW), Reason::RevokedKey));
     let mut key = usual_key();
     key.scopes = Vec::new();
-    key.expires_at = Some(NOW);
+    key.expiry = KeyExpiry::At(NOW);
     facts.key = Some(key);
-    assert!(is_denied(authorize(&facts, &astray, &chat(), NOW), Reason::ExpiredKey));
+    assert!(is_denied(decide_at(Surface::Gateway, &facts, &astray, &chat(), NOW), Reason::ExpiredKey));
     let mut key = usual_key();
     key.scopes = Vec::new();
     facts.key = Some(key);
-    assert!(is_denied(authorize(&facts, &astray, &chat(), NOW), Reason::DisabledPrincipal));
+    assert!(is_denied(decide_at(Surface::Gateway, &facts, &astray, &chat(), NOW), Reason::DisabledPrincipal));
     facts.principal = Some(Principal { id: PERSON, enabled: true });
-    assert!(is_denied(authorize(&facts, &astray, &chat(), NOW), Reason::DisabledApp));
+    assert!(is_denied(decide_at(Surface::Gateway, &facts, &astray, &chat(), NOW), Reason::DisabledApp));
     facts.app = Some(App { id: text(APP), enabled: true });
-    assert!(is_denied(authorize(&facts, &astray, &chat(), NOW), Reason::WrongOrigin));
+    assert!(is_denied(decide_at(Surface::Gateway, &facts, &astray, &chat(), NOW), Reason::WrongOrigin));
     assert!(is_denied(decide(&facts, &chat()), Reason::MissingScope));
     facts.key = Some(usual_key());
     assert!(is_denied(decide(&facts, &chat()), Reason::NoAppAccess));
+}
+
+/// With or without a row for the key, and though everything else is fine.
+#[test]
+fn no_key_works_on_the_origin_for_previews() {
+    let preview = Caller { key: KEY, origin: RequestOrigin::Preview };
+    let mut facts = working();
+    assert!(check_key(&facts, &preview, NOW) == Some(Reason::PreviewOrigin));
+    assert!(is_denied(decide_at(Surface::Gateway, &facts, &preview, &chat(), NOW), Reason::PreviewOrigin));
+    assert!(is_denied(decide_at(Surface::Mcp, &facts, &preview, &chat(), NOW), Reason::PreviewOrigin));
+    facts.key = None;
+    assert!(check_key(&facts, &preview, NOW) == Some(Reason::PreviewOrigin));
+    assert!(gateway_answer(Reason::PreviewOrigin) == Answer::NotFound);
+    assert!(http_status(Answer::NotFound) == Some(404));
+}
+
+/// The row lists the scope, and all three grants are there. A signed-in person may decide with the same rows.
+#[test]
+fn a_key_never_decides() {
+    let judge = on(MODEL, Operation::ModelDecide);
+    let mut scopes = Vec::new();
+    scopes.push(Operation::ModelDecide);
+    let mut facts = with_scopes(scopes);
+    facts.grants.push(Grant::AppResource { app: text(APP), target: on(MODEL, Operation::ModelDecide) });
+    facts.grants.push(Grant::UserResource { principal: PERSON, target: on(MODEL, Operation::ModelDecide) });
+    assert!(is_denied(decide(&facts, &judge), Reason::MissingScope));
+    assert!(is_denied(decide_at(Surface::Mcp, &facts, &holder(), &judge, NOW), Reason::MissingScope));
+    assert!(ask(&facts, PERSON, APP, MODEL, Operation::ModelDecide) == SessionDecision::Permit);
 }
