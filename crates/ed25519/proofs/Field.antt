@@ -1,0 +1,227 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Field ⦃this_target : ThisTarget⦄ where
+
+-- The field's operations on four words (RFC 8032, section 5.1).
+
+from Rattle.ed25519.crate.needs use
+    field-add-returns-goal, field-mul-returns-goal, field-reduce-returns-goal, field-sub-returns-goal
+from Rattle.ed25519.specs.Field use field_add, field_mul, field_sub, p
+from Rattle.ed25519.specs.Held use words
+from native.Bits use bit_and-two-pow-sub-one
+from native.Nat use add-mul-mod_self_left, mod-eq_of_lt, mul_comm
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next, written_next
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append, lengths, replicate, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- What a carry adds to the limb above is what it took from the one below.
+carry_weight : (c : Bool) → cond c (2 ^ 64) 0 ≡ cond c 1 0 * 2 ^ 64
+carry_weight true = refl
+carry_weight false = refl
+
+carry_small : (c : Bool) → cond c 1 0 ≤ 1
+carry_small true = omega
+carry_small false = omega
+
+-- Two numbers that differ by multiples of p.
+congruent : (a b k l : ℕ) → a + p * k ≡ b + p * l → a % p ≡ b % p
+congruent a b k l same =
+    sym (add-mul-mod_self_left a p k) ∙ ap (λ x. x % p) same ∙ add-mul-mod_self_left b p l
+
+pub field-add-returns {𝓁} : field-add-returns-goal {𝓁}
+unfolding field_add
+field-add-returns known =
+    let a = known.args.a in
+    let b = known.args.b in
+    let w0 = carry_weight known.carrying_add-r0.result.1 in
+    let w1 = carry_weight known.carrying_add-r1.result.1 in
+    let w2 = carry_weight known.carrying_add-r2.result.1 in
+    let w3 = carry_weight known.carrying_add-r3.result.1 in
+    let sum : words known.carrying_add-r0.result.0 known.carrying_add-r1.result.0
+          known.carrying_add-r2.result.0 known.carrying_add-r3.result.0
+          + cond known.carrying_add-r3.result.1 1 0 * 2 ^ 256
+        ≡ words a.0 a.1 a.2 a.3 + words b.0 b.1 b.2 b.3 =
+        grind_qf only (w0, w1, w2, w3, known.carrying_add-r0.ensures.value, known.carrying_add-r1.ensures.value,
+          known.carrying_add-r2.ensures.value, known.carrying_add-r3.ensures.value) in
+    known.fold.ensures.value ∙ ap (λ x. x % p) sum
+
+-- ---- Subtraction
+
+-- If r + b and a differ by a multiple of p, then r is a - b modulo p.
+difference : (r a b k : ℕ) → r + b ≡ a + p * k → r % p ≡ (a + (p - b % p)) % p
+difference r a b k same = congruent r (a + (p - b % p)) (b / p + 1) k (omega only same)
+
+-- Four words less four words, and then less 38 for each time that 2 ^ 256 was borrowed.
+borrowed : (a0 a1 a2 a3 b0 b1 b2 b3 r0 r1 r2 r3 c0 c1 c2 c3 s0 s1 s2 s3 d0 d1 d2 d3 : ℕ)
+    → 38 * d3 ≤ s0
+    → r0 + b0 ≡ a0 + c0 * 2 ^ 64
+    → r1 + b1 + c0 ≡ a1 + c1 * 2 ^ 64
+    → r2 + b2 + c1 ≡ a2 + c2 * 2 ^ 64
+    → r3 + b3 + c2 ≡ a3 + c3 * 2 ^ 64
+    → s0 + 38 * c3 ≡ r0 + d0 * 2 ^ 64
+    → s1 + d0 ≡ r1 + d1 * 2 ^ 64
+    → s2 + d1 ≡ r2 + d2 * 2 ^ 64
+    → s3 + d2 ≡ r3 + d3 * 2 ^ 64
+    → words (s0 - 38 * d3) s1 s2 s3 + words b0 b1 b2 b3 ≡ words a0 a1 a2 a3 + p * (2 * (c3 + d3))
+borrowed a0 a1 a2 a3 b0 b1 b2 b3 r0 r1 r2 r3 c0 c1 c2 c3 s0 s1 s2 s3 d0 d1 d2 d3 enough e0 e1 e2 e3 f0 f1 f2 f3 =
+    omega only (enough, e0, e1, e2, e3, f0, f1, f2, f3)
+
+-- The first word is at least 38 if the second borrow went all the way up.
+enough : (r0 r1 r2 r3 c3 s0 s1 s2 s3 d0 d1 d2 d3 : ℕ)
+    → c3 ≤ 1 → d3 ≤ 1 → s1 < 2 ^ 64 → s2 < 2 ^ 64 → s3 < 2 ^ 64
+    → s0 + 38 * c3 ≡ r0 + d0 * 2 ^ 64
+    → s1 + d0 ≡ r1 + d1 * 2 ^ 64
+    → s2 + d1 ≡ r2 + d2 * 2 ^ 64
+    → s3 + d2 ≡ r3 + d3 * 2 ^ 64
+    → 38 * d3 ≤ s0
+enough r0 r1 r2 r3 c3 s0 s1 s2 s3 d0 d1 d2 d3 c d u1 u2 u3 f0 f1 f2 f3 =
+    omega only (c, d, u1, u2, u3, f0, f1, f2, f3)
+
+pub field-sub-returns {𝓁} : field-sub-returns-goal {𝓁}
+unfolding field_sub
+field-sub-returns known =
+    let a = known.args.a in
+    let b = known.args.b in
+    let r0 = known.borrowing_sub-r0.result in
+    let r1 = known.borrowing_sub-r1.result in
+    let r2 = known.borrowing_sub-r2.result in
+    let r3 = known.borrowing_sub-r3.result in
+    let s0 = known.borrowing_sub-s0.result in
+    let s1 = known.borrowing_sub-s1.result in
+    let s2 = known.borrowing_sub-s2.result in
+    let s3 = known.borrowing_sub-s3.result in
+    let e0 : r0.0 + b.0 ≡ a.0 + cond r0.1 1 0 * 2 ^ 64 =
+        grind_qf only (carry_weight r0.1, known.borrowing_sub-r0.ensures.value) in
+    let e1 : r1.0 + b.1 + cond r0.1 1 0 ≡ a.1 + cond r1.1 1 0 * 2 ^ 64 =
+        grind_qf only (carry_weight r1.1, known.borrowing_sub-r1.ensures.value) in
+    let e2 : r2.0 + b.2 + cond r1.1 1 0 ≡ a.2 + cond r2.1 1 0 * 2 ^ 64 =
+        grind_qf only (carry_weight r2.1, known.borrowing_sub-r2.ensures.value) in
+    let e3 : r3.0 + b.3 + cond r2.1 1 0 ≡ a.3 + cond r3.1 1 0 * 2 ^ 64 =
+        grind_qf only (carry_weight r3.1, known.borrowing_sub-r3.ensures.value) in
+    let f0 : s0.0 + 38 * cond r3.1 1 0 ≡ r0.0 + cond s0.1 1 0 * 2 ^ 64 =
+        grind_qf only (carry_weight s0.1, known.borrowing_sub-s0.ensures.value) in
+    let f1 : s1.0 + cond s0.1 1 0 ≡ r1.0 + cond s1.1 1 0 * 2 ^ 64 =
+        grind_qf only (carry_weight s1.1, known.borrowing_sub-s1.ensures.value) in
+    let f2 : s2.0 + cond s1.1 1 0 ≡ r2.0 + cond s2.1 1 0 * 2 ^ 64 =
+        grind_qf only (carry_weight s2.1, known.borrowing_sub-s2.ensures.value) in
+    let f3 : s3.0 + cond s2.1 1 0 ≡ r3.0 + cond s3.1 1 0 * 2 ^ 64 =
+        grind_qf only (carry_weight s3.1, known.borrowing_sub-s3.ensures.value) in
+    let room = enough r0.0 r1.0 r2.0 r3.0 (cond r3.1 1 0) s0.0 s1.0 s2.0 s3.0
+        (cond s0.1 1 0) (cond s1.1 1 0) (cond s2.1 1 0) (cond s3.1 1 0) (carry_small r3.1) (carry_small s3.1)
+        known.borrowing_sub-s1.range-field-0 known.borrowing_sub-s2.range-field-0
+        known.borrowing_sub-s3.range-field-0 f0 f1 f2 f3 in
+    difference _ (words a.0 a.1 a.2 a.3) (words b.0 b.1 b.2 b.3) (2 * (cond r3.1 1 0 + cond s3.1 1 0))
+      (borrowed a.0 a.1 a.2 a.3 b.0 b.1 b.2 b.3 r0.0 r1.0 r2.0 r3.0
+        (cond r0.1 1 0) (cond r1.1 1 0) (cond r2.1 1 0) (cond r3.1 1 0) s0.0 s1.0 s2.0 s3.0
+        (cond s0.1 1 0) (cond s1.1 1 0) (cond s2.1 1 0) (cond s3.1 1 0)
+        room e0 e1 e2 e3 f0 f1 f2 f3)
+
+-- ---- Multiplication
+
+-- Four rows make the product, whose upper half then comes back 38 times.
+product : (a b0 b1 b2 b3 e0 e1 e2 e3 e4 f0 f1 f2 f3 f4 g0 g1 g2 g3 g4 h0 h1 h2 h3 h4 r : ℕ)
+    → words e0 e1 e2 e3 + e4 * 2 ^ 256 ≡ a * b0 + words 0 0 0 0
+    → words f0 f1 f2 f3 + f4 * 2 ^ 256 ≡ a * b1 + words e1 e2 e3 e4
+    → words g0 g1 g2 g3 + g4 * 2 ^ 256 ≡ a * b2 + words f1 f2 f3 f4
+    → words h0 h1 h2 h3 + h4 * 2 ^ 256 ≡ a * b3 + words g1 g2 g3 g4
+    → r ≡ words h1 h2 h3 h4 * 38 + words e0 f0 g0 h0
+    → r + p * (2 * words h1 h2 h3 h4) ≡ a * words b0 b1 b2 b3
+product a b0 b1 b2 b3 e0 e1 e2 e3 e4 f0 f1 f2 f3 f4 g0 g1 g2 g3 g4 h0 h1 h2 h3 h4 r e f g h back =
+    omega only (e, f, g, h, back)
+
+pub field-mul-returns {𝓁} : field-mul-returns-goal {𝓁}
+unfolding field_mul
+field-mul-returns known =
+    let a = words known.args.a.0 known.args.a.1 known.args.a.2 known.args.a.3 in
+    let b = known.args.b in
+    let h = known.row-h.result in
+    let r = known.row-r.result in
+    let all = product a b.0 b.1 b.2 b.3 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h.1 h.2 h.3 h.4
+        (words r.0 r.1 r.2 r.3 + r.4 * 2 ^ 256)
+        known.row-e.ensures.value known.row-f.ensures.value known.row-g.ensures.value known.row-h.ensures.value
+        known.row-r.ensures.value in
+    known.fold.ensures.value
+      ∙ congruent _ (a * words b.0 b.1 b.2 b.3) (2 * words h.1 h.2 h.3 h.4) 0 (omega only all)
+
+-- ---- Reduction
+
+-- `v` less `t` times 2 ^ 255 and plus 19 * t is `r`. `q` says whether r is p or more, and then
+-- the low 255 bits of r + 19 are r - p.
+reduced : (v t r q s top : ℕ)
+    → t ≤ 1 → r < 2 ^ 255 + 19
+    → r + p * t ≡ v
+    → q ≡ (r + 19) / 2 ^ 255
+    → s + top * 2 ^ 255 ≡ r + 19 * q
+    → s < 2 ^ 255
+    → s ≡ v % p
+reduced v t r q s top few small same often fit low =
+    let one : q ≤ 1 = omega only (small, often) in
+    let equal : top ≡ q = omega only (small, often, fit, low) in
+    let less : s < p = omega only (small, often, fit, low, equal) in
+    let whole : s + p * (t + q) ≡ v = omega only (same, fit, equal) in
+    sym (mod-eq_of_lt less) ∙ sym (add-mul-mod_self_left s p (t + q)) ∙ ap (λ x. x % p) whole
+
+low_bits : (x : ℕ) → bit_and x 9223372036854775807 ≡ x % 2 ^ 63
+low_bits x = bit_and-two-pow-sub-one 63 x
+
+pub field-reduce-returns {𝓁} : field-reduce-returns-goal {𝓁}
+field-reduce-returns known =
+    let a = known.args.a in
+    let t = known.t.result in
+    let q = known.q.result in
+    let r0 = known.carrying_add-r0.result in
+    let r1 = known.carrying_add-r1.result in
+    let r2 = known.carrying_add-r2.result in
+    let r3 = known.r3.result in
+    let d0 = known.carrying_add-d0.result in
+    let d1 = known.carrying_add-d1.result in
+    let d2 = known.carrying_add-d2.result in
+    let s0 = known.carrying_add-s0.result in
+    let s1 = known.carrying_add-s1.result in
+    let s2 = known.carrying_add-s2.result in
+    let top = r3 + cond s2.1 1 0 in
+    let high : r3 ≡ a.3 % 2 ^ 63 + cond r2.1 1 0 = known.r3.is ∙ ap (λ x. x + cond r2.1 1 0) (low_bits a.3) in
+    let e0 : r0.0 + cond r0.1 1 0 * 2 ^ 64 ≡ a.0 + 19 * t =
+        grind_qf only (carry_weight r0.1, known.carrying_add-r0.ensures.value) in
+    let e1 : r1.0 + cond r1.1 1 0 * 2 ^ 64 ≡ a.1 + cond r0.1 1 0 =
+        grind_qf only (carry_weight r1.1, known.carrying_add-r1.ensures.value) in
+    let e2 : r2.0 + cond r2.1 1 0 * 2 ^ 64 ≡ a.2 + cond r1.1 1 0 =
+        grind_qf only (carry_weight r2.1, known.carrying_add-r2.ensures.value) in
+    let f0 : d0.0 + cond d0.1 1 0 * 2 ^ 64 ≡ r0.0 + 19 =
+        grind_qf only (carry_weight d0.1, known.carrying_add-d0.ensures.value) in
+    let f1 : d1.0 + cond d1.1 1 0 * 2 ^ 64 ≡ r1.0 + cond d0.1 1 0 =
+        grind_qf only (carry_weight d1.1, known.carrying_add-d1.ensures.value) in
+    let f2 : d2.0 + cond d2.1 1 0 * 2 ^ 64 ≡ r2.0 + cond d1.1 1 0 =
+        grind_qf only (carry_weight d2.1, known.carrying_add-d2.ensures.value) in
+    let g0 : s0.0 + cond s0.1 1 0 * 2 ^ 64 ≡ r0.0 + 19 * q =
+        grind_qf only (carry_weight s0.1, known.carrying_add-s0.ensures.value) in
+    let g1 : s1.0 + cond s1.1 1 0 * 2 ^ 64 ≡ r1.0 + cond s0.1 1 0 =
+        grind_qf only (carry_weight s1.1, known.carrying_add-s1.ensures.value) in
+    let g2 : s2.0 + cond s2.1 1 0 * 2 ^ 64 ≡ r2.0 + cond s1.1 1 0 =
+        grind_qf only (carry_weight s2.1, known.carrying_add-s2.ensures.value) in
+    let few : t ≤ 1 = omega only (known.t.is, known.ranges.a-field-3) in
+    let first : words r0.0 r1.0 r2.0 r3 + p * t ≡ words a.0 a.1 a.2 a.3 =
+        omega only (e0, e1, e2, high, known.t.is) in
+    let small : words r0.0 r1.0 r2.0 r3 < 2 ^ 255 + 19 =
+        omega only (first, known.t.is, few, known.ranges.a-field-0, known.ranges.a-field-1, known.ranges.a-field-2,
+          known.ranges.a-field-3) in
+    let up : words d0.0 d1.0 d2.0 (r3 + cond d2.1 1 0) ≡ words r0.0 r1.0 r2.0 r3 + 19 = omega only (f0, f1, f2) in
+    let often : q ≡ (words r0.0 r1.0 r2.0 r3 + 19) / 2 ^ 255 =
+        omega only (up, known.q.is, known.carrying_add-d0.range-field-0, known.carrying_add-d1.range-field-0,
+          known.carrying_add-d2.range-field-0) in
+    let fit : words s0.0 s1.0 s2.0 (top % 2 ^ 63) + top / 2 ^ 63 * 2 ^ 255 ≡ words r0.0 r1.0 r2.0 r3 + 19 * q =
+        omega only (g0, g1, g2) in
+    let low : words s0.0 s1.0 s2.0 (top % 2 ^ 63) < 2 ^ 255 =
+        omega only (known.carrying_add-s0.range-field-0, known.carrying_add-s1.range-field-0,
+          known.carrying_add-s2.range-field-0) in
+    ap (words s0.0 s1.0 s2.0) (low_bits top)
+      ∙ reduced (words a.0 a.1 a.2 a.3) t (words r0.0 r1.0 r2.0 r3) q _ (top / 2 ^ 63) few small first often fit low

@@ -1,0 +1,102 @@
+//! Decoding of a point: RFC 8032, section 5.1.3. The time depends on the bytes, which are public.
+
+use crate::bytes::load;
+use crate::field::{add, mul, reduce, same, same_words, square, sub, Element};
+use crate::point::{Extended, ONE, ZERO};
+use crate::powers::{candidate_root, inverse};
+
+const D: Element = (
+    0x75eb_4dca_1359_78a3,
+    0x0070_0a4d_4141_d8ab,
+    0x8cc7_4079_7779_e898,
+    0x5203_6cee_2b6f_fe73,
+);
+
+const ROOT_OF_MINUS_ONE: Element = (
+    0xc4ee_1b27_4a0e_a0b0,
+    0x2f43_1806_ad2f_e478,
+    0x2b4d_0099_3dfb_d7a7,
+    0x2b83_2480_4fc1_df0b,
+);
+
+/// A square root of `a`, if there is one.
+#[total]
+fn square_root(a: Element) -> Option<Element>
+    ensures none { result ≡ None → specs.square_root (specs.value a) ≡ None }
+    ensures some {
+        (r : specs.Words) → result ≡ Some r → specs.square_root (specs.value a) ≡ Some (specs.value r % specs.p)
+    }
+{
+    let x = candidate_root(a);
+    let xx = square(x);
+    if same(xx, a) {
+        return Some(x);
+    }
+    let minus = sub(ZERO, a);
+    if same(xx, minus) {
+        return Some(mul(x, ROOT_OF_MINUS_ONE));
+    }
+    None
+}
+
+/// Of x and -x, the one with that sign.
+#[total]
+fn with_sign(sign: u64, x: Element) -> Option<Element>
+    requires { sign ≤ 1 }
+    ensures none { result ≡ None → specs.with_sign sign (specs.value x % specs.p) ≡ None }
+    ensures some {
+        (r : specs.Words) → result ≡ Some r
+            → specs.with_sign sign (specs.value x % specs.p) ≡ Some (specs.value r % specs.p)
+    }
+{
+    let x = reduce(x);
+    if x.0 % 2 == sign {
+        return Some(x);
+    }
+    if same_words(x, ZERO) {
+        return None;
+    }
+    Some(sub(ZERO, x))
+}
+
+/// The numbers that 32 bytes hold: y in 255 bits, and the sign of x.
+#[total]
+fn split(bytes: &[u8; 32]) -> (Element, u64)
+    ensures low { specs.value result.0 ≡ specs.of_little_endian bytes.now % 2 ^ 255 }
+    ensures high { result.1 ≡ specs.of_little_endian bytes.now / 2 ^ 255 }
+    ensures bit { result.1 ≤ 1 }
+{
+    let n = load(bytes);
+    ((n.0, n.1, n.2, n.3 & 0x7fff_ffff_ffff_ffff), n.3 >> 63)
+}
+
+/// `x ^ 2` for a point with this y.
+#[total]
+fn x_squared(y: Element) -> Element
+    ensures { specs.value result % specs.p ≡ specs.x_squared (specs.value y) }
+{
+    let yy = square(y);
+    let above = sub(yy, ONE);
+    let scaled = mul(D, yy);
+    let below = add(scaled, ONE);
+    mul(above, inverse(below))
+}
+
+/// The point that 32 bytes encode. None if y is p or more, if no point has that y, or if x is 0 and
+/// its sign is 1.
+#[total]
+pub fn decode_point(bytes: &[u8; 32]) -> Option<Extended>
+    ensures none { result ≡ None → specs.decode_point bytes.now ≡ None }
+    ensures some {
+        (e : specs.Words × specs.Words × specs.Words × specs.Words) → result ≡ Some e
+            → (P : specs.Point) × (specs.decode_point bytes.now ≡ Some P) × specs.Holds e P
+    }
+{
+    let (y, sign) = split(bytes);
+    if !same_words(reduce(y), y) {
+        return None;
+    }
+    let Some(root) = square_root(x_squared(y)) else { return None };
+    let Some(x) = with_sign(sign, root) else { return None };
+    Some((x, y, ONE, mul(x, y)))
+}

@@ -1,0 +1,84 @@
+-- Decoding of points and verification of signatures, on lists of bytes (RFC 8032, section 5.1).
+
+from Rattle.ed25519.specs.Curve use L, Point, add, base, d, divide, multiply
+from Rattle.ed25519.specs.Field use field_mul, field_sub, p
+from Rattle.sha512.specs use sha512
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, cond, drop, eqb, false, ltb, take, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+
+-- ---- Section 5.1.3: decoding a point
+
+-- 2 ^ ((p - 1) / 4), a square root of -1. `Lemmas.Roots` checks the numeral.
+abbrev pub root_of_minus_one : ℕ
+root_of_minus_one = 19681161376707505956807079304988542015446066515923890162744021073123829784752
+
+-- Step 2: the candidate a ^ ((p + 3) / 8).
+unfoldable pub candidate_root : ℕ → ℕ
+candidate_root a = a ^ ((p + 3) / 8) % p
+
+-- Steps 2 and 3: a square root of `a`, if there is one. If x ^ 2 is -a, then x times the root of -1
+-- is a root of `a`.
+unfoldable pub square_root : ℕ → Option ℕ
+square_root a =
+    let x = candidate_root a in
+    cond (eqb (field_mul x x) (a % p)) (Some x)
+      (cond (eqb (field_mul x x) (field_sub 0 a)) (Some (field_mul x root_of_minus_one)) None)
+
+-- Step 4: of x and -x, the one whose lowest bit is the sign. 0 has no other sign than 0.
+unfoldable pub with_sign : (sign x : ℕ) → Option ℕ
+with_sign sign x =
+    cond (eqb x 0 && eqb sign 1) None (Some (cond (eqb (x % 2) sign) x (p - x)))
+
+unfoldable pub with_y : (y : ℕ) → Option ℕ → Option Point
+with_y y None = None
+with_y y (Some x) = Some (x, y)
+
+unfoldable pub signed_root : (sign : ℕ) → Option ℕ → Option ℕ
+signed_root sign None = None
+signed_root sign (Some x) = with_sign sign x
+
+-- Step 2 names this u / v: the equation of the curve, solved for x ^ 2.
+unfoldable pub x_squared : ℕ → ℕ
+x_squared y = divide (field_sub (y * y) 1) (d * (y * y) + 1)
+
+-- The 32 bytes hold y in 255 bits, the lowest first, and then the sign of x. A y of p or more is
+-- refused (step 1).
+unfoldable pub decode_point : List ℕ → Option Point
+decode_point bytes =
+    let n = of_little_endian bytes in
+    let y = n % 2 ^ 255 in
+    let sign = n / 2 ^ 255 in
+    cond (ltb y p) (with_y y (signed_root sign (square_root (x_squared y)))) None
+
+-- ---- Section 5.1.7: verification
+
+unfoldable pub same_point : Point → Point → Bool
+same_point P Q = eqb P.0 Q.0 && eqb P.1 Q.1
+
+-- The number that SHA-512 gives for R, the public key and the message, modulo L.
+unfoldable pub challenge : (r public message : List ℕ) → ℕ
+challenge r public message = of_little_endian (sha512 (r ++ public ++ message)) % L
+
+-- The group equation without the cofactor: [S]B = R + [k]A.
+unfoldable pub equation : (s k : ℕ) → (A R : Point) → Bool
+equation s k A R = same_point (multiply s base) (add R (multiply k A))
+
+unfoldable pub accepts : (s k : ℕ) → (A R : Option Point) → Bool
+accepts s k None R = false
+accepts s k (Some A) None = false
+accepts s k (Some A) (Some R) = ltb s L && equation s k A R
+
+-- A signature is the 32 bytes of R and then the 32 bytes of S, the lowest first. It is refused if A
+-- or R does not decode, or if S is L or more.
+--
+-- The RFC allows two equations: [8][S]B = [8]R + [8][k]A, and [S]B = R + [k]A, which implies it.
+-- This is the second, without the cofactor. It is the stricter and the shorter one, a signature by
+-- section 5.1.6 fits both, and nothing here checks signatures in batches, which would need the first.
+-- k is reduced modulo L before it multiplies A. That matters only if A has a part of small order.
+unfoldable pub verify : (public message signature : List ℕ) → Bool
+verify public message signature =
+    let r = take 32 signature in
+    let s = of_little_endian (drop 32 signature) in
+    accepts s (challenge r public message) (decode_point public) (decode_point r)
