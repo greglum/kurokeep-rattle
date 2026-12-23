@@ -1,0 +1,177 @@
+//! The decisions, case by case. The cases are written for this crate: there are no published vectors for them. The shell is
+//! tried by `tools/tlslive`, against other implementations.
+
+use std::io::ErrorKind;
+use std::time::Duration;
+
+use super::*;
+use crate::bytes::{certificate, front, leaf_of, past};
+use crate::clock::{is_usable, time_left};
+use crate::endings::{connect_failure, read_hitch, start_failure, while_sending, write_failure};
+use crate::turns::{cut, heard, judged, next, outgoing};
+use handshake::{ChainFault, Client, EntrySpan, Opening, Span, Step, Verdict};
+
+/// Whether this says to give up for this reason, and to send so many bytes.
+fn stops(next: Next, reason: Failure, count: usize) -> bool {
+    match next {
+        Next::Stop(failure, bytes) => failure == reason && bytes.len() == count,
+        _ => false,
+    }
+}
+
+fn chain() -> Chain {
+    let first = EntrySpan { certificate: Span { start: 1, size: 2 }, extensions: Span { start: 3, size: 0 } };
+    let second = EntrySpan { certificate: Span { start: 4, size: 9 }, extensions: Span { start: 6, size: 0 } };
+    let mut entries = Vec::new();
+    entries.push(first);
+    entries.push(second);
+    Chain { body: b"abcdefg".to_vec(), entries }
+}
+
+#[test]
+fn more_is_read_only_if_no_byte_waits() {
+    for phase in [Phase::Greeting, Phase::Finishing, Phase::Talking] {
+        assert!(matches!(next(phase, Step::NeedMore, true, 0), Next::Read));
+        assert!(matches!(next(phase, Step::NeedMore, false, 0), Next::Read));
+        assert!(matches!(next(phase, Step::NeedMore, true, 1), Next::Again));
+        assert!(stops(next(phase, Step::NeedMore, false, 1), Failure::Stuck, 0));
+    }
+}
+
+#[test]
+fn what_a_step_sends_is_sent() {
+    for phase in [Phase::Greeting, Phase::Finishing, Phase::Talking] {
+        match next(phase, Step::Send(b"key update".to_vec()), true, 3) {
+            Next::Send(bytes) => assert!(bytes.as_slice() == b"key update"),
+            _ => panic!(),
+        }
+        let ending = Ending::Theirs(40);
+        assert!(stops(next(phase, Step::Fatal(ending, b"xy".to_vec()), true, 0), Failure::Ended(ending), 2));
+    }
+}
+
+#[test]
+fn each_phase_has_its_own_steps() {
+    assert!(matches!(next(Phase::Greeting, Step::Judge(chain()), true, 5), Next::Judge(_)));
+    assert!(matches!(next(Phase::Finishing, Step::Complete(Vec::new(), None), true, 5), Next::Complete(_, None)));
+    assert!(matches!(next(Phase::Talking, Step::Content(b"x".to_vec()), true, 5), Next::Deliver(_)));
+    assert!(matches!(next(Phase::Talking, Step::Closed, false, 0), Next::Finished));
+    assert!(stops(next(Phase::Talking, Step::Judge(chain()), true, 0), Failure::Unexpected, 0));
+    assert!(stops(next(Phase::Greeting, Step::Complete(Vec::new(), None), true, 0), Failure::Unexpected, 0));
+    assert!(stops(next(Phase::Finishing, Step::Content(b"x".to_vec()), true, 0), Failure::Unexpected, 0));
+    assert!(stops(next(Phase::Greeting, Step::Closed, true, 0), Failure::Unexpected, 0));
+    assert!(stops(next(Phase::Greeting, Step::NeedVerdict, false, 5), Failure::Unexpected, 0));
+    assert!(stops(next(Phase::Talking, Step::Misplaced, false, 0), Failure::Unexpected, 0));
+}
+
+#[test]
+fn a_call_after_close_is_no_end() {
+    let (bytes, over) = outgoing(Step::Misplaced);
+    assert!(bytes.len() == 0 && over == Some(Failure::Shut));
+    let (bytes, over) = outgoing(Step::Send(b"abc".to_vec()));
+    assert!(bytes.as_slice() == b"abc" && over == None);
+    let (bytes, over) = outgoing(Step::Fatal(Ending::Truncated, b"ab".to_vec()));
+    assert!(bytes.len() == 2 && over == Some(Failure::Ended(Ending::Truncated)));
+    let (_, over) = outgoing(Step::NeedMore);
+    assert!(over == Some(Failure::Unexpected));
+}
+
+/// A connection that sent its first ClientHello. The random bytes are made up.
+fn begun() -> Client {
+    let opening = Opening {
+        server: Server::Address,
+        protocols: &[],
+        random: &[1; 32],
+        session_id: &[2; 32],
+        x25519: &[3; 32],
+        p256: &[4; 32],
+    };
+    let Ok((client, _)) = handshake::start(&opening, handshake::standard_limits()) else { panic!() };
+    client
+}
+
+#[test]
+fn the_machine_is_told_what_came() {
+    // Nothing, and the first bytes of a record.
+    let (client, rest, then) = heard(Phase::Greeting, begun(), Vec::new());
+    assert!(rest.len() == 0 && matches!(then, Next::Read));
+    let (client, rest, then) = heard(Phase::Greeting, client, b"\x16\x03".to_vec());
+    assert!(rest.len() == 0 && matches!(then, Next::Read));
+    // There is nothing to judge yet, and the stream ends.
+    let (client, then) = judged(client, Verdict::Refused(ChainFault::Bad), 0);
+    assert!(stops(then, Failure::Unexpected, 0));
+    let (client, then) = cut(Phase::Greeting, client);
+    assert!(stops(then, Failure::Ended(Ending::Truncated), 0));
+    // From then on it takes nothing, and says the same again.
+    let (_, rest, then) = heard(Phase::Greeting, client, b"\x16".to_vec());
+    assert!(rest.len() == 1 && stops(then, Failure::Ended(Ending::Truncated), 0));
+}
+
+#[test]
+fn an_alert_of_the_server_is_told_with_its_number() {
+    let (_, _, then) = heard(Phase::Greeting, begun(), b"\x15\x03\x03\x00\x02\x02\x46".to_vec());
+    assert!(stops(then, Failure::Ended(Ending::Theirs(70)), 0));
+}
+
+#[test]
+fn only_three_failures_keep_the_connection() {
+    assert!(!is_fatal(Failure::ZeroTimeout) && !is_fatal(Failure::Shut) && !is_fatal(Failure::TimedOut));
+    for failure in [
+        Failure::NoClock,
+        Failure::TimeoutRefused,
+        Failure::Stalled,
+        Failure::ReadFailed,
+        Failure::WriteFailed,
+        Failure::Ended(Ending::Truncated),
+        Failure::Ended(Ending::Theirs(0)),
+        Failure::AlreadyOver,
+        Failure::Stuck,
+        Failure::Unexpected,
+    ] {
+        assert!(is_fatal(failure));
+    }
+}
+
+#[test]
+fn what_an_error_means() {
+    assert!(read_hitch(ErrorKind::Interrupted) == Hitch::Retry);
+    assert!(read_hitch(ErrorKind::WouldBlock) == Hitch::Broken(Failure::TimedOut));
+    assert!(read_hitch(ErrorKind::ConnectionReset) == Hitch::EndOfStream);
+    assert!(read_hitch(ErrorKind::Other) == Hitch::Broken(Failure::ReadFailed));
+    assert!(write_failure(ErrorKind::Interrupted) == None);
+    assert!(write_failure(ErrorKind::WouldBlock) == Some(Failure::Stalled));
+    assert!(write_failure(ErrorKind::BrokenPipe) == Some(Failure::WriteFailed));
+    assert!(connect_failure(ErrorKind::TimedOut) == Failure::TimedOut);
+    assert!(connect_failure(ErrorKind::ConnectionRefused) == Failure::NotConnected);
+    assert!(while_sending(Failure::TimedOut) == Failure::Stalled);
+    assert!(while_sending(Failure::NoClock) == Failure::NoClock);
+}
+
+#[test]
+fn only_bad_luck_is_tried_again() {
+    assert!(start_failure(StartFault::BadKey, 1) == None);
+    assert!(start_failure(StartFault::BadKey, 0) == Some(Failure::NoRandomness));
+    assert!(start_failure(StartFault::BadName, 3) == Some(Failure::BadHello(StartFault::BadName)));
+}
+
+#[test]
+fn time_runs_out_to_the_nanosecond() {
+    assert!(!is_usable(Duration::ZERO) && is_usable(Duration::from_nanos(1)));
+    let allowed = Duration::from_nanos(1000);
+    assert!(time_left(allowed, Duration::from_nanos(999)) == Ok(Duration::from_nanos(1)));
+    assert!(time_left(allowed, allowed) == Err(Failure::TimedOut));
+    assert!(time_left(allowed, Duration::from_nanos(1001)) == Err(Failure::TimedOut));
+}
+
+#[test]
+fn certificates_are_parts_of_the_body() {
+    let chain = chain();
+    assert!(certificate(&chain, 0).unwrap() == b"bc");
+    // A range past the end is cut there.
+    assert!(certificate(&chain, 1).unwrap() == b"efg");
+    assert!(certificate(&chain, 2).is_none());
+    assert!(leaf_of(&chain).as_slice() == b"bc");
+    assert!(leaf_of(&Chain { body: Vec::new(), entries: Vec::new() }).len() == 0);
+    assert!(front(b"abc", 2) == b"ab" && front(b"abc", 4) == b"abc");
+    assert!(past(b"abc", 2) == b"c" && past(b"abc", 4) == b"");
+}

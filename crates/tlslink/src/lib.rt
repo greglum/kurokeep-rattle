@@ -1,0 +1,126 @@
+//! A blocking TLS 1.3 client connection over a TCP stream. The crate `handshake` decides everything about TLS. This one
+//! moves its bytes, and looks at the clock.
+//!
+//! What to do after each step is decided by total functions, each proved equal to its definition in `specs/`. The socket
+//! and the clock are used in `link` alone, which is not proved.
+
+#![targets("x86_64-linux")]
+
+mod bytes;
+mod clock;
+mod endings;
+mod link;
+mod turns;
+
+pub use endings::is_fatal;
+pub use link::{Link, Pending, begin, connect};
+
+use handshake::{Chain, Ending, Limits, Server, StartFault};
+
+/// legacy_session_id. If it isn't empty, a change_cipher_spec goes before the second flight (RFC 8446, appendix D.4).
+#[derive(Copy, Clone)]
+pub enum Session<'a> {
+    /// 32 fresh random bytes. Take this one if there is no reason for another.
+    Fresh,
+    /// These bytes, at most 32. None at all turn the compatibility mode off.
+    Exactly(&'a [u8]),
+}
+
+/// What the caller decides about a connection. The random bytes and the private keys are made here.
+#[derive(Copy, Clone)]
+pub struct Hello<'a> {
+    pub server: Server<'a>,
+    /// The application protocols to offer (ALPN), the best one first. If there are none, nothing is said about them.
+    pub protocols: &'a [Vec<u8>],
+    pub session: Session<'a>,
+    /// `handshake::standard_limits()`, if there is no reason for others.
+    pub limits: Limits,
+}
+
+/// Why a call didn't do what it was asked. `is_fatal` says whether the connection can still be used.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Failure {
+    /// The timeout is nothing, which the system would take for no timeout at all.
+    ZeroTimeout,
+    /// The clock can't be read.
+    NoClock,
+    /// The system gave no random bytes. Nothing was sent.
+    NoRandomness,
+    /// No ClientHello can be made of this `Hello`. Nothing was sent.
+    BadHello(StartFault),
+    /// The TCP connection was not made.
+    NotConnected,
+    /// The system refused to set a timeout.
+    TimeoutRefused,
+    /// The time was over while more was awaited, and nothing is lost. After the handshake the call can be made again.
+    TimedOut,
+    /// The time was over before all bytes were sent.
+    Stalled,
+    ReadFailed,
+    WriteFailed,
+    /// The TLS connection is over, for this reason: an alert of this client or of the server, or an end of the stream
+    /// without a close_notify.
+    Ended(Ending),
+    /// Nothing can be sent after `close`. Reading goes on.
+    Shut,
+    /// An earlier call ended the connection.
+    AlreadyOver,
+    /// Bytes are left that `handshake` doesn't take, although it asks for more. Its proofs say that this can't be.
+    Stuck,
+    /// A step came that doesn't belong here. The proofs of `handshake` say that this can't be.
+    Unexpected,
+}
+
+/// What `Link::read` gives.
+#[derive(Drop)]
+pub enum Received {
+    /// Application data, at least one byte.
+    Content(Vec<u8>),
+    /// The server said that nothing more will come (close_notify). This is the only good end.
+    Closed,
+}
+
+/// How far the connection is. It says which steps may come.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Phase {
+    /// Until the server's certificates are there.
+    Greeting,
+    /// From the verdict to the client's Finished.
+    Finishing,
+    /// After the handshake.
+    Talking,
+}
+
+/// What the shell does next.
+#[derive(Drop)]
+enum Next {
+    /// Read from the socket, and give `receive` what came.
+    Read,
+    /// Give `receive` the bytes that it didn't take.
+    Again,
+    /// Send these bytes, and call `receive`.
+    Send(Vec<u8>),
+    /// Give these certificates to the caller, and read nothing until there is a verdict.
+    Judge(Chain),
+    /// Send these bytes. The handshake is complete, with this protocol.
+    Complete(Vec<u8>, Option<Vec<u8>>),
+    /// Give this to the caller.
+    Deliver(Vec<u8>),
+    /// Tell the caller that the server is done.
+    Finished,
+    /// Send these bytes if it can be done, and give up.
+    Stop(Failure, Vec<u8>),
+}
+
+/// What an error of a read means.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Hitch {
+    /// Do it again.
+    Retry,
+    /// The stream ended.
+    EndOfStream,
+    Broken(Failure),
+}
+
+#[cfg(test)]
+mod tests;

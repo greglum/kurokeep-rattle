@@ -1,0 +1,92 @@
+//! What an error means, and whether the connection can still be used after a failure.
+
+use std::io::ErrorKind;
+
+use handshake::StartFault;
+
+use crate::{Failure, Hitch};
+
+/// Whether the connection is of no more use, so that the socket and the keys are dropped.
+///
+/// It is kept in three cases. Nothing was done, since the timeout was nothing or since `close` was called before. Or the
+/// time was over while more was awaited, and all that came is kept. Everything else is an end, or leaves a record that
+/// was sent in part.
+#[total]
+pub fn is_fatal(failure: Failure) -> bool
+    ensures { result ≡ specs.is_fatal failure }
+{
+    match failure {
+        Failure::ZeroTimeout => return false,
+        Failure::Shut => return false,
+        Failure::TimedOut => return false,
+        _ => return true,
+    }
+}
+
+/// What a read that failed says. The kernel gives `WouldBlock` for a timeout. A reset ends the stream too: `handshake`
+/// says whether that cut something off.
+#[total]
+pub fn read_hitch(kind: ErrorKind) -> Hitch
+    ensures { result ≡ specs.read_hitch kind }
+{
+    match kind {
+        ErrorKind::Interrupted => return Hitch::Retry,
+        ErrorKind::WouldBlock => return Hitch::Broken(Failure::TimedOut),
+        ErrorKind::TimedOut => return Hitch::Broken(Failure::TimedOut),
+        ErrorKind::ConnectionReset => return Hitch::EndOfStream,
+        _ => return Hitch::Broken(Failure::ReadFailed),
+    }
+}
+
+/// The same for a write, or `None` if it has to be done again.
+#[total]
+pub fn write_failure(kind: ErrorKind) -> Option<Failure>
+    ensures { result ≡ specs.write_failure kind }
+{
+    match kind {
+        ErrorKind::Interrupted => return None,
+        ErrorKind::WouldBlock => return Some(Failure::Stalled),
+        ErrorKind::TimedOut => return Some(Failure::Stalled),
+        _ => return Some(Failure::WriteFailed),
+    }
+}
+
+/// The same for connecting.
+#[total]
+pub fn connect_failure(kind: ErrorKind) -> Failure
+    ensures { result ≡ specs.connect_failure kind }
+{
+    match kind {
+        ErrorKind::TimedOut => return Failure::TimedOut,
+        _ => return Failure::NotConnected,
+    }
+}
+
+/// How a call ends if the clock says that while there are bytes to send. Then a record may be cut in two.
+#[total]
+pub fn while_sending(failure: Failure) -> Failure
+    ensures { result ≡ specs.while_sending failure }
+{
+    match failure {
+        Failure::TimedOut => return Failure::Stalled,
+        _ => return failure,
+    }
+}
+
+/// What follows if `handshake::start` refuses, or `None` if other random bytes have to be taken. Only a private key for
+/// secp256r1 that is zero or too large is a matter of luck, about once in 2^32 times. `spare` is how many more attempts
+/// there may be.
+#[total]
+pub fn start_failure(fault: StartFault, spare: u32) -> Option<Failure>
+    ensures { result ≡ specs.start_failure fault spare }
+{
+    match fault {
+        StartFault::BadKey => {
+            if spare > 0 {
+                return None;
+            }
+            return Some(Failure::NoRandomness);
+        }
+        _ => return Some(Failure::BadHello(fault)),
+    }
+}

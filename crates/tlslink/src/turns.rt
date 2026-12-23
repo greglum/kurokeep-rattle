@@ -1,0 +1,90 @@
+//! What the shell does after each step of `handshake`.
+
+use handshake::{Client, Step, Verdict};
+
+use crate::bytes::{copied, past};
+use crate::{Failure, Next, Phase};
+
+/// What a step asks for. `moved` says whether the call that gave it took anything, and `left` is how many bytes wait that
+/// were not taken.
+///
+/// The socket is read only after `NeedMore`, and only if no byte waits. If bytes wait and none was taken, nothing would
+/// ever change, so that is the end.
+#[total]
+pub fn next(phase: Phase, step: Step, moved: bool, left: usize) -> Next
+    ensures { result ≡ specs.next phase step moved left }
+{
+    match step {
+        Step::NeedMore => {
+            if left == 0 {
+                return Next::Read;
+            }
+            if moved {
+                return Next::Again;
+            }
+            return Next::Stop(Failure::Stuck, Vec::new());
+        }
+        Step::Send(bytes) => return Next::Send(bytes),
+        Step::Fatal(ending, bytes) => return Next::Stop(Failure::Ended(ending), bytes),
+        Step::Judge(chain) => match phase {
+            Phase::Greeting => return Next::Judge(chain),
+            _ => return Next::Stop(Failure::Unexpected, Vec::new()),
+        },
+        Step::Complete(bytes, protocol) => match phase {
+            Phase::Finishing => return Next::Complete(bytes, protocol),
+            _ => return Next::Stop(Failure::Unexpected, Vec::new()),
+        },
+        Step::Content(bytes) => match phase {
+            Phase::Talking => return Next::Deliver(bytes),
+            _ => return Next::Stop(Failure::Unexpected, Vec::new()),
+        },
+        Step::Closed => match phase {
+            Phase::Talking => return Next::Finished,
+            _ => return Next::Stop(Failure::Unexpected, Vec::new()),
+        },
+        Step::NeedVerdict => return Next::Stop(Failure::Unexpected, Vec::new()),
+        Step::Misplaced => return Next::Stop(Failure::Unexpected, Vec::new()),
+    }
+}
+
+/// Gives the machine the bytes that wait. The answer has the machine, the bytes that it didn't take, and what to do.
+#[total]
+pub fn heard(phase: Phase, now: Client, waiting: Vec<u8>) -> (Client, Vec<u8>, Next)
+    ensures { result ≡ specs.heard phase now waiting }
+{
+    let (now, step, taken) = handshake::receive(now, &waiting);
+    let rest = copied(past(&waiting, taken));
+    let left = rest.len();
+    (now, rest, next(phase, step, taken > 0, left))
+}
+
+/// Gives the machine the caller's verdict, while `left` bytes wait.
+#[total]
+pub fn judged(now: Client, verdict: Verdict, left: usize) -> (Client, Next)
+    ensures { result ≡ specs.judged now verdict left }
+{
+    let (now, step) = handshake::judge(now, verdict);
+    (now, next(Phase::Finishing, step, true, left))
+}
+
+/// Tells the machine that the stream ended. It is read only if no byte waits.
+#[total]
+pub fn cut(phase: Phase, now: Client) -> (Client, Next)
+    ensures { result ≡ specs.cut phase now }
+{
+    let (now, step) = handshake::end_of_stream(now);
+    (now, next(phase, step, true, 0))
+}
+
+/// The bytes to send after a call that sends, and why nothing more can follow, if so.
+#[total]
+pub fn outgoing(step: Step) -> (Vec<u8>, Option<Failure>)
+    ensures { result ≡ specs.outgoing step }
+{
+    match step {
+        Step::Send(bytes) => return (bytes, None),
+        Step::Fatal(ending, bytes) => return (bytes, Some(Failure::Ended(ending))),
+        Step::Misplaced => return (Vec::new(), Some(Failure::Shut)),
+        _ => return (Vec::new(), Some(Failure::Unexpected)),
+    }
+}

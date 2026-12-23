@@ -1,0 +1,45 @@
+-- What the shell does after each step of `handshake`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], drop, false, length, ltb, true, ℕ
+from Rattle.handshake.specs.Machine use end_of_stream, judge, receive
+from Rattle.handshake.specs.Wire use Connection
+from Rattle.handshake.types use Step, Verdict
+from Rattle.tlslink.types use Ended, Failure, Finishing, Greeting, Next, Phase, Shut, Stuck, Talking, Unexpected
+
+-- `moved` is whether the call took anything, and `left` how many bytes it didn't take. More is read only if none is left.
+-- Each phase has the steps that belong to it, and any other one is the end.
+abbrev pub next : Phase → Step → (moved : Bool) (left : ℕ) → Next
+next _ Step.NeedMore _ zero = Next.Read
+next _ Step.NeedMore true (suc _) = Next.Again
+next _ Step.NeedMore false (suc _) = Next.Stop Stuck []
+next _ (Step.Send bytes) _ _ = Next.Send bytes
+next _ (Step.Fatal ending bytes) _ _ = Next.Stop (Ended ending) bytes
+next Greeting (Step.Judge chain) _ _ = Next.Judge chain
+next Finishing (Step.Complete bytes protocol) _ _ = Next.Complete bytes protocol
+next Talking (Step.Content bytes) _ _ = Next.Deliver bytes
+next Talking Step.Closed _ _ = Next.Finished
+next _ _ _ _ = Next.Stop Unexpected []
+
+-- The machine gets the bytes that wait. Those that it doesn't take go on waiting.
+abbrev pub heard : Phase → Connection → (waiting : List ℕ) → Connection × List ℕ × Next
+heard phase now waiting =
+  ( (receive now waiting).0
+  , drop (receive now waiting).2 waiting
+  , next phase (receive now waiting).1 (ltb 0 (receive now waiting).2) (length (drop (receive now waiting).2 waiting))
+  )
+
+-- A verdict always moves the machine, so the bytes that wait are given to it before any other is read.
+abbrev pub judged : Connection → Verdict → (left : ℕ) → Connection × Next
+judged now verdict left = ((judge now verdict).0, next Finishing (judge now verdict).1 true left)
+
+abbrev pub cut : Phase → Connection → Connection × Next
+cut phase now = ((end_of_stream now).0, next phase (end_of_stream now).1 true 0)
+
+-- What a call that sends comes to: the bytes to send, and why it is over, if it is. A call that doesn't fit is one after
+-- `close`, since there is no link before the handshake is complete.
+abbrev pub outgoing : Step → List ℕ × Option Failure
+outgoing (Step.Send bytes) = (bytes, None)
+outgoing (Step.Fatal ending bytes) = (bytes, Some (Ended ending))
+outgoing Step.Misplaced = ([], Some Shut)
+outgoing _ = ([], Some Unexpected)
