@@ -1,0 +1,159 @@
+//! A login that may be bound to the server's certificate. It has its own steps up to the client's proof. From there on it
+//! is `login_step`, so the server's signature is checked in one place only.
+
+use pgwire::{Kind, Message, Policy, StartupAction, StartupState, kind_of, startup_step};
+use scram::{Binding, Limits, Refusal, StartedBound, Transport};
+
+use crate::channel::{choose, is_end_point};
+use crate::login::{login_step, names};
+use crate::views::part;
+use crate::{ChannelBinding, Failure, Login, LoginFault, LoginStep, OpenFault, Server, Stage, StageStep};
+
+#[total]
+fn halted(fault: LoginFault) -> StageStep
+    ensures { result ≡ specs.halted fault }
+{
+    StageStep::Halt(OpenFault::Plain(Failure::LoginFailed(fault)))
+}
+
+/// What it means if `pgwire` asks for anything else than the step that is due.
+#[total]
+fn not_due(action: StartupAction, kind: Kind) -> LoginFault
+    ensures { result ≡ specs.not_due action kind }
+{
+    match action {
+        StartupAction::ServerRefused => return LoginFault::TurnedAway,
+        StartupAction::MethodRefused => return LoginFault::WrongMethod(kind),
+        StartupAction::SendPassword => return LoginFault::WrongMethod(kind),
+        StartupAction::SendMd5Password => return LoginFault::WrongMethod(kind),
+        StartupAction::StartupDone => return LoginFault::NotVerified,
+        StartupAction::ReadOn => return LoginFault::OutOfPlace(kind),
+        StartupAction::SendSaslInitialResponse => return LoginFault::OutOfPlace(kind),
+        StartupAction::SendSaslResponse => return LoginFault::OutOfPlace(kind),
+        StartupAction::CheckServer => return LoginFault::OutOfPlace(kind),
+        StartupAction::StartupBroken => return LoginFault::OutOfPlace(kind),
+    }
+}
+
+/// The client's first message for this binding.
+#[total]
+fn begun(wire: StartupState, nonce: &[u8], chosen: Result<Binding<'_>, Refusal>) -> StageStep
+    requires usable { (binding : _) → chosen ≡ Ok binding → specs.is_binding binding ≡ true }
+    ensures { result ≡ specs.begun wire nonce.now chosen }
+{
+    match chosen {
+        Err(why) => return StageStep::Halt(OpenFault::NotBindable(why)),
+        Ok(binding) => {
+            if !scram::is_nonce(nonce) {
+                return halted(LoginFault::BadNonce);
+            }
+            let (started, first) = scram::start_bound(b"", nonce, binding);
+            match pgwire::sasl_initial_response(scram::mechanism_of(binding), Some(&first)) {
+                Err(why) => return halted(LoginFault::NotWritten(why)),
+                Ok(bytes) => {
+                    return StageStep::Onward(Stage::Offered(wire, started, is_end_point(binding)), bytes);
+                }
+            }
+        }
+    }
+}
+
+/// On an AuthenticationSASL.
+#[total]
+fn offer(
+    wire: StartupState,
+    wish: ChannelBinding,
+    transport: Transport<'_>,
+    nonce: &[u8],
+    input: &[u8],
+    message: &Message,
+) -> StageStep
+    ensures { result ≡ specs.offer wire wish transport nonce.now input.now message.now }
+{
+    let Message::AuthenticationSasl(spans) = message else {
+        return halted(LoginFault::OutOfPlace(kind_of(message)));
+    };
+    begun(wire, nonce, choose(wish, transport, &names(input, spans)))
+}
+
+/// On an AuthenticationSASLContinue: the client's proof.
+#[total]
+fn answer_to(
+    wire: StartupState,
+    started: StartedBound,
+    is_bound: bool,
+    limits: Limits,
+    password: &[u8],
+    input: &[u8],
+    message: &Message,
+) -> StageStep
+    ensures { result ≡ specs.answer_to wire started is_bound limits password.now input.now message.now }
+{
+    let Message::AuthenticationSaslContinue(span) = message else {
+        return halted(LoginFault::OutOfPlace(kind_of(message)));
+    };
+    match scram::respond_bound(started, password, part(input, *span), limits) {
+        Err(why) => return halted(LoginFault::ScramFailed(why)),
+        Ok((answered, last)) => match pgwire::sasl_response(&last) {
+            Err(why) => return halted(LoginFault::NotWritten(why)),
+            Ok(bytes) => {
+                let after = Login { wire, server: Server::Challenged(answered) };
+                return StageStep::Onward(Stage::Past(after, is_bound), bytes);
+            }
+        },
+    }
+}
+
+#[total]
+fn lifted(is_bound: bool, step: LoginStep) -> StageStep
+    ensures { result ≡ specs.lifted is_bound step }
+{
+    match step {
+        LoginStep::Proceed(after, bytes) => return StageStep::Onward(Stage::Past(after, is_bound), bytes),
+        LoginStep::Open => return StageStep::Entered(is_bound),
+        LoginStep::Stop(fault) => return halted(fault),
+    }
+}
+
+/// `login_step` for a login that may be bound. `wish` is what the caller asks for, and `transport` what the connection is.
+/// Begin with `Stage::Unmet(StartupState::Asked)`, and give the same `wish`, `transport` and `nonce` all along.
+#[total]
+pub fn stage_step(
+    now: Stage,
+    wish: ChannelBinding,
+    transport: Transport<'_>,
+    limits: Limits,
+    nonce: &[u8],
+    password: &[u8],
+    input: &[u8],
+    message: &Message,
+) -> StageStep
+    ensures { result ≡ specs.stage_step now wish transport limits nonce.now password.now input.now message.now }
+{
+    let kind = kind_of(message);
+    match now {
+        Stage::Past(login, is_bound) => {
+            return lifted(is_bound, login_step(login, limits, nonce, password, input, message));
+        }
+        Stage::Unmet(wire) => {
+            let (after, action) = startup_step(Policy::RequireSasl, wire, kind);
+            match action {
+                StartupAction::ReadOn => return StageStep::Onward(Stage::Unmet(after), Vec::new()),
+                StartupAction::SendSaslInitialResponse => {
+                    return offer(after, wish, transport, nonce, input, message);
+                }
+                other => return halted(not_due(other, kind)),
+            }
+        }
+        Stage::Offered(wire, started, is_bound) => {
+            let (after, action) = startup_step(Policy::RequireSasl, wire, kind);
+            match action {
+                StartupAction::ReadOn => return StageStep::Onward(Stage::Offered(after, started, is_bound), Vec::new()),
+                StartupAction::SendSaslResponse => {
+                    return answer_to(after, started, is_bound, limits, password, input, message);
+                }
+                other => return halted(not_due(other, kind)),
+            }
+        }
+    }
+}

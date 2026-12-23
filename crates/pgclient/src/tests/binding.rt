@@ -1,0 +1,128 @@
+//! When a login is bound, and to what. The specs say the same for every offer. Here are the ones that matter, written out.
+
+use handshake::{ChainFault, Verdict};
+use pgwire::{Message, Span, StartupState};
+use scram::{Binding, Refusal, Transport};
+use x509::Algorithm;
+
+use crate::channel::{choose, is_end_point, tls_with};
+use crate::leaf::{hash_of, is_ecdsa_sha512, is_old, pinned, ruled};
+use crate::{ChannelBinding, EndPointHash, OpenFault, Stage, StageStep, stage_step};
+
+const PLUS: &[u8] = b"SCRAM-SHA-256-PLUS";
+const PLAIN: &[u8] = b"SCRAM-SHA-256";
+const HASH: &[u8] = &[7; 32];
+const WISHES: [ChannelBinding; 3] =
+    [ChannelBinding::RequireBound, ChannelBinding::PreferBound, ChannelBinding::NeverBound];
+
+/// `p`, `y` or `n`, as the exchange begins, or why there is none.
+fn flag(wish: ChannelBinding, transport: Transport<'_>, offered: &[&[u8]]) -> Result<u8, Refusal> {
+    match choose(wish, transport, offered) {
+        Err(why) => Err(why),
+        Ok(binding) => match binding {
+            Binding::ServerEndPoint { .. } => Ok(b'p'),
+            Binding::NotOffered => Ok(b'y'),
+            Binding::Unsupported => Ok(b'n'),
+        },
+    }
+}
+
+fn flags(transport: Transport<'_>, offered: &[&[u8]], expected: [Result<u8, Refusal>; 3]) -> bool {
+    let mut is_same = true;
+    for i in 0..3 {
+        is_same = is_same && flag(WISHES[i], transport, offered) == expected[i];
+    }
+    is_same
+}
+
+/// Each line has what comes of `RequireBound`, `PreferBound` and `NeverBound`.
+#[test]
+fn the_table_of_choices() {
+    let bindable = Transport::TlsWithBinding { certificate_hash: HASH };
+    let none = Err(Refusal::BindingUnavailable);
+    let nothing = Err(Refusal::NoSharedMechanism);
+    assert!(flags(bindable, &[PLUS, PLAIN], [Ok(b'p'), Ok(b'p'), Ok(b'n')]));
+    assert!(flags(bindable, &[PLAIN, PLUS], [Ok(b'p'), Ok(b'p'), Ok(b'n')]));
+    assert!(flags(bindable, &[PLUS], [Ok(b'p'), Ok(b'p'), nothing]));
+    // The server says that it can't. The client says that it could have, so the server can tell.
+    assert!(flags(bindable, &[PLAIN], [none, Ok(b'y'), Ok(b'n')]));
+    assert!(flag(ChannelBinding::NeverBound, bindable, &[]) == nothing);
+    // The certificate has no hash.
+    assert!(flags(Transport::Tls, &[PLUS, PLAIN], [none, none, Ok(b'n')]));
+}
+
+#[test]
+fn a_hash_makes_it_bindable() {
+    let none: Option<Vec<u8>> = None;
+    assert!(matches!(tls_with(&none), Transport::Tls));
+    let some = Some(HASH.to_vec());
+    assert!(matches!(tls_with(&some), Transport::TlsWithBinding { certificate_hash } if certificate_hash == HASH));
+    assert!(is_end_point(Binding::ServerEndPoint { certificate_hash: HASH }));
+    assert!(!is_end_point(Binding::NotOffered));
+    assert!(!is_end_point(Binding::Unsupported));
+}
+
+/// RFC 5929, section 4.1: SHA-256 in place of MD5 and SHA-1, and otherwise the hash of the signature.
+#[test]
+fn the_hash_is_the_one_of_the_signature() {
+    assert!(hash_of(Ok(Algorithm::RsaSha256)) == Some(EndPointHash::WithSha256));
+    assert!(hash_of(Ok(Algorithm::PssSha384)) == Some(EndPointHash::WithSha384));
+    assert!(hash_of(Ok(Algorithm::EcdsaSha384)) == Some(EndPointHash::WithSha384));
+    assert!(hash_of(Ok(Algorithm::RsaSha512)) == Some(EndPointHash::WithSha512));
+    assert!(hash_of(Ok(Algorithm::EdDsa)).is_none());
+    let sha1_with_rsa = [0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x05, 0x05, 0x00];
+    assert!(is_old(&sha1_with_rsa));
+    // sha224WithRSAEncryption
+    let sha224_with_rsa = [0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0e, 0x05, 0x00];
+    assert!(!is_old(&sha224_with_rsa));
+    assert!(!is_old(b""));
+    assert!(is_ecdsa_sha512(&[0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04]));
+    assert!(!is_ecdsa_sha512(&[0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03]));
+}
+
+/// No key is accepted without a certificate that can be read, whatever the judge says.
+#[test]
+fn a_yes_needs_a_certificate() {
+    let unread = Err(OpenFault::LeafUnread);
+    let (verdict, came) = ruled(Ok(()), &[]);
+    assert!(matches!(verdict, Verdict::Refused(ChainFault::Unsupported)) && came == unread);
+    let (verdict, came) = ruled(Ok(()), &[b"no certificate".to_vec()]);
+    assert!(matches!(verdict, Verdict::Refused(ChainFault::Unsupported)) && came == unread);
+    let (verdict, came) = ruled(Err(ChainFault::Expired), &[b"no certificate".to_vec()]);
+    assert!(matches!(verdict, Verdict::Refused(ChainFault::Expired)));
+    assert!(came == Err(OpenFault::ChainRefused(ChainFault::Expired)));
+}
+
+#[test]
+fn only_the_first_certificate_is_pinned() {
+    let (one, other) = (b"one".to_vec(), b"other".to_vec());
+    let pin = sha256::digest(b"one");
+    assert!(pinned(&pin, &[one.to_vec()]).is_ok());
+    assert!(pinned(&pin, &[one.to_vec(), other.to_vec()]).is_ok());
+    assert!(pinned(&pin, &[other, one]).is_err());
+    assert!(pinned(&pin, &[]).is_err());
+}
+
+/// The server's list is in the message at these places.
+#[test]
+fn the_first_message_has_the_flag() {
+    let input = b"SCRAM-SHA-256-PLUSSCRAM-SHA-256";
+    let both = Message::AuthenticationSasl(vec![Span { start: 0, end: 18 }, Span { start: 18, end: 31 }]);
+    let transport = Transport::TlsWithBinding { certificate_hash: HASH };
+    let begun = |wish| {
+        let now = Stage::Unmet(StartupState::Asked);
+        stage_step(now, wish, transport, scram::DEFAULT_LIMITS, b"nonce", b"secret", input, &both)
+    };
+    match begun(ChannelBinding::PreferBound) {
+        StageStep::Onward(Stage::Offered(_, _, true), bytes) => {
+            assert!(bytes[5..] == *b"SCRAM-SHA-256-PLUS\0\0\0\0\x22p=tls-server-end-point,,n=,r=nonce");
+        }
+        _ => panic!(),
+    }
+    match begun(ChannelBinding::NeverBound) {
+        StageStep::Onward(Stage::Offered(_, _, false), bytes) => {
+            assert!(bytes[5..] == *b"SCRAM-SHA-256\0\0\0\0\x0dn,,n=,r=nonce");
+        }
+        _ => panic!(),
+    }
+}

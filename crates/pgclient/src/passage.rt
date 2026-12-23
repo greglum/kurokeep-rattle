@@ -1,0 +1,82 @@
+//! `admit` for a login that may be bound to the server's certificate. `opening` only reads and writes.
+
+use pgwire::{Decoded, decode_backend};
+use scram::Transport;
+
+use crate::admission::login_limits;
+use crate::exchange::{capped, refusal, spend};
+use crate::stage::stage_step;
+use crate::views::event_of;
+use crate::{Budget, ChannelBinding, Event, Failure, Inbox, OpenFault, Passage, Stage, StageStep};
+
+#[total]
+fn passed_on(step: StageStep, left: Budget) -> Passage
+    ensures { result ≡ specs.passed_on left step }
+{
+    match step {
+        StageStep::Entered(is_bound) => return Passage::Through(is_bound),
+        StageStep::Halt(fault) => return Passage::Barred(fault),
+        StageStep::Onward(after, bytes) => return Passage::Respond(after, left, bytes),
+    }
+}
+
+#[total]
+fn look_at(
+    now: Stage,
+    wish: ChannelBinding,
+    transport: Transport<'_>,
+    left: Budget,
+    nonce: &[u8],
+    password: &[u8],
+    inbox: &mut Inbox,
+    events: &mut Vec<Event>,
+    found: Decoded,
+) -> Passage
+    ensures {
+        (result, inbox.new, events.new)
+            ≡ specs.looked_at now wish transport left nonce.now password.now inbox.old events.old found
+    }
+{
+    match found {
+        Decoded::Incomplete => return Passage::Linger(now),
+        Decoded::Invalid(error) => {
+            return Passage::Barred(OpenFault::Plain(refusal(login_limits(), inbox.waiting(), error)));
+        }
+        Decoded::Complete(message, size) => {
+            let Some(rest) = spend(left, size) else {
+                return Passage::Barred(OpenFault::Plain(Failure::OverBudget));
+            };
+            let event = event_of(inbox.waiting(), &message);
+            let limits = scram::DEFAULT_LIMITS;
+            let step = stage_step(now, wish, transport, limits, nonce, password, inbox.waiting(), &message);
+            inbox.take(size);
+            events.push(event);
+            return passed_on(step, rest);
+        }
+    }
+}
+
+/// Looks at the message that the waiting bytes start with, and does all that it asks for but to read and to send. The
+/// limits are those of `admit`.
+#[total]
+pub fn pass(
+    now: Stage,
+    wish: ChannelBinding,
+    transport: Transport<'_>,
+    left: Budget,
+    nonce: &[u8],
+    password: &[u8],
+    inbox: &mut Inbox,
+    events: &mut Vec<Event>,
+) -> Passage
+    ensures {
+        specs.Passes now wish transport left nonce.now password.now inbox.old events.old
+            (result, inbox.new, events.new)
+    }
+{
+    if left.messages == 0 {
+        return Passage::Barred(OpenFault::Plain(Failure::OverBudget));
+    }
+    let found = decode_backend(inbox.waiting(), capped(login_limits(), left));
+    look_at(now, wish, transport, left, nonce, password, inbox, events, found)
+}

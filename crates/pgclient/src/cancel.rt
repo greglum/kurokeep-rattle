@@ -1,0 +1,77 @@
+//! The unconfined shell, part four: a CancelRequest, which goes over a connection of its own.
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use crate::clock::is_usable;
+use crate::judge::Judge;
+use crate::opening::{Security, left_of, seal};
+use crate::sealing::cancel_fault;
+use crate::wire::{Deadline, Link, Stream, connect_to, refill, send};
+use crate::{Failure, Inbox, OpenFault};
+
+/// What it takes to cancel the queries of one session: where the server is, and the secret that it gave this session.
+///
+/// Whoever has it can cancel every query of the session, so keep it to yourself.
+#[derive(Copy, Clone)]
+pub struct CancelKey {
+    place: SocketAddr,
+    process: u32,
+    secret: u32,
+    was_sealed: bool,
+}
+
+impl CancelKey {
+    #[total]
+    pub(crate) fn new(place: SocketAddr, key: (u32, u32), was_sealed: bool) -> CancelKey {
+        CancelKey { place, process: key.0, secret: key.1, was_sealed }
+    }
+}
+
+/// Asks the server to cancel what the session is doing. It can be called while another thread waits for the answer of a query,
+/// which then ends with an ErrorResponse, code 57014, and the session goes on.
+///
+/// `Ok` means that the server took the request and closed this connection. It never says whether there was something to
+/// cancel. If the query was over before, the request may hit the next one: wait for this to return before sending it.
+///
+/// Give the same `security` as for the session. A key from a session over TLS isn't sent in the clear. The binding in it
+/// doesn't matter, since there is no login.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn cancel<J: Judge>(key: &CancelKey, security: &Security<'_, J>, timeout: Duration) -> Result<(), OpenFault> {
+    if !is_usable(timeout) {
+        return Err(OpenFault::Plain(Failure::ZeroTimeout));
+    }
+    let is_sealed = match security {
+        Security::InTheClear => false,
+        Security::WithTls(_) => true,
+    };
+    if let Some(fault) = cancel_fault(key.was_sealed, is_sealed) {
+        return Err(fault);
+    }
+    let deadline = match Deadline::new(timeout) {
+        Ok(deadline) => deadline,
+        Err(failure) => return Err(OpenFault::Plain(failure)),
+    };
+    let stream = match connect_to(key.place, left_of(deadline)?) {
+        Ok(stream) => stream,
+        Err(failure) => {
+            // Out of time, or refused.
+            left_of(deadline)?;
+            return Err(OpenFault::Plain(failure));
+        }
+    };
+    let mut link = match security {
+        Security::InTheClear => Link { stream: Stream::Clear(stream), inbox: Inbox::new() },
+        Security::WithTls(tls) => seal(stream, key.place, tls, deadline)?.0,
+    };
+    if let Err(failure) = send(&mut link, &pgwire::cancel_request(key.process, key.secret), deadline) {
+        return Err(OpenFault::Plain(failure));
+    }
+    match refill(&mut link, deadline, None) {
+        Ok(()) => return Err(OpenFault::Plain(Failure::Unexpected)),
+        Err(Failure::Ended) => return Ok(()),
+        Err(failure) => return Err(OpenFault::Plain(failure)),
+    }
+}

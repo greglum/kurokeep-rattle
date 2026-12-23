@@ -1,0 +1,240 @@
+//! The unconfined shell, part three: how a session with TLS begins.
+
+use std::net::{SocketAddr, TcpStream};
+use std::time::{Duration, UNIX_EPOCH};
+
+use pgwire::StartupState;
+use scram::Transport;
+
+use crate::channel::tls_with;
+use crate::clock::is_usable;
+use crate::connection::Connection;
+use crate::inbox::{copied, front};
+use crate::judge::{Judge, Shown};
+use crate::leaf::ruled;
+use crate::sealing::{protocol_fits, ssl_answer, while_opening};
+use crate::wire::{Deadline, Link, Stream, connect, part_with, read_clear, refill, send, send_clear};
+use crate::{
+    ChannelBinding, Event, Failure, Inbox, LOGIN_BUDGET, OpenFault, Passage, Stage, TlsStart, nonce_text, pass,
+};
+
+/// How TLS is used.
+#[derive(Copy, Clone)]
+pub struct Tls<'a, J> {
+    /// What the server is told about its name. The judge has to compare the name with the certificate, and this doesn't.
+    pub server: handshake::Server<'a>,
+    pub judge: &'a J,
+    pub binding: ChannelBinding,
+    pub start: TlsStart,
+}
+
+/// Whether a connection has TLS. There is no setting that tries it and goes on without.
+#[derive(Copy, Clone)]
+pub enum Security<'a, J> {
+    InTheClear,
+    WithTls(Tls<'a, J>),
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn left_of(deadline: Deadline) -> Result<Duration, OpenFault> {
+    match deadline.left() {
+        Ok(left) => return Ok(left),
+        Err(failure) => return Err(OpenFault::Plain(failure)),
+    }
+}
+
+/// Asks for TLS in the clear. After `Ok`, exactly one byte was read, and what comes next is for TLS alone.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn ask(stream: &mut TcpStream, deadline: Deadline) -> Result<(), OpenFault> {
+    if let Err(failure) = send_clear(stream, &pgwire::SSL_REQUEST, deadline) {
+        return Err(OpenFault::Plain(failure));
+    }
+    // There is room for a second byte, so that one that came along is seen.
+    let mut answer = [0u8; 2];
+    match read_clear(stream, &mut answer, deadline, None, true) {
+        Err(failure) => return Err(OpenFault::Plain(failure)),
+        Ok(count) => match ssl_answer(front(&answer, count)) {
+            None => return Ok(()),
+            Some(fault) => return Err(fault),
+        },
+    }
+}
+
+/// Brings TLS up on a socket on which nothing was said yet. The answer has the hash that a login can be bound to, if the
+/// server's certificate has one.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn seal<J: Judge>(
+    stream: TcpStream,
+    place: SocketAddr,
+    tls: &Tls<'_, J>,
+    deadline: Deadline,
+) -> Result<(Link, Option<Vec<u8>>), OpenFault> {
+    let mut stream = stream;
+    if let TlsStart::AskFirst = tls.start {
+        ask(&mut stream, deadline)?;
+    }
+    let Ok(since) = UNIX_EPOCH.try_elapsed() else {
+        return Err(OpenFault::Plain(Failure::NoClock));
+    };
+    let protocols = [copied(b"postgresql")];
+    let hello = tlslink::Hello {
+        server: tls.server,
+        protocols: &protocols,
+        session: tlslink::Session::Fresh,
+        limits: handshake::standard_limits(),
+    };
+    let pending = match tlslink::begin(stream, &hello, left_of(deadline)?) {
+        Ok(pending) => pending,
+        Err(failure) => return Err(while_opening(failure)),
+    };
+    let mut certificates: Vec<Vec<u8>> = Vec::new();
+    while let Some(der) = pending.certificate(certificates.len()) {
+        certificates.push(copied(der));
+    }
+    let said = tls.judge.judge(&Shown { certificates: &certificates, place, now: since.as_secs() });
+    let (verdict, kept) = ruled(said, &certificates);
+    // If it is a refusal, the server is told so with an alert.
+    let came = pending.judge(verdict, left_of(deadline)?);
+    let end_point = kept?;
+    let sealed = match came {
+        Ok(sealed) => sealed,
+        Err(failure) => return Err(while_opening(failure)),
+    };
+    let fits = protocol_fits(tls.start, sealed.protocol());
+    let link = Link { stream: Stream::Sealed(sealed), inbox: Inbox::new() };
+    if !fits {
+        part_with(link);
+        return Err(OpenFault::WrongProtocol);
+    }
+    Ok((link, end_point))
+}
+
+/// The login on a connection that is there. The answer is whether it was bound to the server's certificate.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn enter(
+    link: &mut Link,
+    startup: &[u8],
+    nonce: &[u8],
+    password: &[u8],
+    wish: ChannelBinding,
+    transport: Transport<'_>,
+    deadline: Deadline,
+    events: &mut Vec<Event>,
+) -> Result<bool, OpenFault> {
+    if let Err(failure) = send(link, startup, deadline) {
+        return Err(OpenFault::Plain(failure));
+    }
+    let mut now = Stage::Unmet(StartupState::Asked);
+    let mut left = LOGIN_BUDGET;
+    loop {
+        match pass(now, wish, transport, left, nonce, password, &mut link.inbox, events) {
+            Passage::Linger(same) => {
+                now = same;
+                if let Err(failure) = refill(link, deadline, None) {
+                    return Err(OpenFault::Plain(failure));
+                }
+            }
+            Passage::Respond(after, rest, bytes) => {
+                now = after;
+                left = rest;
+                // `send` looks at the clock only if there is something to send.
+                left_of(deadline)?;
+                if let Err(failure) = send(link, &bytes, deadline) {
+                    return Err(OpenFault::Plain(failure));
+                }
+            }
+            Passage::Through(is_bound) => return Ok(is_bound),
+            Passage::Barred(fault) => return Err(fault),
+        }
+    }
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn open_with<J: Judge>(
+    address: &str,
+    user: &[u8],
+    database: &[u8],
+    application: &[u8],
+    password: &[u8],
+    security: &Security<'_, J>,
+    timeout: Duration,
+    events: &mut Vec<Event>,
+) -> Result<Connection, OpenFault> {
+    if !is_usable(timeout) {
+        return Err(OpenFault::Plain(Failure::ZeroTimeout));
+    }
+    let startup = match pgwire::startup(user, database, application) {
+        Ok(bytes) => bytes,
+        Err(why) => return Err(OpenFault::Plain(Failure::Unwritable(why))),
+    };
+    let Ok(random) = random::array::<24>() else {
+        return Err(OpenFault::Plain(Failure::NoRandomness));
+    };
+    let Some(nonce) = nonce_text(&random) else {
+        return Err(OpenFault::Plain(Failure::NoRandomness));
+    };
+    let deadline = match Deadline::new(timeout) {
+        Ok(deadline) => deadline,
+        Err(failure) => return Err(OpenFault::Plain(failure)),
+    };
+    let (stream, place) = match connect(address, deadline) {
+        Ok(found) => found,
+        Err(failure) => return Err(OpenFault::Plain(failure)),
+    };
+    let mut link;
+    let entered;
+    match security {
+        Security::InTheClear => {
+            link = Link { stream: Stream::Clear(stream), inbox: Inbox::new() };
+            let wish = ChannelBinding::PreferBound;
+            entered = enter(&mut link, &startup, &nonce, password, wish, Transport::Plaintext, deadline, events);
+        }
+        Security::WithTls(tls) => {
+            let (sealed, end_point) = seal(stream, place, tls, deadline)?;
+            link = sealed;
+            let transport = tls_with(&end_point);
+            entered = enter(&mut link, &startup, &nonce, password, tls.binding, transport, deadline, events);
+        }
+    }
+    match entered {
+        Ok(is_bound) => return Ok(Connection::opened(link, timeout, place, events, is_bound)),
+        Err(fault) => {
+            part_with(link);
+            return Err(fault);
+        }
+    }
+}
+
+/// Opens a session with TLS or without. The first part of the answer has what came during the login, also if it failed.
+///
+/// `address`, `timeout` and the texts are as in `login`, and the timeout is for the handshake as well. Over TLS nothing is
+/// sent in the clear but the SSLRequest. `ChannelBinding` says when the login is bound to the server's certificate.
+///
+/// Without TLS this is `login`, except that a server is refused that offers SCRAM-SHA-256-PLUS there: that is an offer
+/// from which somebody took the TLS away.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn open<J: Judge>(
+    address: &str,
+    user: &[u8],
+    database: &[u8],
+    application: &[u8],
+    password: &[u8],
+    security: &Security<'_, J>,
+    timeout: Duration,
+) -> (Vec<Event>, Result<Connection, OpenFault>) {
+    let mut events = Vec::new();
+    let came = open_with(address, user, database, application, password, security, timeout, &mut events);
+    (events, came)
+}

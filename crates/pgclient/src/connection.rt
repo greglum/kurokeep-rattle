@@ -1,31 +1,20 @@
-//! The unconfined shell: a socket, a clock, and the loops that pass what comes to the total functions.
-//!
-//! Nothing here is proved but that it has no undefined behavior and doesn't panic. The README says what to check by
-//! reading.
+//! The unconfined shell, part two: a login without TLS, a session, and the loops that pass what comes to the total functions.
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::time::{Duration, Instant};
+use std::net::SocketAddr;
+use std::time::Duration;
 
 use pgwire::{ExtendedState, IdleState, Request, SimpleState};
 
-use crate::clock::{is_usable, share, time_left, wait_for};
-use crate::endings::{after_message, ended, is_fatal, read_failure, settled, write_failure};
-use crate::inbox::{front, past};
+use crate::cancel::CancelKey;
+use crate::clock::is_usable;
+use crate::endings::{after_message, ended, is_fatal, settled};
+use crate::sealing::key_of;
 use crate::trace::line;
+use crate::wire::{Deadline, Link, Stream, connect, part_with, refill, send};
 use crate::{
     Admission, Advance, Answer, Batch, Budget, DEFAULT_BUDGET, End, Event, Failure, Inbox, LOGIN_BUDGET, Line, Login,
     Machine, Trace, Track, admit, nonce_text, pursue,
 };
-
-/// A socket, and what came from it and was not used yet. The two are dropped together.
-#[derive(Drop)]
-#[partial]
-#[never_panics]
-struct Link {
-    stream: TcpStream,
-    inbox: Inbox,
-}
 
 /// A session with a server that was verified.
 ///
@@ -38,117 +27,8 @@ pub struct Connection {
     timeout: Duration,
     budget: Budget,
     trace: Trace,
-}
-
-/// When a call began, and how long all of it may take.
-#[derive(Copy, Clone)]
-struct Deadline {
-    start: Instant,
-    allowed: Duration,
-}
-
-impl Deadline {
-    #[partial]
-    #[never_panics]
-    #[unconfined]
-    fn new(allowed: Duration) -> Result<Deadline, Failure> {
-        match Instant::try_now() {
-            Ok(start) => return Ok(Deadline { start, allowed }),
-            Err(_) => return Err(Failure::NoClock),
-        }
-    }
-
-    /// How much time is left, which is never nothing.
-    #[partial]
-    #[never_panics]
-    #[unconfined]
-    fn left(self) -> Result<Duration, Failure> {
-        let Ok(now) = Instant::try_now() else {
-            return Err(Failure::NoClock);
-        };
-        match time_left(self.allowed, now.saturating_duration_since(self.start)) {
-            Some(left) => return Ok(left),
-            None => return Err(Failure::TimedOut),
-        }
-    }
-}
-
-/// Tries the addresses that the name stands for, in the order of the system. Each gets an equal share of the time that
-/// is left when its turn comes: see `share`. To look up the name takes its own time, which the deadline doesn't cut
-/// short.
-#[partial]
-#[never_panics]
-#[unconfined]
-fn connect(address: &str, deadline: Deadline) -> Result<TcpStream, Failure> {
-    let Ok(found) = address.to_socket_addrs() else {
-        return Err(Failure::NotConnected);
-    };
-    let mut places: Vec<SocketAddr> = Vec::new();
-    for place in found {
-        places.push(place);
-    }
-    let mut untried = places.len();
-    for place in places {
-        let wait = share(deadline.left()?, untried);
-        untried = untried.saturating_sub(1);
-        if let Ok(stream) = TcpStream::connect_timeout(&place, wait) {
-            // Without it, small messages may wait for each other. That is slow, and nothing worse.
-            let _ = stream.set_nodelay(true);
-            return Ok(stream);
-        }
-    }
-    // Out of time, or refused.
-    deadline.left()?;
-    Err(Failure::NotConnected)
-}
-
-/// Reads once, and once more after a signal.
-#[partial]
-#[never_panics]
-#[unconfined]
-fn refill(link: &mut Link, deadline: Deadline, quiet: Option<Duration>) -> Result<(), Failure> {
-    let mut chunk = [0u8; 65536];
-    loop {
-        let wait = wait_for(deadline.left()?, quiet, link.inbox.waiting().len() == 0);
-        if link.stream.set_read_timeout(Some(wait)).is_err() {
-            return Err(Failure::TimeoutRefused);
-        }
-        match link.stream.read(&mut chunk) {
-            Ok(0) => return Err(Failure::Ended),
-            Ok(count) => {
-                link.inbox.put(front(&chunk, count));
-                return Ok(());
-            }
-            Err(error) => {
-                if let Some(failure) = read_failure(error.kind()) {
-                    return Err(failure);
-                }
-            }
-        }
-    }
-}
-
-/// Sends all the bytes, or fails.
-#[partial]
-#[never_panics]
-#[unconfined]
-fn send(link: &mut Link, bytes: &[u8], deadline: Deadline) -> Result<(), Failure> {
-    let mut rest = bytes;
-    while rest.len() > 0 {
-        if link.stream.set_write_timeout(Some(deadline.left()?)).is_err() {
-            return Err(Failure::TimeoutRefused);
-        }
-        match link.stream.write(rest) {
-            Ok(0) => return Err(Failure::WriteFailed),
-            Ok(count) => rest = past(rest, count),
-            Err(error) => {
-                if let Some(failure) = write_failure(error.kind()) {
-                    return Err(failure);
-                }
-            }
-        }
-    }
-    Ok(())
+    cancel_key: Option<CancelKey>,
+    is_bound: bool,
 }
 
 /// The login itself. `events` gets what came, also if it fails.
@@ -163,7 +43,7 @@ fn log_in(
     password: &[u8],
     timeout: Duration,
     events: &mut Vec<Event>,
-) -> Result<Link, Failure> {
+) -> Result<(Link, SocketAddr), Failure> {
     if !is_usable(timeout) {
         return Err(Failure::ZeroTimeout);
     }
@@ -178,7 +58,8 @@ fn log_in(
         return Err(Failure::NoRandomness);
     };
     let deadline = Deadline::new(timeout)?;
-    let mut link = Link { stream: connect(address, deadline)?, inbox: Inbox::new() };
+    let (stream, place) = connect(address, deadline)?;
+    let mut link = Link { stream: Stream::Clear(stream), inbox: Inbox::new() };
     send(&mut link, &hello, deadline)?;
     let mut now = Login::new();
     let mut left = LOGIN_BUDGET;
@@ -195,13 +76,13 @@ fn log_in(
                 deadline.left()?;
                 send(&mut link, &bytes, deadline)?;
             }
-            Admission::Admitted => return Ok(link),
+            Admission::Admitted => return Ok((link, place)),
             Admission::Rejected(failure) => return Err(failure),
         }
     }
 }
 
-/// Opens a session. The answer has what came until it was open, or until it failed.
+/// Opens a session without TLS. The answer has what came until it was open, or until it failed. `open` is for TLS.
 ///
 /// The server has to know the password: whatever asks for less than SCRAM-SHA-256 is refused. `timeout` is for the
 /// whole login, and then for each whole call, until `set_timeout` changes it.
@@ -218,8 +99,8 @@ pub fn login(
 ) -> (Option<Connection>, Answer) {
     let mut events = Vec::new();
     match log_in(address, user, database, application, password, timeout, &mut events) {
-        Ok(link) => {
-            let connection = Connection { link: Some(link), timeout, budget: DEFAULT_BUDGET, trace: Trace::new() };
+        Ok((link, place)) => {
+            let connection = Connection::opened(link, timeout, place, &events, false);
             return (Some(connection), Answer { events, end: End::ReadyAgain });
         }
         Err(failure) => return (None, Answer { events, end: End::Broke(failure) }),
@@ -266,6 +147,21 @@ fn unsent(failure: Failure) -> Answer {
 }
 
 impl Connection {
+    /// A session whose login is done. `events` is what came during it.
+    #[partial]
+    #[never_panics]
+    pub(crate) fn opened(link: Link, timeout: Duration, place: SocketAddr, events: &[Event], is_bound: bool) -> Connection {
+        let was_sealed = match &link.stream {
+            Stream::Clear(_) => false,
+            Stream::Sealed(_) => true,
+        };
+        let cancel_key = match key_of(events) {
+            Some(key) => Some(CancelKey::new(place, key, was_sealed)),
+            None => None,
+        };
+        Connection { link: Some(link), timeout, budget: DEFAULT_BUDGET, trace: Trace::new(), cancel_key, is_bound }
+    }
+
     /// The only way to the socket. The link is taken out first, and put back only if it can still be used.
     #[partial]
     #[never_panics]
@@ -298,7 +194,9 @@ impl Connection {
             &mut self.trace,
         );
         let end = settled(quiet.is_some(), link.inbox.waiting().len() == 0, ended(came));
-        if !is_fatal(end) {
+        if is_fatal(end) {
+            part_with(link);
+        } else {
             self.link = Some(link);
         }
         Answer { events, end }
@@ -356,6 +254,19 @@ impl Connection {
         let answer = self.exchange(&pgwire::TERMINATE, &[], &[], Machine::Idle(IdleState::IdleReady), None);
         self.link = None;
         answer
+    }
+
+    /// What `cancel` needs, for another thread to use while this one waits. It is the same for the whole session. `None` if
+    /// the server gave no key.
+    #[total]
+    pub fn cancel_key(&self) -> Option<CancelKey> {
+        self.cancel_key
+    }
+
+    /// Whether the login was bound to the server's certificate, with SCRAM-SHA-256-PLUS.
+    #[total]
+    pub fn is_bound(&self) -> bool {
+        self.is_bound
     }
 
     /// Whether an earlier call closed it. A server that closed its side since then is noticed only by the next call.

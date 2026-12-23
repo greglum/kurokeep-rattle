@@ -54,6 +54,7 @@ An encoder returns exactly the bytes that the specification says, or an error. I
 | --- | --- |
 | `startup(user, database, application)` | StartupMessage with version 196608, `client_encoding` UTF8 and `bytea_output` hex |
 | `SSL_REQUEST` | SSLRequest. The server's answer is one byte, `S` or `N`, and not a message |
+| `cancel_request(process, secret)` | CancelRequest, for a connection of its own. There is no answer |
 | `password`, `sasl_initial_response`, `sasl_response` | the three messages with the type `p` |
 | `query` | Query |
 | `parse`, `bind`, `describe`, `close`, `execute` | the extended query. `None` among the values of `bind` is NULL |

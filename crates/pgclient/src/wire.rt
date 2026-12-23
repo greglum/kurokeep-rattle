@@ -1,0 +1,212 @@
+//! The unconfined shell, part one: a socket with TLS or without, and a clock. `connection`, `opening` and `cancel` are the
+//! other parts.
+//!
+//! Nothing here is proved but that it has no undefined behavior and doesn't panic. The README says what to check by
+//! reading.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::time::{Duration, Instant};
+
+use tlslink::Received;
+
+use crate::clock::{share, time_left, wait_for};
+use crate::endings::{read_failure, write_failure};
+use crate::inbox::{front, past};
+use crate::sealing::{while_reading, while_writing};
+use crate::{Failure, Inbox};
+
+/// What the messages go over.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub enum Stream {
+    Clear(TcpStream),
+    /// `tlslink` has the socket, and nobody else reads from it or writes to it.
+    Sealed(tlslink::Link),
+}
+
+/// A stream, and what came from it and was not used yet. The two are dropped together.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub struct Link {
+    pub stream: Stream,
+    pub inbox: Inbox,
+}
+
+/// When a call began, and how long all of it may take.
+#[derive(Copy, Clone)]
+pub struct Deadline {
+    start: Instant,
+    allowed: Duration,
+}
+
+impl Deadline {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn new(allowed: Duration) -> Result<Deadline, Failure> {
+        match Instant::try_now() {
+            Ok(start) => return Ok(Deadline { start, allowed }),
+            Err(_) => return Err(Failure::NoClock),
+        }
+    }
+
+    /// How much time is left, which is never nothing.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn left(self) -> Result<Duration, Failure> {
+        let Ok(now) = Instant::try_now() else {
+            return Err(Failure::NoClock);
+        };
+        match time_left(self.allowed, now.saturating_duration_since(self.start)) {
+            Some(left) => return Ok(left),
+            None => return Err(Failure::TimedOut),
+        }
+    }
+}
+
+/// Tries the addresses that the name stands for, in the order of the system. Each gets an equal share of the time that
+/// is left when its turn comes: see `share`. To look up the name takes its own time, which the deadline doesn't cut
+/// short.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn connect(address: &str, deadline: Deadline) -> Result<(TcpStream, SocketAddr), Failure> {
+    let Ok(found) = address.to_socket_addrs() else {
+        return Err(Failure::NotConnected);
+    };
+    let mut places: Vec<SocketAddr> = Vec::new();
+    for place in found {
+        places.push(place);
+    }
+    let mut untried = places.len();
+    for place in places {
+        let wait = share(deadline.left()?, untried);
+        untried = untried.saturating_sub(1);
+        if let Ok(stream) = connect_to(place, wait) {
+            return Ok((stream, place));
+        }
+    }
+    // Out of time, or refused.
+    deadline.left()?;
+    Err(Failure::NotConnected)
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn connect_to(place: SocketAddr, wait: Duration) -> Result<TcpStream, Failure> {
+    let Ok(stream) = TcpStream::connect_timeout(&place, wait) else {
+        return Err(Failure::NotConnected);
+    };
+    // Without it, small messages may wait for each other. That is slow, and nothing worse.
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
+/// Reads once, and once more after a signal, and says how many bytes came. There is at least one.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn read_clear(
+    stream: &mut TcpStream,
+    chunk: &mut [u8],
+    deadline: Deadline,
+    quiet: Option<Duration>,
+    is_empty: bool,
+) -> Result<usize, Failure> {
+    loop {
+        let wait = wait_for(deadline.left()?, quiet, is_empty);
+        if stream.set_read_timeout(Some(wait)).is_err() {
+            return Err(Failure::TimeoutRefused);
+        }
+        match stream.read(chunk) {
+            Ok(0) => return Err(Failure::Ended),
+            Ok(count) => return Ok(count),
+            Err(error) => {
+                if let Some(failure) = read_failure(error.kind()) {
+                    return Err(failure);
+                }
+            }
+        }
+    }
+}
+
+/// Sends all the bytes, or fails.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn send_clear(stream: &mut TcpStream, bytes: &[u8], deadline: Deadline) -> Result<(), Failure> {
+    let mut rest = bytes;
+    while rest.len() > 0 {
+        if stream.set_write_timeout(Some(deadline.left()?)).is_err() {
+            return Err(Failure::TimeoutRefused);
+        }
+        match stream.write(rest) {
+            Ok(0) => return Err(Failure::WriteFailed),
+            Ok(count) => rest = past(rest, count),
+            Err(error) => {
+                if let Some(failure) = write_failure(error.kind()) {
+                    return Err(failure);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Puts what comes next into the inbox. Over TLS, a part of a record isn't there yet, so it counts as nothing.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn refill(link: &mut Link, deadline: Deadline, quiet: Option<Duration>) -> Result<(), Failure> {
+    let is_empty = link.inbox.waiting().len() == 0;
+    match &mut link.stream {
+        Stream::Clear(stream) => {
+            let mut chunk = [0u8; 65536];
+            let count = read_clear(stream, &mut chunk, deadline, quiet, is_empty)?;
+            link.inbox.put(front(&chunk, count));
+            return Ok(());
+        }
+        Stream::Sealed(tls) => match tls.read(wait_for(deadline.left()?, quiet, is_empty)) {
+            Ok(Received::Content(bytes)) => {
+                link.inbox.put(&bytes);
+                return Ok(());
+            }
+            Ok(Received::Closed) => return Err(Failure::Ended),
+            Err(failure) => return Err(while_reading(failure)),
+        },
+    }
+}
+
+/// Sends all the bytes, or fails. If there are none, it does nothing.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn send(link: &mut Link, bytes: &[u8], deadline: Deadline) -> Result<(), Failure> {
+    if bytes.len() == 0 {
+        return Ok(());
+    }
+    match &mut link.stream {
+        Stream::Clear(stream) => return send_clear(stream, bytes, deadline),
+        Stream::Sealed(tls) => match tls.write(bytes, deadline.left()?) {
+            Ok(()) => return Ok(()),
+            Err(failure) => return Err(while_writing(failure)),
+        },
+    }
+}
+
+/// Drops the link. Over TLS the server is told so first (close_notify), if the system takes that at once.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn part_with(link: Link) {
+    let Link { stream, inbox: _ } = link;
+    if let Stream::Sealed(tls) = stream {
+        let mut tls = tls;
+        let _ = tls.close(Duration::from_millis(1));
+    }
+}

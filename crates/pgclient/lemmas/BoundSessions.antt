@@ -1,0 +1,228 @@
+-- Sessions, for a login that may be bound: what the server has to have sent if the session is open. The server's messages
+-- are any.
+
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Result, Some, [], cond, false, inl, inr, refl, true, ℕ, ⊤, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from Rattle.base64.specs use encode
+from Rattle.pgclient.specs.Channel use choose, is_end_point
+from Rattle.pgclient.specs.Lemmas.Channels use required_or_nothing
+from Rattle.pgclient.specs.Lemmas.Sessions use Finishes, History, finishes, onward, run
+from Rattle.pgclient.specs.Login use login_step
+from Rattle.pgclient.specs.Stages use begun, first_bound, halted, lifted, responded, stage_step, written
+from Rattle.pgclient.specs.Views use parts
+from Rattle.pgclient.types use
+    BadNonce, Challenged, ChannelBinding, Entered, Halt, Login, LoginStep, Offered, Onward, Open, Past, Proceed,
+    RequireBound, Stage, StageStep, Stop, Unmet
+from Rattle.pgwire.specs.Decoding use part
+from Rattle.pgwire.specs.Frontend use sasl_initial_response, sasl_response
+from Rattle.pgwire.types use
+    Asked, AuthenticationSasl, AuthenticationSaslContinue, AuthenticationSaslFinal, EncodeError, Message, NoticeResponse,
+    SaslAnswered, SaslStarted, StartupState
+from Rattle.scram.specs.Binding use mechanism_of, respond_bound, start_bound
+from Rattle.scram.specs.Exchange use finish
+from Rattle.scram.specs.Keys use auth_message, salted_password, server_signature
+from Rattle.scram.specs.Lemmas.Bound use authenticated_end_point
+from Rattle.scram.specs.Lemmas.Theorems use Challenge
+from Rattle.scram.specs.Messages use client_first_bare, read_server_first
+from Rattle.scram.specs.Syntax use is_nonce
+from Rattle.scram.types use Binding, Error, Limits, NotOffered, Refusal, ServerEndPoint, TlsWithBinding, Transport, Unsupported
+from RattleOwnership.References use RefValue
+from std.Path use ap, subst, sym, ◌∙◌
+from text.TextBytes use bytes
+
+-- ---- What is claimed
+
+abbrev pub onward_from : StageStep → (Stage → StageStep) → StageStep
+onward_from (Onward after _) rest = rest after
+onward_from (Entered is_bound) _ = Entered is_bound
+onward_from (Halt fault) _ = Halt fault
+
+-- Where a login is after these messages.
+abbrev pub run_stages : ChannelBinding → Transport → Limits → (nonce password : List ℕ) → History → Stage → StageStep
+run_stages _ _ _ _ _ [] now = Onward now []
+run_stages wish transport limits nonce password ((input, message) ∷ rest) now =
+  onward_from (stage_step now wish transport limits nonce password input message)
+    (run_stages wish transport limits nonce password rest)
+
+-- Notices, and then the server's first message of SCRAM. The client's answer to it says `binding`, and the server finishes
+-- with the signature that goes with that answer.
+abbrev pub AnswersBound : Limits → (nonce password : List ℕ) → Binding → History → Type 0
+AnswersBound limits nonce password binding ((_, NoticeResponse _) ∷ rest) =
+  AnswersBound limits nonce password binding rest
+AnswersBound limits nonce password binding ((input, AuthenticationSaslContinue span) ∷ rest) =
+  (signature last : List ℕ)
+    × (respond_bound (start_bound [] nonce binding).0 password (part input span) limits ≡ Ok (signature, last))
+    × Finishes signature rest
+AnswersBound _ _ _ _ _ = ⊥
+
+-- Notices, and then an offer from which the client chose `binding`, and then the exchange with it.
+abbrev pub AuthenticatesBound : ChannelBinding → Transport → Limits → (nonce password : List ℕ) → (is_bound : Bool)
+    → History → Type 0
+AuthenticatesBound wish transport limits nonce password is_bound ((_, NoticeResponse _) ∷ rest) =
+  AuthenticatesBound wish transport limits nonce password is_bound rest
+AuthenticatesBound wish transport limits nonce password is_bound ((input, AuthenticationSasl spans) ∷ rest) =
+  (binding : Binding) × (choose wish transport (parts input spans) ≡ Ok binding) × (is_end_point binding ≡ is_bound)
+    × AnswersBound limits nonce password binding rest
+AuthenticatesBound _ _ _ _ _ _ _ = ⊥
+
+-- ---- The proof
+
+-- From the client's proof on, it is a login as in Sessions.
+past_step : (later : Stage → StageStep) (goes_on : Login → LoginStep) (is_bound came : Bool)
+    → ((after : Login) → later (Past after is_bound) ≡ Entered came → (goes_on after ≡ Open) × (is_bound ≡ came))
+    → (step : LoginStep) → onward_from (lifted is_bound step) later ≡ Entered came
+    → (onward step goes_on ≡ Open) × (is_bound ≡ came)
+past_step later goes_on is_bound came others (Proceed after bytes) e = others after e
+past_step later goes_on is_bound came others Open e = (refl, cc only e)
+past_step later goes_on is_bound came others (Stop fault) e = absurd (cc only e)
+
+past_is_run : (wish : ChannelBinding) (transport : Transport) (limits : Limits) (nonce password : List ℕ)
+    → (history : History) (now : Login) (is_bound came : Bool)
+    → run_stages wish transport limits nonce password history (Past now is_bound) ≡ Entered came
+    → (run limits nonce password history now ≡ Open) × (is_bound ≡ came)
+past_is_run wish transport limits nonce password [] now is_bound came h = absurd (cc only h)
+past_is_run wish transport limits nonce password ((input, message) ∷ rest) now is_bound came h =
+  past_step (run_stages wish transport limits nonce password rest) (run limits nonce password rest) is_bound came
+    (λ after e. past_is_run wish transport limits nonce password rest after is_bound came e)
+    (login_step now limits nonce password input message) h
+
+after_written : (stage : Stage) (bytes : Result (List ℕ) EncodeError) (rest : Stage → StageStep) (came : Bool)
+    → onward_from (written stage bytes) rest ≡ Entered came → rest stage ≡ Entered came
+after_written stage (Err why) rest came h = absurd (cc only h)
+after_written stage (Ok bytes) rest came h = h
+
+pub answers_bound : (wish : ChannelBinding) (transport : Transport) (limits : Limits) (nonce password : List ℕ)
+    → (binding : Binding) (history : History) (is_bound came : Bool)
+    → run_stages wish transport limits nonce password history
+        (Offered SaslStarted (start_bound [] nonce binding).0 is_bound)
+      ≡ Entered came
+    → AnswersBound limits nonce password binding history × (is_bound ≡ came)
+answers_bound wish transport limits nonce password binding [] is_bound came h = absurd (cc only h)
+answers_bound wish transport limits nonce password binding ((input, NoticeResponse fields) ∷ rest) is_bound came h =
+  answers_bound wish transport limits nonce password binding rest is_bound came h
+answers_bound wish transport limits nonce password binding ((input, AuthenticationSaslContinue span) ∷ rest) is_bound
+    came h =
+    go (respond_bound (start_bound [] nonce binding).0 password (part input span) limits) refl h
+  where
+    onwards : Stage → StageStep
+    onwards = run_stages wish transport limits nonce password rest
+
+    go : (answer : Result (List ℕ × List ℕ) Error)
+        → respond_bound (start_bound [] nonce binding).0 password (part input span) limits ≡ answer
+        → onward_from (responded SaslAnswered is_bound answer) onwards ≡ Entered came
+        → ((signature last : List ℕ)
+            × (respond_bound (start_bound [] nonce binding).0 password (part input span) limits ≡ Ok (signature, last))
+            × Finishes signature rest)
+          × (is_bound ≡ came)
+    go (Err why) is e = absurd (cc only e)
+    go (Ok (signature, last)) is e =
+      let now : Login = record { wire = SaslAnswered; server = Challenged signature } in
+      let done = past_is_run wish transport limits nonce password rest now is_bound came
+            (after_written (Past now is_bound) (sasl_response last) onwards came e) in
+      ((signature, last, is, finishes limits nonce password signature rest done.0), done.1)
+answers_bound wish transport limits nonce password binding ((input, message) ∷ rest) is_bound came h = grind_qf
+
+-- A session is open only if the server went through the whole exchange that the client chose from its offer, and `finish`
+-- accepted its last message. The flag that the caller gets says whether that exchange was bound.
+pub opens_only_as_chosen : (wish : ChannelBinding) (transport : Transport) (limits : Limits) (nonce password : List ℕ)
+    → (history : History) (came : Bool)
+    → run_stages wish transport limits nonce password history (Unmet Asked) ≡ Entered came
+    → AuthenticatesBound wish transport limits nonce password came history
+opens_only_as_chosen wish transport limits nonce password [] came h = absurd (cc only h)
+opens_only_as_chosen wish transport limits nonce password ((input, NoticeResponse fields) ∷ rest) came h =
+  opens_only_as_chosen wish transport limits nonce password rest came h
+opens_only_as_chosen wish transport limits nonce password ((input, AuthenticationSasl spans) ∷ rest) came h =
+    go (choose wish transport (parts input spans)) refl h
+  where
+    onwards : Stage → StageStep
+    onwards = run_stages wish transport limits nonce password rest
+
+    with_nonce : (binding : Binding) (is_good : Bool)
+        → onward_from (cond is_good (first_bound SaslStarted binding (start_bound [] nonce binding)) (halted BadNonce))
+            onwards
+          ≡ Entered came
+        → AnswersBound limits nonce password binding rest × (is_end_point binding ≡ came)
+    with_nonce binding false e = absurd (cc only e)
+    with_nonce binding true e =
+      answers_bound wish transport limits nonce password binding rest (is_end_point binding) came
+        (after_written (Offered SaslStarted (start_bound [] nonce binding).0 (is_end_point binding))
+          (sasl_initial_response (mechanism_of binding) (Some (start_bound [] nonce binding).1)) onwards came e)
+
+    go : (chosen : Result Binding Refusal) → choose wish transport (parts input spans) ≡ chosen
+        → onward_from (begun SaslStarted nonce chosen) onwards ≡ Entered came
+        → (binding : Binding) × (choose wish transport (parts input spans) ≡ Ok binding)
+          × (is_end_point binding ≡ came) × AnswersBound limits nonce password binding rest
+    go (Err why) is e = absurd (cc only e)
+    go (Ok binding) is e =
+      let r = with_nonce binding (is_nonce nonce) e in
+      (binding, is, r.1, r.0)
+opens_only_as_chosen wish transport limits nonce password ((input, message) ∷ rest) came h = grind_qf
+
+-- ---- Who requires binding
+
+-- What the server signs with the password's keys: both nonces, and `c=` with the hash that this client saw.
+abbrev pub signed_with : (nonce password server_first : List ℕ) (hash : List ℕ) → Challenge → List ℕ
+signed_with nonce password server_first hash got =
+  bytes "v="
+    ++ encode
+        (server_signature (salted_password password got.1 got.2)
+          (auth_message (client_first_bare [] nonce) server_first
+            (bytes "c=" ++ encode (bytes "p=tls-server-end-point,," ++ hash) ++ bytes ",r=" ++ got.0)))
+
+abbrev pub EndsWith : (last : List ℕ) → History → Type 0
+EndsWith last ((_, NoticeResponse _) ∷ rest) = EndsWith last rest
+EndsWith last ((input, AuthenticationSaslFinal span) ∷ _) = part input span ≡ last
+EndsWith _ _ = ⊥
+
+abbrev pub SignsHash : Limits → (nonce password hash : List ℕ) → History → Type 0
+SignsHash limits nonce password hash ((_, NoticeResponse _) ∷ rest) = SignsHash limits nonce password hash rest
+SignsHash limits nonce password hash ((input, AuthenticationSasl _) ∷ rest) = SignsHash limits nonce password hash rest
+SignsHash limits nonce password hash ((input, AuthenticationSaslContinue span) ∷ rest) =
+  (got : Challenge) × (read_server_first limits nonce (part input span) ≡ Ok got)
+    × EndsWith (signed_with nonce password (part input span) hash got) rest
+SignsHash _ _ _ _ _ = ⊥
+
+ends_signed : (nonce password server_first signature last : List ℕ) (hash : RefValue (List ℕ)) (limits : Limits)
+    → (history : History)
+    → respond_bound (start_bound [] nonce (ServerEndPoint hash)).0 password server_first limits ≡ Ok (signature, last)
+    → Finishes signature history
+    → (got : Challenge) × (read_server_first limits nonce server_first ≡ Ok got)
+      × EndsWith (signed_with nonce password server_first hash.now got) history
+ends_signed nonce password server_first signature last hash limits [] is f = absurd f
+ends_signed nonce password server_first signature last hash limits ((input, NoticeResponse fields) ∷ rest) is f =
+  ends_signed nonce password server_first signature last hash limits rest is f
+ends_signed nonce password server_first signature last hash limits ((input, AuthenticationSaslFinal span) ∷ rest) is f =
+  authenticated_end_point [] nonce password server_first (part input span) hash limits signature last is f
+ends_signed nonce password server_first signature last hash limits ((input, message) ∷ rest) is f = grind_qf
+
+answer_signed : (nonce password : List ℕ) (hash : RefValue (List ℕ)) (limits : Limits) (history : History)
+    → AnswersBound limits nonce password (ServerEndPoint hash) history → SignsHash limits nonce password hash.now history
+answer_signed nonce password hash limits [] a = absurd a
+answer_signed nonce password hash limits ((input, NoticeResponse fields) ∷ rest) a =
+  answer_signed nonce password hash limits rest a
+answer_signed nonce password hash limits ((input, AuthenticationSaslContinue span) ∷ rest) a =
+  ends_signed nonce password (part input span) a.0 a.1 hash limits rest a.2 a.3
+answer_signed nonce password hash limits ((input, message) ∷ rest) a = grind_qf
+
+-- Then a session is open only over TLS with a certificate that has a hash, and only if the server's last message is the
+-- signature of an AuthMessage with exactly this hash. Somebody in the middle who shows another certificate would have to
+-- know the password's keys.
+pub required_signs_the_hash : (transport : Transport) (limits : Limits) (nonce password : List ℕ) (history : History)
+    → (came : Bool)
+    → run_stages RequireBound transport limits nonce password history (Unmet Asked) ≡ Entered came
+    → (hash : RefValue (List ℕ)) × (transport ≡ TlsWithBinding hash) × (came ≡ true)
+      × SignsHash limits nonce password hash.now history
+required_signs_the_hash transport limits nonce password history came h =
+    from_offer history (opens_only_as_chosen RequireBound transport limits nonce password history came h)
+  where
+    from_offer : (past : History) → AuthenticatesBound RequireBound transport limits nonce password came past
+        → (hash : RefValue (List ℕ)) × (transport ≡ TlsWithBinding hash) × (came ≡ true)
+          × SignsHash limits nonce password hash.now past
+    from_offer [] a = absurd a
+    from_offer ((input, NoticeResponse fields) ∷ rest) a = from_offer rest a
+    from_offer ((input, AuthenticationSasl spans) ∷ rest) (binding, chosen, flag, answered) =
+      let r = required_or_nothing transport (parts input spans) binding chosen in
+      let same : AnswersBound limits nonce password (ServerEndPoint r.0) rest =
+            subst (λ (it : Binding). AnswersBound limits nonce password it rest) r.2 answered in
+      (r.0, r.1, sym flag ∙ ap is_end_point r.2, answer_signed nonce password r.0 limits rest same)
+    from_offer ((input, message) ∷ rest) a = grind_qf

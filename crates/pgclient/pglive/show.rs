@@ -1,6 +1,7 @@
 //! What came from the server as one line of text, which a scenario compares with what it expects.
 
-use pgclient::{Connection, End, Event, Failure, LoginFault, Report};
+use handshake::Ending;
+use pgclient::{Connection, End, Event, Failure, LoginFault, OpenFault, Report};
 use pgwire::{Kind, Status};
 
 /// Printable characters as they are, and the other bytes as `<e9>`. A long text is only its length.
@@ -161,6 +162,38 @@ pub fn end(end: End) -> String {
         End::Broke(Failure::Unexpected) => String::from("a message out of place"),
         End::Broke(Failure::WrongWidth) => String::from("a row of the wrong width"),
         End::Broke(Failure::LoginFailed(fault)) => login(fault),
+    }
+}
+
+fn link(failure: tlslink::Failure) -> String {
+    match failure {
+        tlslink::Failure::Ended(Ending::Ours(alert)) => format!("TLS: this side, alert {}", tls13::alert(alert)[1]),
+        tlslink::Failure::Ended(Ending::Theirs(number)) => format!("TLS: the server, alert {number}"),
+        tlslink::Failure::Ended(Ending::Truncated) => String::from("TLS: the stream was cut"),
+        tlslink::Failure::Ended(Ending::Canceled) => String::from("TLS: canceled"),
+        tlslink::Failure::BadHello(_) => String::from("TLS: no ClientHello"),
+        tlslink::Failure::ReadFailed => String::from("TLS: read failed"),
+        tlslink::Failure::WriteFailed => String::from("TLS: write failed"),
+        _ => String::from("TLS: another failure"),
+    }
+}
+
+/// Why `pgclient::open` or `pgclient::cancel` gave nothing.
+pub fn fault(fault: OpenFault) -> String {
+    match fault {
+        OpenFault::Plain(failure) => end(End::Broke(failure)),
+        OpenFault::NoTls => String::from("the server has no TLS"),
+        OpenFault::NotAnAnswer(byte) => format!("answered with {}", text(&[byte])),
+        OpenFault::TalksInTheClear => String::from("talks in the clear"),
+        OpenFault::TlsFailed(failure) => link(failure),
+        OpenFault::ChainRefused(_) => String::from("certificate refused"),
+        OpenFault::LeafUnread => String::from("the certificate can't be read"),
+        OpenFault::WrongProtocol => String::from("another protocol"),
+        OpenFault::NotBindable(scram::Refusal::BindingUnavailable) => String::from("binding isn't possible"),
+        OpenFault::NotBindable(scram::Refusal::NoSharedMechanism) => String::from("no mechanism"),
+        OpenFault::NotBindable(scram::Refusal::PlusWithoutTls) => String::from("binding is offered without TLS"),
+        OpenFault::NotBindable(scram::Refusal::BadCertificateHash) => String::from("a hash of a wrong length"),
+        OpenFault::MustUseTls => String::from("needs TLS"),
     }
 }
 

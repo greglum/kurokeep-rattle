@@ -1,0 +1,117 @@
+//! How TLS begins, and what a failure of TLS means for the session. `tlslink` does the work.
+
+use handshake::Ending;
+
+use crate::portals::is_same;
+use crate::{Event, Failure, OpenFault, TlsStart};
+
+/// What came after an SSLRequest, in one read of at most two bytes. `None` means: go on with TLS.
+///
+/// The answer is one byte. A server that said `S` waits for the client, so a second byte is from somebody in the middle, who
+/// wants it to be taken for a part of what comes over TLS (CVE-2021-23222).
+#[total]
+pub fn ssl_answer(came: &[u8]) -> Option<OpenFault>
+    ensures { result ≡ specs.ssl_answer came.now }
+{
+    let Some(first) = came.first() else {
+        return Some(OpenFault::Plain(Failure::Ended));
+    };
+    if *first == b'S' {
+        if came.len() > 1 {
+            return Some(OpenFault::TalksInTheClear);
+        }
+        return None;
+    }
+    if *first == b'N' {
+        return Some(OpenFault::NoTls);
+    }
+    Some(OpenFault::NotAnAnswer(*first))
+}
+
+/// Whether the application protocol that the server chose will do.
+#[total]
+pub fn protocol_fits(start: TlsStart, name: Option<&[u8]>) -> bool
+    ensures { result ≡ specs.protocol_fits start name }
+{
+    match name {
+        Some(it) => return is_same(it, b"postgresql"),
+        None => match start {
+            TlsStart::AskFirst => return true,
+            TlsStart::AtOnce => return false,
+        },
+    }
+}
+
+/// What a failure of `Link::read` means.
+#[total]
+pub fn while_reading(failure: tlslink::Failure) -> Failure
+    ensures { result ≡ specs.while_reading failure }
+{
+    match failure {
+        tlslink::Failure::TimedOut => return Failure::TimedOut,
+        tlslink::Failure::NoClock => return Failure::NoClock,
+        tlslink::Failure::TimeoutRefused => return Failure::TimeoutRefused,
+        tlslink::Failure::Ended(ending) => match ending {
+            Ending::Truncated => return Failure::Ended,
+            Ending::Theirs(_) => return Failure::Ended,
+            _ => return Failure::ReadFailed,
+        },
+        tlslink::Failure::Stalled => return Failure::WriteFailed,
+        tlslink::Failure::WriteFailed => return Failure::WriteFailed,
+        _ => return Failure::ReadFailed,
+    }
+}
+
+/// What a failure of `Link::write` means.
+#[total]
+pub fn while_writing(failure: tlslink::Failure) -> Failure
+    ensures { result ≡ specs.while_writing failure }
+{
+    match failure {
+        tlslink::Failure::TimedOut => return Failure::TimedOut,
+        tlslink::Failure::Stalled => return Failure::TimedOut,
+        tlslink::Failure::NoClock => return Failure::NoClock,
+        tlslink::Failure::TimeoutRefused => return Failure::TimeoutRefused,
+        _ => return Failure::WriteFailed,
+    }
+}
+
+/// What a failure of the handshake means.
+#[total]
+pub fn while_opening(failure: tlslink::Failure) -> OpenFault
+    ensures { result ≡ specs.while_opening failure }
+{
+    match failure {
+        tlslink::Failure::TimedOut => return OpenFault::Plain(Failure::TimedOut),
+        tlslink::Failure::Stalled => return OpenFault::Plain(Failure::TimedOut),
+        tlslink::Failure::ZeroTimeout => return OpenFault::Plain(Failure::TimedOut),
+        tlslink::Failure::NoClock => return OpenFault::Plain(Failure::NoClock),
+        tlslink::Failure::NoRandomness => return OpenFault::Plain(Failure::NoRandomness),
+        tlslink::Failure::TimeoutRefused => return OpenFault::Plain(Failure::TimeoutRefused),
+        other => return OpenFault::TlsFailed(other),
+    }
+}
+
+/// The process of this session and its secret, if the server said them during the login.
+#[total]
+pub fn key_of(events: &[Event]) -> Option<(u32, u32)>
+    ensures { result ≡ specs.key_of events.now }
+{
+    for event in events {
+        if let Event::Key(process, secret) = event {
+            return Some((*process, *secret));
+        }
+    }
+    None
+}
+
+/// Why this session can't be canceled over such a connection. Its secret never goes out in the clear if it came over TLS.
+#[total]
+pub fn cancel_fault(was_sealed: bool, is_sealed: bool) -> Option<OpenFault>
+    ensures { result ≡ specs.cancel_fault was_sealed is_sealed }
+{
+    if was_sealed && !is_sealed {
+        return Some(OpenFault::MustUseTls);
+    }
+    None
+}

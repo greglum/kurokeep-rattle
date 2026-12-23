@@ -1,44 +1,61 @@
 //! A small blocking client for PostgreSQL, which puts the proved crates `pgwire` and `scram` before a real server.
 //!
 //! Every decision is in a total function with a contract. `admit` takes one message of a login, and `pursue` one
-//! message of a query or of the time between queries. `is_fatal` says when a connection has to be closed. `connection`
-//! is the unconfined shell. It reads and writes bytes, looks at the clock, and does what those functions say.
+//! message of a query or of the time between queries. `pass` is `admit` for a login that may be bound to the certificate of
+//! a server with TLS. `is_fatal` says when a connection has to be closed. `wire`, `connection`, `opening` and `cancel` are the
+//! unconfined shell. It reads and writes bytes, looks at the clock, and does what those functions say.
 //!
-//! There is no TLS here, so use it only where nobody else can read or change what goes over the wire.
+//! `open` brings TLS up, with a judge of the server's certificates that the caller gives. `login` has no TLS, so use it only
+//! where nobody else can read or change what goes over the wire.
 
 #![targets("x86_64-linux")]
 
 mod admission;
 mod batch;
+mod cancel;
+mod channel;
 mod clock;
 mod connection;
 mod endings;
 mod exchange;
 mod inbox;
+mod judge;
+mod leaf;
 mod login;
 mod nonce;
+mod opening;
+mod passage;
 mod portals;
+mod sealing;
+mod stage;
 mod trace;
 mod turns;
 mod views;
 mod widths;
+mod wire;
 
 pub use admission::admit;
 pub use batch::{Batch, BatchBuilder};
+pub use cancel::{CancelKey, cancel};
 pub use clock::{is_usable, share, time_left, wait_for};
 pub use connection::{Connection, login};
 pub use endings::is_fatal;
 pub use exchange::{capped, pursue, refusal, spend};
 pub use inbox::Inbox;
+pub use judge::{AcceptAnyCertificateForTests, Judge, PinnedLeaf, Shown};
 pub use login::login_step;
 pub use nonce::nonce_text;
+pub use opening::{Security, Tls, open};
+pub use passage::pass;
+pub use stage::stage_step;
 pub use trace::Trace;
 pub use turns::next;
 pub use views::event_of;
 pub use widths::widths_after;
 
+use handshake::{ChainFault, LeafKey};
 use pgwire::{EncodeError, Error, ExtendedState, IdleState, Kind, Message, SimpleState, StartupState, Status};
-use scram::{Answered, Started};
+use scram::{Answered, Refusal, Started, StartedBound};
 
 // ---- Logging in
 
@@ -103,6 +120,105 @@ pub enum Admission {
     /// The session is open.
     Admitted,
     Rejected(Failure),
+}
+
+// ---- TLS, and logins that are bound to it
+
+/// Whether a login is tied to the certificate that the server showed, with SCRAM-SHA-256-PLUS. Then somebody in the middle
+/// who has another certificate can't pass the login on, even if that certificate was accepted.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum ChannelBinding {
+    /// It is, or there is no session.
+    RequireBound,
+    /// It is if the server offers it. Then it can't be left out, and a certificate without a hash to bind to is refused.
+    /// If the server doesn't offer it, the login goes on, and tells the server so.
+    PreferBound,
+    /// It isn't, whatever the server offers.
+    NeverBound,
+}
+
+/// How TLS begins.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum TlsStart {
+    /// With an SSLRequest in the clear, which every version answers.
+    AskFirst,
+    /// At once, for PostgreSQL 17 and later. The server has to choose the protocol `postgresql`.
+    AtOnce,
+}
+
+/// Why there is no session, or why a query wasn't canceled. The connection is closed.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum OpenFault {
+    /// What can also happen without TLS.
+    Plain(Failure),
+    /// The server has no TLS.
+    NoTls,
+    /// The answer to the SSLRequest was this byte, which is neither `S` nor `N`. A server that sends an error message
+    /// here begins with `E`. Nobody is verified yet, so what the message says isn't read.
+    NotAnAnswer(u8),
+    /// Something came in the clear together with the `S`.
+    TalksInTheClear,
+    /// The handshake failed, for this reason.
+    TlsFailed(tlslink::Failure),
+    /// The caller's judge refused the certificates.
+    ChainRefused(ChainFault),
+    /// The judge accepted the certificate of the server, but no key can be read from it.
+    LeafUnread,
+    /// The server didn't choose the protocol `postgresql`.
+    WrongProtocol,
+    /// The login can't be bound as it was asked for, or the server offers nothing that is known here.
+    NotBindable(Refusal),
+    /// The session was over TLS, so its secret isn't sent in the clear.
+    MustUseTls,
+}
+
+/// The hash function of `tls-server-end-point`.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum EndPointHash {
+    WithSha256,
+    WithSha384,
+    WithSha512,
+}
+
+/// What one certificate says of its server.
+#[derive(Drop)]
+struct Identity {
+    leaf_key: LeafKey,
+    /// `None` if the certificate has none.
+    end_point: Option<Vec<u8>>,
+}
+
+/// Where a login is that may be bound. The flag is whether it is.
+#[derive(Drop)]
+pub enum Stage {
+    /// Nothing of SCRAM came yet.
+    Unmet(StartupState),
+    /// The client's first message was sent.
+    Offered(StartupState, StartedBound, bool),
+    /// The client's proof was sent.
+    Past(Login, bool),
+}
+
+/// What to do after a message of such a login.
+#[derive(Drop)]
+pub enum StageStep {
+    /// Send these bytes if there are any, and read the next message.
+    Onward(Stage, Vec<u8>),
+    /// The server is verified and ready. The flag is whether the login was bound.
+    Entered(bool),
+    Halt(OpenFault),
+}
+
+/// What to do after a look at the bytes that wait during such a login.
+#[derive(Drop)]
+pub enum Passage {
+    /// Read more. The login is where it was.
+    Linger(Stage),
+    /// Send these bytes if there are any, and look again. The budget is what is left of it.
+    Respond(Stage, Budget, Vec<u8>),
+    /// The session is open. The flag is whether the login was bound.
+    Through(bool),
+    Barred(OpenFault),
 }
 
 // ---- Queries, and the time between them

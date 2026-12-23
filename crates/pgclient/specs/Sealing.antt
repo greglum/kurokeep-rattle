@@ -1,0 +1,79 @@
+-- How TLS begins, and what a failure of TLS means for the session.
+
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, true, ℕ, ◌∷◌
+from RattleOwnership.References use RefValue
+from Rattle.handshake.types use Ending
+from Rattle.pgclient.types use
+    AskFirst, AtOnce, Event, Failure, Key, MustUseTls, NoTls, NotAnAnswer, OpenFault, Plain, TalksInTheClear, TlsFailed,
+    TlsStart
+from Rattle.scram.specs.Syntax use same
+from Rattle.tlslink.types use Failure as TlsFailure
+from text.TextBytes use bytes
+
+-- ---- The answer to an SSLRequest
+
+-- 83 is `S`, and 78 is `N`. After the `S` the server waits for the client, so a byte that came along with it is from
+-- somebody in the middle (CVE-2021-23222).
+abbrev pub byte_after : (first : ℕ) (more : List ℕ) → Option OpenFault
+byte_after first [] = cond (eqb first 83) None (cond (eqb first 78) (Some NoTls) (Some (NotAnAnswer first)))
+byte_after first (_ ∷ _) =
+  cond (eqb first 83) (Some TalksInTheClear) (cond (eqb first 78) (Some NoTls) (Some (NotAnAnswer first)))
+
+-- `None` means: go on with TLS.
+abbrev pub ssl_answer : (came : List ℕ) → Option OpenFault
+ssl_answer [] = Some (Plain Failure.Ended)
+ssl_answer (first ∷ more) = byte_after first more
+
+-- ---- The protocol
+
+abbrev pub protocol : List ℕ
+protocol = bytes "postgresql"
+
+-- Without an SSLRequest, a server that says nothing about the protocol may be one of another kind.
+abbrev pub protocol_fits : TlsStart → Option (RefValue (List ℕ)) → Bool
+protocol_fits AskFirst None = true
+protocol_fits AtOnce None = false
+protocol_fits _ (Some name) = same name.now protocol
+
+-- ---- Failures
+
+-- Only one failure of a read is an idle connection. No time left to send is something else: a part of a record may be out.
+abbrev pub while_reading : TlsFailure → Failure
+while_reading TlsFailure.TimedOut = Failure.TimedOut
+while_reading TlsFailure.NoClock = Failure.NoClock
+while_reading TlsFailure.TimeoutRefused = Failure.TimeoutRefused
+while_reading (TlsFailure.Ended Ending.Truncated) = Failure.Ended
+while_reading (TlsFailure.Ended (Ending.Theirs _)) = Failure.Ended
+while_reading TlsFailure.Stalled = Failure.WriteFailed
+while_reading TlsFailure.WriteFailed = Failure.WriteFailed
+while_reading _ = Failure.ReadFailed
+
+abbrev pub while_writing : TlsFailure → Failure
+while_writing TlsFailure.TimedOut = Failure.TimedOut
+while_writing TlsFailure.Stalled = Failure.TimedOut
+while_writing TlsFailure.NoClock = Failure.NoClock
+while_writing TlsFailure.TimeoutRefused = Failure.TimeoutRefused
+while_writing _ = Failure.WriteFailed
+
+-- During the handshake. What isn't about the time or the system is for the caller as it is.
+abbrev pub while_opening : TlsFailure → OpenFault
+while_opening TlsFailure.TimedOut = Plain Failure.TimedOut
+while_opening TlsFailure.Stalled = Plain Failure.TimedOut
+while_opening TlsFailure.ZeroTimeout = Plain Failure.TimedOut
+while_opening TlsFailure.NoClock = Plain Failure.NoClock
+while_opening TlsFailure.NoRandomness = Plain Failure.NoRandomness
+while_opening TlsFailure.TimeoutRefused = Plain Failure.TimeoutRefused
+while_opening failure = TlsFailed failure
+
+-- ---- To cancel a query
+
+-- What the server sent to be told which session is meant: the process, and its secret.
+abbrev pub key_of : List Event → Option (ℕ × ℕ)
+key_of [] = None
+key_of (Key process secret ∷ _) = Some (process, secret)
+key_of (_ ∷ rest) = key_of rest
+
+-- The secret of a session over TLS never goes out in the clear.
+abbrev pub cancel_fault : (was_sealed is_sealed : Bool) → Option OpenFault
+cancel_fault true false = Some MustUseTls
+cancel_fault _ _ = None

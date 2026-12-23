@@ -120,6 +120,20 @@ fn connecting(server: &Server) -> Verdict {
     ensure(took < Duration::from_secs(3), &format!("it took {took:?}"))
 }
 
+/// A listener at the first address, and a relay at the same port of the second one. A port that is free at one of them may be
+/// taken at the other, so this tries some.
+fn same_port(server: &Server, first: SocketAddr, second: SocketAddr) -> Result<(TcpListener, Relay, u16), String> {
+    for _ in 0..20 {
+        let listener = TcpListener::bind(first).map_err(|_| String::from("no listener"))?;
+        let port = listener.local_addr().map_err(|_| String::from("no listener"))?.port();
+        let other = SocketAddr::new(second.ip(), port);
+        if let Ok(relay) = Relay::start_at(&other.to_string(), server, Plan::Keep) {
+            return Ok((listener, relay, port));
+        }
+    }
+    Err(String::from("no port is free at both addresses"))
+}
+
 /// `localhost` has an address of each kind. The relay is at the second one, and the same port of the first is full.
 fn next_address(server: &Server) -> Verdict {
     let found = ("localhost", 0).to_socket_addrs().map_err(|_| String::from("no localhost"))?;
@@ -128,10 +142,7 @@ fn next_address(server: &Server) -> Verdict {
     let [first, second] = places[..] else {
         return Err(format!("localhost has {} addresses, and not 2", places.len()));
     };
-    let relay = Relay::start_at(&second.to_string(), server, Plan::Keep)?;
-    let port = relay.address.rsplit(':').next().unwrap_or_default().to_string();
-    let own = first.to_string().replace(":0", &format!(":{port}"));
-    let listener = TcpListener::bind(&own).map_err(|_| format!("no listener at {own}"))?;
+    let (listener, relay, port) = same_port(server, first, second)?;
     let (_, _waiting) = fill(&listener)?;
     let start = Instant::now();
     let (connection, answer) = pgclient::login(
@@ -175,18 +186,22 @@ fn slow_answer(server: &Server) -> Verdict {
     Ok(())
 }
 
-/// 32 MiB are more than the buffers on the way hold.
+/// 32 MiB are more than the buffers on the way hold. The deadline begins when the message is written out, which takes a while
+/// on a busy machine. So that is measured first.
 fn write_times_out(server: &Server) -> Verdict {
     let (relay, mut connection) = open_through(server, Plan::StopReading)?;
     ensure(connection.set_timeout(Duration::from_millis(500)).is_ok(), "the timeout is refused")?;
     let mut text = b"select 1 -- ".to_vec();
     text.resize(32 << 20, b'x');
     let start = Instant::now();
+    ensure(pgwire::query(&text).is_ok(), "the query can't be written")?;
+    let latest = Duration::from_millis(1000) + start.elapsed() * 2;
+    let start = Instant::now();
     let answer = connection.query(&text);
     let took = start.elapsed();
     expect_end(&connection, &answer, "", "timed out")?;
-    let is_near = took >= Duration::from_millis(500) && took < Duration::from_millis(1000);
-    ensure(is_near, &format!("the timeout is 500 ms, and it took {took:?}"))?;
+    let is_near = took >= Duration::from_millis(500) && took < latest;
+    ensure(is_near, &format!("the timeout is 500 ms, and it took {took:?}, but at most {latest:?} is right"))?;
     is_poisoned(&mut connection)?;
     drop(connection);
     relay.finish();

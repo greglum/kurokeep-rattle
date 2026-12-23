@@ -13,6 +13,7 @@ server's side is not here.
 | --- | --- |
 | `choose_binding(offered, transport, policy)` | how to run the exchange on this connection: a `Binding`, or a `Refusal` |
 | `mechanism_of(binding)` | the name of the mechanism that goes with it |
+| `offers_binding(offered)` | whether `SCRAM-SHA-256-PLUS` is among these names. `choose_binding` asks this itself |
 | `is_nonce(text)`, `is_user(text)` | whether `start` takes this nonce and this name |
 | `is_binding(binding)` | whether `start_bound` takes this binding: a hash must have 32, 48 or 64 bytes. All that `choose_binding` returns pass |
 | `start_bound(user, client_nonce, binding)` | the state `StartedBound`, and the client's first message |

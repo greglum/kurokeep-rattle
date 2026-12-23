@@ -1,0 +1,99 @@
+-- A login that may be bound to the server's certificate. Up to the client's proof it has steps of its own, and from there on
+-- it goes on as in Login.
+
+from RattleGenerated.Prelude use Bool, Err, List, Ok, Result, Some, [], cond, ℕ
+from Rattle.pgclient.specs.Channel use choose, is_end_point
+from Rattle.pgclient.specs.Login use login_step
+from Rattle.pgclient.specs.Views use parts
+from Rattle.pgclient.types use
+    BadNonce, Challenged, ChannelBinding, Entered, Halt, Login, LoginFailed, LoginFault, LoginStep, NotBindable,
+    NotVerified, NotWritten, Offered, Onward, Open, OpenFault, OutOfPlace, Past, Plain, Proceed, ScramFailed, Stage,
+    StageStep, Stop, TurnedAway, Unmet, WrongMethod
+from Rattle.pgwire.specs.Decoding use part
+from Rattle.pgwire.specs.Frontend use sasl_initial_response, sasl_response
+from Rattle.pgwire.specs.Startup use kind_of, startup_step
+from Rattle.pgwire.types use
+    AuthenticationSasl, AuthenticationSaslContinue, CheckServer, EncodeError, Kind, Message, MethodRefused, ReadOn,
+    RequireSasl, SendMd5Password, SendPassword, SendSaslInitialResponse, SendSaslResponse, ServerRefused, StartupAction,
+    StartupBroken, StartupDone, StartupState
+from Rattle.scram.specs.Binding use mechanism_of, respond_bound, start_bound
+from Rattle.scram.specs.Syntax use is_nonce
+from Rattle.scram.types use Binding, Error, Limits, Refusal, Transport
+
+abbrev pub halted : LoginFault → StageStep
+halted fault = Halt (Plain (LoginFailed fault))
+
+abbrev pub written : Stage → Result (List ℕ) EncodeError → StageStep
+written _ (Err why) = halted (NotWritten why)
+written stage (Ok bytes) = Onward stage bytes
+
+-- What it means if pgwire asks for anything else than the step that is due.
+abbrev pub not_due : StartupAction → Kind → LoginFault
+not_due ServerRefused _ = TurnedAway
+not_due MethodRefused kind = WrongMethod kind
+not_due SendPassword kind = WrongMethod kind
+not_due SendMd5Password kind = WrongMethod kind
+not_due StartupDone _ = NotVerified
+not_due ReadOn kind = OutOfPlace kind
+not_due SendSaslInitialResponse kind = OutOfPlace kind
+not_due SendSaslResponse kind = OutOfPlace kind
+not_due CheckServer kind = OutOfPlace kind
+not_due StartupBroken kind = OutOfPlace kind
+
+-- ---- The client's first message, with the mechanism that goes with the binding
+
+abbrev pub first_bound : StartupState → Binding → (List ℕ × List ℕ × List ℕ) × List ℕ → StageStep
+first_bound wire binding (state, first) =
+  written (Offered wire state (is_end_point binding)) (sasl_initial_response (mechanism_of binding) (Some first))
+
+abbrev pub begun : StartupState → (nonce : List ℕ) → Result Binding Refusal → StageStep
+begun _ _ (Err why) = Halt (NotBindable why)
+begun wire nonce (Ok binding) =
+  cond (is_nonce nonce) (first_bound wire binding (start_bound [] nonce binding)) (halted BadNonce)
+
+abbrev pub offer : StartupState → ChannelBinding → Transport → (nonce input : List ℕ) → Message → StageStep
+offer wire wish transport nonce input (AuthenticationSasl spans) =
+  begun wire nonce (choose wish transport (parts input spans))
+offer _ _ _ _ _ message = halted (OutOfPlace (kind_of message))
+
+-- ---- The client's proof
+
+abbrev pub responded : StartupState → Bool → Result (List ℕ × List ℕ) Error → StageStep
+responded _ _ (Err why) = halted (ScramFailed why)
+responded wire is_bound (Ok (signature, last)) =
+  written (Past (record { wire = wire; server = Challenged signature }) is_bound) (sasl_response last)
+
+abbrev pub answer_to : StartupState → List ℕ × List ℕ × List ℕ → Bool → Limits → (password input : List ℕ) → Message
+    → StageStep
+answer_to wire state is_bound limits password input (AuthenticationSaslContinue span) =
+  responded wire is_bound (respond_bound state password (part input span) limits)
+answer_to _ _ _ _ _ _ message = halted (OutOfPlace (kind_of message))
+
+-- ---- One message
+
+abbrev pub lifted : Bool → LoginStep → StageStep
+lifted is_bound (Proceed after bytes) = Onward (Past after is_bound) bytes
+lifted is_bound Open = Entered is_bound
+lifted _ (Stop fault) = halted fault
+
+abbrev pub met : ChannelBinding → Transport → (nonce input : List ℕ) → Message → StartupState × StartupAction
+    → StageStep
+met _ _ _ _ _ (wire, ReadOn) = Onward (Unmet wire) []
+met wish transport nonce input message (wire, SendSaslInitialResponse) = offer wire wish transport nonce input message
+met _ _ _ _ message (_, action) = halted (not_due action (kind_of message))
+
+abbrev pub challenged : List ℕ × List ℕ × List ℕ → Bool → Limits → (password input : List ℕ) → Message
+    → StartupState × StartupAction → StageStep
+challenged state is_bound _ _ _ _ (wire, ReadOn) = Onward (Offered wire state is_bound) []
+challenged state is_bound limits password input message (wire, SendSaslResponse) =
+  answer_to wire state is_bound limits password input message
+challenged _ _ _ _ _ message (_, action) = halted (not_due action (kind_of message))
+
+abbrev pub stage_step : Stage → ChannelBinding → Transport → Limits → (nonce password input : List ℕ) → Message
+    → StageStep
+stage_step (Unmet wire) wish transport _ nonce _ input message =
+  met wish transport nonce input message (startup_step RequireSasl wire (kind_of message))
+stage_step (Offered wire state is_bound) _ _ limits _ password input message =
+  challenged state is_bound limits password input message (startup_step RequireSasl wire (kind_of message))
+stage_step (Past now is_bound) _ _ limits nonce password input message =
+  lifted is_bound (login_step now limits nonce password input message)

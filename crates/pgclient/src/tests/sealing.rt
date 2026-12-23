@@ -1,0 +1,53 @@
+//! How TLS begins and ends, as far as it needs no server.
+
+use handshake::Ending;
+
+use crate::sealing::{cancel_fault, key_of, protocol_fits, ssl_answer, while_opening, while_reading, while_writing};
+use crate::{Event, Failure, OpenFault, TlsStart};
+
+#[test]
+fn only_an_s_alone_goes_on() {
+    assert!(ssl_answer(b"S").is_none());
+    assert!(ssl_answer(b"SE") == Some(OpenFault::TalksInTheClear));
+    assert!(ssl_answer(b"SS") == Some(OpenFault::TalksInTheClear));
+    assert!(ssl_answer(b"N") == Some(OpenFault::NoTls));
+    assert!(ssl_answer(b"NS") == Some(OpenFault::NoTls));
+    assert!(ssl_answer(b"E\0") == Some(OpenFault::NotAnAnswer(b'E')));
+    assert!(ssl_answer(b"s") == Some(OpenFault::NotAnAnswer(b's')));
+    assert!(ssl_answer(b"") == Some(OpenFault::Plain(Failure::Ended)));
+}
+
+/// Only a server that got an SSLRequest is known to be PostgreSQL without saying so.
+#[test]
+fn the_protocol_is_needed_if_tls_comes_first() {
+    for start in [TlsStart::AskFirst, TlsStart::AtOnce] {
+        assert!(protocol_fits(start, Some(b"postgresql")));
+        assert!(!protocol_fits(start, Some(b"postgres")));
+        assert!(!protocol_fits(start, Some(b"")));
+    }
+    assert!(protocol_fits(TlsStart::AskFirst, None));
+    assert!(!protocol_fits(TlsStart::AtOnce, None));
+}
+
+#[test]
+fn a_late_record_is_no_end() {
+    let cut = tlslink::Failure::Ended(Ending::Truncated);
+    assert!(while_reading(tlslink::Failure::TimedOut) == Failure::TimedOut);
+    assert!(while_reading(cut) == Failure::Ended);
+    assert!(while_reading(tlslink::Failure::AlreadyOver) == Failure::ReadFailed);
+    assert!(while_writing(tlslink::Failure::Stalled) == Failure::TimedOut);
+    assert!(while_writing(cut) == Failure::WriteFailed);
+    assert!(while_opening(tlslink::Failure::TimedOut) == OpenFault::Plain(Failure::TimedOut));
+    assert!(while_opening(tlslink::Failure::ZeroTimeout) == OpenFault::Plain(Failure::TimedOut));
+    assert!(while_opening(cut) == OpenFault::TlsFailed(cut));
+}
+
+#[test]
+fn a_key_is_sent_as_it_came() {
+    assert!(key_of(&[Event::Authentication, Event::Key(7, 9), Event::Key(1, 2)]) == Some((7, 9)));
+    assert!(key_of(&[Event::Authentication]).is_none());
+    assert!(cancel_fault(true, false) == Some(OpenFault::MustUseTls));
+    assert!(cancel_fault(true, true).is_none());
+    assert!(cancel_fault(false, true).is_none());
+    assert!(cancel_fault(false, false).is_none());
+}

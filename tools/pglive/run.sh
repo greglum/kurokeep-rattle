@@ -52,7 +52,9 @@ clean_up() {
     servers_down
     docker network disconnect "$RUN" "$DEV" >/dev/null 2>&1
     docker network rm "$RUN" >/dev/null 2>&1
-    docker exec "$DEV" rm -f "/tmp/$RUN" >/dev/null 2>&1
+    # Each command line of this run has its folder in it.
+    docker exec "$DEV" pkill -f "/tmp/$RUN/" >/dev/null 2>&1
+    docker exec "$DEV" rm -rf "/tmp/$RUN" >/dev/null 2>&1
     rm -rf "$OUT"
     exit $status
 }
@@ -63,24 +65,28 @@ echo "== build"
 ${QUEUE[@]+"${QUEUE[@]}"} docker exec "$DEV" bash -c \
     'cd "$1" && bazel build "//$2:pglive" 2>&1 | tail -5; exit "${PIPESTATUS[0]}"' build "$WORKSPACE" "$PACKAGE"
 # A copy, so that no other build changes it during the run.
-docker exec "$DEV" bash -c 'cp -L "$1" "$2" && sha256sum < "$2"' copy \
-    "$WORKSPACE/bazel-bin/$PACKAGE/pglive" "/tmp/$RUN"
+docker exec "$DEV" bash -c \
+    'umask 077 && mkdir "$3" && cp -L "$1" "$3/pglive" && cp -R "$2" "$3/driver" && sha256sum <"$3/pglive"' copy \
+    "$WORKSPACE/bazel-bin/$PACKAGE/pglive" "$WORKSPACE/tools/pglive/driver" "/tmp/$RUN"
+docker exec "$DEV" bash -c 'mkdir "$1/lab" && python3 "$1/driver/certificates.py" "$1/lab"' certificates "/tmp/$RUN"
 docker network create --internal --label "$RUN" "$RUN" >/dev/null
 docker network connect "$RUN" "$DEV"
 
 image() { echo "postgres:$(release "$1")@$(digest "$1")"; }
 
-# up VERSION METHOD: starts a server. `bytea_output` is not the default, so that a client has to ask for `hex`.
+# up VERSION NAME METHOD: starts a server. `bytea_output` is not the default, so that a client has to ask for `hex`.
+# A server that ends is started again, for the scenario that shuts it down.
 up() {
     docker run -d --name "$RUN-$2" --label "$RUN" --network "$RUN" \
         -e POSTGRES_PASSWORD -e POSTGRES_USER=pglive -e POSTGRES_DB=pglive \
-        -e "POSTGRES_HOST_AUTH_METHOD=$2" -e "POSTGRES_INITDB_ARGS=--auth-host=$2" \
-        "$(image "$1")" -c bytea_output=escape -c fsync=off >/dev/null
+        -e "POSTGRES_HOST_AUTH_METHOD=$3" -e "POSTGRES_INITDB_ARGS=--auth-host=$3" \
+        "$(image "$1")" bash -c 'while true; do docker-entrypoint.sh postgres "$@"; sleep 0.2; done' again \
+        -c bytea_output=escape -c fsync=off >/dev/null
 }
 
 ask() { docker exec "$RUN-$1" psql -U pglive -d pglive -Atc "$2"; }
 
-# ready VERSION METHOD PASSWORD_START: waits, and then checks that the server is set as the scenarios assume.
+# ready VERSION NAME METHOD PASSWORD_START: waits, and then checks that the server is set as the scenarios assume.
 ready() {
     local i
     for i in $(seq 120); do
@@ -93,15 +99,51 @@ ready() {
     is+=" $(ask "$2" 'show bytea_output')"
     is+=" $(ask "$2" "select left(rolpassword, 3) from pg_authid where rolname = 'pglive'")"
     is+=" $(ask "$2" "select auth_method from pg_hba_file_rules where type = 'host' and address = 'all'")"
-    wanted="$(release "$1") escape $3 $2"
+    wanted="$(release "$1") escape $4 $3"
     [ "$is" = "$wanted" ] || { echo "$2: the server is '$is', not '$wanted'"; return 1; }
 }
 
-# run VERSION METHOD [MODE]: one run of pglive, whose lines go to a file.
+address_of() { docker inspect -f "{{(index .NetworkSettings.Networks \"$RUN\").IPAddress}}" "$RUN-$1"; }
+
+# The first line that fits counts. No line fits a role `pglive_only_...` on the wrong kind of connection.
+HBA='local   all all                                trust
+hostssl   all pglive_only_tls   all scram-sha-256
+hostnossl all pglive_only_clear all scram-sha-256
+hostssl   all pglive_clear      all password
+hostssl   all pglive_md5        all md5
+hostssl   all pglive_trust      all trust
+hostssl   all pglive_certificate all scram-sha-256 clientcert=verify-ca
+host      all "/^(?!pglive_only_).*$" all scram-sha-256'
+
+# seal VERSION: gives the server `tls` its certificates and its rules, and starts everybody in the middle.
+seal() {
+    local lab="/tmp/$RUN/lab-$1" i
+    docker exec "$DEV" cp -R "/tmp/$RUN/lab" "$lab"
+    docker exec "$DEV" bash -c 'cd "$1" && tar -c -- *.crt *.key' certificates "$lab" |
+        docker exec -i "$RUN-tls" bash -c 'mkdir /certificates && tar -x --no-same-owner -C /certificates &&
+            chown -R postgres /certificates && chmod 700 /certificates && chmod 600 /certificates/*'
+    docker exec -e HBA="$HBA" "$RUN-tls" bash -c 'echo "$HBA" >"$PGDATA/pg_hba.conf"'
+    ask tls "alter system set ssl_cert_file = '/certificates/rsa_sha256.crt'" >/dev/null
+    ask tls "alter system set ssl_key_file = '/certificates/rsa_sha256.key'" >/dev/null
+    ask tls "alter system set ssl = on" >/dev/null
+    ask tls "select pg_reload_conf()" >/dev/null
+    sleep 1
+    [ "$(ask tls 'show ssl')" = on ] || { echo "the server has no TLS"; docker logs --tail 5 "$RUN-tls"; return 1; }
+    [ "$(ask tls 'select count(*) from pg_hba_file_rules where error is null')" = 8 ] ||
+        { echo "the rules are wrong"; ask tls 'select line_number, error from pg_hba_file_rules'; return 1; }
+    docker exec -d "$DEV" python3 "/tmp/$RUN/driver/middle.py" "$lab" "$(address_of tls)" 5432
+    for i in $(seq 50); do
+        docker exec "$DEV" test -f "$lab/ports" && return
+        sleep 0.2
+    done
+    echo "nobody is in the middle"
+    return 1
+}
+
+# run VERSION NAME [MODE]: one run of pglive, whose lines go to a file.
 run() {
-    local address
-    address=$(docker inspect -f "{{(index .NetworkSettings.Networks \"$RUN\").IPAddress}}" "$RUN-$2")
-    docker exec -e PGLIVE_PASSWORD "$DEV" timeout 120 "/tmp/$RUN" "$address" 5432 pglive pglive ${3:+"$3"} \
+    docker exec -e PGLIVE_PASSWORD -e "PGLIVE_LAB=/tmp/$RUN/lab-$1" "$DEV" \
+        timeout 400 "/tmp/$RUN/pglive" "$(address_of "$2")" 5432 pglive pglive ${3:+"$3"} \
         >"$OUT/$1.$2" 2>&1 || echo "$1 $2: exit status $?" >>"$OUT/bad"
     local done_line counted
     done_line=$(sed -n 's/^DONE \([0-9]*\) scenarios.*/\1/p' "$OUT/$1.$2")
@@ -114,20 +156,22 @@ run() {
 
 for version in "${VERSIONS[@]}"; do
     docker image inspect "$(image "$version")" >/dev/null 2>&1 || docker pull -q "$(image "$version")"
-    up "$version" scram-sha-256
-    up "$version" trust
-    up "$version" md5
-    up "$version" password
-    ready "$version" scram-sha-256 SCR
-    ready "$version" trust SCR
-    ready "$version" md5 md5
-    ready "$version" password SCR
+    for method in scram-sha-256 trust md5 password; do up "$version" "$method" "$method"; done
+    up "$version" tls scram-sha-256
+    ready "$version" scram-sha-256 scram-sha-256 SCR
+    ready "$version" trust trust SCR
+    ready "$version" md5 md5 md5
+    ready "$version" password password SCR
+    ready "$version" tls scram-sha-256 SCR
+    seal "$version"
     echo "== $(ask scram-sha-256 'select version()')"
     run "$version" scram-sha-256
     run "$version" trust trust
     run "$version" md5 md5
     run "$version" password password
-    cat "$OUT/$version".* | grep -E '^FAIL ' || true
+    run "$version" tls tls
+    cat "$OUT/$version".* | grep -E '^(FAIL|NOTE) ' || true
+    echo "== $version: $(cat "$OUT/$version".* | grep -c '^PASS ') passed"
     servers_down
 done
 

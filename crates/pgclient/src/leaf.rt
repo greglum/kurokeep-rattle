@@ -1,0 +1,139 @@
+//! What is taken from the server's own certificate. Its key and the hash that a login is bound to come out of one reading of
+//! one certificate, so they can't belong to two.
+
+use handshake::{ChainFault, LeafKey, Verdict};
+use x509::{Algorithm, PublicKey};
+
+use crate::inbox::copied;
+use crate::portals::is_same;
+use crate::{EndPointHash, Identity, OpenFault};
+
+/// Whether the certificate is signed with MD5 or SHA-1. `x509` doesn't know these algorithms.
+#[total]
+pub fn is_old(identifier: &[u8]) -> bool
+    ensures { result ≡ specs.is_old identifier.now }
+{
+    is_same(identifier, &[0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x04, 0x05, 0x00])
+        || is_same(identifier, &[0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x05, 0x05, 0x00])
+        || is_same(identifier, &[0x30, 0x0b, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x04])
+        || is_same(identifier, &[0x30, 0x0b, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x05])
+        || is_same(identifier, &[0x30, 0x09, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x01])
+}
+
+#[total]
+pub fn is_ecdsa_sha512(identifier: &[u8]) -> bool
+    ensures { result ≡ specs.is_ecdsa_sha512 identifier.now }
+{
+    is_same(identifier, &[0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04])
+}
+
+/// The hash function of a signature.
+#[total]
+pub fn hash_of(algorithm: Result<Algorithm, x509::Error>) -> Option<EndPointHash>
+    ensures { result ≡ specs.hash_of algorithm }
+{
+    let Ok(known) = algorithm else {
+        return None;
+    };
+    match known {
+        Algorithm::RsaSha256 => return Some(EndPointHash::WithSha256),
+        Algorithm::RsaSha384 => return Some(EndPointHash::WithSha384),
+        Algorithm::RsaSha512 => return Some(EndPointHash::WithSha512),
+        Algorithm::PssSha256 => return Some(EndPointHash::WithSha256),
+        Algorithm::PssSha384 => return Some(EndPointHash::WithSha384),
+        Algorithm::PssSha512 => return Some(EndPointHash::WithSha512),
+        Algorithm::EcdsaSha256 => return Some(EndPointHash::WithSha256),
+        Algorithm::EcdsaSha384 => return Some(EndPointHash::WithSha384),
+        Algorithm::EdDsa => return None,
+    }
+}
+
+#[total]
+fn end_point_hash(certificate: &x509::Certificate<'_>) -> Option<EndPointHash>
+    ensures { result ≡ specs.end_point_hash certificate.now.body.algorithm.now }
+{
+    let identifier = certificate.body().algorithm();
+    if is_old(identifier) {
+        return Some(EndPointHash::WithSha256);
+    }
+    if is_ecdsa_sha512(identifier) {
+        return Some(EndPointHash::WithSha512);
+    }
+    hash_of(x509::signature_algorithm(certificate))
+}
+
+/// The value of `tls-server-end-point`, if there is a hash for it.
+#[total]
+fn hashed(hash: Option<EndPointHash>, der: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.hashed hash der.now }
+{
+    let Some(which) = hash else {
+        return None;
+    };
+    match which {
+        EndPointHash::WithSha256 => return Some(copied(&sha256::digest(der))),
+        EndPointHash::WithSha384 => return Some(copied(&sha512::digest384(der))),
+        EndPointHash::WithSha512 => return Some(copied(&sha512::digest512(der))),
+    }
+}
+
+#[total]
+fn leaf_key(key: PublicKey<'_>) -> LeafKey
+    ensures { result ≡ specs.leaf_key key }
+{
+    match key {
+        PublicKey::Rsa { n, e } => return LeafKey::Rsa(copied(n), copied(e)),
+        PublicKey::P256 { point } => return LeafKey::P256(copied(point)),
+        PublicKey::P384 { point } => return LeafKey::P384(copied(point)),
+        PublicKey::Ed25519 { key } => return LeafKey::Ed25519(copied(key)),
+    }
+}
+
+/// The key and the hash of this certificate. `None` if `x509` can't read it, or doesn't know its key.
+#[total]
+fn identity_of(der: &[u8]) -> Option<Identity>
+    ensures { result ≡ specs.identity_of der.now }
+{
+    match x509::parse_certificate(der) {
+        Err(_) => return None,
+        Ok(certificate) => {
+            let key = leaf_key(certificate.body().key());
+            return Some(Identity { leaf_key: key, end_point: hashed(end_point_hash(&certificate), der) });
+        }
+    }
+}
+
+/// What to tell `handshake` after the caller's judge said yes or no, and what a login can be bound to. The judge names no
+/// key: it is read here, from the first of the certificates that the judge was shown.
+#[total]
+pub fn ruled(said: Result<(), ChainFault>, certificates: &[Vec<u8>]) -> (Verdict, Result<Option<Vec<u8>>, OpenFault>)
+    ensures { result ≡ specs.ruled said certificates.now }
+{
+    if let Err(why) = said {
+        return (Verdict::Refused(why), Err(OpenFault::ChainRefused(why)));
+    }
+    let Some(leaf) = certificates.first() else {
+        return (Verdict::Refused(ChainFault::Unsupported), Err(OpenFault::LeafUnread));
+    };
+    match identity_of(leaf) {
+        None => return (Verdict::Refused(ChainFault::Unsupported), Err(OpenFault::LeafUnread)),
+        Some(it) => {
+            let Identity { leaf_key, end_point } = it;
+            return (Verdict::Accepted(leaf_key), Ok(end_point));
+        }
+    }
+}
+
+/// Whether the server's own certificate is the one with this SHA-256.
+#[total]
+pub fn pinned(pin: &[u8; 32], certificates: &[Vec<u8>]) -> Result<(), ChainFault>
+    ensures { result ≡ specs.pinned pin.now certificates.now }
+{
+    let Some(leaf) = certificates.first() else {
+        return Err(ChainFault::Unknown);
+    };
+    if is_same(&sha256::digest(leaf), pin) {
+        return Ok(());
+    }
+    Err(ChainFault::Unknown)
+}

@@ -1,0 +1,98 @@
+-- What is taken from the server's own certificate: its key, and the hash that a login is bound to.
+
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, false, true, ℕ, ⊤, ◌∷◌, ◌||◌
+from Rattle.handshake.types use Accepted, ChainFault, LeafKey, Refused, Verdict
+from Rattle.pgclient.types use
+    ChainRefused, EndPointHash, Identity, LeafUnread, OpenFault, WithSha256, WithSha384, WithSha512
+from Rattle.scram.specs.Syntax use same
+from Rattle.sha256.specs use sha256
+from Rattle.sha512.specs use sha384, sha512
+from Rattle.x509.specs.Algorithms use algorithm_of
+from Rattle.x509.specs.Extensions use certificate
+from Rattle.x509.types use
+    Algorithm, Certificate, EcdsaSha256, EcdsaSha384, EdDsa, Error, PssSha256, PssSha384, PssSha512, PublicKey,
+    RsaSha256, RsaSha384, RsaSha512
+
+-- ---- The hash
+
+-- AlgorithmIdentifiers with MD5 or SHA-1: {1 2 840 113549 1 1 4} and {1 2 840 113549 1 1 5} (RFC 3279, section 2.2.1) with
+-- NULL or with nothing after them, and {1 2 840 10045 4 1} (section 2.2.3).
+abbrev pub is_old : List ℕ → Bool
+is_old identifier =
+  same identifier [ 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x04, 0x05, 0x00 ]
+  || same identifier [ 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x05, 0x05, 0x00 ]
+  || same identifier [ 0x30, 0x0b, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x04 ]
+  || same identifier [ 0x30, 0x0b, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x05 ]
+  || same identifier [ 0x30, 0x09, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x01 ]
+
+-- ecdsa-with-SHA512, {1 2 840 10045 4 3 4} (RFC 5758, section 3.2), which x509 doesn't know.
+abbrev pub is_ecdsa_sha512 : List ℕ → Bool
+is_ecdsa_sha512 identifier = same identifier [ 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04 ]
+
+-- The hash of the signature. Ed25519 has none that is named, and what x509 doesn't know has none here.
+abbrev pub hash_of : Result Algorithm Error → Option EndPointHash
+hash_of (Ok RsaSha256) = Some WithSha256
+hash_of (Ok RsaSha384) = Some WithSha384
+hash_of (Ok RsaSha512) = Some WithSha512
+hash_of (Ok PssSha256) = Some WithSha256
+hash_of (Ok PssSha384) = Some WithSha384
+hash_of (Ok PssSha512) = Some WithSha512
+hash_of (Ok EcdsaSha256) = Some WithSha256
+hash_of (Ok EcdsaSha384) = Some WithSha384
+hash_of (Ok EdDsa) = None
+hash_of (Err _) = None
+
+-- RFC 5929, section 4.1: "if the certificate's signatureAlgorithm uses a single hash function, and that hash function is
+-- either MD5 [...] or SHA-1 [...], then use SHA-256", and with another single hash function, that one. With none or
+-- several, "this channel binding type's channel bindings are undefined at this time".
+abbrev pub end_point_hash : (identifier : List ℕ) → Option EndPointHash
+end_point_hash identifier =
+  cond (is_old identifier) (Some WithSha256)
+    (cond (is_ecdsa_sha512 identifier) (Some WithSha512) (hash_of (algorithm_of identifier)))
+
+abbrev pub hashed : Option EndPointHash → List ℕ → Option (List ℕ)
+hashed None _ = None
+hashed (Some WithSha256) der = Some (sha256 der)
+hashed (Some WithSha384) der = Some (sha384 der)
+hashed (Some WithSha512) der = Some (sha512 der)
+
+-- "The hash of the TLS server's certificate [RFC5280] as it appears, octet for octet, in the server's Certificate message."
+abbrev pub end_point : (identifier der : List ℕ) → Option (List ℕ)
+end_point identifier der = hashed (end_point_hash identifier) der
+
+-- ---- The key and the hash together
+
+abbrev pub leaf_key : PublicKey → LeafKey
+leaf_key (PublicKey.Rsa n e) = LeafKey.Rsa n.now e.now
+leaf_key (PublicKey.P256 point) = LeafKey.P256 point.now
+leaf_key (PublicKey.P384 point) = LeafKey.P384 point.now
+leaf_key (PublicKey.Ed25519 key) = LeafKey.Ed25519 key.now
+
+abbrev pub described : (der : List ℕ) → Result Certificate Error → Option Identity
+described _ (Err _) = None
+described der (Ok it) = Some (record {
+  leaf_key = leaf_key it.body.key;
+  end_point = end_point it.body.algorithm.now der
+})
+
+abbrev pub identity_of : List ℕ → Option Identity
+identity_of der = described der (certificate der)
+
+-- ---- The verdict
+
+abbrev pub verdict_of : Option Identity → Verdict × Result (Option (List ℕ)) OpenFault
+verdict_of None = (Refused ChainFault.Unsupported, Err LeafUnread)
+verdict_of (Some it) = (Accepted it.leaf_key, Ok it.end_point)
+
+-- What `handshake` is told, and the hash for the login. The judge says only yes or no: the key is read here, from the
+-- first of the certificates that the judge was shown.
+abbrev pub ruled : Result ⊤ ChainFault → (certificates : List (List ℕ)) → Verdict × Result (Option (List ℕ)) OpenFault
+ruled (Err why) _ = (Refused why, Err (ChainRefused why))
+ruled (Ok _) [] = (Refused ChainFault.Unsupported, Err LeafUnread)
+ruled (Ok _) (leaf ∷ _) = verdict_of (identity_of leaf)
+
+-- The certificate with this hash, whatever else it says.
+abbrev pub pinned : (pin : List ℕ) (certificates : List (List ℕ)) → Result ⊤ ChainFault
+pinned _ [] = Err ChainFault.Unknown
+pinned pin (leaf ∷ _) = cond (same (sha256 leaf) pin) (Ok tt) (Err ChainFault.Unknown)
