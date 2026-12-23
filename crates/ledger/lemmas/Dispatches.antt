@@ -1,0 +1,297 @@
+-- Under one idempotency key, at most one call is ever dispatched.
+
+from Rattle.ledger.specs.Admission use entry_of, is_released, never_sent
+from Rattle.ledger.specs.Operations use
+    apply, drop_stale, empty, find, hold, is_reserved, is_some, is_stale, latest, map_rows, or_else, put, suspend,
+    suspend_own, suspended, totals_after
+from Rattle.ledger.specs.Rows use held, same_key
+from Rattle.ledger.specs.Runs use
+    Applies, Holds, Op, Reconciles, ReconcilesAll, ReleasesStale, after_op, all_dispatches, dispatches, run, sent_in
+from Rattle.ledger.specs.Steps use after, allows, fits, sent_after, status_after, step
+from Rattle.ledger.specs.Sums use sum
+from Rattle.ledger.specs.Lemmas.Balance use apply_ok
+from Rattle.ledger.specs.Lemmas.Cases use Done, HoldDone, apply_cases, hold_cases, step_ok
+from Rattle.ledger.specs.Lemmas.Keys use OneLive
+from Rattle.ledger.specs.Lemmas.Once use one_hold_per_key, one_live
+from Rattle.ledger.specs.Lemmas.Overruns use refused_keeps
+from Rattle.ledger.specs.Lemmas.Sound use Sound, done_sum, own_same, sound_empty, sound_op
+from Rattle.ledger.specs.Lemmas.Sums use map_sum, sum-append, sum_same
+from Rattle.ledger.types use
+    Amount, Dispatch, Dispatched, Entry, Event, Ledger, MarkUnresolved, OperatorRelease, OperatorSettle, Reason,
+    Release, Released, Request, Reserved, Settle, Settled, Status, StepError, Total, Unresolved
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use elements, get_elem?, lengths, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- 1 for a row under the key that was dispatched.
+abbrev pub sent_row : (key : Request) → Entry → ℕ
+sent_row key entry = cond (same_key key entry) (cond entry.dispatched 1 0) 0
+
+-- ---- A reserved row was never dispatched
+
+abbrev pub Unsent : Entry → Type 0
+Unsent entry = is_reserved entry.status ≡ true → entry.dispatched ≡ false
+
+abbrev pub AllUnsent : List Entry → Type 0
+AllUnsent [] = ⊤
+AllUnsent (e ∷ es) = Unsent e × AllUnsent es
+
+unsent_map : (f : Entry → Entry) → ((e : Entry) → Unsent e → Unsent (f e)) → (es : List Entry) → AllUnsent es
+    → AllUnsent (map_rows f es)
+unsent_map f keeps [] _ = tt
+unsent_map f keeps (e ∷ es) (one, rest) = (keeps e one, unsent_map f keeps es rest)
+
+unsent_append : (es : List Entry) (new : Entry) → AllUnsent es → Unsent new → AllUnsent (es ++ [ new ])
+unsent_append [] new _ one = (one, tt)
+unsent_append (e ∷ es) new (first_, rest) one = (first_, unsent_append es new rest one)
+
+unsent_found : (id : ℕ) (es : List Entry) (e : Entry) → AllUnsent es → find id es ≡ Some e → Unsent e
+unsent_found id [] e _ h = absurd (cc only h)
+unsent_found id (x ∷ es) e (one, rest) h = go (λ k. unsent_found id es e rest k) (eqb x.request id) h
+  where
+    go : (find id es ≡ Some e → Unsent e) → (t : Bool) → cond t (Some x) (find id es) ≡ Some e → Unsent e
+    go _ true k = let same : x ≡ e = cc only k in subst Unsent same one
+    go later false k = later k
+
+never_reserved : (had : Amount) (event : Event) → is_reserved (status_after had event) ≡ false
+never_reserved had Dispatch = refl
+never_reserved had (Settle _) = refl
+never_reserved had Release = refl
+never_reserved had (MarkUnresolved _ _) = refl
+never_reserved had (OperatorSettle _) = refl
+never_reserved had OperatorRelease = refl
+
+unsent_step : (old : Entry) (event : Event) (new : Entry) → step old event ≡ Ok new → Unsent new
+unsent_step old event new h reserved =
+    absurd (cc only (reserved, ap (λ (e : Entry). is_reserved e.status) ((step_ok old event new h).2)
+      , never_reserved old.held event))
+
+unsent_suspended : (reason : Reason) (e : Entry) → Unsent (suspend reason e)
+unsent_suspended reason e reserved = absurd (cc only (reserved, go e.status))
+  where
+    go : (status : Status) → is_reserved (suspended reason status) ≡ false
+    go Reserved = refl
+    go Dispatched = refl
+    go (Unresolved _) = refl
+    go (Settled _) = refl
+    go Released = refl
+
+unsent_own : (instance : ℕ) (reason : Reason) (e : Entry) → Unsent e → Unsent (suspend_own instance reason e)
+unsent_own instance reason e one = go (eqb e.instance instance)
+  where
+    go : (t : Bool) → Unsent (cond t (suspend reason e) e)
+    go true = unsent_suspended reason e
+    go false = one
+
+unsent_dropped : (now age : ℕ) (e : Entry) → Unsent e → Unsent (drop_stale now age e)
+unsent_dropped now age e one = go (is_stale now age e)
+  where
+    go : (t : Bool) → Unsent (cond t (record e { status = Released }) e)
+    go true = λ reserved. absurd (cc only reserved)
+    go false = one
+
+unsent_op : (ledger : Ledger) (op : Op) → AllUnsent ledger.entries → AllUnsent (after_op ledger op).entries
+unsent_op ledger (Reconciles instance reason) all =
+    unsent_map (suspend_own instance reason) (unsent_own instance reason) ledger.entries all
+unsent_op ledger (ReconcilesAll reason) all =
+    unsent_map (suspend reason) (λ e _. unsent_suspended reason e) ledger.entries all
+unsent_op ledger (ReleasesStale now age) all =
+    unsent_map (drop_stale now age) (unsent_dropped now age) ledger.entries all
+unsent_op ledger (Holds request limits window now) all = go (hold_cases ledger request limits window now)
+  where
+    go : ((hold ledger request limits window now).0 ≡ ledger) ⊎ HoldDone ledger request limits window now
+        → AllUnsent (hold ledger request limits window now).0.entries
+    go (inl same) = subst (λ (l : Ledger). AllUnsent l.entries) (sym same) all
+    go (inr (_, is, _)) =
+      subst (λ (l : Ledger). AllUnsent l.entries) (sym is)
+        (unsent_append ledger.entries (entry_of request now) all (λ _. refl))
+unsent_op ledger (Applies request event) all = go (apply_cases ledger request event)
+  where
+    go : ((apply ledger request event).0 ≡ ledger) ⊎ Done ledger request event (apply ledger request event).0
+        → AllUnsent (apply ledger request event).0.entries
+    go (inl same) = subst (λ (l : Ledger). AllUnsent l.entries) (sym same) all
+    go (inr (old, new, _, _, stepped_ok, _, is)) =
+      subst (λ (l : Ledger). AllUnsent l.entries) (sym is)
+        (unsent_map (λ e. cond (eqb e.request new.request) new e) keeps ledger.entries all)
+      where
+        keeps : (e : Entry) → Unsent e → Unsent (cond (eqb e.request new.request) new e)
+        keeps e one = which (eqb e.request new.request)
+          where
+            which : (t : Bool) → Unsent (cond t new e)
+            which true = unsent_step old event new stepped_ok
+            which false = one
+
+-- ---- Each dispatch leaves one more row that says so
+
+not_sent : (key : Request) (e : Entry) → e.dispatched ≡ false → sent_row key e ≡ 0
+not_sent key e no_ = ap (λ (d : Bool). cond (same_key key e) (cond d 1 0) 0) no_ ∙ go (same_key key e)
+  where
+    go : (s : Bool) → cond {A = ℕ} s 0 0 ≡ 0
+    go true = refl
+    go false = refl
+
+dispatch_sent : (key : Request) (old new : Entry) → step old Dispatch ≡ Ok new → Unsent old
+    → sent_row key new ≡ sent_row key old + cond (same_key key new) 1 0
+dispatch_sent key old new h unsent = go (step_ok old Dispatch new h)
+  where
+    reserved : (status : Status) → allows status Dispatch ≡ true → is_reserved status ≡ true
+    reserved Reserved _ = refl
+    reserved Dispatched k = absurd (cc only k)
+    reserved (Unresolved _) k = absurd (cc only k)
+    reserved (Settled _) k = absurd (cc only k)
+    reserved Released k = absurd (cc only k)
+    go : (allows old.status Dispatch ≡ true) × (fits Dispatch ≡ true) × (new ≡ after old Dispatch)
+        → sent_row key new ≡ sent_row key old + cond (same_key key new) 1 0
+    go (allowed, _, is) =
+      omega only (not_sent key old (unsent (reserved old.status allowed)), ap (sent_row key) is
+        , ap (λ (e : Entry). cond {A = ℕ} (same_key key e) 1 0) is)
+
+other_sent : (key : Request) (old : Entry) (event : Event) (new : Entry) → step old event ≡ Ok new
+    → sent_after old.dispatched event ≡ old.dispatched → sent_row key new ≡ sent_row key old
+other_sent key old event new h same =
+    ap (sent_row key) ((step_ok old event new h).2)
+      ∙ ap (λ (d : Bool). cond (same_key key old) (cond d 1 0) 0) same
+
+apply_sent : (key : Request) (ledger : Ledger) (request : ℕ) (event : Event) → Sound ledger → AllUnsent ledger.entries
+    → sum (sent_row key) (apply ledger request event).0.entries
+      ≡ sum (sent_row key) ledger.entries + dispatches key ledger (Applies request event)
+apply_sent key ledger request event sound all = answered event (apply ledger request event).1 refl
+  where
+    w : Entry → ℕ
+    w = sent_row key
+    refused : (e : Event) (error : StepError) → (apply ledger request e).1 ≡ Err error
+        → sum w (apply ledger request e).0.entries ≡ sum w ledger.entries
+    refused e error is = ap (λ (l : Ledger). sum w l.entries) (refused_keeps ledger request e error is)
+    moved : (e : Event) (new : Entry) → (apply ledger request e).1 ≡ Ok new
+        → (old : Entry) × (find request ledger.entries ≡ Some old) × (step old e ≡ Ok new)
+          × (sum w (apply ledger request e).0.entries + w old ≡ sum w ledger.entries + w new)
+    moved e new is = go (apply_ok ledger request e new is)
+      where
+        go : (old : Entry) × (totals : List Total) × (find request ledger.entries ≡ Some old) × (step old e ≡ Ok new)
+              × (totals_after new new.status ledger.totals ≡ Some totals)
+              × ((apply ledger request e).0 ≡ record { entries = put new ledger.entries; totals = totals })
+            → (old : Entry) × (find request ledger.entries ≡ Some old) × (step old e ≡ Ok new)
+              × (sum w (apply ledger request e).0.entries + w old ≡ sum w ledger.entries + w new)
+        go (old, totals, found, stepped_ok, follow, next_is) =
+          ( old, found, stepped_ok
+          , done_sum w ledger request e (apply ledger request e).0 sound
+              (old, new, totals, found, stepped_ok, follow, next_is) )
+    no_dispatch : (e : Event) → ((sent : Bool) → sent_after sent e ≡ sent) → (r : Result Entry StepError)
+        → (apply ledger request e).1 ≡ r → sum w (apply ledger request e).0.entries ≡ sum w ledger.entries
+    no_dispatch e keeps (Err error) is = refused e error is
+    no_dispatch e keeps (Ok new) is = go (moved e new is)
+      where
+        go : (old : Entry) × (find request ledger.entries ≡ Some old) × (step old e ≡ Ok new)
+              × (sum w (apply ledger request e).0.entries + w old ≡ sum w ledger.entries + w new)
+            → sum w (apply ledger request e).0.entries ≡ sum w ledger.entries
+        go (old, _, stepped_ok, sums) =
+          omega only (sums, other_sent key old e new stepped_ok (keeps old.dispatched))
+    answered : (e : Event) (r : Result Entry StepError) → (apply ledger request e).1 ≡ r
+        → sum w (apply ledger request e).0.entries ≡ sum w ledger.entries + dispatches key ledger (Applies request e)
+    answered Dispatch (Err error) is =
+      omega only (refused Dispatch error is, ap (sent_in key) is)
+    answered Dispatch (Ok new) is = go (moved Dispatch new is)
+      where
+        go : (old : Entry) × (find request ledger.entries ≡ Some old) × (step old Dispatch ≡ Ok new)
+              × (sum w (apply ledger request Dispatch).0.entries + w old ≡ sum w ledger.entries + w new)
+            → sum w (apply ledger request Dispatch).0.entries
+              ≡ sum w ledger.entries + dispatches key ledger (Applies request Dispatch)
+        go (old, found, stepped_ok, sums) =
+          omega only (sums, dispatch_sent key old new stepped_ok (unsent_found request ledger.entries old all found)
+            , ap (sent_in key) is)
+    answered (Settle spent) r is = omega only (no_dispatch (Settle spent) (λ _. refl) r is)
+    answered Release r is = omega only (no_dispatch Release (λ _. refl) r is)
+    answered (MarkUnresolved reason amount) r is =
+      omega only (no_dispatch (MarkUnresolved reason amount) (λ _. refl) r is)
+    answered (OperatorSettle spent) r is = omega only (no_dispatch (OperatorSettle spent) (λ _. refl) r is)
+    answered OperatorRelease r is = omega only (no_dispatch OperatorRelease (λ _. refl) r is)
+
+op_sent : (key : Request) (ledger : Ledger) (op : Op) → Sound ledger → AllUnsent ledger.entries
+    → sum (sent_row key) (after_op ledger op).entries ≡ sum (sent_row key) ledger.entries + dispatches key ledger op
+op_sent key ledger (Applies request event) sound all = apply_sent key ledger request event sound all
+op_sent key ledger (Reconciles instance reason) _ _ =
+    omega only (map_sum (sent_row key) (suspend_own instance reason) ledger.entries
+      , sum_same (λ e. sent_row key (suspend_own instance reason e)) (sent_row key)
+          (λ e. own_same instance reason (sent_row key) e refl) ledger.entries)
+op_sent key ledger (ReconcilesAll reason) _ _ =
+    omega only (map_sum (sent_row key) (suspend reason) ledger.entries
+      , sum_same (λ e. sent_row key (suspend reason e)) (sent_row key) (λ e. refl) ledger.entries)
+op_sent key ledger (ReleasesStale now age) _ _ =
+    omega only (map_sum (sent_row key) (drop_stale now age) ledger.entries
+      , sum_same (λ e. sent_row key (drop_stale now age e)) (sent_row key) (λ e. go e (is_stale now age e)) ledger.entries)
+  where
+    go : (e : Entry) (t : Bool) → sent_row key (cond t (record e { status = Released }) e) ≡ sent_row key e
+    go e true = refl
+    go e false = refl
+op_sent key ledger (Holds request limits window now) _ _ = go (hold_cases ledger request limits window now)
+  where
+    go : ((hold ledger request limits window now).0 ≡ ledger) ⊎ HoldDone ledger request limits window now
+        → sum (sent_row key) (hold ledger request limits window now).0.entries ≡ sum (sent_row key) ledger.entries + 0
+    go (inl same) = omega only (ap (λ (l : Ledger). sum (sent_row key) l.entries) same)
+    go (inr (_, is, _)) =
+      omega only (ap (λ (l : Ledger). sum (sent_row key) l.entries) is
+        , sum-append (sent_row key) ledger.entries [ entry_of request now ], not_sent key (entry_of request now) refl)
+
+run_sent : (key : Request) (ledger : Ledger) (ops : List Op) → Sound ledger → AllUnsent ledger.entries
+    → sum (sent_row key) (run ledger ops).entries
+      ≡ sum (sent_row key) ledger.entries + all_dispatches key ledger ops
+run_sent key ledger [] _ _ = omega
+run_sent key ledger (op ∷ ops) sound all =
+    omega only (op_sent key ledger op sound all
+      , run_sent key (after_op ledger op) ops (sound_op ledger op sound) (unsent_op ledger op all))
+
+-- ---- At most one row says so
+
+none_sent : (key : Request) (es : List Entry) → is_some (latest key es) ≡ false → sum (sent_row key) es ≡ 0
+none_sent key [] _ = refl
+none_sent key (e ∷ es) h = go (latest key es) refl (same_key key e) h (none_sent key es)
+  where
+    go : (r : Option Entry) → latest key es ≡ r → (s : Bool) → is_some (or_else r (cond s (Some e) None)) ≡ false
+        → (is_some (latest key es) ≡ false → sum (sent_row key) es ≡ 0)
+        → cond s (cond e.dispatched 1 0) 0 + sum (sent_row key) es ≡ 0
+    go (Some _) _ _ k _ = absurd (cc only k)
+    go None _ true k _ = absurd (cc only k)
+    go None is false _ later = omega only (later (ap is_some is))
+
+one_sent : (key : Request) (es : List Entry) → OneLive key es → sum (sent_row key) es ≤ 1
+one_sent key [] _ = omega
+one_sent key (e ∷ es) (head_, tail_) =
+    go (same_key key e) refl e.dispatched refl (is_some (latest key es)) refl (one_sent key es tail_)
+  where
+    sent_is : (d : Bool) → is_released e.status && not d ≡ true → d ≡ false
+    sent_is false _ = refl
+    sent_is true k = absurd (clash (is_released e.status) k)
+      where
+        clash : (r : Bool) → r && false ≡ true → ⊥
+        clash true j = absurd (cc only j)
+        clash false j = absurd (cc only j)
+    go : (s : Bool) → same_key key e ≡ s → (d : Bool) → e.dispatched ≡ d → (l : Bool) → is_some (latest key es) ≡ l
+        → sum (sent_row key) es ≤ 1 → cond s (cond d 1 0) 0 + sum (sent_row key) es ≤ 1
+    go false _ _ _ _ _ rest = omega only (rest)
+    go true _ false _ _ _ rest = omega only (rest)
+    go true mine true sent true later _ = absurd (cc only (sent, sent_is e.dispatched (head_ mine later)))
+    go true _ true _ false alone _ = omega only (none_sent key es alone)
+
+-- Over any sequence of operations, with those of an operator, at most one call is dispatched under one idempotency key.
+pub one_dispatch_per_key : (key : Request) (ops : List Op) → all_dispatches key empty ops ≤ 1
+one_dispatch_per_key key ops =
+    omega only (run_sent key empty ops sound_empty tt, one_sent key (run empty ops).entries (one_live key ops))
+
+-- And so two rows under one key that were ever dispatched are the same row.
+pub dispatched_is_one : (key : Request) (ops : List Op) (left right : ℕ) (a b : Entry)
+    → find left (run empty ops).entries ≡ Some a → find right (run empty ops).entries ≡ Some b
+    → same_key key a ≡ true → same_key key b ≡ true → a.dispatched ≡ true → b.dispatched ≡ true → a ≡ b
+dispatched_is_one key ops left right a b find_a find_b key_a key_b sent_a sent_b =
+    one_hold_per_key key ops left right a b find_a find_b key_a key_b (stands a sent_a) (stands b sent_b)
+  where
+    stands : (e : Entry) → e.dispatched ≡ true → never_sent e ≡ false
+    stands e sent = ap (λ (d : Bool). is_released e.status && not d) sent ∙ go (is_released e.status)
+      where
+        go : (r : Bool) → r && false ≡ false
+        go true = refl
+        go false = refl

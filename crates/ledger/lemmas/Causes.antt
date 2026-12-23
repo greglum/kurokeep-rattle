@@ -1,8 +1,9 @@
 -- Every error has its cause: what must be true of the ledger and the request when it is given.
 
 from Rattle.ledger.specs.Admission use
-    Answer, Check, app_checks, checks, entry_of, first, keep_checks, key_checks, key_limit, or_answer, over_cost,
-    principal_checks, recall, row_checks, takes_over, unless, unpriced, window_checks, with_app
+    Answer, Check, app_checks, checks, entry_of, first, keep_checks, key_checks, key_limit, limit_checks, or_answer,
+    over_cost, principal_checks, principal_too_high, recall, row_checks, takes_over, unless, unpriced,
+    window_checks, with_app
 from Rattle.ledger.specs.Calendar use month
 from Rattle.ledger.specs.Operations use find, hold, is_some, latest
 from Rattle.ledger.specs.Pricing use most, or
@@ -12,10 +13,11 @@ from Rattle.ledger.specs.Sums use all_used, key_used, sum, used
 from Rattle.ledger.specs.Lemmas.Granted use used_is
 from Rattle.ledger.specs.Lemmas.Sound use Sound, app_totaled, keep_totaled
 from Rattle.ledger.types use
-    Account, ApiKey, App, AppCallsFull, AppCostSpent, AppLimit, AppTokensSpent, AppUnpriced, Calls, Cost, Duplicate,
-    Entry, Fresh, HoldError, HoldTooLarge, IdempotencyFromFuture, IdempotencyReused, IdempotencyTooOld, InFlight, Keep,
-    KeepCostSpent, KeyCostSpent, KeyUnpriced, Ledger, Limits, Measure, NoAppLimit, Principal, PrincipalCostSpent,
-    PrincipalLimit, PrincipalTokensSpent, PrincipalUnpriced, Request, RequestIdTaken, Tokens, Used, Window
+    Account, ApiKey, App, AppCallsFull, AppCostSpent, AppLimit, AppTokensSpent, AppUnpriced, Calls, CallsLimitZero,
+    Cost, Duplicate, Entry, Fresh, HoldError, HoldTooLarge, IdempotencyFromFuture, IdempotencyReused,
+    IdempotencyTooOld, InFlight, Keep, KeepCostSpent, KeyCostSpent, KeyUnpriced, Ledger, LimitTooLarge, Limits,
+    Measure, NoAppLimit, Principal, PrincipalCostSpent, PrincipalLimit, PrincipalTokensSpent, PrincipalUnpriced,
+    Request, RequestIdTaken, Tokens, Used, Window
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -48,6 +50,11 @@ HoldCause ledger request limits window now RequestIdTaken =
   (e : Entry) × (find request.request ledger.entries ≡ Some e)
 HoldCause ledger request limits window now HoldTooLarge =
   (most < request.amount.tokens) ⊎ (most < or request.amount.cost 0)
+HoldCause ledger request limits window now LimitTooLarge =
+  (account : Account) × (measure : Measure) × (limit : ℕ) × (limit_of account measure limits ≡ Some limit)
+    × (most < limit)
+HoldCause ledger request limits window now CallsLimitZero =
+  (app : AppLimit) × (limits.app ≡ Some app) × (app.calls ≡ 0)
 HoldCause ledger request limits window now AppUnpriced = NoPrice request limits (App request.app)
 HoldCause ledger request limits window now AppCallsFull =
   (app : AppLimit) × (limits.app ≡ Some app)
@@ -92,14 +99,25 @@ unpriced_is (Some _) None h = absurd (cc only h)
 
 over_is : (counts : ℕ) (cost limit : Option ℕ) → over_cost counts cost limit ≡ true
     → (l : ℕ) × (limit ≡ Some l) × (l < counts + or cost 0)
-over_is counts (Some cost) (Some l) h = (l, refl, grind only (h))
-over_is counts None (Some _) h = absurd (cc only h)
-over_is counts None None h = absurd (cc only h)
-over_is counts (Some _) None h = absurd (cc only h)
+over_is counts cost (Some l) h = (l, refl, grind only (h))
+over_is counts cost None h = absurd (cc only h)
+
+cost_high : (limit : Option ℕ) → ltb most (or limit 0) ≡ true → (l : ℕ) × (limit ≡ Some l) × (most < l)
+cost_high (Some l) h = (l, refl, grind only (h))
+cost_high None h = absurd (cc only h)
 
 either_is : (a b : Bool) → a || b ≡ true → (a ≡ true) ⊎ (b ≡ true)
 either_is true b _ = inl refl
 either_is false b h = inr h
+
+one_of : (a b c d e : Bool) → a || b || c || d || e ≡ true
+    → (a ≡ true) ⊎ ((b ≡ true) ⊎ ((c ≡ true) ⊎ ((d ≡ true) ⊎ (e ≡ true))))
+one_of true _ _ _ _ _ = inl refl
+one_of false true _ _ _ _ = inr (inl refl)
+one_of false false true _ _ _ = inr (inr (inl refl))
+one_of false false false true _ _ = inr (inr (inr (inl refl)))
+one_of false false false false true _ = inr (inr (inr (inr refl)))
+one_of false false false false false h = absurd (cc only h)
 
 -- ---- The checks of a hold
 
@@ -113,10 +131,12 @@ all_caused : (ledger : Ledger) (request : Request) (limits : Limits) (window : W
         (checks request limits app (is_some (find request.request ledger.entries))
           (all_used request (month now) ledger.entries ledger.totals))
 all_caused ledger request limits window now sound app app_is =
-    caused-append Cause (row_checks request.amount taken) (app_on ++ (principal_on ++ (keep_on ++ key_on))) rows
-      (caused-append Cause app_on (principal_on ++ (keep_on ++ key_on)) apps
-        (caused-append Cause principal_on (keep_on ++ key_on) (principals limits.principal refl)
-          (caused-append Cause keep_on key_on keeps (keys request.api_key refl))))
+    caused-append Cause (row_checks request.amount taken)
+      (limit_checks limits app ++ (app_on ++ (principal_on ++ (keep_on ++ key_on)))) rows
+      (caused-append Cause (limit_checks limits app) (app_on ++ (principal_on ++ (keep_on ++ key_on))) heights
+        (caused-append Cause app_on (principal_on ++ (keep_on ++ key_on)) apps
+          (caused-append Cause principal_on (keep_on ++ key_on) (principals limits.principal refl)
+            (caused-append Cause keep_on key_on keeps (keys request.api_key refl)))))
   where
     Cause : HoldError → Type 0
     Cause = HoldCause ledger request limits window now
@@ -142,6 +162,33 @@ all_caused ledger request limits window now sound app app_is =
     rows =
       ( there (find request.request ledger.entries) refl
       , ( λ k. large (either_is (ltb most request.amount.tokens) (ltb most (or request.amount.cost 0)) k), tt ) )
+    Height : Type 0
+    Height = (account : Account) × (measure : Measure) × (limit : ℕ)
+      × (limit_of account measure limits ≡ Some limit) × (most < limit)
+    cost_height : (account : Account) (limit : Option ℕ) → limit_of account Cost limits ≡ limit
+        → ltb most (or limit 0) ≡ true → Height
+    cost_height account limit is k = go (cost_high limit k)
+      where
+        go : (l : ℕ) × (limit ≡ Some l) × (most < l) → Height
+        go (l, some, over_most) = (account, Cost, l, is ∙ some, over_most)
+    principal_height : (p : Option PrincipalLimit) → limits.principal ≡ p → principal_too_high p ≡ true → Height
+    principal_height None _ k = absurd (cc only k)
+    principal_height (Some p) is k = go (either_is (ltb most p.tokens) (ltb most (or p.cost 0)) k)
+      where
+        go : (ltb most p.tokens ≡ true) ⊎ (ltb most (or p.cost 0) ≡ true) → Height
+        go (inl j) =
+          (Principal request.app request.principal, Tokens, p.tokens, ap (principal_limit_of Tokens) is, grind only (j))
+        go (inr j) = cost_height (Principal request.app request.principal) p.cost (ap (principal_limit_of Cost) is) j
+    height : (ltb most app.tokens ≡ true) ⊎ ((ltb most (or app.cost 0) ≡ true)
+          ⊎ ((principal_too_high limits.principal ≡ true) ⊎ ((ltb most (or limits.key_cost 0) ≡ true)
+            ⊎ (ltb most (or limits.keep_cost 0) ≡ true)))) → Height
+    height (inl k) = (App request.app, Tokens, app.tokens, ap (app_limit_of Tokens) app_is, grind only (k))
+    height (inr (inl k)) = cost_height (App request.app) app.cost (ap (app_limit_of Cost) app_is) k
+    height (inr (inr (inl k))) = principal_height limits.principal refl k
+    height (inr (inr (inr (inl k)))) = cost_height (ApiKey 0) limits.key_cost refl k
+    height (inr (inr (inr (inr k)))) = cost_height Keep limits.keep_cost refl k
+    heights : AllCaused Cause (limit_checks limits app)
+    heights = ((λ k. height (one_of _ _ _ _ _ k)), ((λ k. (app, app_is, grind only (k))), tt))
     no_price : (account : Account) (limit : Option ℕ) → limit_of account Cost limits ≡ limit
         → unpriced request.amount.cost limit ≡ true → NoPrice request limits account
     no_price account limit is k = go (unpriced_is request.amount.cost limit k)

@@ -3,23 +3,22 @@
 from Rattle.ledger.specs.Admission use entry_of
 from Rattle.ledger.specs.Calendar use month
 from Rattle.ledger.specs.Operations use
-    apply, drop_stale, empty, find, hold, is_stale, reconcile, release_stale, suspend, suspended
-from Rattle.ledger.specs.Pricing use or
-from Rattle.ledger.specs.Rows use amount_of, counted, held, in_phase, in_account, settled, status_spent
+    apply, drop_stale, empty, hold, is_stale, reconcile, reconcile_all, release_stale, suspend, suspend_own,
+    suspended
+from Rattle.ledger.specs.Rows use amount_of, counted, held, in_account, in_phase, settled
 from Rattle.ledger.specs.Runs use
-    Affordable, Affords, AffordsRow, Applies, Capped, Holds, Op, Reconciles, ReleasesStale, asks, charge, limit_of,
-    overruns, raised, raised_by, raised_to, run, spend
-from Rattle.ledger.specs.Steps use after, allows, fits, greater_cost, held_after, status_after, step
+    Applies, Capped, Caps, Holds, Op, Reconciles, ReconcilesAll, ReleasesStale, asks, charge, limit_of, overruns,
+    raised, run, spend
 from Rattle.ledger.specs.Sums use sum
-from Rattle.ledger.specs.Lemmas.Cases use Done, Granted, apply_cases, hold_cases, step_ok
-from Rattle.ledger.specs.Lemmas.Granted use Fits, granted_fits
+from Rattle.ledger.specs.Lemmas.Cases use Done, Granted, HoldDone, apply_cases, hold_cases
+from Rattle.ledger.specs.Lemmas.Granted use granted_fits
+from Rattle.ledger.specs.Lemmas.Overruns use raised_is
 from Rattle.ledger.specs.Lemmas.Sound use
-    Sound, done_sum, drop_settled, account_same, sound_empty, sound_op, spent_none, suspend_settled, within
+    Sound, account_same, done_sum, drop_settled, own_same, sound_empty, sound_op, suspend_settled, within
 from Rattle.ledger.specs.Lemmas.Sums use eqb_is, map_sum, sum-append, sum_less, sum_same
 from Rattle.ledger.types use
-    Account, Amount, AnyHeld, ApiKey, App, Calls, Cost, Dispatch, Dispatched, Entry, Event, Keep, Ledger, Limits,
-    MarkUnresolved, Measure, OperatorRelease, OperatorSettle, Principal, Reason, Release, Released, Request, Reserved,
-    Settle, Settled, Status, StepError, Tokens, Unresolved, Window
+    Account, AnyHeld, ApiKey, App, Dispatched, Entry, Event, Keep, Ledger, Limits, Measure, Principal, Reason,
+    Released, Request, Reserved, Settled, Status, Unresolved, Window
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -44,7 +43,7 @@ pub held_suspended : (reason : Reason) (account : Account) (measure : Measure) (
     → held account measure AnyHeld (suspend reason e) ≡ held account measure AnyHeld e
 held_suspended reason account measure e =
     ap (λ (s : Bool). cond s (cond (in_phase AnyHeld (suspended reason e.status)) (amount_of measure e.held) 0) 0)
-        (account_same account e e.held (suspended reason e.status))
+        (account_same account e e.held (suspended reason e.status) e.dispatched)
       ∙ ap (λ (p : Bool). cond (in_account account e) (cond p (amount_of measure e.held) 0) 0) (go e.status)
   where
     go : (status : Status) → in_phase AnyHeld (suspended reason status) ≡ in_phase AnyHeld status
@@ -76,6 +75,11 @@ charge_suspended reason account measure q e =
     omega only (suspend_settled reason account measure q e
       , ap (λ (n : ℕ). cond (eqb e.month q) n 0) (held_suspended reason account measure e))
 
+pub charge_own : (instance : ℕ) (reason : Reason) (account : Account) (measure : Measure) (q : ℕ) (e : Entry)
+    → charge account measure q (suspend_own instance reason e) ≡ charge account measure q e
+charge_own instance reason account measure q e =
+    own_same instance reason (charge account measure q) e (charge_suspended reason account measure q e)
+
 pub charge_dropped : (now age : ℕ) (account : Account) (measure : Measure) (q : ℕ) (e : Entry)
     → charge account measure q (drop_stale now age e) ≤ charge account measure q e
 charge_dropped now age account measure q e =
@@ -89,13 +93,13 @@ charge_dropped now age account measure q e =
 
 -- ---- The charge of a new hold
 
-asks_same : (account : Account) (request : Request) (now : ℕ) → in_account account (entry_of request now) ≡ asks account request
+pub asks_same : (account : Account) (request : Request) (now : ℕ) → in_account account (entry_of request now) ≡ asks account request
 asks_same (App _) request now = refl
 asks_same (Principal _ _) request now = refl
 asks_same (ApiKey _) request now = refl
 asks_same Keep request now = refl
 
-new_charge : (account : Account) (measure : Measure) (q : ℕ) (request : Request) (now : ℕ)
+pub new_charge : (account : Account) (measure : Measure) (q : ℕ) (request : Request) (now : ℕ)
     → charge account measure q (entry_of request now)
       ≡ cond (asks account request) (cond (eqb (month now) q) (amount_of measure request.amount) 0) 0
 new_charge account measure q request now =
@@ -113,10 +117,25 @@ new_charge account measure q request now =
 
 -- ---- One operation
 
+-- When a hold is given under a limit, the spend with the new amount is within that limit, whatever the overruns before.
+pub given_fits : (account : Account) (measure : Measure) (q : ℕ) (ledger : Ledger) (request : Request)
+    (limits : Limits) (window : Window) (now : ℕ) → Sound ledger → Granted ledger request limits window now
+    → asks account request ≡ true → eqb (month now) q ≡ true
+    → (limit : ℕ) → limit_of account measure limits ≡ Some limit
+    → spend account measure q ledger + amount_of measure request.amount ≤ limit
+given_fits account measure q ledger request limits window now sound granted asked this limit is =
+    omega only (less, granted_fits ledger request limits window now sound granted account measure limit asked is)
+  where
+    less : spend account measure q ledger ≤ sum (counted account measure (month now)) ledger.entries
+    less =
+      subst (λ (n : ℕ). spend account measure q ledger ≤ sum (counted account measure n) ledger.entries)
+        (sym (eqb_is (month now) q this))
+        (sum_less (charge account measure q) (counted account measure q) (charge_less account measure q) ledger.entries)
+
 -- A new hold raises the spend only as far as the limit allows.
 hold_spend : (account : Account) (measure : Measure) (q most_allowed : ℕ) (ledger : Ledger) (request : Request)
     (limits : Limits) (window : Window) (now : ℕ) → Sound ledger
-    → (asks account request ≡ true → (limit : ℕ) × (limit_of account measure limits ≡ Some limit) × (limit ≤ most_allowed))
+    → Caps account measure most_allowed ledger (Holds request limits window now)
     → (k : ℕ) → spend account measure q ledger ≤ most_allowed + k
     → spend account measure q (hold ledger request limits window now).0 ≤ most_allowed + k
 hold_spend account measure q most_allowed ledger request limits window now sound capped k before =
@@ -124,40 +143,25 @@ hold_spend account measure q most_allowed ledger request limits window now sound
   where
     amount : ℕ
     amount = amount_of measure request.amount
-    now_counts : ℕ
-    now_counts = sum (counted account measure (month now)) ledger.entries
     grows : (asked this : Bool) → asks account request ≡ asked → eqb (month now) q ≡ this
-        → Granted ledger request limits window now
+        → HoldDone ledger request limits window now
         → spend account measure q ledger + cond asked (cond this amount 0) 0 ≤ most_allowed + k
     grows false _ _ _ _ = omega only (before)
     grows true false _ _ _ = omega only (before)
-    grows true true asked this granted = with_limit (capped asked)
+    grows true true asked this (granted, _, answer) = with_limit (capped (entry_of request now, answer) asked)
       where
-        less : spend account measure q ledger ≤ now_counts
-        less =
-          subst (λ (n : ℕ). spend account measure q ledger ≤ sum (counted account measure n) ledger.entries)
-            (sym (eqb_is (month now) q this))
-            (sum_less (charge account measure q) (counted account measure q) (charge_less account measure q) ledger.entries)
-        fitted : (limit : ℕ) → limit ≤ most_allowed → Fits measure now_counts request limit
-            → spend account measure q ledger + amount ≤ most_allowed + k
-        fitted limit capped_ (inl nothing) = omega only (before, nothing)
-        fitted limit capped_ (inr fits_) = omega only (capped_, fits_, less)
         with_limit : (limit : ℕ) × (limit_of account measure limits ≡ Some limit) × (limit ≤ most_allowed)
             → spend account measure q ledger + amount ≤ most_allowed + k
         with_limit (limit, is, capped_) =
-          fitted limit capped_
-            (granted_fits ledger request limits window now sound granted account measure limit asked is)
-    go : ((hold ledger request limits window now).0 ≡ ledger)
-          ⊎ (Granted ledger request limits window now
-            × ((hold ledger request limits window now).0
-                ≡ record ledger { entries = ledger.entries ++ [ entry_of request now ] }))
+          omega only (capped_, given_fits account measure q ledger request limits window now sound granted asked this limit is)
+    go : ((hold ledger request limits window now).0 ≡ ledger) ⊎ HoldDone ledger request limits window now
         → spend account measure q (hold ledger request limits window now).0 ≤ most_allowed + k
     go (inl same) = omega only (ap (spend account measure q) same, before)
-    go (inr (granted, is)) =
+    go (inr (granted, is, answer)) =
       omega only (ap (spend account measure q) is
         , sum-append (charge account measure q) ledger.entries [ entry_of request now ]
         , new_charge account measure q request now
-        , grows (asks account request) (eqb (month now) q) refl refl granted)
+        , grows (asks account request) (eqb (month now) q) refl refl (granted, is, answer))
 
 -- An event raises the spend by no more than its overrun.
 apply_spend : (account : Account) (measure : Measure) (q : ℕ) (ledger : Ledger) (request : ℕ) (event : Event) → Sound ledger
@@ -174,10 +178,17 @@ apply_spend account measure q ledger request event sound = go (apply_cases ledge
     go (inr (old, new, totals, found, stepped, follow, is)) =
       omega only (done_sum w ledger request event (apply ledger request event).0 sound
           (old, new, totals, found, stepped, follow, is)
-        , ap (raised_by w event) found, ap (raised_to w old) stepped)
+        , raised_is w ledger request event (old, new, totals, found, stepped, follow, is))
+
+own_spend : (account : Account) (measure : Measure) (q instance : ℕ) (reason : Reason) (ledger : Ledger)
+    → spend account measure q (reconcile instance reason ledger) ≡ spend account measure q ledger
+own_spend account measure q instance reason ledger =
+    map_sum (charge account measure q) (suspend_own instance reason) ledger.entries
+      ∙ sum_same (λ e. charge account measure q (suspend_own instance reason e)) (charge account measure q)
+          (charge_own instance reason account measure q) ledger.entries
 
 suspend_spend : (account : Account) (measure : Measure) (q : ℕ) (reason : Reason) (ledger : Ledger)
-    → spend account measure q (reconcile reason ledger) ≡ spend account measure q ledger
+    → spend account measure q (reconcile_all reason ledger) ≡ spend account measure q ledger
 suspend_spend account measure q reason ledger =
     map_sum (charge account measure q) (suspend reason) ledger.entries
       ∙ sum_same (λ e. charge account measure q (suspend reason e)) (charge account measure q)
@@ -193,145 +204,36 @@ drop_spend account measure q now age ledger =
 -- ---- Any run
 
 bounded : (account : Account) (measure : Measure) (q most_allowed : ℕ) (ledger : Ledger) (ops : List Op) → Sound ledger
-    → Capped account measure most_allowed ops → (k : ℕ) → spend account measure q ledger ≤ most_allowed + k
+    → Capped account measure most_allowed ledger ops → (k : ℕ) → spend account measure q ledger ≤ most_allowed + k
     → spend account measure q (run ledger ops) ≤ most_allowed + (k + overruns (charge account measure q) ledger ops)
 bounded account measure q most_allowed ledger [] sound _ k before = omega only (before)
 bounded account measure q most_allowed ledger (Holds request limits window now ∷ ops) sound (capped, rest) k before =
     omega only (bounded account measure q most_allowed (hold ledger request limits window now).0 ops
       (sound_op ledger (Holds request limits window now) sound) rest k
       (hold_spend account measure q most_allowed ledger request limits window now sound capped k before))
-bounded account measure q most_allowed ledger (Applies request event ∷ ops) sound capped k before =
+bounded account measure q most_allowed ledger (Applies request event ∷ ops) sound (_, capped) k before =
     omega only (bounded account measure q most_allowed (apply ledger request event).0 ops
       (sound_op ledger (Applies request event) sound) capped
       (k + raised (charge account measure q) ledger (Applies request event))
       (omega only (before, apply_spend account measure q ledger request event sound)))
-bounded account measure q most_allowed ledger (Reconciles reason ∷ ops) sound capped k before =
-    omega only (bounded account measure q most_allowed (reconcile reason ledger) ops
-      (sound_op ledger (Reconciles reason) sound) capped k
+bounded account measure q most_allowed ledger (Reconciles instance reason ∷ ops) sound (_, capped) k before =
+    omega only (bounded account measure q most_allowed (reconcile instance reason ledger) ops
+      (sound_op ledger (Reconciles instance reason) sound) capped k
+      (omega only (before, own_spend account measure q instance reason ledger)))
+bounded account measure q most_allowed ledger (ReconcilesAll reason ∷ ops) sound (_, capped) k before =
+    omega only (bounded account measure q most_allowed (reconcile_all reason ledger) ops
+      (sound_op ledger (ReconcilesAll reason) sound) capped k
       (omega only (before, suspend_spend account measure q reason ledger)))
-bounded account measure q most_allowed ledger (ReleasesStale now age ∷ ops) sound capped k before =
+bounded account measure q most_allowed ledger (ReleasesStale now age ∷ ops) sound (_, capped) k before =
     omega only (bounded account measure q most_allowed (release_stale now age ledger) ops
       (sound_op ledger (ReleasesStale now age) sound) capped k
       (omega only (before, drop_spend account measure q now age ledger)))
 
 -- For every limit and every month, after any sequence of operations: what is settled in the month and what is held
--- from it are at most the limit, plus what calls cost above their holds.
+-- from it are at most the limit, plus what calls cost above their holds. The limit is the highest one that a hold in the
+-- account was given under.
 pub no_overspend : (account : Account) (measure : Measure) (q most_allowed : ℕ) (ops : List Op)
-    → Capped account measure most_allowed ops
+    → Capped account measure most_allowed empty ops
     → spend account measure q (run empty ops) ≤ most_allowed + overruns (charge account measure q) empty ops
 no_overspend account measure q most_allowed ops capped =
     omega only (bounded account measure q most_allowed empty ops sound_empty capped 0 omega)
-
--- ---- Without overruns
-
-affords_step : (measure : Measure) (status : Status) (held : Amount) (event : Event) → allows status event ≡ true
-    → Affords measure held event
-    → status_spent measure (status_after held event)
-        + cond (in_phase AnyHeld (status_after held event)) (amount_of measure (held_after held event)) 0
-      ≤ cond (in_phase AnyHeld status) (amount_of measure held) 0
-affords_step measure status held event allowed affords = go measure event status allowed affords
-  where
-    most_cost : (a b : Option ℕ) → or b 0 ≤ or a 0 → or (greater_cost a b) 0 ≤ or a 0
-    most_cost None b h = h
-    most_cost (Some a) None h = omega
-    most_cost (Some a) (Some b) h = omega
-    more : (m : Measure) (amount : Amount) → amount_of m amount ≤ amount_of m held
-        → amount_of m (record { tokens = max held.tokens amount.tokens; cost = greater_cost held.cost amount.cost })
-          ≤ amount_of m held
-    more Tokens amount h = omega
-    more Cost amount h = most_cost held.cost amount.cost h
-    more Calls amount h = omega
-    go : (m : Measure) (event : Event) (status : Status) → allows status event ≡ true → Affords m held event
-        → status_spent m (status_after held event)
-            + cond (in_phase AnyHeld (status_after held event)) (amount_of m (held_after held event)) 0
-          ≤ cond (in_phase AnyHeld status) (amount_of m held) 0
-    go m Dispatch Reserved _ _ = omega
-    go m (Settle _) Reserved k _ = absurd (cc only k)
-    go m Release Reserved _ _ = omega
-    go m (MarkUnresolved _ amount) Reserved _ h = omega only (more m amount h)
-    go m (OperatorSettle _) Reserved k _ = absurd (cc only k)
-    go m OperatorRelease Reserved k _ = absurd (cc only k)
-    go m Dispatch Dispatched k _ = absurd (cc only k)
-    go m (Settle spent) Dispatched _ h = omega only (h)
-    go m Release Dispatched _ _ = omega
-    go m (MarkUnresolved _ amount) Dispatched _ h = omega only (more m amount h)
-    go m (OperatorSettle _) Dispatched k _ = absurd (cc only k)
-    go m OperatorRelease Dispatched k _ = absurd (cc only k)
-    go m Dispatch (Unresolved _) k _ = absurd (cc only k)
-    go m (Settle spent) (Unresolved _) _ h = omega only (h)
-    go m Release (Unresolved _) k _ = absurd (cc only k)
-    go m (MarkUnresolved _ _) (Unresolved _) k _ = absurd (cc only k)
-    go m (OperatorSettle spent) (Unresolved _) _ h = omega only (h)
-    go m OperatorRelease (Unresolved _) _ _ = omega
-    go m Dispatch (Settled _) k _ = absurd (cc only k)
-    go m (Settle _) (Settled _) k _ = absurd (cc only k)
-    go m Release (Settled _) k _ = absurd (cc only k)
-    go m (MarkUnresolved _ _) (Settled _) k _ = absurd (cc only k)
-    go m (OperatorSettle _) (Settled _) k _ = absurd (cc only k)
-    go m OperatorRelease (Settled _) k _ = absurd (cc only k)
-    go m Dispatch Released k _ = absurd (cc only k)
-    go m (Settle _) Released k _ = absurd (cc only k)
-    go m Release Released k _ = absurd (cc only k)
-    go m (MarkUnresolved _ _) Released k _ = absurd (cc only k)
-    go m (OperatorSettle _) Released k _ = absurd (cc only k)
-    go m OperatorRelease Released k _ = absurd (cc only k)
-
--- An event that the hold affords raises nothing.
-affords_raises : (account : Account) (measure : Measure) (q : ℕ) (old : Entry) (event : Event) (new : Entry)
-    → step old event ≡ Ok new → Affords measure old.held event
-    → charge account measure q new - charge account measure q old ≡ 0
-affords_raises account measure q old event new stepped affords = go (step_ok old event new stepped)
-  where
-    sums : (s m p r : Bool) (a b c d : ℕ) → a + cond p b 0 ≤ cond r c 0 → d ≡ 0
-        → (cond s (cond m a 0) 0 + cond m (cond s (cond p b 0) 0) 0)
-          - (cond s (cond m d 0) 0 + cond m (cond s (cond r c 0) 0) 0) ≡ 0
-    sums true true p r a b c d h _ = omega only (h)
-    sums true false p r a b c d h _ = refl
-    sums false true p r a b c d h _ = refl
-    sums false false p r a b c d h _ = refl
-    go : (allows old.status event ≡ true) × (fits event ≡ true) × (new ≡ after old event)
-        → charge account measure q new - charge account measure q old ≡ 0
-    go (allowed, _, is) =
-      let accounts : in_account account (after old event) ≡ in_account account old =
-          account_same account old (held_after old.held event) (status_after old.held event) in
-      ap (λ (e : Entry). charge account measure q e - charge account measure q old) is
-        ∙ ap (λ (s : Bool).
-              (cond s (cond (eqb old.month q) (status_spent measure (status_after old.held event)) 0) 0
-                + cond (eqb old.month q)
-                    (cond s (cond (in_phase AnyHeld (status_after old.held event))
-                      (amount_of measure (held_after old.held event)) 0) 0) 0)
-              - charge account measure q old) accounts
-        ∙ sums (in_account account old) (eqb old.month q) (in_phase AnyHeld (status_after old.held event))
-            (in_phase AnyHeld old.status) (status_spent measure (status_after old.held event))
-            (amount_of measure (held_after old.held event)) (amount_of measure old.held)
-            (status_spent measure old.status) (affords_step measure old.status old.held event allowed affords)
-            (spent_none measure old.status event allowed)
-
-affords_raised : (account : Account) (measure : Measure) (q : ℕ) (event : Event) (row : Option Entry)
-    → AffordsRow measure event row → raised_by (charge account measure q) event row ≡ 0
-affords_raised account measure q event None _ = refl
-affords_raised account measure q event (Some old) affords = go (step old event) refl
-  where
-    go : (r : Result Entry StepError) → step old event ≡ r → raised_to (charge account measure q) old r ≡ 0
-    go (Err _) _ = refl
-    go (Ok new) is = affords_raises account measure q old event new is affords
-
-no_overruns : (account : Account) (measure : Measure) (q : ℕ) (ledger : Ledger) (ops : List Op)
-    → Affordable measure ledger ops → overruns (charge account measure q) ledger ops ≡ 0
-no_overruns account measure q ledger [] _ = refl
-no_overruns account measure q ledger (Holds request limits window now ∷ ops) h =
-    omega only (no_overruns account measure q (hold ledger request limits window now).0 ops h)
-no_overruns account measure q ledger (Applies request event ∷ ops) (one, rest) =
-    omega only (affords_raised account measure q event (find request ledger.entries) one
-      , no_overruns account measure q (apply ledger request event).0 ops rest)
-no_overruns account measure q ledger (Reconciles reason ∷ ops) h =
-    omega only (no_overruns account measure q (reconcile reason ledger) ops h)
-no_overruns account measure q ledger (ReleasesStale now age ∷ ops) h =
-    omega only (no_overruns account measure q (release_stale now age ledger) ops h)
-
--- So if no call costs more than was held for it, the limit is never passed at all.
-pub never_over : (account : Account) (measure : Measure) (q most_allowed : ℕ) (ops : List Op)
-    → Capped account measure most_allowed ops → Affordable measure empty ops
-    → spend account measure q (run empty ops) ≤ most_allowed
-never_over account measure q most_allowed ops capped affordable =
-    omega only (no_overspend account measure q most_allowed ops capped, no_overruns account measure q empty ops affordable)

@@ -4,12 +4,13 @@ from Rattle.ledger.specs.Calendar use month
 from Rattle.ledger.specs.Pricing use most, or
 from Rattle.ledger.specs.Rows use is_id, same_digest
 from Rattle.ledger.types use
-    Admitted, Amount, AppCallsFull, AppCostSpent, AppLimit, AppTokensSpent, AppUnpriced, Dispatched, Duplicate, Entry,
-    Fresh, HoldError, HoldTooLarge, IdempotencyFromFuture, IdempotencyReused, IdempotencyTooOld, KeepCostSpent,
-    KeyCostSpent, KeyUnpriced, Limits, NoAppLimit, PrincipalCostSpent, PrincipalLimit, PrincipalTokensSpent,
+    Admitted, Amount, AppCallsFull, AppCostSpent, AppLimit, AppTokensSpent, AppUnpriced, CallsLimitZero, Dispatched,
+    Duplicate, Entry, Fresh, HoldError, HoldTooLarge, IdempotencyFromFuture, IdempotencyReused, IdempotencyTooOld,
+    KeepCostSpent, KeyCostSpent, KeyUnpriced, LimitTooLarge, Limits, NoAppLimit, PrincipalCostSpent, PrincipalLimit, PrincipalTokensSpent,
     PrincipalUnpriced, Released, Request, RequestIdTaken, Reserved, Settled, Status, Unresolved, Used, Window
 from RattleGenerated.Prelude use
-    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, false, leb, ltb, true, ℕ, ◌++◌, ◌+◌, ◌||◌, ◌∷◌
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, leb, ltb, not, true, ℕ, ◌&&◌, ◌++◌,
+    ◌+◌, ◌||◌, ◌∷◌
 
 abbrev pub Check : Type 0
 Check = Bool × HoldError
@@ -29,17 +30,29 @@ abbrev pub row_checks : Amount → (taken : Bool) → List Check
 row_checks amount taken =
   (taken, RequestIdTaken) ∷ (ltb most amount.tokens || ltb most (or amount.cost 0), HoldTooLarge) ∷ []
 
+-- Whether a limit for tokens or for cost is more than an amount can be.
+abbrev pub principal_too_high : Option PrincipalLimit → Bool
+principal_too_high None = false
+principal_too_high (Some limit) = ltb most limit.tokens || ltb most (or limit.cost 0)
+
+abbrev pub too_high : Limits → AppLimit → Bool
+too_high limits app =
+  ltb most app.tokens || ltb most (or app.cost 0) || principal_too_high limits.principal
+    || ltb most (or limits.key_cost 0) || ltb most (or limits.keep_cost 0)
+
+abbrev pub limit_checks : Limits → AppLimit → List Check
+limit_checks limits app = (too_high limits app, LimitTooLarge) ∷ (eqb app.calls 0, CallsLimitZero) ∷ []
+
 -- There is a cost limit, and the call has no price to hold against it.
 abbrev pub unpriced : (cost limit : Option ℕ) → Bool
 unpriced None (Some _) = true
 unpriced (Some _) (Some _) = false
 unpriced _ None = false
 
--- There is a cost limit, and what is used and this cost are over it together.
+-- There is a cost limit, and what is used and this cost are over it together. A call without a price counts as 0.
 abbrev pub over_cost : (used : ℕ) (cost limit : Option ℕ) → Bool
-over_cost used (Some cost) (Some limit) = ltb limit (used + cost)
-over_cost _ None (Some _) = false
 over_cost _ _ None = false
+over_cost used cost (Some limit) = ltb limit (used + or cost 0)
 
 abbrev pub app_checks : Amount → AppLimit → Used → List Check
 app_checks amount limit used =
@@ -57,7 +70,7 @@ principal_checks amount (Some limit) used =
     ∷ (over_cost used.principal_cost amount.cost limit.cost, PrincipalCostSpent)
     ∷ []
 
--- A call without a price passes the limit of the keep and counts nothing against it.
+-- A call without a price adds nothing here, but it is refused if what is used is over the limit already.
 abbrev pub keep_checks : Amount → (limit : Option ℕ) → Used → List Check
 keep_checks amount limit used = (over_cost used.keep_cost amount.cost limit, KeepCostSpent) ∷ []
 
@@ -73,14 +86,14 @@ key_limit (Some _) limit = limit
 abbrev pub checks : Request → Limits → AppLimit → (taken : Bool) → Used → List Check
 checks request limits app taken used =
   row_checks request.amount taken
-    ++ (app_checks request.amount app used
-      ++ (principal_checks request.amount limits.principal used
-        ++ (keep_checks request.amount limits.keep_cost used
-          ++ key_checks request.amount (key_limit request.api_key limits.key_cost) used)))
+    ++ (limit_checks limits app
+      ++ (app_checks request.amount app used
+        ++ (principal_checks request.amount limits.principal used
+          ++ (keep_checks request.amount limits.keep_cost used
+            ++ key_checks request.amount (key_limit request.api_key limits.key_cost) used))))
 
 -- ---- Idempotency
 
--- An earlier attempt that was released gives its key to the request that names it.
 abbrev pub is_released : Status → Bool
 is_released Released = true
 is_released Reserved = false
@@ -88,8 +101,14 @@ is_released Dispatched = false
 is_released (Unresolved _) = false
 is_released (Settled _) = false
 
+-- Nothing was ever sent for this row, and nothing will be.
+abbrev pub never_sent : Entry → Bool
+never_sent entry = is_released entry.status && not entry.dispatched
+
+-- Such an earlier attempt gives its key to the request that names it. One that was ever dispatched keeps the key, also
+-- if it was released later: the vendor may have seen that call.
 abbrev pub takes_over : Request → Entry → Bool
-takes_over request entry = cond (is_released entry.status) (is_id request.failover_from entry.request) false
+takes_over request entry = cond (never_sent entry) (is_id request.failover_from entry.request) false
 
 abbrev pub Answer : Type 0
 Answer = Result Admitted HoldError
@@ -116,7 +135,9 @@ entry_of request now = record {
   month = month now;
   held_at = now;
   held = request.amount;
-  status = Reserved
+  status = Reserved;
+  dispatched = false;
+  instance = request.instance
 }
 
 abbrev pub unless : Option HoldError → Answer → Answer

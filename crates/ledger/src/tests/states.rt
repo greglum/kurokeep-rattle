@@ -28,8 +28,8 @@ fn ledger_011_020_a_failed_call_is_unresolved_and_counts() {
 #[test]
 fn ledger_012_013_014_each_reason_is_kept() {
     let mut late = held();
-    assert!(fail(&mut late, 1, Reason::UpstreamFailed));
-    assert!(is_unresolved(&late, 1, Reason::UpstreamFailed));
+    assert!(fail(&mut late, 1, Reason::DeadlinePassed));
+    assert!(is_unresolved(&late, 1, Reason::DeadlinePassed));
     let mut cut = held();
     assert!(fail(&mut cut, 1, Reason::StreamEnded));
     assert!(is_unresolved(&cut, 1, Reason::StreamEnded));
@@ -42,9 +42,34 @@ fn ledger_012_013_014_each_reason_is_kept() {
 fn ledger_016_the_operator_settles_an_unresolved_call() {
     let mut ledger = held();
     assert!(fail(&mut ledger, 1, Reason::ProviderError));
+    // The operator names tokens and no cost. That is refused here, and changes nothing.
+    let unpriced = Event::OperatorSettle(Spent { input: 2, output: 3, cost: None });
+    assert!(error_of(ledger.apply(1, unpriced)) == Some(StepError::CostMissing));
+    assert!(usage_is(&ledger, (0, 0), 0, (62, 1), 112));
+    // The caller has the rates, and gets 8 for them.
     assert!(ledger.apply(1, Event::OperatorSettle(spent(2, 3))).is_ok());
     assert!(is_settled(&ledger, 1, 2, 3, 8));
     assert!(usage_is(&ledger, (5, 8), 0, (0, 0), 0));
+}
+
+#[test]
+fn an_operator_needs_no_cost_for_a_call_that_holds_none() {
+    let no_cost = AppLimit { tokens: 10000000, cost: None, calls: 100 };
+    let tokens_only = Event::OperatorSettle(Spent { input: 2, output: 3, cost: None });
+    let mut ledger = Ledger::new();
+    for id in 1..3 {
+        let mut call = request(id, 50);
+        call.amount.cost = None;
+        assert!(fresh(ledger.hold(call, app_only(no_cost), WINDOW, NOW)));
+    }
+    let nothing = Amount { tokens: 0, cost: None };
+    assert!(ledger.apply(1, Event::MarkUnresolved(Reason::NoUsage, nothing)).is_ok());
+    assert!(ledger.apply(1, tokens_only).is_ok());
+    assert!(usage_is(&ledger, (5, 0), 62, (0, 0), 0));
+    // A cost that is named later counts as a held cost.
+    let something = Amount { tokens: 0, cost: Some(9) };
+    assert!(ledger.apply(2, Event::MarkUnresolved(Reason::NoUsage, something)).is_ok());
+    assert!(error_of(ledger.apply(2, tokens_only)) == Some(StepError::CostMissing));
 }
 
 #[test]
@@ -80,7 +105,7 @@ fn ledger_024_an_unresolved_call_holds_the_highest_price() {
         reasoning: Some(7000000),
     };
     let mut call = request(1, 50);
-    call.amount.cost = hold_cost(rates, INPUT, 50);
+    call.amount.cost = price(hold_cost(rates, INPUT, 50));
     let mut ledger = Ledger::new();
     assert!(fresh(ledger.hold(call, ample(), WINDOW, NOW)));
     assert!(fail(&mut ledger, 1, Reason::ProviderError));
@@ -131,13 +156,29 @@ fn each_refused_event_names_the_status() {
 fn amounts_that_do_not_fit_are_refused_and_change_nothing() {
     let mut ledger = held();
     assert!(ledger.apply(1, Event::Dispatch).is_ok());
-    let over = Spent { input: MAX_AMOUNT, output: 1, cost: Some(0) };
-    assert!(error_of(ledger.apply(1, Event::Settle(over))) == Some(StepError::AmountTooLarge));
-    let most = Spent { input: MAX_AMOUNT, output: 0, cost: Some(0) };
+    let tokens = Spent { input: 9223372036854775807, output: 1, cost: Some(0) };
+    assert!(error_of(ledger.apply(1, Event::Settle(tokens))) == Some(StepError::AmountTooLarge));
+    let cost = Spent { input: 0, output: 0, cost: Some(9223372036854775808) };
+    assert!(error_of(ledger.apply(1, Event::Settle(cost))) == Some(StepError::AmountTooLarge));
+    assert!(usage_is(&ledger, (0, 0), 62, (0, 0), 112));
+}
+
+#[test]
+fn an_overrun_can_leave_no_room_for_a_later_settlement() {
+    let mut ledger = Ledger::new();
+    let limits = app_only(AppLimit { tokens: 9223372036854775807, cost: None, calls: 2 });
+    for id in 1..3 {
+        assert!(fresh(ledger.hold(request(id, 50), limits, WINDOW, NOW)));
+        assert!(ledger.apply(id, Event::Dispatch).is_ok());
+    }
+    let most = Spent { input: 9223372036854775807, output: 0, cost: Some(0) };
     assert!(ledger.apply(1, Event::Settle(most)).is_ok());
-    let wide = app_only(AppLimit { tokens: 18446744073709551615, cost: None, calls: 100 });
-    assert!(fresh(ledger.hold(request(2, 50), wide, WINDOW, NOW)));
-    assert!(ledger.apply(2, Event::Dispatch).is_ok());
     assert!(error_of(ledger.apply(2, Event::Settle(spent(2, 3)))) == Some(StepError::TotalTooLarge));
     assert!(usage_is(&ledger, (9223372036854775807, 0), 62, (0, 0), 112));
+    // The operator can still charge the cost, without the tokens.
+    let unknown = Amount { tokens: 0, cost: None };
+    assert!(ledger.apply(2, Event::MarkUnresolved(Reason::InvalidUsage, unknown)).is_ok());
+    let cost_only = Spent { input: 0, output: 0, cost: Some(8) };
+    assert!(ledger.apply(2, Event::OperatorSettle(cost_only)).is_ok());
+    assert!(usage_is(&ledger, (9223372036854775807, 8), 0, (0, 0), 0));
 }

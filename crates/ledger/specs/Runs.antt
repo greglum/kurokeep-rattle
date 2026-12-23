@@ -1,27 +1,29 @@
 -- Sequences of operations, and the words that the theorems in lemmas/ use. No contract mentions these.
 
 from Rattle.ledger.specs.Admission use entry_of
-from Rattle.ledger.specs.Operations use apply, find, hold, reconcile, release_stale
-from Rattle.ledger.specs.Rows use amount_of, held, in_account, settled, spent_of
-from Rattle.ledger.specs.Steps use priced, step
+from Rattle.ledger.specs.Operations use apply, find, hold, reconcile, reconcile_all, release_stale
+from Rattle.ledger.specs.Rows use amount_of, held, in_account, in_phase, same_key, settled, spent_of
+from Rattle.ledger.specs.Steps use priced
 from Rattle.ledger.specs.Sums use sum
 from Rattle.ledger.types use
-    Account, Amount, AnyHeld, ApiKey, App, AppLimit, Calls, Cost, Dispatch, Dispatched, Entry, Event, Keep, Ledger,
-    Limits, MarkUnresolved, Measure, OperatorRelease, OperatorSettle, Principal, PrincipalLimit, Reason, Release,
+    Account, Amount, AnyHeld, ApiKey, App, AppLimit, Calls, Cost, Dispatch, Dispatched, Entry, Event, Fresh, Keep,
+    Ledger, Limits, MarkUnresolved, Measure, OperatorRelease, OperatorSettle, Principal, PrincipalLimit, Reason, Release,
     Released, Request, Reserved, Settle, Settled, Status, StepError, Tokens, Unresolved, Window
 from RattleGenerated.Prelude use
-    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, true, ℕ, ⊤, ◌+◌, ◌-◌, ◌∷◌, ◌≡◌, ◌≤◌
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, max, true, ℕ, ⊤, ◌+◌, ◌-◌, ◌∷◌, ◌≡◌, ◌≤◌
 
 pub data Op : Type 0 where
   Holds : Request → Limits → Window → (now : ℕ) → Op
   Applies : (request : ℕ) → Event → Op
-  Reconciles : Reason → Op
+  Reconciles : (instance : ℕ) → Reason → Op
+  ReconcilesAll : Reason → Op
   ReleasesStale : (now age : ℕ) → Op
 
 abbrev pub after_op : Ledger → Op → Ledger
 after_op ledger (Holds request limits window now) = (hold ledger request limits window now).0
 after_op ledger (Applies request event) = (apply ledger request event).0
-after_op ledger (Reconciles reason) = reconcile reason ledger
+after_op ledger (Reconciles instance reason) = reconcile instance reason ledger
+after_op ledger (ReconcilesAll reason) = reconcile_all reason ledger
 after_op ledger (ReleasesStale now age) = release_stale now age ledger
 
 abbrev pub run : Ledger → List Op → Ledger
@@ -54,11 +56,12 @@ ending (Unresolved _) = OperatorRelease
 ending (Settled _) = Release
 ending Released = Release
 
--- What stays the same in a row: all but its amount and its status, and in a final row everything.
+-- What stays the same in a row: all but its amount, its status and whether it was dispatched, and in a final row
+-- everything. A row that was dispatched says so for ever.
 abbrev pub Became : (before after : Entry) → Type 0
 Became before after =
-  (after ≡ record before { held = after.held; status = after.status })
-    × (is_final before.status ≡ true → after ≡ before)
+  (after ≡ record before { held = after.held; status = after.status; dispatched = after.dispatched })
+    × (is_final before.status ≡ true → after ≡ before) × (before.dispatched ≡ true → after.dispatched ≡ true)
 
 -- ---- Spend
 
@@ -72,20 +75,19 @@ spend account measure month ledger = sum (charge account measure month) ledger.e
 
 -- ---- Overruns
 
--- By how much an event raises what its row counts for. This is more than 0 only if a call cost more than was held
--- for it, or can still cost more.
-abbrev pub raised_to : (Entry → ℕ) → Entry → Result Entry StepError → ℕ
-raised_to weight entry (Ok next) = weight next - weight entry
-raised_to _ _ (Err _) = 0
-
-abbrev pub raised_by : (Entry → ℕ) → Event → Option Entry → ℕ
-raised_by _ _ None = 0
-raised_by weight event (Some entry) = raised_to weight entry (step entry event)
+-- By how much an operation raises what a row counts for. This is more than 0 only if a call cost more than was held
+-- for it, or can still cost more. It compares the row before and after, so an event that is refused raises nothing.
+abbrev pub grown : (Entry → ℕ) → (before after : Option Entry) → ℕ
+grown weight (Some before) (Some after) = weight after - weight before
+grown _ (Some _) None = 0
+grown _ None _ = 0
 
 abbrev pub raised : (Entry → ℕ) → Ledger → Op → ℕ
-raised weight ledger (Applies request event) = raised_by weight event (find request ledger.entries)
+raised weight ledger (Applies request event) =
+  grown weight (find request ledger.entries) (find request (apply ledger request event).0.entries)
 raised _ _ (Holds _ _ _ _) = 0
-raised _ _ (Reconciles _) = 0
+raised _ _ (Reconciles _ _) = 0
+raised _ _ (ReconcilesAll _) = 0
 raised _ _ (ReleasesStale _ _) = 0
 
 abbrev pub overruns : (Entry → ℕ) → Ledger → List Op → ℕ
@@ -122,48 +124,110 @@ limit_of Keep measure limits = cost_limit_of measure limits.keep_cost
 abbrev pub asks : Account → Request → Bool
 asks account request = in_account account (entry_of request 0)
 
--- Every request for a hold in this account came with a limit, and none of these limits was above `most_allowed`. An
--- operator may change the limit during the run.
-abbrev pub Capped : Account → Measure → (most_allowed : ℕ) → List Op → Type 0
-Capped _ _ _ [] = ⊤
-Capped account measure most_allowed (Holds request limits _ _ ∷ ops) =
-  (asks account request ≡ true
-      → (limit : ℕ) × (limit_of account measure limits ≡ Some limit) × (limit ≤ most_allowed))
-    × Capped account measure most_allowed ops
-Capped account measure most_allowed (Applies _ _ ∷ ops) = Capped account measure most_allowed ops
-Capped account measure most_allowed (Reconciles _ ∷ ops) = Capped account measure most_allowed ops
-Capped account measure most_allowed (ReleasesStale _ _ ∷ ops) = Capped account measure most_allowed ops
+-- What one operation has to respect, for every operation of a run and the ledger that it finds.
+abbrev pub Always : (Ledger → Op → Type 0) → Ledger → List Op → Type 0
+Always _ _ [] = ⊤
+Always Respects ledger (op ∷ ops) = Respects ledger op × Always Respects (after_op ledger op) ops
 
--- The same for the open calls of an app.
-abbrev pub CallsCapped : (app most_allowed : ℕ) → List Op → Type 0
-CallsCapped _ _ [] = ⊤
-CallsCapped app most_allowed (Holds request limits _ _ ∷ ops) =
-  (request.app ≡ app → (limit : AppLimit) × (limits.app ≡ Some limit) × (limit.calls ≤ most_allowed))
-    × CallsCapped app most_allowed ops
-CallsCapped app most_allowed (Applies _ _ ∷ ops) = CallsCapped app most_allowed ops
-CallsCapped app most_allowed (Reconciles _ ∷ ops) = CallsCapped app most_allowed ops
-CallsCapped app most_allowed (ReleasesStale _ _ ∷ ops) = CallsCapped app most_allowed ops
+-- The operation gives a hold.
+abbrev pub Gives : Ledger → Request → Limits → Window → (now : ℕ) → Type 0
+Gives ledger request limits window now =
+  (entry : Entry) × ((hold ledger request limits window now).1 ≡ Ok (Fresh entry))
 
--- ---- Runs in which no call costs more than was held for it
+-- Every hold that is given in this account comes with a limit, and none of these limits is above `most_allowed`. An
+-- operator may change the limit during the run. A request that is refused does not matter here.
+abbrev pub Caps : Account → Measure → (most_allowed : ℕ) → Ledger → Op → Type 0
+Caps account measure most_allowed ledger (Holds request limits window now) =
+  Gives ledger request limits window now → asks account request ≡ true
+    → (limit : ℕ) × (limit_of account measure limits ≡ Some limit) × (limit ≤ most_allowed)
+Caps _ _ _ _ (Applies _ _) = ⊤
+Caps _ _ _ _ (Reconciles _ _) = ⊤
+Caps _ _ _ _ (ReconcilesAll _) = ⊤
+Caps _ _ _ _ (ReleasesStale _ _) = ⊤
 
--- An event charges, or goes on holding, no more than the row holds.
-abbrev pub Affords : Measure → (held : Amount) → Event → Type 0
-Affords measure held (Settle spent) = spent_of measure (priced spent held) ≤ amount_of measure held
-Affords measure held (OperatorSettle spent) = spent_of measure (priced spent held) ≤ amount_of measure held
-Affords measure held (MarkUnresolved _ amount) = amount_of measure amount ≤ amount_of measure held
-Affords _ _ Dispatch = ⊤
-Affords _ _ Release = ⊤
-Affords _ _ OperatorRelease = ⊤
+abbrev pub Capped : Account → Measure → (most_allowed : ℕ) → Ledger → List Op → Type 0
+Capped account measure most_allowed = Always (Caps account measure most_allowed)
 
-abbrev pub AffordsRow : Measure → Event → Option Entry → Type 0
-AffordsRow _ _ None = ⊤
-AffordsRow measure event (Some entry) = Affords measure entry.held event
+-- The same for the open calls of an app. A hold is never given without app limits, so there is no need to say so.
+abbrev pub CapsCalls : (app most_allowed : ℕ) → Ledger → Op → Type 0
+CapsCalls app most_allowed ledger (Holds request limits window now) =
+  Gives ledger request limits window now → request.app ≡ app
+    → (limit : AppLimit) → limits.app ≡ Some limit → limit.calls ≤ most_allowed
+CapsCalls _ _ _ (Applies _ _) = ⊤
+CapsCalls _ _ _ (Reconciles _ _) = ⊤
+CapsCalls _ _ _ (ReconcilesAll _) = ⊤
+CapsCalls _ _ _ (ReleasesStale _ _) = ⊤
 
-abbrev pub Affordable : Measure → Ledger → List Op → Type 0
-Affordable _ _ [] = ⊤
-Affordable measure ledger (Applies request event ∷ ops) =
-  AffordsRow measure event (find request ledger.entries) × Affordable measure (apply ledger request event).0 ops
-Affordable measure ledger (Holds request limits window now ∷ ops) =
-  Affordable measure (hold ledger request limits window now).0 ops
-Affordable measure ledger (Reconciles reason ∷ ops) = Affordable measure (reconcile reason ledger) ops
-Affordable measure ledger (ReleasesStale now age ∷ ops) = Affordable measure (release_stale now age ledger) ops
+abbrev pub CallsCapped : (app most_allowed : ℕ) → Ledger → List Op → Type 0
+CallsCapped app most_allowed = Always (CapsCalls app most_allowed)
+
+-- ---- Runs in which a caller knows the most that a call can cost
+
+-- An event charges, or goes on holding, no more than `top`.
+abbrev pub Affords : Measure → (top : ℕ) → (held : Amount) → Event → Type 0
+Affords measure top held (Settle spent) = spent_of measure (priced spent held) ≤ top
+Affords measure top held (OperatorSettle spent) = spent_of measure (priced spent held) ≤ top
+Affords measure top _ (MarkUnresolved _ amount) = amount_of measure amount ≤ top
+Affords _ _ _ Dispatch = ⊤
+Affords _ _ _ Release = ⊤
+Affords _ _ _ OperatorRelease = ⊤
+
+-- `bound` gives, for each request id, the most that its call can cost. No event that is applied to a row of the
+-- account goes over that bound, or over what the row holds if that is more. With a bound of 0, no call costs more than
+-- was held for it.
+abbrev pub AffordsOp : Account → Measure → (bound : ℕ → ℕ) → Ledger → Op → Type 0
+AffordsOp account measure bound ledger (Applies request event) =
+  (old new : Entry) → find request ledger.entries ≡ Some old → (apply ledger request event).1 ≡ Ok new
+    → in_account account old ≡ true
+    → Affords measure (max (bound old.request) (amount_of measure old.held)) old.held event
+AffordsOp _ _ _ _ (Holds _ _ _ _) = ⊤
+AffordsOp _ _ _ _ (Reconciles _ _) = ⊤
+AffordsOp _ _ _ _ (ReconcilesAll _) = ⊤
+AffordsOp _ _ _ _ (ReleasesStale _ _) = ⊤
+
+abbrev pub Affordable : Account → Measure → (bound : ℕ → ℕ) → Ledger → List Op → Type 0
+Affordable account measure bound = Always (AffordsOp account measure bound)
+
+-- By how much a held row can still go over what it holds.
+abbrev pub margin : Account → Measure → (month : ℕ) → (bound : ℕ → ℕ) → Entry → ℕ
+margin account measure month bound entry =
+  cond (in_account account entry)
+    (cond (eqb entry.month month)
+      (cond (in_phase AnyHeld entry.status) (bound entry.request - amount_of measure entry.held) 0) 0) 0
+
+abbrev pub margins : Account → Measure → (month : ℕ) → (bound : ℕ → ℕ) → Ledger → ℕ
+margins account measure month bound ledger = sum (margin account measure month bound) ledger.entries
+
+-- Whenever a hold is given in the account, all held rows together can go over their holds by at most `room`.
+abbrev pub KeepsRoom : Account → Measure → (month : ℕ) → (bound : ℕ → ℕ) → (room : ℕ) → Ledger → Op → Type 0
+KeepsRoom account measure month bound room ledger (Holds request limits window now) =
+  Gives ledger request limits window now → asks account request ≡ true
+    → margins account measure month bound (hold ledger request limits window now).0 ≤ room
+KeepsRoom _ _ _ _ _ _ (Applies _ _) = ⊤
+KeepsRoom _ _ _ _ _ _ (Reconciles _ _) = ⊤
+KeepsRoom _ _ _ _ _ _ (ReconcilesAll _) = ⊤
+KeepsRoom _ _ _ _ _ _ (ReleasesStale _ _) = ⊤
+
+-- ---- Dispatches
+
+abbrev pub sent_in : Request → Result Entry StepError → ℕ
+sent_in key (Ok entry) = cond (same_key key entry) 1 0
+sent_in _ (Err _) = 0
+
+-- 1 for an operation that dispatches a call under the idempotency key of `key`.
+abbrev pub dispatches : (key : Request) → Ledger → Op → ℕ
+dispatches key ledger (Applies request Dispatch) = sent_in key (apply ledger request Dispatch).1
+dispatches _ _ (Applies _ (Settle _)) = 0
+dispatches _ _ (Applies _ Release) = 0
+dispatches _ _ (Applies _ (MarkUnresolved _ _)) = 0
+dispatches _ _ (Applies _ (OperatorSettle _)) = 0
+dispatches _ _ (Applies _ OperatorRelease) = 0
+dispatches _ _ (Holds _ _ _ _) = 0
+dispatches _ _ (Reconciles _ _) = 0
+dispatches _ _ (ReconcilesAll _) = 0
+dispatches _ _ (ReleasesStale _ _) = 0
+
+-- How often a run dispatches a call under one idempotency key.
+abbrev pub all_dispatches : (key : Request) → Ledger → List Op → ℕ
+all_dispatches _ _ [] = 0
+all_dispatches key ledger (op ∷ ops) = dispatches key ledger op + all_dispatches key (after_op ledger op) ops

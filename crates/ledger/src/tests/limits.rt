@@ -2,20 +2,42 @@
 
 use super::*;
 
-/// Holds and serves calls of 12 input and at most 20 output tokens until one is refused. Each uses 2 and 3.
-fn until_refused(ledger: &mut Ledger, limits: Limits, api_key: Option<u128>) -> (u128, Option<HoldError>) {
+/// Holds and serves calls like `like` until one is refused: 12 input and at most 20 output tokens, which hold 32
+/// tokens and 52 microdollars. Each uses 2 and 3, which is 5 tokens and 8 microdollars. The ids go up from `start`.
+fn until_refused(ledger: &mut Ledger, start: u32, like: Request, limits: Limits) -> (u128, Option<HoldError>) {
     for served in 0..40 {
-        let mut next = request(100 + served, 20);
-        next.api_key = api_key;
+        let mut next = like;
+        next.request = start as u128 + served;
+        next.key = digest(start as u128 + served);
         let answer = ledger.hold(next, limits, WINDOW, NOW);
         if !fresh(answer) {
             return (served, refusal(answer));
         }
-        if !serve(ledger, 100 + served, 2, 3) {
+        if !serve(ledger, next.request, 2, 3) {
             return (served, None);
         }
     }
     (40, None)
+}
+
+fn from_principal(id: u128, principal: u128) -> Request {
+    let mut call = request(id, 20);
+    call.principal = principal;
+    call
+}
+
+fn from_app(id: u128, app: u128) -> Request {
+    let mut call = request(id, 20);
+    call.app = app;
+    call
+}
+
+fn for_principal(tokens: u64, cost: Option<u64>) -> Limits {
+    Limits { app: Some(AMPLE), principal: Some(PrincipalLimit { tokens, cost }), key_cost: None, keep_cost: None }
+}
+
+fn for_keep(cost: u64) -> Limits {
+    Limits { app: Some(AMPLE), principal: None, key_cost: None, keep_cost: Some(cost) }
 }
 
 #[test]
@@ -40,7 +62,7 @@ fn spend_002_only_a_hold_that_fits_is_given() {
 fn spend_003_settled_tokens_stay_within_the_limit() {
     let mut ledger = Ledger::new();
     let limits = app_only(AppLimit { tokens: 60, cost: Some(1000000000), calls: 100 });
-    let (served, why) = until_refused(&mut ledger, limits, None);
+    let (served, why) = until_refused(&mut ledger, 100, request(100, 20), limits);
     assert!(served == 6 && why == Some(HoldError::AppTokensSpent));
     assert!(ledger.report(APP, SEPTEMBER).settled_tokens == 30);
 }
@@ -49,7 +71,7 @@ fn spend_003_settled_tokens_stay_within_the_limit() {
 fn spend_004_settled_cost_stays_within_the_limit() {
     let mut ledger = Ledger::new();
     let limits = app_only(AppLimit { tokens: 10000000, cost: Some(100), calls: 100 });
-    let (served, why) = until_refused(&mut ledger, limits, None);
+    let (served, why) = until_refused(&mut ledger, 100, request(100, 20), limits);
     assert!(served == 7 && why == Some(HoldError::AppCostSpent));
     assert!(ledger.report(APP, SEPTEMBER).settled_cost == 56);
 }
@@ -58,7 +80,9 @@ fn spend_004_settled_cost_stays_within_the_limit() {
 fn spend_005_the_limit_of_a_key_stops_that_key_only() {
     let mut ledger = Ledger::new();
     let limited = Limits { app: Some(AMPLE), principal: None, key_cost: Some(100), keep_cost: None };
-    let (served, why) = until_refused(&mut ledger, limited, Some(5));
+    let mut first = request(100, 20);
+    first.api_key = Some(5);
+    let (served, why) = until_refused(&mut ledger, 100, first, limited);
     assert!(served == 7 && why == Some(HoldError::KeyCostSpent));
     let mut neighbour = request(1, 20);
     neighbour.api_key = Some(6);
@@ -86,6 +110,80 @@ fn spend_007_the_limit_of_a_principal_stops_that_principal_only() {
     other.principal = PRINCIPAL + 1;
     assert!(fresh(ledger.hold(other, ample(), WINDOW, NOW)));
     assert!(fresh(ledger.hold(request(3, 50), ample(), WINDOW, NOW)));
+}
+
+#[test]
+fn what_a_principal_spent_counts_against_that_principal_only() {
+    let mut ledger = Ledger::new();
+    let tokens = for_principal(60, Some(1000000));
+    let cost = for_principal(10000000, Some(100));
+    // Six calls settle 30 tokens, and 32 more are over 60.
+    let (served, why) = until_refused(&mut ledger, 100, from_principal(100, 21), tokens);
+    assert!(served == 6 && why == Some(HoldError::PrincipalTokensSpent));
+    // Seven calls settle 56 microdollars, and 52 more are over 100.
+    let (served, why) = until_refused(&mut ledger, 200, from_principal(200, 22), cost);
+    assert!(served == 7 && why == Some(HoldError::PrincipalCostSpent));
+    // The first settled 48 microdollars, so 52 more are exactly 100. After that call they are 56.
+    let (served, why) = until_refused(&mut ledger, 300, from_principal(300, 21), cost);
+    assert!(served == 1 && why == Some(HoldError::PrincipalCostSpent));
+    // The second settled 35 tokens, so 32 more are exactly 67.
+    assert!(refusal(ledger.hold(from_principal(400, 22), for_principal(66, None), WINDOW, NOW))
+        == Some(HoldError::PrincipalTokensSpent));
+    assert!(fresh(ledger.hold(from_principal(400, 22), for_principal(67, None), WINDOW, NOW)));
+    // The same principal in another app spent nothing there.
+    let mut elsewhere = from_principal(500, 21);
+    elsewhere.app = APP + 1;
+    assert!(fresh(ledger.hold(elsewhere, for_principal(32, Some(52)), WINDOW, NOW)));
+}
+
+#[test]
+fn what_all_apps_spent_counts_against_the_keep() {
+    let mut ledger = Ledger::new();
+    // Four calls of one app settle 32 microdollars. In the end 100 is the limit for both.
+    for id in 1..5 {
+        assert!(fresh(ledger.hold(from_app(id, 10), for_keep(100), WINDOW, NOW)));
+        assert!(serve(&mut ledger, id, 2, 3));
+    }
+    // Three calls of the other settle 24. Now 56 and 52 more are over 100.
+    let (served, why) = until_refused(&mut ledger, 100, from_app(100, 11), for_keep(100));
+    assert!(served == 3 && why == Some(HoldError::KeepCostSpent));
+    assert!(refusal(ledger.hold(from_app(5, 10), for_keep(107), WINDOW, NOW)) == Some(HoldError::KeepCostSpent));
+    assert!(fresh(ledger.hold(from_app(5, 10), for_keep(108), WINDOW, NOW)));
+    assert!(ledger.report(10, SEPTEMBER).settled_cost == 32);
+    assert!(ledger.report(11, SEPTEMBER).settled_cost == 24);
+}
+
+#[test]
+fn an_exhausted_keep_refuses_a_call_without_a_price_too() {
+    let mut ledger = Ledger::new();
+    assert!(fresh(ledger.hold(request(1, 50), for_keep(120), WINDOW, NOW)));
+    // 112 were held, and 20 and 50 tokens cost 120.
+    assert!(serve(&mut ledger, 1, 20, 50));
+    let unlimited = AppLimit { tokens: 10000000, cost: None, calls: 100 };
+    let mut call = request(2, 50);
+    call.amount.cost = None;
+    let over = Limits { app: Some(unlimited), principal: None, key_cost: None, keep_cost: Some(119) };
+    assert!(refusal(ledger.hold(call, over, WINDOW, NOW)) == Some(HoldError::KeepCostSpent));
+    // Exactly at the limit is not over it.
+    let full = Limits { app: Some(unlimited), principal: None, key_cost: None, keep_cost: Some(120) };
+    assert!(fresh(ledger.hold(call, full, WINDOW, NOW)));
+}
+
+#[test]
+fn a_limit_that_makes_no_sense_is_refused_by_name() {
+    let mut ledger = Ledger::new();
+    let high = 9223372036854775808;
+    let app_tokens = app_only(AppLimit { tokens: high, cost: None, calls: 1 });
+    let app_cost = app_only(AppLimit { tokens: 100, cost: Some(high), calls: 1 });
+    let key = Limits { app: Some(AMPLE), principal: None, key_cost: Some(high), keep_cost: None };
+    for limits in [app_tokens, app_cost, for_principal(high, None), for_principal(100, Some(high)), key, for_keep(high)] {
+        assert!(refusal(ledger.hold(request(1, 50), limits, WINDOW, NOW)) == Some(HoldError::LimitTooLarge));
+    }
+    let no_calls = app_only(AppLimit { tokens: 100, cost: None, calls: 0 });
+    assert!(refusal(ledger.hold(request(1, 50), no_calls, WINDOW, NOW)) == Some(HoldError::CallsLimitZero));
+    // The greatest amount is a limit like any other.
+    let greatest = app_only(AppLimit { tokens: 9223372036854775807, cost: Some(9223372036854775807), calls: 1 });
+    assert!(fresh(ledger.hold(request(1, 50), greatest, WINDOW, NOW)));
 }
 
 #[test]
@@ -129,7 +227,8 @@ fn a_hold_counts_after_the_month_ends_and_a_settlement_does_not() {
     let mut next = request(3, 40);
     next.issued = october;
     assert!(fresh(ledger.hold(request(1, 50), limits, WINDOW, NOW)));
-    // 62 of September are still held, and 52 more do not fit.
+    // 62 of September are still held, and 52 more do not fit. A report of October has them as open too.
+    assert!(ledger.report(APP, SEPTEMBER + 1).open_tokens == 62);
     assert!(refusal(ledger.hold(next, limits, WINDOW, october)) == Some(HoldError::AppTokensSpent));
     assert!(serve(&mut ledger, 1, 12, 50));
     // They are settled for September now.

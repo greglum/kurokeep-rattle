@@ -14,16 +14,13 @@ fn over(used: u128, amount: u64, limit: u64) -> bool
     amount > limit || used > (limit - amount) as u128
 }
 
-/// Whether a cost doesn't fit under a cost limit. Without one or the other nothing is over.
+/// Whether a cost doesn't fit under a cost limit. Without a limit nothing is over. Without a price the cost is 0.
 #[total]
 fn over_cost(used: u128, cost: Option<u64>, limit: Option<u64>) -> bool
     ensures { result ≡ specs.over_cost used cost limit }
 {
     match limit {
-        Some(limit) => match cost {
-            Some(cost) => return over(used, cost, limit),
-            None => return false,
-        },
+        Some(limit) => return over(used, or_zero(cost), limit),
         None => return false,
     }
 }
@@ -75,6 +72,41 @@ fn row_refusal(amount: Amount, taken: bool) -> Option<HoldError>
     }
     if amount.tokens > MAX_AMOUNT || or_zero(amount.cost) > MAX_AMOUNT {
         return Some(HoldError::HoldTooLarge);
+    }
+    None
+}
+
+#[total]
+fn principal_too_high(limit: Option<PrincipalLimit>) -> bool
+    ensures { result ≡ specs.principal_too_high limit }
+{
+    match limit {
+        Some(limit) => return limit.tokens > MAX_AMOUNT || or_zero(limit.cost) > MAX_AMOUNT,
+        None => return false,
+    }
+}
+
+/// Whether a limit for tokens or for cost is more than an amount can be.
+#[total]
+fn too_high(limits: Limits, app: AppLimit) -> bool
+    ensures { result ≡ specs.too_high limits app }
+{
+    app.tokens > MAX_AMOUNT
+        || or_zero(app.cost) > MAX_AMOUNT
+        || principal_too_high(limits.principal)
+        || or_zero(limits.key_cost) > MAX_AMOUNT
+        || or_zero(limits.keep_cost) > MAX_AMOUNT
+}
+
+#[total]
+fn limit_refusal(limits: Limits, app: AppLimit) -> Option<HoldError>
+    ensures { result ≡ specs.first (specs.limit_checks limits app) }
+{
+    if too_high(limits, app) {
+        return Some(HoldError::LimitTooLarge);
+    }
+    if app.calls == 0 {
+        return Some(HoldError::CallsLimitZero);
     }
     None
 }
@@ -146,6 +178,9 @@ fn refusal(request: Request, limits: Limits, app: AppLimit, taken: bool, used: U
     if let Some(error) = row_refusal(request.amount, taken) {
         return Some(error);
     }
+    if let Some(error) = limit_refusal(limits, app) {
+        return Some(error);
+    }
     if let Some(error) = app_refusal(request.amount, app, used) {
         return Some(error);
     }
@@ -158,13 +193,13 @@ fn refusal(request: Request, limits: Limits, app: AppLimit, taken: bool, used: U
     key_refusal(request.amount, key_limit(request.api_key, limits.key_cost), used)
 }
 
-/// Whether a request takes over the idempotency key of an earlier attempt, which was released.
+/// Whether a request takes over the idempotency key of an earlier attempt, which was released and never dispatched.
 #[total]
 fn takes_over(request: Request, entry: Entry) -> bool
     ensures { result ≡ specs.takes_over request entry }
 {
     match entry.status {
-        Status::Released => return is_id(request.failover_from, entry.request),
+        Status::Released => return !entry.dispatched && is_id(request.failover_from, entry.request),
         _ => return false,
     }
 }
@@ -224,5 +259,7 @@ pub fn admit(
         held_at: now,
         held: request.amount,
         status: Status::Reserved,
+        dispatched: false,
+        instance: request.instance,
     }))
 }

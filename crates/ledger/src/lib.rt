@@ -35,6 +35,9 @@ pub struct Digest {
 }
 
 /// Prices in microdollars for a million tokens. A kind of token without a rate has the plain one.
+///
+/// If `input` or `output` is 0, the model has no price: its calls are unpriced, not free. A model that never gives
+/// output tokens, such as one for embeddings, needs an output rate above 0 too. It is charged for no output.
 #[derive(Copy, Clone)]
 pub struct Rates {
     pub input: u64,
@@ -54,6 +57,13 @@ pub struct Usage {
     pub reasoning: u64,
 }
 
+/// Why there is no answer to what a call costs. A call without a price is not an error: see `hold_cost`.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum PriceError {
+    /// The input and the output together, or the cost, are over `MAX_AMOUNT`.
+    PriceTooLarge,
+}
+
 /// Tokens, and microdollars if the call has a price.
 #[derive(Copy, Clone)]
 pub struct Amount {
@@ -61,7 +71,8 @@ pub struct Amount {
     pub cost: Option<u64>,
 }
 
-/// What a call used in the end. Without a cost, the held cost stands.
+/// What a call used in the end. Without a cost, `Settle` charges the held cost. An operator has to give a cost if one
+/// is held.
 #[derive(Copy, Clone)]
 pub struct Spent {
     pub input: u64,
@@ -117,6 +128,10 @@ pub struct Entry {
     pub held_at: u64,
     pub held: Amount,
     pub status: Status,
+    /// Whether the call was ever marked as dispatched. This never goes back to false.
+    pub dispatched: bool,
+    /// The running gateway that made the hold. See `Ledger::reconcile`.
+    pub instance: u128,
 }
 
 /// A request for a hold.
@@ -131,8 +146,11 @@ pub struct Request {
     /// The time that the idempotency key names, in seconds since 1970.
     pub issued: u64,
     pub amount: Amount,
-    /// The attempt that this one replaces. If it was released, its idempotency key moves to this request.
+    /// The attempt that this one replaces. If it was released and never dispatched, its idempotency key moves to this
+    /// request.
     pub failover_from: Option<u128>,
+    /// The running gateway that asks. Every start of a gateway needs an id of its own.
+    pub instance: u128,
 }
 
 /// The limits of an app for each month, and how many of its calls may be open at once.
@@ -219,7 +237,7 @@ pub enum Event {
     Release,
     /// The call ended without a final usage. The amount is the most that it can still cost.
     MarkUnresolved(Reason, Amount),
-    /// The operator says what an unresolved call cost.
+    /// The operator says what an unresolved call used and cost. If a cost is held for it, the operator has to give one.
     OperatorSettle(Spent),
     /// The operator says that an unresolved call cost nothing.
     OperatorRelease,
@@ -254,7 +272,7 @@ pub enum Phase {
     AnyHeld,
 }
 
-/// What an app spent in a month, and what it holds.
+/// What an app settled in one month, and what it holds now, in whatever month it was held.
 #[derive(Copy, Clone)]
 pub struct Report {
     pub settled_tokens: u128,
@@ -280,6 +298,10 @@ pub enum HoldError {
     RequestIdTaken,
     /// The tokens or the cost are over `MAX_AMOUNT`.
     HoldTooLarge,
+    /// A limit for tokens or for cost is over `MAX_AMOUNT`.
+    LimitTooLarge,
+    /// The app may have no open call at all. A limit has to allow at least one.
+    CallsLimitZero,
     /// The app has a cost limit, and the call has no price.
     AppUnpriced,
     /// The app has as many open calls as it may have.
@@ -307,6 +329,8 @@ pub enum StepError {
     IsUnresolved,
     IsSettled,
     IsReleased,
+    /// The operator settles a call that has a held cost, and does not say what it cost.
+    CostMissing,
     /// The tokens or the cost of the event are over `MAX_AMOUNT`.
     AmountTooLarge,
     /// The month's total would be over `MAX_AMOUNT`.

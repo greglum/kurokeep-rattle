@@ -1,9 +1,11 @@
--- A call that stays within what was held for it costs no more than was held.
+-- What the price of a call says. A call that stays within what was held for it costs no more than was held.
 
 from Rattle.ledger.specs.Pricing use
-    hold_cost, hold_millionths, most, or, read, reasoned, rounded_up, settled_cost, settled_millionths, top_input,
-    top_output, up_to_max, written
-from Rattle.ledger.types use Rates, Usage
+    Price, free, hold_cost, hold_millionths, most, or, price_of, read, reasoned, rounded_up, settled_cost,
+    settled_millionths, top_input, top_output, written
+from Rattle.ledger.specs.Rows use held
+from Rattle.ledger.specs.Steps use fits
+from Rattle.ledger.types use PriceTooLarge, Rates, Usage
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -60,22 +62,84 @@ millionths_less rates usage input output fits_in fits_out =
 rounds : (a b : ℕ) → a ≤ b → rounded_up a ≤ rounded_up b
 rounds a b h = omega
 
-priced_is : (t : Bool) (cost result : ℕ) → cond t (up_to_max cost) None ≡ Some result → result ≡ cost
-priced_is false cost result h = absurd (cc only h)
-priced_is true cost result h = go (leb cost most) h
-  where
-    go : (l : Bool) → cond l (Some cost) None ≡ Some result → result ≡ cost
-    go true k = cc only k
-    go false k = absurd (cc only k)
+-- ---- The three answers
 
--- If a call used no more input and output than the hold was made for, it costs no more than the hold, whatever part of
--- it was cached or was reasoning.
+-- What each answer says about the tokens, the rates and the cost.
+abbrev pub Says : Rates → (input output cost : ℕ) → Price → Type 0
+Says rates input output cost (Ok (Some given)) =
+  (given ≡ cost) × (input + output ≤ most) × (cost ≤ most) × (free rates ≡ false)
+Says rates input output cost (Ok None) = (free rates ≡ true) × (input + output ≤ most)
+Says rates input output cost (Err PriceTooLarge) = (most < input + output) ⊎ (most < cost)
+
+pub price_says : (rates : Rates) (input output cost : ℕ) → Says rates input output cost (price_of rates input output cost)
+price_says rates input output cost =
+    go (ltb most (input + output)) refl (free rates) refl (leb cost most) refl
+  where
+    go : (large : Bool) → ltb most (input + output) ≡ large → (none : Bool) → free rates ≡ none
+        → (fits : Bool) → leb cost most ≡ fits
+        → Says rates input output cost
+          (cond large (Err PriceTooLarge) (cond none (Ok None) (cond fits (Ok (Some cost)) (Err PriceTooLarge))))
+    go true large _ _ _ _ = inl (grind only (large))
+    go false small true none _ _ = (none, grind only (small))
+    go false small false none true fits = (refl, grind only (small), grind only (fits), none)
+    go false _ false _ false over = inr (grind only (over))
+
+says : (rates : Rates) (input output cost : ℕ) (price : Price) → price_of rates input output cost ≡ price
+    → Says rates input output cost price
+says rates input output cost price is = subst (Says rates input output cost) is (price_says rates input output cost)
+
+-- Unpriced means one thing: a plain rate of the model is 0. A call that is too large is never unpriced.
+pub unpriced_hold_is : (rates : Rates) (input output : ℕ) → hold_cost rates input output ≡ Ok None
+    → free rates ≡ true
+unpriced_hold_is rates input output is =
+    (says rates input output (rounded_up (hold_millionths rates input output)) (Ok None) is).0
+
+pub unpriced_settlement_is : (rates : Rates) (usage : Usage) → settled_cost rates usage ≡ Ok None → free rates ≡ true
+unpriced_settlement_is rates usage is =
+    (says rates usage.input usage.output (rounded_up (settled_millionths rates usage)) (Ok None) is).0
+
+-- Too large means that the tokens or the cost are over the greatest amount.
+pub large_hold_is : (rates : Rates) (input output : ℕ) → hold_cost rates input output ≡ Err PriceTooLarge
+    → (most < input + output) ⊎ (most < rounded_up (hold_millionths rates input output))
+large_hold_is rates input output is =
+    says rates input output (rounded_up (hold_millionths rates input output)) (Err PriceTooLarge) is
+
+pub large_settlement_is : (rates : Rates) (usage : Usage) → settled_cost rates usage ≡ Err PriceTooLarge
+    → (most < usage.input + usage.output) ⊎ (most < rounded_up (settled_millionths rates usage))
+large_settlement_is rates usage is =
+    says rates usage.input usage.output (rounded_up (settled_millionths rates usage)) (Err PriceTooLarge) is
+
+-- ---- A settlement within its hold
+
+-- If a call used no more input and output than its priced hold was made for, then at the same rates it has a cost, and
+-- one that is no more than the hold, whatever part of it was cached or was reasoning.
+pub settles_within : (rates : Rates) (usage : Usage) (input output held : ℕ)
+    → hold_cost rates input output ≡ Ok (Some held) → usage.input ≤ input → usage.output ≤ output
+    → (cost : ℕ) × (settled_cost rates usage ≡ Ok (Some cost)) × (cost ≤ held)
+settles_within rates usage input output held held_is fits_in fits_out =
+    let hold : (held ≡ rounded_up (hold_millionths rates input output)) × (input + output ≤ most)
+          × (rounded_up (hold_millionths rates input output) ≤ most) × (free rates ≡ false) =
+        says rates input output (rounded_up (hold_millionths rates input output)) (Ok (Some held)) held_is in
+    let less : rounded_up (settled_millionths rates usage) ≤ rounded_up (hold_millionths rates input output) =
+        rounds (settled_millionths rates usage) (hold_millionths rates input output)
+          (millionths_less rates usage input output fits_in fits_out) in
+    let tokens : usage.input + usage.output ≤ most = omega only (hold.1, fits_in, fits_out) in
+    let cost : rounded_up (settled_millionths rates usage) ≤ most = omega only (less, hold.2) in
+    ( rounded_up (settled_millionths rates usage)
+    , fits (ltb most (usage.input + usage.output)) (free rates) (leb (rounded_up (settled_millionths rates usage)) most)
+        (grind only (tokens)) hold.3 (grind only (cost))
+    , omega only (less, hold.0) )
+  where
+    fits : (large none small : Bool) → large ≡ false → none ≡ false → small ≡ true
+        → cond large (Err PriceTooLarge) (cond none (Ok None)
+            (cond small (Ok (Some (rounded_up (settled_millionths rates usage)))) (Err PriceTooLarge)))
+          ≡ Ok (Some (rounded_up (settled_millionths rates usage)))
+    fits large none small h k l = cc only (h, k, l)
+
 pub within_the_hold : (rates : Rates) (usage : Usage) (input output cost held : ℕ)
-    → settled_cost rates usage ≡ Some cost → hold_cost rates input output ≡ Some held
+    → settled_cost rates usage ≡ Ok (Some cost) → hold_cost rates input output ≡ Ok (Some held)
     → usage.input ≤ input → usage.output ≤ output → cost ≤ held
 within_the_hold rates usage input output cost held cost_is held_is fits_in fits_out =
-    omega only (
-        priced_is (leb usage.input most && leb usage.output most) (rounded_up (settled_millionths rates usage)) cost cost_is
-      , priced_is (leb input most && leb output most) (rounded_up (hold_millionths rates input output)) held held_is
-      , rounds (settled_millionths rates usage) (hold_millionths rates input output)
-          (millionths_less rates usage input output fits_in fits_out))
+    let (other, other_is, less) = settles_within rates usage input output held held_is fits_in fits_out in
+    let same : other ≡ cost = cc only (cost_is, other_is) in
+    omega only (same, less)

@@ -2,7 +2,7 @@
 
 from Rattle.ledger.specs.Pricing use most, or
 from Rattle.ledger.types use
-    Amount, AmountTooLarge, Dispatch, Dispatched, Entry, Event, IsDispatched, IsReleased, IsReserved, IsSettled,
+    Amount, AmountTooLarge, CostMissing, Dispatch, Dispatched, Entry, Event, IsDispatched, IsReleased, IsReserved, IsSettled,
     IsUnresolved, MarkUnresolved, OperatorRelease, OperatorSettle, Release, Released, Reserved, Settle, Settled, Spent,
     Status, StepError, Unresolved
 from RattleGenerated.Prelude use
@@ -40,6 +40,20 @@ fits Dispatch = true
 fits Release = true
 fits OperatorRelease = true
 
+-- An operator has to say what a call cost if a cost is held for it.
+abbrev pub says_cost : (held stated : Option ℕ) → Bool
+says_cost (Some _) None = false
+says_cost (Some _) (Some _) = true
+says_cost None _ = true
+
+abbrev pub complete : Amount → Event → Bool
+complete held (OperatorSettle spent) = says_cost held.cost spent.cost
+complete _ Dispatch = true
+complete _ (Settle _) = true
+complete _ Release = true
+complete _ (MarkUnresolved _ _) = true
+complete _ OperatorRelease = true
+
 -- Without a stated cost, the held cost is charged. So a call that had a price is never settled for free by default.
 abbrev pub priced_at : Option ℕ → Spent → Amount → Spent
 priced_at (Some _) spent _ = spent
@@ -71,11 +85,26 @@ held_after held (OperatorSettle _) = held
 held_after held Release = held
 held_after held OperatorRelease = held
 
+-- Once a call was dispatched, its row says so for ever.
+abbrev pub sent_after : Bool → Event → Bool
+sent_after _ Dispatch = true
+sent_after sent (Settle _) = sent
+sent_after sent (OperatorSettle _) = sent
+sent_after sent Release = sent
+sent_after sent (MarkUnresolved _ _) = sent
+sent_after sent OperatorRelease = sent
+
 abbrev pub after : Entry → Event → Entry
 after entry event =
-  record entry { held = held_after entry.held event; status = status_after entry.held event }
+  record entry {
+    held = held_after entry.held event;
+    status = status_after entry.held event;
+    dispatched = sent_after entry.dispatched event
+  }
 
 abbrev pub step : Entry → Event → Result Entry StepError
 step entry event =
-  cond (allows entry.status event) (cond (fits event) (Ok (after entry event)) (Err AmountTooLarge))
+  cond (allows entry.status event)
+    (cond (complete entry.held event) (cond (fits event) (Ok (after entry event)) (Err AmountTooLarge))
+      (Err CostMissing))
     (Err (because entry.status))

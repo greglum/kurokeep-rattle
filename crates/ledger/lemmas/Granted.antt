@@ -1,10 +1,11 @@
 -- What a hold says about the limits: when it is given, all that counts and the new amount are within each of them.
 
 from Rattle.ledger.specs.Admission use
-    Check, app_checks, checks, first, keep_checks, key_checks, key_limit, over_cost, principal_checks, row_checks
+    Check, app_checks, checks, first, keep_checks, key_checks, key_limit, limit_checks, over_cost, principal_checks,
+    principal_too_high, row_checks, too_high
 from Rattle.ledger.specs.Calendar use month
 from Rattle.ledger.specs.Operations use find, is_some
-from Rattle.ledger.specs.Pricing use or
+from Rattle.ledger.specs.Pricing use most, or
 from Rattle.ledger.specs.Rows use amount_of, counted, held, is_id, settled
 from Rattle.ledger.specs.Runs use app_limit_of, asks, limit_of, principal_limit_of
 from Rattle.ledger.specs.Sums use all_used, key_used, sum, used
@@ -52,25 +53,20 @@ used_is account totaled measure month ledger (_, balanced) =
 
 -- ---- Each limit
 
--- Either the call holds nothing of this measure, or it fits. Only a call without a price holds no cost, and it is let
--- through only if the keep alone has a cost limit.
+-- What counts already and the new amount are within the limit together. A call without a price has a cost of 0.
 abbrev pub Fits : (measure : Measure) → (counts : ℕ) → Request → (limit : ℕ) → Type 0
-Fits measure counts request limit =
-  (amount_of measure request.amount ≡ 0) ⊎ (counts + amount_of measure request.amount ≤ limit)
+Fits measure counts request limit = counts + amount_of measure request.amount ≤ limit
 
 cost_fits : (counts : ℕ) (request : Request) (limits : Option ℕ) (limit : ℕ) → limits ≡ Some limit
     → over_cost counts request.amount.cost limits ≡ false → Fits Cost counts request limit
 cost_fits counts request limits limit is h =
-    go request.amount.cost refl (ap (over_cost counts request.amount.cost) (sym is) ∙ h)
-  where
-    go : (cost : Option ℕ) → request.amount.cost ≡ cost → over_cost counts cost (Some limit) ≡ false
-        → Fits Cost counts request limit
-    go None none _ = inl (ap (λ (c : Option ℕ). or c 0) none)
-    go (Some cost) some k = inr (grind only (k, ap (λ (c : Option ℕ). or c 0) some))
+    let k : ltb limit (counts + or request.amount.cost 0) ≡ false =
+        ap (over_cost counts request.amount.cost) (sym is) ∙ h in
+    grind only (k)
 
 tokens_fit : (counts : ℕ) (request : Request) (limit : ℕ) → ltb limit (counts + request.amount.tokens) ≡ false
     → Fits Tokens counts request limit
-tokens_fit counts request limit h = inr (grind only (h))
+tokens_fit counts request limit h = grind only (h)
 
 abbrev pub of_measure : Measure → (tokens cost : ℕ) → ℕ
 of_measure Tokens tokens _ = tokens
@@ -113,13 +109,14 @@ calls_fit request app now_used passed =
 
 -- ---- All the checks of a hold
 
--- The four lists of limit checks, each passed.
+-- The lists of checks about the limits, each passed.
 abbrev pub Passed : Request → Limits → AppLimit → Used → Type 0
 Passed request limits app now_used =
   (first (app_checks request.amount app now_used) ≡ None)
     × (first (principal_checks request.amount limits.principal now_used) ≡ None)
     × (first (keep_checks request.amount limits.keep_cost now_used) ≡ None)
     × (first (key_checks request.amount (key_limit request.api_key limits.key_cost) now_used) ≡ None)
+    × (first (limit_checks limits app) ≡ None)
 
 pub all_passed : (request : Request) (limits : Limits) (app : AppLimit) (taken : Bool) (now_used : Used)
     → first (checks request limits app taken now_used) ≡ None → Passed request limits app now_used
@@ -128,14 +125,17 @@ all_passed request limits app taken now_used h =
     let key_on : List Check = key_checks request.amount (key_limit request.api_key limits.key_cost) now_used in
     let principal_on : List Check = principal_checks request.amount limits.principal now_used in
     let app_on : List Check = app_checks request.amount app now_used in
-    let r : (first (row_checks request.amount taken) ≡ None) × (first (app_on ++ (principal_on ++ (keep_on ++ key_on))) ≡ None) =
-        first-append (row_checks request.amount taken) (app_on ++ (principal_on ++ (keep_on ++ key_on))) h in
+    let limits_on : List Check = limit_checks limits app in
+    let after_limits : List Check = app_on ++ (principal_on ++ (keep_on ++ key_on)) in
+    let r : (first (row_checks request.amount taken) ≡ None) × (first (limits_on ++ after_limits) ≡ None) =
+        first-append (row_checks request.amount taken) (limits_on ++ after_limits) h in
+    let l : (first limits_on ≡ None) × (first after_limits ≡ None) = first-append limits_on after_limits r.1 in
     let a : (first app_on ≡ None) × (first (principal_on ++ (keep_on ++ key_on)) ≡ None) =
-        first-append app_on (principal_on ++ (keep_on ++ key_on)) r.1 in
+        first-append app_on (principal_on ++ (keep_on ++ key_on)) l.1 in
     let p : (first principal_on ≡ None) × (first (keep_on ++ key_on) ≡ None) =
         first-append principal_on (keep_on ++ key_on) a.1 in
     let k : (first keep_on ≡ None) × (first key_on ≡ None) = first-append keep_on key_on p.1 in
-    (a.0, p.0, k.0, k.1)
+    (a.0, p.0, k.0, k.1, l.0)
 
 key_is : (key : Option ℕ) (wanted : ℕ) → is_id key wanted ≡ true → key ≡ Some wanted
 key_is None wanted h = absurd (cc only h)
@@ -211,3 +211,62 @@ granted_calls ledger request limits window now (app, app_is, _, _, passed_all) =
     calls_fit request app (all_used request (month now) ledger.entries ledger.totals)
       (all_passed request limits app (is_some (find request.request ledger.entries))
         (all_used request (month now) ledger.entries ledger.totals) passed_all).0
+
+-- ---- The limits themselves
+
+none_of : (a b c d e : Bool) → a || b || c || d || e ≡ false
+    → (a ≡ false) × (b ≡ false) × (c ≡ false) × (d ≡ false) × (e ≡ false)
+none_of false false false false false _ = (refl, refl, refl, refl, refl)
+none_of false false false false true h = absurd (cc only h)
+none_of false false false true _ h = absurd (cc only h)
+none_of false false true _ _ h = absurd (cc only h)
+none_of false true _ _ _ h = absurd (cc only h)
+none_of true _ _ _ _ h = absurd (cc only h)
+
+cost_small : (limits : Option ℕ) (limit : ℕ) → ltb most (or limits 0) ≡ false → limits ≡ Some limit → limit ≤ most
+cost_small limits limit h is = omega only (small, ap (λ (o : Option ℕ). or o 0) is)
+  where
+    small : or limits 0 ≤ most
+    small = grind only (h)
+
+-- A hold is only given if every limit that it comes under is one that an amount can have.
+pub granted_limits : (ledger : Ledger) (request : Request) (limits : Limits) (window : Window) (now : ℕ)
+    → Granted ledger request limits window now → (account : Account) (measure : Measure) (limit : ℕ)
+    → limit_of account measure limits ≡ Some limit → limit ≤ most
+granted_limits ledger request limits window now (app, app_is, _, _, passed_all) account measure limit is =
+    go account measure is
+  where
+    low : too_high limits app ≡ false
+    low =
+      (all_pass (limit_checks limits app)
+        (all_passed request limits app (is_some (find request.request ledger.entries))
+          (all_used request (month now) ledger.entries ledger.totals) passed_all).4).0
+    each : (ltb most app.tokens ≡ false) × (ltb most (or app.cost 0) ≡ false)
+        × (principal_too_high limits.principal ≡ false) × (ltb most (or limits.key_cost 0) ≡ false)
+        × (ltb most (or limits.keep_cost 0) ≡ false)
+    each = none_of _ _ _ _ _ low
+    by_app : (m : Measure) → app_limit_of m (Some app) ≡ Some limit → limit ≤ most
+    by_app Tokens k =
+      let small : app.tokens ≤ most = grind only (each.0) in
+      let same : app.tokens ≡ limit = cc only k in
+      omega only (small, same)
+    by_app Cost k = cost_small app.cost limit each.1 k
+    by_app Calls k = absurd (cc only k)
+    by_principal : (m : Measure) (p : Option PrincipalLimit) → principal_too_high p ≡ false
+        → principal_limit_of m p ≡ Some limit → limit ≤ most
+    by_principal _ None _ k = absurd (cc only k)
+    by_principal Tokens (Some p) h k =
+      let small : p.tokens ≤ most = grind only (h) in
+      let same : p.tokens ≡ limit = cc only k in
+      omega only (small, same)
+    by_principal Cost (Some p) h k = cost_small p.cost limit (grind only (h)) k
+    by_principal Calls (Some _) _ k = absurd (cc only k)
+    go : (s : Account) (m : Measure) → limit_of s m limits ≡ Some limit → limit ≤ most
+    go (App _) m k = by_app m (sym (ap (app_limit_of m) app_is) ∙ k)
+    go (Principal _ _) m k = by_principal m limits.principal each.2 k
+    go (ApiKey _) Cost k = cost_small limits.key_cost limit each.3 k
+    go (ApiKey _) Tokens k = absurd (cc only k)
+    go (ApiKey _) Calls k = absurd (cc only k)
+    go Keep Cost k = cost_small limits.keep_cost limit each.4 k
+    go Keep Tokens k = absurd (cc only k)
+    go Keep Calls k = absurd (cc only k)

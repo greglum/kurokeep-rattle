@@ -1,15 +1,17 @@
 -- A request is held once, and an idempotency key has one hold at a time.
 
 from Rattle.ledger.specs.Admission use
-    Answer, checks, entry_of, first, is_released, or_answer, recall, takes_over, unless, window_checks, with_app
+    Answer, checks, entry_of, first, never_sent, or_answer, recall, takes_over, unless, window_checks, with_app
 from Rattle.ledger.specs.Calendar use month
 from Rattle.ledger.specs.Operations use
-    apply, drop_stale, empty, find, hold, hold_answer, is_some, keep_answer, latest, or_else, suspend
-from Rattle.ledger.specs.Rows use is_id, same_digest, same_key
-from Rattle.ledger.specs.Runs use Applies, Holds, Op, Reconciles, ReleasesStale, after_op, run
+    apply, drop_stale, empty, find, hold, hold_answer, is_some, keep_answer, latest, or_else, suspend, suspend_own
+from Rattle.ledger.specs.Rows use held, is_id, same_digest, same_key
+from Rattle.ledger.specs.Runs use Applies, Holds, Op, Reconciles, ReconcilesAll, ReleasesStale, after_op, run
+from Rattle.ledger.specs.Steps use after
 from Rattle.ledger.specs.Sums use all_used
-from Rattle.ledger.specs.Lemmas.Cases use Done, Granted, apply_cases, fresh_is, hold_cases
-from Rattle.ledger.specs.Lemmas.History use StillThere, became_dropped, became_step, became_suspended, there_after
+from Rattle.ledger.specs.Lemmas.Cases use Done, Granted, HoldDone, apply_cases, fresh_is, hold_cases
+from Rattle.ledger.specs.Lemmas.History use
+    StillThere, became_dropped, became_own, became_step, became_suspended, there_after
 from Rattle.ledger.specs.Lemmas.Keys use
     OneLive, all_map, all_put, latest_same, one_live_all, one_live_append, recall_none
 from Rattle.ledger.specs.Lemmas.Sound use Sound, new_found, not_taken, sound_empty, sound_op, sound_run
@@ -29,7 +31,10 @@ from std.Path use ap, subst, sym, ◌∙◌
 
 live_op : (key : Request) (ledger : Ledger) (op : Op) → Sound ledger → OneLive key ledger.entries
     → OneLive key (after_op ledger op).entries
-live_op key ledger (Reconciles reason) _ live =
+live_op key ledger (Reconciles instance reason) _ live =
+    one_live_all key ledger.entries _
+      (all_map (suspend_own instance reason) (became_own instance reason) ledger.entries) live
+live_op key ledger (ReconcilesAll reason) _ live =
     one_live_all key ledger.entries _ (all_map (suspend reason) (became_suspended reason) ledger.entries) live
 live_op key ledger (ReleasesStale now age) _ live =
     one_live_all key ledger.entries _ (all_map (drop_stale now age) (became_dropped now age) ledger.entries) live
@@ -45,13 +50,10 @@ live_op key ledger (Applies request event) (unique, _) live = go (apply_cases le
             (became_step old event new stepped)) live)
 live_op key ledger (Holds request limits window now) _ live = go (hold_cases ledger request limits window now)
   where
-    go : ((hold ledger request limits window now).0 ≡ ledger)
-          ⊎ (Granted ledger request limits window now
-            × ((hold ledger request limits window now).0
-                ≡ record ledger { entries = ledger.entries ++ [ entry_of request now ] }))
+    go : ((hold ledger request limits window now).0 ≡ ledger) ⊎ HoldDone ledger request limits window now
         → OneLive key (hold ledger request limits window now).0.entries
     go (inl same) = subst (λ (l : Ledger). OneLive key l.entries) (sym same) live
-    go (inr ((_, _, _, nothing, _), is)) =
+    go (inr ((_, _, _, nothing, _), is, _)) =
       subst (λ (l : Ledger). OneLive key l.entries) (sym is)
         (one_live_append key ledger.entries (entry_of request now) live
           (λ shares x newest.
@@ -64,14 +66,14 @@ live_run key ledger [] _ live = live
 live_run key ledger (op ∷ ops) sound live =
     live_run key (after_op ledger op) ops (sound_op ledger op sound) (live_op key ledger op sound live)
 
--- After any sequence of operations, all rows under one key but the newest are released.
+-- After any sequence of operations, all rows under one key but the newest are released and were never dispatched.
 pub one_live : (key : Request) (ops : List Op) → OneLive key (run empty ops).entries
 one_live key ops = live_run key empty ops sound_empty tt
 
--- ---- A row that is not released answers for its key
+-- ---- A row that was dispatched, or is not released, answers for its key
 
 live_is_newest : (key : Request) (id : ℕ) (es : List Entry) (e : Entry) → OneLive key es → find id es ≡ Some e
-    → same_key key e ≡ true → is_released e.status ≡ false → latest key es ≡ Some e
+    → same_key key e ≡ true → never_sent e ≡ false → latest key es ≡ Some e
 live_is_newest key id [] e _ h _ _ = absurd (cc only h)
 live_is_newest key id (x ∷ es) e (head_, tail_) h shares lives =
     go (λ k. live_is_newest key id es e tail_ k shares lives) (eqb x.request id) h
@@ -79,9 +81,9 @@ live_is_newest key id (x ∷ es) e (head_, tail_) h shares lives =
     top : x ≡ e → (r : Option Entry) → latest key es ≡ r
         → or_else (latest key es) (cond (same_key key x) (Some x) None) ≡ Some e
     top same (Some y) is =
-      let released : is_released x.status ≡ true =
+      let released : never_sent x ≡ true =
           head_ (ap (same_key key) same ∙ shares) (ap is_some is) in
-      absurd (cc only (released, ap (λ (r : Entry). is_released r.status) same, lives))
+      absurd (cc only (released, ap never_sent same, lives))
     top same None is =
       ap (λ (r : Option Entry). or_else r (cond (same_key key x) (Some x) None)) is
         ∙ ap (λ (t : Bool). cond t (Some x) None) (ap (same_key key) same ∙ shares) ∙ ap Some same
@@ -91,10 +93,11 @@ live_is_newest key id (x ∷ es) e (head_, tail_) h shares lives =
     go later false k =
       ap (λ (r : Option Entry). or_else r (cond (same_key key x) (Some x) None)) (later k)
 
--- After any sequence of operations, two rows under one key that are both not released are the same row.
+-- After any sequence of operations, two rows under one key are the same row, if each of them is not released or was ever
+-- dispatched.
 pub one_hold_per_key : (key : Request) (ops : List Op) (left right : ℕ) (a b : Entry)
     → find left (run empty ops).entries ≡ Some a → find right (run empty ops).entries ≡ Some b
-    → same_key key a ≡ true → same_key key b ≡ true → is_released a.status ≡ false → is_released b.status ≡ false
+    → same_key key a ≡ true → same_key key b ≡ true → never_sent a ≡ false → never_sent b ≡ false
     → a ≡ b
 one_hold_per_key key ops left right a b find_a find_b key_a key_b lives_a lives_b =
     cc only (sym (live_is_newest key left (run empty ops).entries a (one_live key ops) find_a key_a lives_a)
@@ -108,13 +111,10 @@ pub known_changes_nothing : (ledger : Ledger) (request : Request) (limits : Limi
     → (hold ledger request limits window now).0 ≡ ledger
 known_changes_nothing ledger request limits window now e found = go (hold_cases ledger request limits window now)
   where
-    go : ((hold ledger request limits window now).0 ≡ ledger)
-          ⊎ (Granted ledger request limits window now
-            × ((hold ledger request limits window now).0
-                ≡ record ledger { entries = ledger.entries ++ [ entry_of request now ] }))
+    go : ((hold ledger request limits window now).0 ≡ ledger) ⊎ HoldDone ledger request limits window now
         → (hold ledger request limits window now).0 ≡ ledger
     go (inl same) = same
-    go (inr (granted, _)) = absurd (cc only (sym (not_taken ledger request limits window now granted) ∙ found))
+    go (inr (granted, _, _)) = absurd (cc only (sym (not_taken ledger request limits window now granted) ∙ found))
 
 -- A request that did not get a hold and is asked again at once gets the same answer, and the ledger is the same.
 pub same_again : (ledger : Ledger) (request : Request) (limits : Limits) (window : Window) (now : ℕ)
@@ -229,7 +229,7 @@ held_once ledger request limits window now entry given ops new_limits new_window
       known_changes_nothing (run (hold ledger request limits window now).0 ops) request new_limits new_window later e
         found
 
--- As long as the hold is not released, every later request with its idempotency key and its fingerprint is answered
+-- As long as the hold is not released, or if it was ever dispatched, every later request with its idempotency key and its fingerprint is answered
 -- with the first request's id and what became of it, and changes nothing. It may have a request id of its own.
 pub retry_answers : (before after : List Op) (request : Request) (limits : Limits) (window : Window) (now : ℕ)
     (entry : Entry) → (hold (run empty before) request limits window now).1 ≡ Ok (Fresh entry)
@@ -239,7 +239,7 @@ pub retry_answers : (before after : List Op) (request : Request) (limits : Limit
     → first (window_checks again.issued new_window later) ≡ None → new_limits.app ≡ Some app
     → (e : Entry)
     → find request.request (run (hold (run empty before) request limits window now).0 after).entries ≡ Some e
-    → is_released e.status ≡ false
+    → never_sent e ≡ false
     → hold (run (hold (run empty before) request limits window now).0 after) again new_limits new_window later
       ≡ (run (hold (run empty before) request limits window now).0 after, Ok (Duplicate request.request e.status))
 retry_answers before after request limits window now entry given again shares same_print new_limits new_window later app
@@ -261,9 +261,9 @@ retry_answers before after request limits window now entry given again shares sa
         (live_op again ledger (Holds request limits window now) sound (one_live again before))
     go : StillThere request.request (entry_of request now) end
         → hold end again new_limits new_window later ≡ (end, Ok (Duplicate request.request e.status))
-    go (x, found_x, (is, _)) =
+    go (x, found_x, (is, _, _)) =
       let same : x ≡ e = cc only (sym found_x ∙ found) in
-      let row : e ≡ record (entry_of request now) { held = x.held; status = x.status } = sym same ∙ is in
+      let row : e ≡ record (entry_of request now) { held = x.held; status = x.status; dispatched = x.dispatched } = sym same ∙ is in
       let newest : latest again end.entries ≡ Some e =
           live_is_newest again request.request end.entries e live found (ap (same_key again) row ∙ shares) lives in
       answers_duplicate end again new_limits new_window later app e open_ limited newest
@@ -278,7 +278,7 @@ pub replay_answers : (before after : List Op) (request : Request) (limits : Limi
     → first (window_checks request.issued new_window later) ≡ None → new_limits.app ≡ Some app
     → (e : Entry)
     → find request.request (run (hold (run empty before) request limits window now).0 after).entries ≡ Some e
-    → is_released e.status ≡ false
+    → never_sent e ≡ false
     → hold (run (hold (run empty before) request limits window now).0 after) request new_limits new_window later
       ≡ (run (hold (run empty before) request limits window now).0 after, Ok (Duplicate request.request e.status))
 replay_answers before after request limits window now entry given =

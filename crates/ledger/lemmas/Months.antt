@@ -1,0 +1,247 @@
+-- The month that a time is in, from its days alone.
+
+from Rattle.ledger.specs.Calendar use days_in, is_leap, month, month_from, month_seconds, month_start
+from Rattle.ledger.specs.Steps use after, fits
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use elements, get_elem?, lengths, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The month of a time is the one that it lies in
+
+long_enough : (index : ℕ) → 0 < month_seconds index
+long_enough index = go (eqb (index % 12) 1) (is_leap (1970 + index / 12))
+    (eqb (index % 12) 3 || eqb (index % 12) 5 || eqb (index % 12) 8 || eqb (index % 12) 10)
+  where
+    go : (february leap short : Bool) → 0 < 86400 * cond february (cond leap 29 28) (cond short 30 31)
+    go true true _ = omega
+    go true false _ = omega
+    go false _ true = omega
+    go false _ false = omega
+
+later_starts : (index more : ℕ) → month_start index ≤ month_start (more + index)
+later_starts index zero =
+    let same : 0 + index ≡ index = omega in
+    omega only (ap month_start same)
+later_starts index (suc more) =
+    let same : suc more + index ≡ suc (more + index) = omega in
+    let next : month_start (suc (more + index)) ≡ month_start (more + index) + month_seconds (more + index) = refl in
+    omega only (later_starts index more, ap month_start same, next)
+
+starts_in_order : (a b : ℕ) → a ≤ b → month_start a ≤ month_start b
+starts_in_order a b h =
+    let split : b - a + a ≡ b = omega only (h) in
+    subst (λ (n : ℕ). month_start a ≤ month_start n) split (later_starts a (b - a))
+
+from_is : (fuel index left wanted : ℕ) → left < fuel → index ≤ wanted → month_start wanted ≤ month_start index + left
+    → month_start index + left < month_start (suc wanted) → month_from fuel index left ≡ wanted
+from_is zero index left wanted enough _ _ _ = absurd omega
+from_is (suc fuel) index left wanted enough before starts ends =
+    go (λ enough before starts ends. from_is fuel (suc index) (left - month_seconds index) wanted enough before starts ends)
+      (ltb left (month_seconds index)) refl
+  where
+    Rest : Type 0
+    Rest = left - month_seconds index < fuel → suc index ≤ wanted
+        → month_start wanted ≤ month_start (suc index) + (left - month_seconds index)
+        → month_start (suc index) + (left - month_seconds index) < month_start (suc wanted)
+        → month_from fuel (suc index) (left - month_seconds index) ≡ wanted
+    split : (index < wanted) ⊎ (wanted ≤ index)
+    split = omega
+    stop : left < month_seconds index → (index < wanted) ⊎ (wanted ≤ index) → index ≡ wanted
+    stop less (inl k) = absurd (omega only (less, starts, starts_in_order (suc index) wanted k))
+    stop less (inr k) = omega only (before, k)
+    on : month_seconds index ≤ left → (index < wanted) ⊎ (wanted ≤ index) → suc index ≤ wanted
+    on more (inl k) = k
+    on more (inr k) =
+      let same : wanted ≡ index = omega only (before, k) in
+      absurd (omega only (more, ends, ap month_start same, ap month_seconds same))
+    go : Rest → (t : Bool) → ltb left (month_seconds index) ≡ t
+        → cond t index (month_from fuel (suc index) (left - month_seconds index)) ≡ wanted
+    go _ true is = stop (grind only (is)) split
+    go later false is =
+      let more : month_seconds index ≤ left = grind only (is) in
+      later (omega only (enough, more, long_enough index)) (on more split) (omega only (starts, more))
+        (omega only (ends, more))
+
+-- A time is in month `index` if that month started and the next one did not. There is only one such month.
+pub month_is : (index now : ℕ) → month_start index ≤ now → now < month_start (index + 1) → month now ≡ index
+month_is index now starts ends_ =
+    let same : index + 1 ≡ suc index = omega in
+    let ends : now < month_start (suc index) = subst (λ (n : ℕ). now < month_start n) same ends_ in
+    from_is (suc now) 0 now index omega omega (omega only (starts)) (omega only (ends))
+
+-- ---- When a month starts, without counting
+
+-- The days from 1 March of the year 0 to the start of a month, counted from that March.
+abbrev pub days_to : (index : ℕ) → ℕ
+days_to index =
+  365 * (index / 12) + index / 12 / 4 + index / 12 / 400 - index / 12 / 100 + (153 * (index % 12) + 2) / 5
+
+leap_year : (year : ℕ) → 365 * suc year + suc year / 4 + suc year / 400 - suc year / 100
+    ≡ 365 * year + year / 4 + year / 400 - year / 100 + 337 + cond (is_leap (suc year)) 29 28
+leap_year year = go (eqb (suc year % 4) 0) refl (eqb (suc year % 100) 0) refl (eqb (suc year % 400) 0) refl
+  where
+    go : (a : Bool) → eqb (suc year % 4) 0 ≡ a → (b : Bool) → eqb (suc year % 100) 0 ≡ b
+        → (c : Bool) → eqb (suc year % 400) 0 ≡ c
+        → 365 * suc year + suc year / 4 + suc year / 400 - suc year / 100
+          ≡ 365 * year + year / 4 + year / 400 - year / 100 + 337 + cond (a && (not b || c)) 29 28
+    go false a b _ c _ =
+      let a_is : suc year % 4 ≢ 0 = grind only (a) in
+      omega only (a_is)
+    go true a false b c _ =
+      let a_is : suc year % 4 ≡ 0 = grind only (a) in
+      let b_is : suc year % 100 ≢ 0 = grind only (b) in
+      omega only (a_is, b_is)
+    go true a true b true c =
+      let c_is : suc year % 400 ≡ 0 = grind only (c) in
+      omega only (c_is)
+    go true a true b false c =
+      let b_is : suc year % 100 ≡ 0 = grind only (b) in
+      let c_is : suc year % 400 ≢ 0 = grind only (c) in
+      omega only (b_is, c_is)
+
+leap_next : (year next : ℕ) → next ≡ suc year → 365 * next + next / 4 + next / 400 - next / 100
+    ≡ 365 * year + year / 4 + year / 400 - year / 100 + 337 + cond (is_leap next) 29 28
+leap_next year next is =
+    subst (λ (n : ℕ). 365 * n + n / 4 + n / 400 - n / 100
+        ≡ 365 * year + year / 4 + year / 400 - year / 100 + 337 + cond (is_leap n) 29 28) (sym is) (leap_year year)
+
+from_to : (a b c d more : ℕ) → a ≡ c → b ≡ d → d ≡ c + more → b ≡ a + more
+from_to a b c d more h k l = omega only (h, k, l)
+
+next_days : (years r : ℕ) → r < 12
+    → days_to (12 * years + r + 23639) ≡ days_to (12 * years + r + 23638) + days_in (1970 + years) r
+next_days years zero _ = omega
+next_days years (suc zero) _ =
+    let leap : 365 * (1970 + years) + (1970 + years) / 4 + (1970 + years) / 400 - (1970 + years) / 100
+          ≡ 365 * (1969 + years) + (1969 + years) / 4 + (1969 + years) / 400 - (1969 + years) / 100 + 337
+            + days_in (1970 + years) 1 = leap_next (1969 + years) (1970 + years) omega in
+    let from : days_to (12 * years + 1 + 23638) ≡ 365 * (1969 + years) + (1969 + years) / 4 + (1969 + years) / 400
+          - (1969 + years) / 100 + 337 = omega in
+    let to : days_to (12 * years + 1 + 23639) ≡ 365 * (1970 + years) + (1970 + years) / 4 + (1970 + years) / 400
+          - (1970 + years) / 100 = omega in
+    from_to _ _ _ _ _ from to leap
+next_days years (suc (suc zero)) _ = omega
+next_days years (suc (suc (suc zero))) _ = omega
+next_days years (suc (suc (suc (suc zero)))) _ = omega
+next_days years (suc (suc (suc (suc (suc zero))))) _ = omega
+next_days years (suc (suc (suc (suc (suc (suc zero)))))) _ = omega
+next_days years (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = omega
+next_days years (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) _ = omega
+next_days years (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) _ = omega
+next_days years (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))) _ = omega
+next_days years (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))) _ = omega
+next_days years (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc r)))))))))))) h = absurd omega
+
+-- The closed form agrees with the sum of the lengths of the months.
+start_is : (index : ℕ) → month_start index + 86400 * 719468 ≡ 86400 * days_to (index + 23638)
+start_is zero = omega
+start_is (suc index) =
+    let parts : 12 * (index / 12) + index % 12 ≡ index = omega in
+    let next : days_to (index + 23639) ≡ days_to (index + 23638) + days_in (1970 + index / 12) (index % 12) =
+        subst (λ (n : ℕ). days_to (n + 23639) ≡ days_to (n + 23638) + days_in (1970 + index / 12) (index % 12)) parts
+          (next_days (index / 12) (index % 12) omega) in
+    omega only (start_is index, next)
+
+-- ---- The steps of `month` in src/calendar.rt
+
+-- The days before a year that starts in March, by its place in the 400 years, the century and the four years.
+years_to : (e c q y : ℕ) → c ≤ 3 → q ≤ 24 → y ≤ 3
+    → 365 * (400 * e + 100 * c + 4 * q + y) + (400 * e + 100 * c + 4 * q + y) / 4
+        + (400 * e + 100 * c + 4 * q + y) / 400 - (400 * e + 100 * c + 4 * q + y) / 100
+      ≡ 146097 * e + 36524 * c + 1461 * q + 365 * y
+years_to e c q y hc hq hy =
+    let fours : (400 * e + 100 * c + 4 * q + y) / 4 ≡ 100 * e + 25 * c + q = omega in
+    let centuries : (400 * e + 100 * c + 4 * q + y) / 100 ≡ 4 * e + c = omega in
+    let cycles : (400 * e + 100 * c + 4 * q + y) / 400 ≡ e = omega in
+    omega only (fours, centuries, cycles)
+
+place : (n m : ℕ) → m < 12 → days_to (12 * n + m) ≡ 365 * n + n / 4 + n / 400 - n / 100 + (153 * m + 2) / 5
+place n m h = omega
+
+whole_years : (n : ℕ) → days_to (12 * n) ≡ 365 * n + n / 4 + n / 400 - n / 100
+whole_years n = omega
+
+-- A year has 365 days, and one more if it ends with a leap day.
+year_after : (e c q y : ℕ) → c ≤ 3 → q ≤ 24 → y ≤ 3 → (day : ℕ) → (day < 365) ⊎ ((day ≡ 365) × (y ≡ 3) × (q < 24))
+      ⊎ ((day ≡ 365) × (y ≡ 3) × (c ≡ 3))
+    → 146097 * e + 36524 * c + 1461 * q + 365 * y + day < days_to (12 * suc (400 * e + 100 * c + 4 * q + y))
+year_after e c q y hc hq hy day fits = go fits
+  where
+    all : days_to (12 * suc (400 * e + 100 * c + 4 * q + y)) ≡ 365 * suc (400 * e + 100 * c + 4 * q + y)
+        + suc (400 * e + 100 * c + 4 * q + y) / 4 + suc (400 * e + 100 * c + 4 * q + y) / 400
+        - suc (400 * e + 100 * c + 4 * q + y) / 100
+    all = whole_years (suc (400 * e + 100 * c + 4 * q + y))
+    go : (day < 365) ⊎ ((day ≡ 365) × (y ≡ 3) × (q < 24)) ⊎ ((day ≡ 365) × (y ≡ 3) × (c ≡ 3))
+        → 146097 * e + 36524 * c + 1461 * q + 365 * y + day < days_to (12 * suc (400 * e + 100 * c + 4 * q + y))
+    go (inl small) = omega only (all, small, years_to e c q y hc hq hy, hc, hq, hy)
+    go (inr (inl (d, y_is, q_is))) =
+      omega only (all, d, y_is, q_is, years_to e c (suc q) 0 hc (omega only q_is) (omega), hc)
+    go (inr (inr (d, y_is, c_is))) = omega only (all, d, y_is, c_is, hq)
+
+-- The month after the one that a day is in starts later.
+after_march : (e c q y m day days : ℕ) → c ≤ 3 → q ≤ 24 → y ≤ 3
+    → (m < 12) × ((153 * m + 2) / 5 ≤ day) × (day < (153 * suc m + 2) / 5)
+    → days ≡ 146097 * e + 36524 * c + 1461 * q + 365 * y + day
+    → (day < 365) ⊎ ((day ≡ 365) × (y ≡ 3) × (q < 24)) ⊎ ((day ≡ 365) × (y ≡ 3) × (c ≡ 3))
+    → days < days_to (suc (12 * (400 * e + 100 * c + 4 * q + y) + m))
+after_march e c q y m day days hc hq hy march days_is last = go omega
+  where
+    go : (suc m < 12) ⊎ (m ≡ 11) → days < days_to (suc (12 * (400 * e + 100 * c + 4 * q + y) + m))
+    go (inl inside) =
+      let next : days_to (12 * (400 * e + 100 * c + 4 * q + y) + suc m) ≡ 365 * (400 * e + 100 * c + 4 * q + y)
+            + (400 * e + 100 * c + 4 * q + y) / 4 + (400 * e + 100 * c + 4 * q + y) / 400
+            - (400 * e + 100 * c + 4 * q + y) / 100 + (153 * suc m + 2) / 5 =
+          place (400 * e + 100 * c + 4 * q + y) (suc m) inside in
+      let same : 12 * (400 * e + 100 * c + 4 * q + y) + suc m ≡ suc (12 * (400 * e + 100 * c + 4 * q + y) + m) = omega in
+      subst (λ (n : ℕ). days < days_to n) same (omega only (next, years_to e c q y hc hq hy, march, days_is))
+    go (inr end) =
+      let same : 12 * suc (400 * e + 100 * c + 4 * q + y) ≡ suc (12 * (400 * e + 100 * c + 4 * q + y) + m) =
+          omega only (end) in
+      subst (λ (n : ℕ). days < days_to n) same (omega only (year_after e c q y hc hq hy day last, days_is))
+
+-- `month` in src/calendar.rt computes `index`, with its names for the steps. The time lies in that month.
+pub civil : (now days cycle in_cycle century in_century fours in_fours year day from_march index : ℕ)
+    → days ≡ now / 86400 + 719468 → cycle ≡ days / 146097 → in_cycle ≡ days % 146097
+    → century ≡ min (in_cycle / 36524) 3 → in_century ≡ in_cycle - century * 36524
+    → fours ≡ in_century / 1461 → in_fours ≡ in_century % 1461
+    → year ≡ min (in_fours / 365) 3 → day ≡ in_fours - year * 365 → from_march ≡ (5 * day + 2) / 153
+    → index ≡ (400 * cycle + 100 * century + 4 * fours + year) * 12 + from_march - 23638
+    → (month_start index ≤ now) × (now < month_start (index + 1))
+civil now days cycle in_cycle century in_century fours in_fours year day from_march index
+    days_is cycle_is in_cycle_is century_is in_century_is fours_is in_fours_is year_is day_is march_is index_is =
+    let c3 : century ≤ 3 = omega only (century_is) in
+    let q24 : fours ≤ 24 = omega only (in_cycle_is, century_is, in_century_is, fours_is) in
+    let y3 : year ≤ 3 = omega only (year_is) in
+    let split_cycle : days ≡ 146097 * cycle + in_cycle = omega only (cycle_is, in_cycle_is) in
+    let split_century : in_cycle ≡ 36524 * century + in_century = omega only (century_is, in_century_is) in
+    let split_fours : in_century ≡ 1461 * fours + in_fours = omega only (fours_is, in_fours_is) in
+    let split_year : in_fours ≡ 365 * year + day = omega only (year_is, day_is) in
+    let century_size : (in_century < 36524) ⊎ ((in_century ≡ 36524) × (century ≡ 3)) =
+        omega only (in_cycle_is, century_is, in_century_is) in
+    let fours_size : in_fours < 1461 = omega only (in_fours_is) in
+    let year_size : (day < 365) ⊎ ((day ≡ 365) × (year ≡ 3)) = omega only (year_is, day_is, fours_size) in
+    let last : (day < 365) ⊎ ((day ≡ 365) × (year ≡ 3) × (fours < 24)) ⊎ ((day ≡ 365) × (year ≡ 3) × (century ≡ 3)) =
+        omega only (year_size, century_size, split_fours, split_year, q24) in
+    let march : (from_march < 12) × ((153 * from_march + 2) / 5 ≤ day) × (day < (153 * suc from_march + 2) / 5) =
+        (omega only (march_is, year_size), omega only (march_is), omega only (march_is)) in
+    let before : days_to (12 * (400 * cycle + 100 * century + 4 * fours + year) + from_march) ≤ days =
+        omega only (place (400 * cycle + 100 * century + 4 * fours + year) from_march march.0
+          , years_to cycle century fours year c3 q24 y3, march, split_cycle, split_century, split_fours, split_year) in
+    let after : days < days_to (suc (12 * (400 * cycle + 100 * century + 4 * fours + year) + from_march)) =
+        after_march cycle century fours year from_march day days c3 q24 y3 march
+          (omega only (split_cycle, split_century, split_fours, split_year)) last in
+    let enough : 23638 ≤ 12 * (400 * cycle + 100 * century + 4 * fours + year) + from_march =
+        omega only (days_is, split_cycle, split_century, split_fours, split_year, march, c3, q24, y3, last) in
+    let place_is : 12 * (400 * cycle + 100 * century + 4 * fours + year) + from_march ≡ index + 23638 =
+        omega only (index_is, enough) in
+    let starts : days_to (index + 23638) ≤ days = subst (λ (n : ℕ). days_to n ≤ days) place_is before in
+    let ends : days < days_to (suc index + 23638) =
+        subst (λ (n : ℕ). days < days_to n) (omega only (place_is)) after in
+    let same : suc index ≡ index + 1 = omega in
+    ( omega only (start_is index, starts, days_is)
+    , subst (λ (n : ℕ). now < month_start n) same (omega only (start_is (suc index), ends, days_is)) )
