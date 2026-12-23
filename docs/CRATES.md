@@ -55,9 +55,9 @@ counted under `p256` also exercise `der`. A refusal passes only when its reason 
 
 | State | Crates |
 | --- | --- |
-| Reviewed, fixes applied | `hex`, `utf8`, `base64`, `sha256`, `chacha20poly1305`, `ct`, `kdf` (SHA-384/512 change reviewed, clean), `x25519`, `sha512`, `json` (second review clean), `p256`, `ed25519`, `random` (clean), `rsa`, `aes_gcm`, `der`, `http1` (two reviews; policy in DECISIONS D8), `vecrun` (test tool; fixes not yet re-read), `pgwire` (decisions in its README) |
+| Reviewed, fixes applied | `hex`, `utf8`, `base64`, `sha256`, `chacha20poly1305`, `ct`, `kdf` (SHA-384/512 change reviewed, clean), `x25519`, `sha512`, `json` (second review clean), `p256`, `ed25519`, `random` (clean), `rsa`, `aes_gcm`, `der`, `http1` (two reviews; policy in DECISIONS D8), `vecrun` (test tool; fixes not yet re-read), `pgwire` (decisions in its README), `p384` (no defect found; every constant, both primality certificates and all tests recomputed by the reviewer; a few refusing tests and one README sentence on the cofactor are still to add) |
 | Reviewed, fixes open | `jwt`: no forgery or algorithm-confusion defect found; a JWK's `key_ops` is ignored, a key-set entry with a private member and an unknown `kty` is dropped instead of refusing the set, and two theorems are weaker than the README says |
-| Not yet reviewed | `p384` (review running), `x509` (review running), `scram` |
+| Not yet reviewed | `x509` (review running), `scram` (review running) |
 
 No review is recorded for `m0_echo`. A review is a second reading of the contracts and code. It is
 not a security audit, and Rattle itself is a research preview that is not security audited.
