@@ -46,9 +46,11 @@ client shells and SSE.
 69 scenarios against PostgreSQL 16, 17 and 18 (`tools/pglive/run.sh`). Remaining: channel binding
 over TLS once the handshake exists, and storage on top.
 
-**Wire, other.** `jwt` is proved, reviewed and committed. MCP framing is not started.
+**Wire, other.** `jwt` is proved, reviewed and committed. MCP framing is in progress.
 
 **M7.** The pure cores of `ledger` and `authorize` are in progress. Nothing above them is started.
 
 One receipt covers the whole tree: at commit `b52c1c4` every crate builds with its proofs checked
 and no axioms, every unit-test target passes, and the vector runner reports no failure.
+A later receipt, at commit `ffd7b56`, was taken from a clean export of that commit: all 26 crates
+build with no axioms and all 24 unit-test targets pass. The vector runner was not part of it.
