@@ -1,0 +1,231 @@
+-- The structure of a certificate: `body` gives `Ok b` exactly if `IsCertificate input b`. First what it accepts is
+-- right.
+
+from Rattle.der.specs.Contents use is_integer, is_magnitude, unsigned_content
+from Rattle.der.specs.Elements use encode_tlv, starts_with
+from Rattle.x509.specs.Reading use
+    Slice, and_then, integer, is_empty, octets, or_error, raw, read, ref, same_bytes, then, time, two_integers, whole
+from Rattle.x509.specs.Structure use
+    body, ec_p256, ed25519_only, extensions_field, head, key_parts, known_key, names, parts, public_key,
+    rsa_encryption, validity, version
+from Rattle.x509.specs.Written use IsCertificate, IsKey, IsKeyInfo, IsSequence, IsSigned, IsTime, IsValidity
+from Rattle.x509.specs.Lemmas.Elements use read-sound
+from Rattle.x509.specs.Lemmas.Fields use integer-sound, octets-sound, raw-sound, time-is, whole-is
+from Rattle.x509.specs.Lemmas.Integers use two_integers-sound, whole-sound
+from Rattle.x509.specs.Lemmas.Steps use
+    and_then_ok, and_true, cond_ok, cond_some, empty_is, equal_number, or_error_ok, same_bytes_is, then_some
+from Rattle.x509.types use
+    AlgorithmMismatch, Body, Ed25519, Error, Malformed, P256, PublicKey, Rsa, UnsupportedKey, UnsupportedVersion
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    drop_left, elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append,
+    length-take_of_le, lengths, replicate, set, take-append-drop, take-length, take_left
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Steps
+
+-- A step that maps `None` to an error.
+pub step_ok : {A B : Type 0} (e : Error) (o : Option A) (next : A → Result B Error) (b : B)
+    → and_then (or_error e o) next ≡ Ok b → (a : A) × (o ≡ Some a) × (next a ≡ Ok b)
+step_ok e o next b h =
+    let found = and_then_ok (or_error e o) next b h in
+    (found.0, or_error_ok e o found.0 found.1, found.2)
+
+pub cond_split : {A : Type 0} (t : Bool) (o : Option A) (a : A) → cond t o None ≡ Some a → (t ≡ true) × (o ≡ Some a)
+cond_split true o a h = (refl, h)
+cond_split false o a h = absurd (cc only h)
+
+-- The last element, with nothing after it.
+last : (tag : ℕ) (input value rest : List ℕ) → input ≡ encode_tlv tag value ++ rest → is_empty rest ≡ true
+    → input ≡ encode_tlv tag value
+last tag input value rest is empty =
+    is ∙ ap (λ l. encode_tlv tag value ++ l) (empty_is rest empty) ∙ append-nil (encode_tlv tag value)
+
+-- ---- The key
+
+pub known_key-sound : (algorithm bits : List ℕ) (key : PublicKey) → known_key algorithm bits ≡ Some key
+    → IsKey algorithm bits key
+unfolding known_key
+known_key-sound algorithm bits key h =
+    go (same_bytes algorithm rsa_encryption) refl (same_bytes algorithm ec_p256) refl
+      (same_bytes algorithm ed25519_only) refl h
+  where
+    go : (rsa : Bool) → same_bytes algorithm rsa_encryption ≡ rsa → (ec : Bool) → same_bytes algorithm ec_p256 ≡ ec
+        → (ed : Bool) → same_bytes algorithm ed25519_only ≡ ed
+        → cond rsa (then (two_integers bits) (λ it. Some (Rsa it.0 it.1)))
+            (cond ec (cond (eqb (length bits) 65 && starts_with bits 4) (Some (P256 (ref bits))) None)
+              (cond ed (cond (eqb (length bits) 32) (Some (Ed25519 (ref bits))) None) None)) ≡ Some key
+        → IsKey algorithm bits key
+    go true is ec _ ed _ h =
+        let a = then_some (two_integers bits) (λ it. Some (Rsa it.0 it.1)) key h in
+        let right = two_integers-sound bits a.0 a.1 in
+        let same : Rsa a.0.0 a.0.1 ≡ key = cc only a.2 in
+        subst (IsKey algorithm bits) same
+          (same_bytes_is algorithm rsa_encryption is, right.0, right.1, right.2.2 ∙ append-nil _)
+    go false _ true is ed _ h =
+        let made = cond_some (eqb (length bits) 65 && starts_with bits 4) (P256 (ref bits)) key h in
+        let tests = and_true (eqb (length bits) 65) (starts_with bits 4) made.0 in
+        subst (IsKey algorithm bits) made.1
+          (same_bytes_is algorithm ec_p256 is, refl, equal_number (length bits) 65 tests.0, tests.1)
+    go false _ false _ true is h =
+        let made = cond_some (eqb (length bits) 32) (Ed25519 (ref bits)) key h in
+        subst (IsKey algorithm bits) made.1
+          (same_bytes_is algorithm ed25519_only is, refl, equal_number (length bits) 32 made.0)
+    go false _ false _ false _ h = absurd (cc only h)
+
+pub public_key-sound : (input : List ℕ) (it : PublicKey × Slice) → public_key input ≡ Ok it
+    → (info : List ℕ) × IsKeyInfo info it.0 × (input ≡ encode_tlv 0x30 info ++ it.1.now)
+unfolding public_key key_parts
+public_key-sound input it h =
+    let a = step_ok Malformed (key_parts input) _ it h in
+    let b = step_ok UnsupportedKey (known_key a.0.0.now a.0.1.now) _ it a.2 in
+    let same : ◌≡◌ {A = PublicKey × Slice} (b.0, a.0.2) it = cc only b.2 in
+    let c = then_some (read 0x30 input) _ a.0 a.1 in
+    let d = then_some (raw 0x30 c.0.0.now) _ a.0 c.2 in
+    let e = then_some (octets d.0.1.now) _ a.0 d.2 in
+    let f = cond_some (is_empty e.0.1.now) (d.0.0, e.0.0, c.0.1) a.0 e.2 in
+    let frame = (read-sound 0x30 input c.0 c.1).2 in
+    let algorithm = raw-sound 0x30 c.0.0.now d.0 d.1 in
+    let bits = last 3 d.0.1.now (0 ∷ e.0.0.now) e.0.1.now (octets-sound d.0.1.now e.0 e.1) f.0 in
+    let key = known_key-sound a.0.0.now a.0.1.now b.0 b.1 in
+    subst (λ (it : PublicKey × Slice). (info : List ℕ) × IsKeyInfo info it.0 × (input ≡ encode_tlv 0x30 info ++ it.1.now)) same
+      (c.0.0.now,
+        (d.0.0.now, e.0.0.now, algorithm.2 ∙ ap (λ l. d.0.0.now ++ l) bits, (algorithm.0, algorithm.1),
+          subst (λ (p : Slice × Slice × Slice). IsKey p.0.now p.1.now b.0) (sym f.1) key),
+        frame ∙ ap (λ (p : Slice × Slice × Slice). encode_tlv 0x30 c.0.0.now ++ p.2.now) f.1)
+
+-- ---- The other fields
+
+pub validity-sound : (input : List ℕ) (it : ℕ × ℕ × Slice) → validity input ≡ Some it
+    → (content : List ℕ) × IsValidity content it.0 it.1 × (input ≡ encode_tlv 0x30 content ++ it.2.now)
+unfolding validity
+validity-sound input it h =
+    let a = then_some (read 0x30 input) _ it h in
+    let b = then_some (time a.0.0.now) _ it a.2 in
+    let c = then_some (time b.0.1.now) _ it b.2 in
+    let d = cond_some (is_empty c.0.1.now) (b.0.0, c.0.0, a.0.1) it c.2 in
+    let first = time-is a.0.0.now b.0 b.1 in
+    let second = time-is b.0.1.now c.0 c.1 in
+    let end : b.0.1.now ≡ second.0 =
+      second.2 ∙ ap (λ l. second.0 ++ l) (empty_is c.0.1.now d.0) ∙ append-nil second.0 in
+    subst (λ (it : ℕ × ℕ × Slice). (content : List ℕ) × IsValidity content it.0 it.1 × (input ≡ encode_tlv 0x30 content ++ it.2.now))
+      d.1
+      (a.0.0.now, (first.0, second.0, first.2 ∙ ap (λ l. first.0 ++ l) end, first.1, second.1),
+        (read-sound 0x30 input a.0 a.1).2)
+
+-- The issuer, the validity, the subject, and the rest.
+abbrev pub Names : List ℕ → (Slice × ℕ × ℕ × Slice × Slice) → Type 0
+Names input it =
+  (content : List ℕ) × IsSequence it.0.now × IsValidity content it.1 it.2 × IsSequence it.3.now
+    × (input ≡ it.0.now ++ (encode_tlv 0x30 content ++ (it.3.now ++ it.4.now)))
+
+pub names-sound : (input : List ℕ) (it : Slice × ℕ × ℕ × Slice × Slice) → names input ≡ Some it → Names input it
+unfolding names
+names-sound input it h =
+    let a = then_some (raw 0x30 input) _ it h in
+    let b = then_some (validity a.0.1.now) _ it a.2 in
+    let c = then_some (raw 0x30 b.0.2.now) _ it b.2 in
+    let same : ◌≡◌ {A = Slice × ℕ × ℕ × Slice × Slice} (a.0.0, b.0.0, b.0.1, c.0.0, c.0.1) it = cc only c.2 in
+    let issuer = raw-sound 0x30 input a.0 a.1 in
+    let valid = validity-sound a.0.1.now b.0 b.1 in
+    let subject = raw-sound 0x30 b.0.2.now c.0 c.1 in
+    subst (Names input) same
+      (valid.0, (issuer.0, issuer.1), valid.1, (subject.0, subject.1),
+        issuer.2 ∙ ap (λ l. a.0.0.now ++ l) (valid.2 ∙ ap (λ l. encode_tlv 0x30 valid.0 ++ l) subject.2))
+
+-- The version, the serial number, the AlgorithmIdentifier, and the rest.
+abbrev pub Head : List ℕ → (Slice × Slice × Slice) → Type 0
+Head signed it =
+  (content : List ℕ) × (signed ≡ encode_tlv 0x30 content) × (is_integer it.0.now ≡ true) × IsSequence it.1.now
+    × (content ≡ encode_tlv 0xA0 (encode_tlv 2 [ 2 ]) ++ (encode_tlv 2 it.0.now ++ (it.1.now ++ it.2.now)))
+
+pub head-sound : (signed : List ℕ) (it : Slice × Slice × Slice) → head signed ≡ Ok it → Head signed it
+unfolding head version
+head-sound signed it h =
+    let a = step_ok Malformed (whole 0x30 signed) _ it h in
+    let b = step_ok UnsupportedVersion (version a.0.now) _ it a.2 in
+    let c = step_ok Malformed (integer b.0.now) _ it b.2 in
+    let d = step_ok Malformed (raw 0x30 c.0.1.now) _ it c.2 in
+    let same : ◌≡◌ {A = Slice × Slice × Slice} (c.0.0, d.0.0, d.0.1) it = cc only d.2 in
+    let e = then_some (read 0xA0 a.0.now) _ b.0 b.1 in
+    let f = cond_some (same_bytes e.0.0.now [ 2, 1, 2 ]) e.0.1 b.0 e.2 in
+    let three : e.0.0.now ≡ encode_tlv 2 [ 2 ] = same_bytes_is e.0.0.now [ 2, 1, 2 ] f.0 in
+    let version3 : a.0.now ≡ encode_tlv 0xA0 (encode_tlv 2 [ 2 ]) ++ b.0.now =
+      (read-sound 0xA0 a.0.now e.0 e.1).2 ∙ (λ i. encode_tlv 0xA0 (three i) ++ (f.1 i).now) in
+    let serial = integer-sound b.0.now c.0 c.1 in
+    let algorithm = raw-sound 0x30 c.0.1.now d.0 d.1 in
+    subst (Head signed) same
+      (a.0.now, whole-is 0x30 signed a.0 a.1, serial.0, (algorithm.0, algorithm.1),
+        version3 ∙ ap (λ l. encode_tlv 0xA0 (encode_tlv 2 [ 2 ]) ++ l)
+          (serial.1 ∙ ap (λ l. encode_tlv 2 c.0.0.now ++ l) algorithm.2))
+
+pub extensions_field-sound : (input : List ℕ) (it : Slice) → extensions_field input ≡ Some it
+    → input ≡ encode_tlv 0xA3 (encode_tlv 0x30 it.now)
+unfolding extensions_field
+extensions_field-sound input it h =
+    let a = then_some (whole 0xA3 input) _ it h in
+    whole-is 0xA3 input a.0 a.1 ∙ ap (encode_tlv 0xA3) (whole-is 0x30 a.0.now it a.2)
+
+-- The tbsCertificate, the AlgorithmIdentifier and the signature.
+abbrev pub Parts : List ℕ → (Slice × Slice × Slice) → Type 0
+Parts input it =
+  (content : List ℕ) × (length content < 16777216) × (input ≡ encode_tlv 0x30 content)
+    × (content ≡ it.0.now ++ (it.1.now ++ encode_tlv 3 (0 ∷ it.2.now)))
+    × IsSequence it.0.now × IsSequence it.1.now
+
+pub parts-sound : (input : List ℕ) (it : Slice × Slice × Slice) → parts input ≡ Some it → Parts input it
+unfolding parts
+parts-sound input it h =
+    let a = then_some (whole 0x30 input) _ it h in
+    let b = then_some (raw 0x30 a.0.now) _ it a.2 in
+    let c = then_some (raw 0x30 b.0.1.now) _ it b.2 in
+    let d = then_some (octets c.0.1.now) _ it c.2 in
+    let e = cond_some (is_empty d.0.1.now) (b.0.0, c.0.0, d.0.0) it d.2 in
+    let signed = raw-sound 0x30 a.0.now b.0 b.1 in
+    let algorithm = raw-sound 0x30 b.0.1.now c.0 c.1 in
+    let bits = last 3 c.0.1.now (0 ∷ d.0.0.now) d.0.1.now (octets-sound c.0.1.now d.0 d.1) e.0 in
+    subst (Parts input) e.1
+      (a.0.now, (whole-sound 0x30 input a.0 a.1).1, whole-is 0x30 input a.0 a.1,
+        signed.2 ∙ ap (λ l. b.0.0.now ++ l) (algorithm.2 ∙ ap (λ l. c.0.0.now ++ l) bits),
+        (signed.0, signed.1), (algorithm.0, algorithm.1))
+
+-- ---- All of it
+
+pub body-sound : (input : List ℕ) (b : Body) → body input ≡ Ok b → IsCertificate input b
+unfolding body
+body-sound input b h =
+    let one = step_ok Malformed (parts input) _ b h in
+    let two = and_then_ok (head one.0.0.now) _ b one.2 in
+    let three = cond_ok (same_bytes two.0.1.now one.0.1.now) _ AlgorithmMismatch b two.2 in
+    let four = step_ok Malformed (names two.0.2.now) _ b three.1 in
+    let five = and_then_ok (public_key four.0.4.now) _ b four.2 in
+    let six = step_ok Malformed (extensions_field five.0.1.now) _ b five.2 in
+    let made : Body = record {
+      signed = one.0.0; serial = two.0.0; algorithm = one.0.1; issuer = four.0.0; not_before = four.0.1;
+      not_after = four.0.2; subject = four.0.3; key = five.0.0; raw_extensions = six.0; signature = one.0.2;
+    } in
+    let same : made ≡ b = cc only six.2 in
+    let outer = parts-sound input one.0 one.1 in
+    let first = head-sound one.0.0.now two.0 two.1 in
+    let named = names-sound two.0.2.now four.0 four.1 in
+    let key = public_key-sound four.0.4.now five.0 five.1 in
+    let extensions = extensions_field-sound five.0.1.now six.0 six.1 in
+    let algorithm : two.0.1.now ≡ one.0.1.now = same_bytes_is two.0.1.now one.0.1.now three.0 in
+    let rest : two.0.2.now
+          ≡ four.0.0.now ++ (encode_tlv 0x30 named.0 ++ (four.0.3.now ++ (encode_tlv 0x30 key.0
+            ++ encode_tlv 0xA3 (encode_tlv 0x30 six.0.now)))) =
+      named.4 ∙ ap (λ l. four.0.0.now ++ (encode_tlv 0x30 named.0 ++ (four.0.3.now ++ l)))
+        (key.2 ∙ ap (λ l. encode_tlv 0x30 key.0 ++ l) extensions) in
+    subst (IsCertificate input) same
+      (outer.0, outer.1, outer.2, outer.3, outer.5,
+        (first.0, named.0, key.0, first.1,
+          first.4 ∙ (λ i. encode_tlv 0xA0 (encode_tlv 2 [ 2 ]) ++ (encode_tlv 2 two.0.0.now ++ (algorithm i ++ rest i))),
+          first.2, named.1, named.2, named.3, key.1))

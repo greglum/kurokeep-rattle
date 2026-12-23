@@ -1,0 +1,227 @@
+//! Which server a certificate is for (RFC 6125, section 6.4, and RFC 9525, section 6).
+
+use crate::read::same;
+use crate::{Certificate, GeneralName, ServerName};
+
+#[total]
+fn is_digit(c: u8) -> bool
+    ensures { result ≡ specs.is_digit c }
+{
+    c >= 48 && c <= 57
+}
+
+/// A letter, a digit or a hyphen.
+#[total]
+fn is_ldh(c: u8) -> bool
+    ensures { result ≡ specs.is_ldh c }
+{
+    is_digit(c) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45
+}
+
+/// Labels of letters, digits and hyphens with a dot between every two. No label is empty.
+#[total]
+fn has_labels(name: &[u8]) -> bool
+    ensures { result ≡ specs.has_labels true name.now }
+{
+    let mut at_start = true;
+    for &c in name {
+        if c == 46 {
+            if at_start {
+                return false;
+            }
+            at_start = true;
+        } else {
+            if !is_ldh(c) {
+                return false;
+            }
+            at_start = false;
+        }
+    }
+    !at_start
+}
+
+/// Whether there are only digits after the last dot, as in an IPv4 address.
+#[total]
+fn ends_in_number(name: &[u8]) -> bool
+    ensures { result ≡ specs.ends_in_number true name.now }
+{
+    let mut number = true;
+    for &c in name {
+        if c == 46 {
+            number = true;
+        } else {
+            number = number && is_digit(c);
+        }
+    }
+    number
+}
+
+/// Whether this is a host name: ASCII labels, no dot at its end, and no IP address. An internationalized name has to
+/// be in its A-label form (xn--) already.
+#[total]
+pub fn is_host_name(name: &[u8]) -> bool
+    ensures { result ≡ specs.is_host_name name.now }
+    ensures exact { (result ≡ true) ↔ specs.HostName name.now }
+{
+    has_labels(name) && !ends_in_number(name)
+}
+
+#[total]
+fn lower(c: u8) -> u8
+    ensures { result ≡ specs.lower c }
+{
+    if c >= 65 && c <= 90 {
+        return c + 32;
+    }
+    c
+}
+
+/// Whether these are the same if the case of ASCII letters doesn't count.
+#[total]
+fn same_text(left: &[u8], right: &[u8]) -> bool
+    ensures { result ≡ specs.same_text left.now right.now }
+{
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < left.len() {
+        if lower(left[i]) != lower(right[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// What follows the first dot.
+#[total]
+fn after_dot(name: &[u8]) -> Option<&[u8]>
+    ensures { result ≡ specs.after_dot name.now }
+{
+    let mut i: usize = 0;
+    while i < name.len() {
+        if name[i] == 46 {
+            return Some(&name[i + 1..]);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// What follows "*.".
+#[total]
+fn after_star(entry: &[u8]) -> Option<&[u8]>
+    ensures { result ≡ specs.after_star entry.now }
+{
+    if !der::is_next(entry, 42) {
+        return None;
+    }
+    let rest = &entry[1..];
+    if !der::is_next(rest, 46) {
+        return None;
+    }
+    Some(&rest[1..])
+}
+
+/// Whether "*." and a name of at least two labels stand for this name with its first label replaced.
+#[total]
+fn wildcard_covers(entry: &[u8], name: &[u8]) -> bool
+    ensures { result ≡ specs.wildcard_covers entry.now name.now }
+{
+    let Some(tail) = after_star(entry) else { return false };
+    let Some(parent) = after_dot(name) else { return false };
+    let Some(_) = after_dot(parent) else { return false };
+    same_text(tail, parent)
+}
+
+#[total]
+fn covers(entry: &GeneralName, name: &[u8]) -> bool
+    ensures { result ≡ specs.covers entry.now name.now }
+{
+    match *entry {
+        GeneralName::Dns { name: pattern } => return same_text(pattern, name) || wildcard_covers(pattern, name),
+        GeneralName::Ip { address: _ } => return false,
+        GeneralName::Other { tag: _, value: _ } => return false,
+    }
+}
+
+#[total]
+fn any_covers(list: &[GeneralName], name: &[u8]) -> bool
+    ensures { result ≡ specs.any_covers list.now name.now }
+{
+    let mut i: usize = 0;
+    while i < list.len() {
+        if covers(&list[i], name) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether a dNSName of subjectAltName stands for this host name. The common name is never looked at.
+///
+/// `name` has to be a host name, as `is_host_name` says it. The case of ASCII letters doesn't count. A `*` is a
+/// wildcard only as the whole first label, stands for exactly one label, and needs at least two labels after it.
+#[total]
+pub fn matches_dns_name(certificate: &Certificate, name: &[u8]) -> bool
+    ensures { result ≡ specs.matches_dns_name certificate.now name.now }
+    ensures exact { (result ≡ true) ↔ specs.IsNamed certificate.now name.now }
+{
+    is_host_name(name) && names_cover(certificate, name)
+}
+
+#[total]
+fn names_cover(certificate: &Certificate, name: &[u8]) -> bool
+    ensures { result ≡ specs.names_cover certificate.now.extensions.names name.now }
+{
+    let Some(list) = &certificate.extensions.names else { return false };
+    any_covers(list, name)
+}
+
+#[total]
+fn is_address(entry: &GeneralName, address: &[u8]) -> bool
+    ensures { result ≡ specs.is_address entry.now address.now }
+{
+    match *entry {
+        GeneralName::Dns { name: _ } => return false,
+        GeneralName::Ip { address: bytes } => return same(bytes, address),
+        GeneralName::Other { tag: _, value: _ } => return false,
+    }
+}
+
+#[total]
+fn any_address(list: &[GeneralName], address: &[u8]) -> bool
+    ensures { result ≡ specs.any_address list.now address.now }
+{
+    let mut i: usize = 0;
+    while i < list.len() {
+        if is_address(&list[i], address) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether an iPAddress of subjectAltName has just these bytes: 4 for IPv4, 16 for IPv6. No other kind of entry
+/// matches an address.
+#[total]
+pub fn matches_ip_address(certificate: &Certificate, address: &[u8]) -> bool
+    ensures { result ≡ specs.matches_ip_address certificate.now address.now }
+    ensures exact { (result ≡ true) ↔ specs.IsAddressed certificate.now address.now }
+{
+    let Some(list) = &certificate.extensions.names else { return false };
+    any_address(list, address)
+}
+
+#[total]
+pub fn matches(certificate: &Certificate, server: ServerName) -> bool
+    ensures { result ≡ specs.matches certificate.now server }
+{
+    match server {
+        ServerName::Host { name } => return matches_dns_name(certificate, name),
+        ServerName::Address { bytes } => return matches_ip_address(certificate, bytes),
+    }
+}

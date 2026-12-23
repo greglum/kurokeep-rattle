@@ -1,0 +1,62 @@
+-- What a trusted chain is (RFC 5280, section 6.1). `lemmas/ChainExact.antt` proves that `validate_chain` in
+-- `Chain.antt` gives `Ok tt` exactly if `IsTrusted` holds.
+
+from Rattle.x509.specs.Chain use any_purpose, counted, epoch, server_auth
+from Rattle.x509.specs.Reading use Slice
+from Rattle.x509.specs.Signatures use is_signed_by
+from Rattle.x509.specs.WrittenNames use In, IsAddressed, IsNamed
+from Rattle.x509.types use Address, Anchor, BasicConstraints, Certificate, Host, ServerName
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], length, true, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+
+-- 6.1.3 (a)(2): both ends of the validity belong to it. `now` counts from 1970.
+abbrev pub IsCurrent : Certificate → (now : ℕ) → Type 0
+IsCurrent c now = (c.body.not_before ≤ now + epoch) × (now + epoch ≤ c.body.not_after)
+
+-- If there is a keyUsage, the bit with this value is set.
+abbrev pub Allows : Option ℕ → (value : ℕ) → Type 0
+Allows usage value = (bits : ℕ) → usage ≡ Some bits → bits / value % 2 ≡ 1
+
+abbrev pub Lists : List Slice → List ℕ → Type 0
+Lists purposes oid = (x : Slice) × In x purposes × (x.now ≡ oid)
+
+abbrev pub IsFor : Certificate → ServerName → Type 0
+IsFor c (Host name) = IsNamed c name.now
+IsFor c (Address bytes) = IsAddressed c bytes.now
+
+-- The certificate of the server. If it has an extKeyUsage, serverAuth is in it. If it has a keyUsage, digitalSignature
+-- (0x8000) is set. A certificate with nameConstraints is refused, critical or not.
+abbrev pub IsLeaf : Certificate → (now : ℕ) → ServerName → Type 0
+IsLeaf leaf now server =
+  IsCurrent leaf now
+    × (leaf.extensions.name_constraints ≡ None)
+    × Allows leaf.extensions.key_usage 0x8000
+    × ((purposes : List Slice) → leaf.extensions.purposes ≡ Some purposes → Lists purposes server_auth)
+    × IsFor leaf server
+
+-- A certificate that signs others: cA is set (6.1.4 (k)), keyCertSign (0x0400) is set if there is a keyUsage (6.1.4 (n)),
+-- and no more than pathLenConstraint certificates are between it and the leaf (6.1.4 (l) and (m)).
+abbrev pub IsAuthority : Certificate → (now below : ℕ) → Type 0
+IsAuthority ca now below =
+  IsCurrent ca now
+    × (ca.extensions.name_constraints ≡ None)
+    × ((basic : BasicConstraints) × (ca.extensions.basic ≡ Some basic) × (basic.ca ≡ true)
+      × ((most : ℕ) → basic.path_len ≡ Some most → below ≤ most))
+    × Allows ca.extensions.key_usage 0x0400
+    × ((purposes : List Slice) → ca.extensions.purposes ≡ Some purposes → Lists purposes server_auth ⊎ Lists purposes any_purpose)
+
+-- Each certificate names the subject of the next as its issuer, and is signed with the key of the next. The last one
+-- does so with a trust anchor.
+abbrev pub Climbs : List Certificate → (child : Certificate) → List Anchor → (now below : ℕ) → Type 0
+Climbs [] top anchors now below =
+  (anchor : Anchor) × In anchor anchors × (anchor.name.now ≡ top.body.issuer.now) × (is_signed_by top anchor.key ≡ true)
+Climbs (ca ∷ rest) child anchors now below =
+  (child.body.issuer.now ≡ ca.body.subject.now)
+    × IsAuthority ca now below
+    × (is_signed_by child ca.body.key ≡ true)
+    × Climbs rest ca anchors now (below + counted ca)
+
+abbrev pub IsTrusted :
+  (leaf : Certificate) → List Certificate → List Anchor → (now : ℕ) → ServerName → (most : ℕ) → Type 0
+IsTrusted leaf intermediates anchors now server most =
+  (length intermediates < most) × IsLeaf leaf now server × Climbs intermediates leaf anchors now 0

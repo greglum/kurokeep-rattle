@@ -1,0 +1,86 @@
+-- What a certificate is, said by writing it (RFC 5280, section 4.1).
+--
+-- `encode_tlv` of the der crate writes the one DER encoding of an element, and `++` joins elements. So each
+-- definition here reads like the ASN.1 of the RFC. `lemmas/BodyWritten.antt` proves that `body` in
+-- `Structure.antt` gives `Ok b` exactly if `IsCertificate input b`.
+
+from Rattle.der.specs.Contents use is_integer, is_magnitude, unsigned_content
+from Rattle.der.specs.Elements use encode_tlv, starts_with
+from Rattle.der.specs.Time use GeneralizedTime, UtcTime
+from Rattle.x509.specs.Structure use ec_p256, ed25519_only, rsa_encryption
+from Rattle.x509.types use Body, Ed25519, P256, PublicKey, Rsa
+from RattleGenerated.Prelude use
+    Bool, List, [], length, true, ℕ, ◌++◌, ◌<◌, ◌∷◌, ◌≡◌, ◌⊎◌
+
+-- An element with the tag of SEQUENCE. For a Name and an AlgorithmIdentifier nothing more is said about
+-- what is inside: they are only compared byte for byte.
+abbrev pub IsSequence : List ℕ → Type 0
+IsSequence bytes = (content : List ℕ) × (bytes ≡ encode_tlv 0x30 content)
+
+-- Time (4.1.2.5): UTCTime for the years 1950 to 2049, and GeneralizedTime only from 2050 on. The moment is
+-- in seconds since the start of the year 0.
+abbrev pub IsTime : (bytes : List ℕ) (moment : ℕ) → Type 0
+IsTime bytes moment =
+  (text : List ℕ)
+    × (((bytes ≡ encode_tlv 23 text) × UtcTime text moment)
+      ⊎ ((bytes ≡ encode_tlv 24 text) × GeneralizedTime 2050 text moment))
+
+-- Validity ::= SEQUENCE { notBefore Time, notAfter Time }
+abbrev pub IsValidity : (content : List ℕ) (not_before not_after : ℕ) → Type 0
+IsValidity content not_before not_after =
+  (first : List ℕ) × (second : List ℕ)
+    × (content ≡ first ++ second) × IsTime first not_before × IsTime second not_after
+
+-- The AlgorithmIdentifier of a key and the bytes of its BIT STRING (4.1.2.7). RSAPublicKey is in RFC 8017,
+-- section A.1.1, an uncompressed point starts with 4 (RFC 5480, section 2.2), and an Ed25519 key is its 32
+-- bytes (RFC 8410, section 4).
+abbrev pub IsKey : (algorithm bits : List ℕ) → PublicKey → Type 0
+IsKey algorithm bits (Rsa n e) =
+  (algorithm ≡ rsa_encryption) × (is_magnitude n.now ≡ true) × (is_magnitude e.now ≡ true)
+    × (bits ≡ encode_tlv 0x30 (encode_tlv 2 (unsigned_content n.now) ++ encode_tlv 2 (unsigned_content e.now)))
+IsKey algorithm bits (P256 point) =
+  (algorithm ≡ ec_p256) × (bits ≡ point.now) × (length bits ≡ 65) × (starts_with bits 4 ≡ true)
+IsKey algorithm bits (Ed25519 key) =
+  (algorithm ≡ ed25519_only) × (bits ≡ key.now) × (length bits ≡ 32)
+
+-- SubjectPublicKeyInfo ::= SEQUENCE { algorithm AlgorithmIdentifier, subjectPublicKey BIT STRING }
+abbrev pub IsKeyInfo : (content : List ℕ) → PublicKey → Type 0
+IsKeyInfo content key =
+  (algorithm : List ℕ) × (bits : List ℕ)
+    × (content ≡ algorithm ++ encode_tlv 3 (0 ∷ bits)) × IsSequence algorithm × IsKey algorithm bits key
+
+-- TBSCertificate ::= SEQUENCE {
+--   version [0] v3, serialNumber INTEGER, signature AlgorithmIdentifier, issuer Name, validity Validity,
+--   subject Name, subjectPublicKeyInfo SubjectPublicKeyInfo, extensions [3] SEQUENCE OF Extension }
+abbrev pub IsSigned : List ℕ → Body → Type 0
+IsSigned bytes b =
+  (content : List ℕ) × (validity : List ℕ) × (info : List ℕ)
+    × (bytes ≡ encode_tlv 0x30 content)
+    × (content
+        ≡ encode_tlv 0xA0 (encode_tlv 2 [ 2 ])
+          ++ (encode_tlv 2 b.serial.now
+          ++ (b.algorithm.now
+          ++ (b.issuer.now
+          ++ (encode_tlv 0x30 validity
+          ++ (b.subject.now
+          ++ (encode_tlv 0x30 info
+          ++ encode_tlv 0xA3 (encode_tlv 0x30 b.raw_extensions.now))))))))
+    × (is_integer b.serial.now ≡ true)
+    × IsSequence b.issuer.now
+    × IsValidity validity b.not_before b.not_after
+    × IsSequence b.subject.now
+    × IsKeyInfo info b.key
+
+-- Certificate ::= SEQUENCE {
+--   tbsCertificate TBSCertificate, signatureAlgorithm AlgorithmIdentifier, signatureValue BIT STRING }
+--
+-- `b.algorithm` stands here and in the TBSCertificate, so both are the same (4.1.1.2). The contents have
+-- less than 2^24 bytes, which is a limit of the der crate.
+abbrev pub IsCertificate : List ℕ → Body → Type 0
+IsCertificate input b =
+  (content : List ℕ)
+    × (length content < 16777216)
+    × (input ≡ encode_tlv 0x30 content)
+    × (content ≡ b.signed.now ++ (b.algorithm.now ++ encode_tlv 3 (0 ∷ b.signature.now)))
+    × IsSequence b.algorithm.now
+    × IsSigned b.signed.now b

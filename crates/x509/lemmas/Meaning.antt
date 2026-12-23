@@ -1,0 +1,144 @@
+-- What the extensions say: each reader finds just what is written.
+
+from Rattle.der.specs.Contents use is_named_bits
+from Rattle.der.specs.Elements use encode_tlv, starts_with
+from Rattle.x509.specs.Extensions use
+    basic_constraints, flag, key_usage, one_small, small_number, usage_bits, usage_content
+from Rattle.x509.specs.Reading use is_empty, ref, then, whole
+from Rattle.x509.specs.WrittenExtensions use IsBasic, IsFlag, IsPathLen, IsUsage
+from Rattle.x509.specs.Lemmas.BodySound use cond_split
+from Rattle.x509.specs.Lemmas.Extension use cond_no, flag-sound, flag-written
+from Rattle.x509.specs.Lemmas.Fields use fits_alone, resized, whole-is, whole-written
+from Rattle.x509.specs.Lemmas.Steps use
+    below_is, below_yes, cond_some, cond_yes, empty_is, then_is, then_some
+from Rattle.x509.types use BasicConstraints
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    drop_left, elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append,
+    length-take_of_le, lengths, replicate, set, take-append-drop, take-length, take_left
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- basicConstraints
+
+one_small-is : (content : List ℕ) (n : ℕ) → one_small content ≡ Some n → (n < 128) × (content ≡ [ n ])
+one_small-is [] n h = absurd (cc only h)
+one_small-is (a ∷ []) n h =
+    let made = cond_some (ltb a 128) a n h in
+    (subst (λ m. m < 128) made.1 (below_is a 128 made.0), λ i. [ made.1 i ])
+one_small-is (_ ∷ (_ ∷ _)) n h = absurd (cc only h)
+
+small_number-sound : (input : List ℕ) (n : ℕ) → small_number input ≡ Some n → (n < 128) × (input ≡ encode_tlv 2 [ n ])
+unfolding small_number
+small_number-sound input n h =
+    let a = then_some (whole 2 input) _ n h in
+    let right = one_small-is a.0.now n a.2 in
+    (right.0, whole-is 2 input a.0 a.1 ∙ ap (encode_tlv 2) right.1)
+
+small_number-written : (n : ℕ) → n < 128 → small_number (encode_tlv 2 [ n ]) ≡ Some n
+unfolding small_number
+small_number-written n small =
+    then_is (whole 2 (encode_tlv 2 [ n ])) _ (ref [ n ]) (whole-written 2 [ n ] refl (omega only small))
+      ∙ cond_yes (ltb n 128) (Some n) None (below_yes n 128 small)
+
+pub basic-sound : (value : List ℕ) (b : BasicConstraints) → basic_constraints value ≡ Some b → IsBasic value b
+unfolding basic_constraints
+basic-sound value b h =
+    let a = then_some (whole 0x30 value) _ b h in
+    let c = then_some (flag a.0.now) _ b a.2 in
+    let mark = flag-sound a.0.now c.0 c.1 in
+    let is : value ≡ encode_tlv 0x30 (mark.0 ++ c.0.1.now) = whole-is 0x30 value a.0 a.1 ∙ ap (encode_tlv 0x30) mark.2 in
+    go mark.0 c.0.1.now c.0.0 mark.1 is (is_empty c.0.1.now) refl c.2
+  where
+    go : (mark rest : List ℕ) (ca : Bool) → IsFlag mark ca → value ≡ encode_tlv 0x30 (mark ++ rest)
+        → (t : Bool) → is_empty rest ≡ t
+        → cond t (Some (record { ca = ca; path_len = None; }))
+            (cond ca (then (small_number rest) (λ n. Some (record { ca = true; path_len = Some n; }))) None) ≡ Some b
+        → IsBasic value b
+    go mark rest ca flagged is true empty h =
+        let made : BasicConstraints = record { ca = ca; path_len = None; } in
+        let same : made ≡ b = cc only h in
+        subst (IsBasic value) same (mark, rest, flagged, empty_is rest empty, is)
+    go mark rest ca flagged is false _ h =
+        let set = cond_split ca (then (small_number rest) (λ n. Some (record { ca = true; path_len = Some n; }))) b h in
+        let d = then_some (small_number rest) _ b set.1 in
+        let right = small_number-sound rest d.0 d.1 in
+        let made : BasicConstraints = record { ca = true; path_len = Some d.0; } in
+        let same : made ≡ b = cc only d.2 in
+        subst (IsBasic value) same
+          (mark, rest, subst (IsFlag mark) set.0 flagged, (refl, right.0, right.1), is)
+
+pub basic-written : (value : List ℕ) (b : BasicConstraints) → IsBasic value b → length value < 16777216
+    → basic_constraints value ≡ Some b
+unfolding basic_constraints
+basic-written value b (mark, number, flagged, long, is) small = go b.ca b.path_len flagged long
+  where
+    size : length (mark ++ number) < 16777216
+    size = fits_alone 0x30 (mark ++ number) (resized value (encode_tlv 0x30 (mark ++ number)) is small)
+    front : (ca : Bool) → IsFlag mark ca → starts_with number 1 ≡ false
+        → basic_constraints value
+          ≡ cond (is_empty number) (Some (record { ca = ca; path_len = None; }))
+              (cond ca (then (small_number number) (λ n. Some (record { ca = true; path_len = Some n; }))) None)
+    front ca flagged other =
+        then_is (whole 0x30 value) _ (ref (mark ++ number)) (ap (whole 0x30) is ∙ whole-written 0x30 (mark ++ number) refl size)
+          ∙ then_is (flag (mark ++ number)) _ (ca, ref number) (flag-written mark number ca flagged other size)
+    go : (ca : Bool) (path_len : Option ℕ) → IsFlag mark ca → IsPathLen number ca path_len
+        → basic_constraints value ≡ Some (record { ca = ca; path_len = path_len; })
+    go ca None flagged none =
+        front ca flagged (ap (λ l. starts_with l 1) none)
+          ∙ cond_yes (is_empty number) (Some (record { ca = ca; path_len = None; }))
+              (cond ca (then (small_number number) (λ n. Some (record { ca = true; path_len = Some n; }))) None)
+              (ap is_empty none)
+    go ca (Some n) flagged (set, below, is_number) =
+        front ca flagged (ap (λ l. starts_with l 1) is_number)
+          ∙ cond_no (is_empty number) (Some (record { ca = ca; path_len = None; }))
+              (cond ca (then (small_number number) (λ n. Some (record { ca = true; path_len = Some n; }))) None)
+              (ap is_empty is_number)
+          ∙ cond_yes ca (then (small_number number) (λ n. Some (record { ca = true; path_len = Some n; }))) None set
+          ∙ then_is (small_number number) _ n (ap small_number is_number ∙ small_number-written n below)
+          ∙ (λ i. Some (record { ca = sym set i; path_len = Some n; }))
+
+-- ---- keyUsage
+
+abbrev pub Bits : List ℕ → ℕ → Type 0
+Bits bytes usage =
+  ((a : ℕ) × (bytes ≡ [ a ]) × (usage ≡ a * 256))
+    ⊎ ((a : ℕ) × (b : ℕ) × (bytes ≡ [ a, b ]) × (usage ≡ a * 256 + b))
+
+usage_bits-is : (bytes : List ℕ) (usage : ℕ) → usage_bits bytes ≡ Some usage → Bits bytes usage
+usage_bits-is [] usage h = absurd (cc only h)
+usage_bits-is (a ∷ []) usage h = inl (a, refl, sym (cc only h))
+usage_bits-is (a ∷ (b ∷ [])) usage h = inr (a, b, refl, sym (cc only h))
+usage_bits-is (_ ∷ (_ ∷ (_ ∷ _))) usage h = absurd (cc only h)
+
+usage_bits-written : (bytes : List ℕ) (usage : ℕ) → Bits bytes usage → usage_bits bytes ≡ Some usage
+usage_bits-written bytes usage (inl (a, is, value)) = ap usage_bits is ∙ ap Some (sym value)
+usage_bits-written bytes usage (inr (a, b, is, value)) = ap usage_bits is ∙ ap Some (sym value)
+
+pub usage-sound : (value : List ℕ) (usage : ℕ) → key_usage value ≡ Some usage → IsUsage value usage
+unfolding key_usage
+usage-sound value usage h =
+    let a = then_some (whole 3 value) _ usage h in
+    go a.0.now (whole-is 3 value a.0 a.1) a.2
+  where
+    go : (content : List ℕ) → value ≡ encode_tlv 3 content → usage_content content ≡ Some usage → IsUsage value usage
+    go [] is h = absurd (cc only h)
+    go (unused ∷ bytes) is h =
+        let set = cond_split (is_named_bits unused bytes) (usage_bits bytes) usage h in
+        (unused, bytes, set.0, usage_bits-is bytes usage set.1, is)
+
+pub usage-written : (value : List ℕ) (usage : ℕ) → IsUsage value usage → length value < 16777216
+    → key_usage value ≡ Some usage
+unfolding key_usage
+usage-written value usage (unused, bytes, named, bits, is) small =
+    let size = fits_alone 3 (unused ∷ bytes) (resized value (encode_tlv 3 (unused ∷ bytes)) is small) in
+    then_is (whole 3 value) _ (ref (unused ∷ bytes)) (ap (whole 3) is ∙ whole-written 3 (unused ∷ bytes) refl size)
+      ∙ cond_yes (is_named_bits unused bytes) (usage_bits bytes) None named
+      ∙ usage_bits-written bytes usage bits

@@ -1,0 +1,107 @@
+//! Whether a certificate is signed with a key (RFC 5280, section 4.1.1.3).
+
+use rsa::HashAlg;
+
+use crate::algorithm::algorithm_of;
+use crate::read::two_integers;
+use crate::{Algorithm, Certificate, PublicKey};
+
+#[total]
+fn rsa_fits(n: &[u8], e: &[u8], algorithm: Algorithm, message: &[u8], signature: &[u8]) -> bool
+    ensures { result ≡ specs.rsa_fits n.now e.now algorithm message.now signature.now }
+{
+    match algorithm {
+        Algorithm::RsaSha256 => return rsa::verify_pkcs1_v15(n, e, HashAlg::Sha256, message, signature),
+        Algorithm::RsaSha384 => return rsa::verify_pkcs1_v15(n, e, HashAlg::Sha384, message, signature),
+        Algorithm::RsaSha512 => return rsa::verify_pkcs1_v15(n, e, HashAlg::Sha512, message, signature),
+        Algorithm::PssSha256 => return rsa::verify_pss(n, e, HashAlg::Sha256, message, signature),
+        Algorithm::PssSha384 => return rsa::verify_pss(n, e, HashAlg::Sha384, message, signature),
+        Algorithm::PssSha512 => return rsa::verify_pss(n, e, HashAlg::Sha512, message, signature),
+        Algorithm::EcdsaSha256 => return false,
+        Algorithm::EdDsa => return false,
+    }
+}
+
+#[total]
+fn zeros(count: usize) -> Vec<u8>
+    ensures { result ≡ specs.zeros count }
+{
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    while i < count {
+        out.push(0);
+        i += 1;
+    }
+    out
+}
+
+/// The number in 32 bytes, with zeros before it.
+#[total]
+fn padded(digits: &[u8]) -> Option<[u8; 32]>
+    ensures { result ≡ specs.padded digits.now }
+{
+    if digits.len() > 32 {
+        return None;
+    }
+    let mut out = zeros(32 - digits.len());
+    for &byte in digits {
+        out.push(byte);
+    }
+    Some(*out[..].as_array().unwrap())
+}
+
+/// ECDSA-Sig-Value: a SEQUENCE of r and s (RFC 3279, section 2.2.3).
+#[total]
+fn ecdsa_fits(point: &[u8], message: &[u8], signature: &[u8]) -> bool
+    ensures { result ≡ specs.ecdsa_fits point.now message.now signature.now }
+{
+    let Some((first, second)) = two_integers(signature) else { return false };
+    let Some(r) = padded(first) else { return false };
+    let Some(s) = padded(second) else { return false };
+    p256::verify_message(point, message, &r, &s)
+}
+
+/// RFC 8410, section 6: the 64 bytes of RFC 8032.
+#[total]
+fn eddsa_fits(key: &[u8], message: &[u8], signature: &[u8]) -> bool
+    ensures { result ≡ specs.eddsa_fits key.now message.now signature.now }
+{
+    if key.len() != 32 {
+        return false;
+    }
+    if signature.len() != 64 {
+        return false;
+    }
+    let key = *key.as_array().unwrap();
+    let signature = *signature.as_array().unwrap();
+    ed25519::verify_strict(&key, message, &signature)
+}
+
+#[total]
+fn signature_fits(key: PublicKey, algorithm: Algorithm, message: &[u8], signature: &[u8]) -> bool
+    ensures { result ≡ specs.signature_fits key algorithm message.now signature.now }
+{
+    match key {
+        PublicKey::Rsa { n, e } => return rsa_fits(n, e, algorithm, message, signature),
+        PublicKey::P256 { point } => match algorithm {
+            Algorithm::EcdsaSha256 => return ecdsa_fits(point, message, signature),
+            _ => return false,
+        },
+        PublicKey::Ed25519 { key } => match algorithm {
+            Algorithm::EdDsa => return eddsa_fits(key, message, signature),
+            _ => return false,
+        },
+    }
+}
+
+/// Whether the signature of `child` is one of its tbsCertificate under this key.
+///
+/// It is false too if the algorithm isn't known here, or isn't one for this type of key. `signature_algorithm` tells
+/// the first apart.
+#[total]
+pub fn verify_signed_by(child: &Certificate, issuer_key: PublicKey) -> bool
+    ensures { result ≡ specs.is_signed_by child.now issuer_key }
+{
+    let Some(algorithm) = algorithm_of(child.body.algorithm) else { return false };
+    signature_fits(issuer_key, algorithm, child.body.signed, child.body.signature)
+}

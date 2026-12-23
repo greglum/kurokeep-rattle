@@ -1,0 +1,119 @@
+-- Certificate, TBSCertificate and SubjectPublicKeyInfo (RFC 5280, section 4.1), read field by field.
+--
+-- `Written.antt` says what a certificate is by writing it, and `lemmas/BodySound.antt` and `BodyWritten.antt` prove that these
+-- functions accept just that. What is here on top is which error comes first.
+
+from Rattle.der.specs.Elements use starts_with
+from Rattle.x509.specs.Reading use
+    Slice, and_then, integer, is_empty, octets, or_error, raw, read, same_bytes, then, time, two_integers, whole
+from Rattle.x509.types use
+    AlgorithmMismatch, Body, Ed25519, Error, Malformed, P256, PublicKey, Rsa, UnsupportedKey, UnsupportedVersion
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, length, ℕ, ◌&&◌, ◌∷◌
+
+-- ---- SubjectPublicKeyInfo (4.1.2.7)
+
+-- SEQUENCE { OBJECT IDENTIFIER rsaEncryption, NULL } (RFC 3279, section 2.3.1).
+abbrev pub rsa_encryption : List ℕ
+rsa_encryption =
+  [ 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00 ]
+
+-- SEQUENCE { OBJECT IDENTIFIER id-ecPublicKey, OBJECT IDENTIFIER prime256v1 } (RFC 5480, section 2.1.1).
+abbrev pub ec_p256 : List ℕ
+ec_p256 =
+  [ 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01,
+    0x07 ]
+
+-- SEQUENCE { OBJECT IDENTIFIER id-Ed25519 } (RFC 8410, section 3).
+abbrev pub ed25519_only : List ℕ
+ed25519_only = [ 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70 ]
+
+unfoldable pub known_key : (algorithm bits : List ℕ) → Option PublicKey
+known_key algorithm bits =
+  cond (same_bytes algorithm rsa_encryption) (then (two_integers bits) (λ it. Some (Rsa it.0 it.1)))
+    (cond (same_bytes algorithm ec_p256)
+      (cond (eqb (length bits) 65 && starts_with bits 4) (Some (P256 (record { now = bits }))) None)
+      (cond (same_bytes algorithm ed25519_only)
+        (cond (eqb (length bits) 32) (Some (Ed25519 (record { now = bits }))) None) None))
+
+unfoldable pub key_parts : List ℕ → Option (Slice × Slice × Slice)
+key_parts input =
+  then (read 0x30 input) (λ info.
+    then (raw 0x30 info.0.now) (λ algorithm.
+      then (octets algorithm.1.now) (λ bits.
+        cond (is_empty bits.1.now) (Some (algorithm.0, bits.0, info.1)) None)))
+
+unfoldable pub public_key : List ℕ → Result (PublicKey × Slice) Error
+public_key input =
+  and_then (or_error Malformed (key_parts input)) (λ it.
+    and_then (or_error UnsupportedKey (known_key it.0.now it.1.now)) (λ key. Ok (key, it.2)))
+
+-- ---- Certificate (4.1.1)
+
+-- The tbsCertificate and the AlgorithmIdentifier as they are written, and the bytes of the signature.
+unfoldable pub parts : List ℕ → Option (Slice × Slice × Slice)
+parts input =
+  then (whole 0x30 input) (λ content.
+    then (raw 0x30 content.now) (λ signed.
+      then (raw 0x30 signed.1.now) (λ algorithm.
+        then (octets algorithm.1.now) (λ signature.
+          cond (is_empty signature.1.now) (Some (signed.0, algorithm.0, signature.0)) None))))
+
+-- ---- TBSCertificate (4.1.2)
+
+-- The tag [0] around INTEGER 2, which is v3 (4.1.2.1).
+unfoldable pub version : List ℕ → Option Slice
+version input = then (read 0xA0 input) (λ it. cond (same_bytes it.0.now [ 2, 1, 2 ]) (Some it.1) None)
+
+-- The serial number, the AlgorithmIdentifier and the rest.
+unfoldable pub head : List ℕ → Result (Slice × Slice × Slice) Error
+head signed =
+  and_then (or_error Malformed (whole 0x30 signed)) (λ content.
+    and_then (or_error UnsupportedVersion (version content.now)) (λ numbered.
+      and_then (or_error Malformed (integer numbered.now)) (λ serial.
+        and_then (or_error Malformed (raw 0x30 serial.1.now)) (λ algorithm.
+          Ok (serial.0, algorithm.0, algorithm.1)))))
+
+unfoldable pub validity : List ℕ → Option (ℕ × ℕ × Slice)
+validity input =
+  then (read 0x30 input) (λ it.
+    then (time it.0.now) (λ not_before.
+      then (time not_before.1.now) (λ not_after.
+        cond (is_empty not_after.1.now) (Some (not_before.0, not_after.0, it.1)) None)))
+
+-- The issuer, the validity, the subject and the rest.
+unfoldable pub names : List ℕ → Option (Slice × ℕ × ℕ × Slice × Slice)
+names input =
+  then (raw 0x30 input) (λ issuer.
+    then (validity issuer.1.now) (λ valid.
+      then (raw 0x30 valid.2.now) (λ subject.
+        Some (issuer.0, valid.0, valid.1, subject.0, subject.1))))
+
+-- The tag [3] around the SEQUENCE of extensions, with nothing after it (4.1.2.9). There are no unique
+-- identifiers before it (4.1.2.8).
+unfoldable pub extensions_field : List ℕ → Option Slice
+extensions_field input = then (whole 0xA3 input) (λ inner. whole 0x30 inner.now)
+
+-- ---- All of it
+
+unfoldable pub body : List ℕ → Result Body Error
+body input =
+  and_then (or_error Malformed (parts input)) (λ outer.
+    and_then (head outer.0.now) (λ first.
+      cond (same_bytes first.1.now outer.1.now)
+        (and_then (or_error Malformed (names first.2.now)) (λ named.
+          and_then (public_key named.4.now) (λ key.
+            and_then (or_error Malformed (extensions_field key.1.now)) (λ extensions.
+              Ok (record {
+                signed = outer.0;
+                serial = first.0;
+                algorithm = outer.1;
+                issuer = named.0;
+                not_before = named.1;
+                not_after = named.2;
+                subject = named.3;
+                key = key.0;
+                raw_extensions = extensions;
+                signature = outer.2;
+              })))))
+        (Err AlgorithmMismatch)))

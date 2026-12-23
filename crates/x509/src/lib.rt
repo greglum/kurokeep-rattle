@@ -1,0 +1,198 @@
+//! X.509 certificates (RFC 5280) for a TLS 1.3 client.
+
+#![targets("x86_64-linux")]
+
+mod algorithm;
+mod body;
+mod certificate;
+mod chain;
+mod extension;
+mod extensions;
+mod key;
+mod lists;
+mod meaning;
+mod names;
+mod read;
+mod signature;
+
+pub use algorithm::signature_algorithm;
+pub use certificate::parse_certificate;
+pub use chain::{USUAL_LENGTH, anchor_of, validate_chain};
+pub use names::{is_host_name, matches_dns_name, matches_ip_address};
+pub use signature::verify_signed_by;
+
+/// The public key of a certificate, in the three forms that are known here.
+#[derive(Copy, Clone)]
+pub enum PublicKey<'a> {
+    /// The modulus and the exponent, as big-endian bytes without leading zeros.
+    Rsa { n: &'a [u8], e: &'a [u8] },
+    /// A point of P-256 in uncompressed form: 0x04, X and Y, 65 bytes. Nothing here checks that it is on the
+    /// curve. A signature under a point that isn't is refused.
+    P256 { point: &'a [u8] },
+    /// 32 bytes.
+    Ed25519 { key: &'a [u8] },
+}
+
+/// What a certificate says apart from its extensions. The slices are parts of the input.
+#[derive(Copy, Clone)]
+pub struct Body<'a> {
+    /// The tbsCertificate with its tag and its length, as received: the bytes that are signed.
+    pub signed: &'a [u8],
+    /// The bytes of the INTEGER in two's complement.
+    pub serial: &'a [u8],
+    /// The AlgorithmIdentifier of the signature with its tag and its length.
+    pub algorithm: &'a [u8],
+    /// The Name with its tag and its length.
+    pub issuer: &'a [u8],
+    /// In seconds since the start of the year 0, as the der crate counts. Take away `der::UNIX_EPOCH` to
+    /// count from 1970.
+    pub not_before: u64,
+    pub not_after: u64,
+    /// The Name with its tag and its length.
+    pub subject: &'a [u8],
+    pub key: PublicKey<'a>,
+    /// The elements of the SEQUENCE of extensions.
+    pub raw_extensions: &'a [u8],
+    pub signature: &'a [u8],
+}
+
+/// One extension. The slices are parts of the input.
+#[derive(Copy, Clone)]
+pub struct Extension<'a> {
+    /// The contents of the OBJECT IDENTIFIER.
+    pub oid: &'a [u8],
+    pub critical: bool,
+    /// The bytes inside the OCTET STRING.
+    pub value: &'a [u8],
+}
+
+/// RFC 5280, section 4.2.1.9.
+#[derive(Copy, Clone)]
+pub struct BasicConstraints {
+    pub ca: bool,
+    pub path_len: Option<u8>,
+}
+
+/// RFC 5280, section 4.2.1.6.
+#[derive(Copy, Clone)]
+pub enum GeneralName<'a> {
+    /// dNSName: ASCII bytes, as they are written. Nothing here checks that they are a host name.
+    Dns { name: &'a [u8] },
+    /// iPAddress: 4 or 16 bytes.
+    Ip { address: &'a [u8] },
+    /// Another form, with its tag. It is never matched.
+    Other { tag: u8, value: &'a [u8] },
+}
+
+/// What the extensions of a certificate say. `None` means that the extension is absent.
+#[derive(Drop)]
+pub struct Extensions<'a> {
+    /// All of them, in their order. No two have the same OBJECT IDENTIFIER, and each critical one is read here.
+    pub list: Vec<Extension<'a>>,
+    pub basic: Option<BasicConstraints>,
+    /// Bit 0 of the RFC, digitalSignature, is 0x8000, and keyCertSign is 0x0400.
+    pub key_usage: Option<u16>,
+    /// The contents of the OBJECT IDENTIFIERs of extendedKeyUsage.
+    pub purposes: Option<Vec<&'a [u8]>>,
+    pub names: Option<Vec<GeneralName<'a>>>,
+    /// nameConstraints, authorityKeyIdentifier and subjectKeyIdentifier: the bytes inside the OCTET STRING, unread.
+    pub name_constraints: Option<&'a [u8]>,
+    pub authority_key: Option<&'a [u8]>,
+    pub subject_key: Option<&'a [u8]>,
+}
+
+/// A certificate of version 3.
+#[derive(Drop)]
+pub struct Certificate<'a> {
+    pub body: Body<'a>,
+    pub extensions: Extensions<'a>,
+}
+
+/// The server that a certificate should be for.
+#[derive(Copy, Clone)]
+pub enum ServerName<'a> {
+    /// A host name, as `is_host_name` says it.
+    Host { name: &'a [u8] },
+    /// An IP address: 4 or 16 bytes, not text.
+    Address { bytes: &'a [u8] },
+}
+
+/// The signature algorithms that are known here.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Algorithm {
+    /// RSASSA-PKCS1-v1_5.
+    RsaSha256,
+    RsaSha384,
+    RsaSha512,
+    /// RSASSA-PSS, with MGF1 over the same hash and a salt as long as its output.
+    PssSha256,
+    PssSha384,
+    PssSha512,
+    /// ECDSA on P-256 with SHA-256.
+    EcdsaSha256,
+    /// Ed25519.
+    EdDsa,
+}
+
+/// Why a certificate was refused.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// It isn't the DER of a certificate with the fields that are needed here.
+    Malformed,
+    /// It isn't of version 3.
+    UnsupportedVersion,
+    /// The two AlgorithmIdentifiers of the signature differ.
+    AlgorithmMismatch,
+    /// The public key is of another kind, or isn't in the one form that is known here.
+    UnsupportedKey,
+    /// The list of extensions is empty or longer than 64, or one of them isn't the DER of what it should be.
+    BadExtension,
+    /// An extension is there twice.
+    DuplicateExtension,
+    /// A critical extension isn't one that is read here.
+    UnknownCriticalExtension,
+    /// The certificate is signed with an algorithm that isn't known here. `parse_certificate` doesn't say this.
+    UnsupportedAlgorithm,
+}
+
+/// A name and a key that are trusted for signing certificates (RFC 5280, section 6.1.1 (d)).
+#[derive(Copy, Clone)]
+pub struct Anchor<'a> {
+    /// The Name with its tag and its length.
+    pub name: &'a [u8],
+    pub key: PublicKey<'a>,
+}
+
+/// Why a chain was refused.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum ChainError {
+    /// There are more certificates than are allowed.
+    TooLong,
+    /// The time is before notBefore of a certificate.
+    NotYetValid,
+    /// The time is after notAfter of a certificate.
+    Expired,
+    /// A certificate has nameConstraints, which aren't read here.
+    NameConstraints,
+    /// keyUsage doesn't allow what the key is used for.
+    WrongUsage,
+    /// extKeyUsage doesn't allow the certificate for a server.
+    WrongPurpose,
+    /// The certificate is for other servers.
+    WrongName,
+    /// The next certificate isn't the one of the issuer.
+    IssuerMismatch,
+    /// A certificate that signs another isn't one of a certification authority.
+    NotAuthority,
+    /// There are more certificates below one than its pathLenConstraint allows.
+    PathTooLong,
+    /// A certificate is signed with an algorithm that isn't known here.
+    UnknownAlgorithm,
+    /// The key of the next certificate didn't sign this one.
+    BadSignature,
+    /// No trust anchor signed the last certificate.
+    UntrustedRoot,
+}
+
+#[cfg(test)]
+mod tests;

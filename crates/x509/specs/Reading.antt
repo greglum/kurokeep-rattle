@@ -1,0 +1,154 @@
+-- Reading the elements of a certificate one after the other, as functions on lists of bytes.
+--
+-- What an element is comes from the der crate: `Tlv input tag value rest` says that `input` is the one DER
+-- encoding of `tag` and `value`, and then `rest`. `element` finds that reading, and the theorems
+-- `element-sound` and `element-complete` in `lemmas/Elements.antt` say that it finds just that.
+
+from Rattle.der.specs.Contents use is_integer, is_magnitude, is_object_identifier, unsigned_content
+from Rattle.der.specs.Elements use encode_length, encode_tlv, is_tag
+from Rattle.der.specs.Time use clock_text, is_moment, seconds, two_digits
+from RattleOwnership.References use RefValue
+from native.List use get_or
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, leb, length, ltb, not, take, true,
+    ℕ, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌∷◌
+
+-- A part of the input, as the code holds it: a reference to these bytes.
+abbrev pub Slice : Type 0
+Slice = RefValue (List ℕ)
+
+abbrev pub ref : List ℕ → Slice
+ref bytes = record { now = bytes }
+
+-- ---- One step after the other
+
+abbrev pub then : {A B : Type 0} → Option A → (A → Option B) → Option B
+then None next = None
+then (Some a) next = next a
+
+abbrev pub and_then : {A B E : Type 0} → Result A E → (A → Result B E) → Result B E
+and_then (Err e) next = Err e
+and_then (Ok a) next = next a
+
+abbrev pub or_error : {A E : Type 0} → E → Option A → Result A E
+or_error e None = Err e
+or_error e (Some a) = Ok a
+
+abbrev pub same_bytes : List ℕ → List ℕ → Bool
+same_bytes [] [] = true
+same_bytes [] (_ ∷ _) = false
+same_bytes (_ ∷ _) [] = false
+same_bytes (x ∷ xs) (y ∷ ys) = eqb x y && same_bytes xs ys
+
+abbrev pub is_empty : List ℕ → Bool
+is_empty [] = true
+is_empty (_ ∷ _) = false
+
+-- ---- An element
+
+-- The number that a length starting here would stand for.
+abbrev pub length_in : List ℕ → ℕ
+length_in bytes =
+  let first = get_or bytes 0 0 in
+  cond (ltb first 128) first
+    (cond (eqb first 0x81) (get_or bytes 1 0)
+      (cond (eqb first 0x82) (256 * get_or bytes 1 0 + get_or bytes 2 0)
+        (65536 * get_or bytes 1 0 + 256 * get_or bytes 2 0 + get_or bytes 3 0)))
+
+-- The candidate (tag, value, rest), if it writes back to the input.
+abbrev pub if_written : (input : List ℕ) (tag : ℕ) (value rest : List ℕ) → Option (ℕ × Slice × Slice)
+if_written input tag value rest =
+  cond (is_tag tag && (ltb (length value) 16777216 && same_bytes input (encode_tlv tag value ++ rest)))
+    (Some (tag, ref value, ref rest)) None
+
+unfoldable pub element : List ℕ → Option (ℕ × Slice × Slice)
+element input =
+  let n = length_in (drop 1 input) in
+  let after = drop (length (encode_length n)) (drop 1 input) in
+  if_written input (get_or input 0 0) (take n after) (drop n after)
+
+-- The value of the next element, which has this tag, and what follows it.
+unfoldable pub read : ℕ → List ℕ → Option (Slice × Slice)
+read tag input = then (element input) (λ it. cond (eqb it.0 tag) (Some (it.1, it.2)) None)
+
+-- The same, if nothing follows.
+unfoldable pub whole : ℕ → List ℕ → Option Slice
+whole tag input = then (read tag input) (λ it. cond (is_empty it.1.now) (Some it.0) None)
+
+-- The next element as it is written, with its tag and its length.
+unfoldable pub raw : ℕ → List ℕ → Option (Slice × Slice)
+raw tag input = then (read tag input) (λ it. Some (ref (encode_tlv tag it.0.now), it.1))
+
+-- ---- Elements of one type
+
+unfoldable pub integer : List ℕ → Option (Slice × Slice)
+integer input = then (read 2 input) (λ it. cond (is_integer it.0.now) (Some it) None)
+
+unfoldable pub identifier : List ℕ → Option (Slice × Slice)
+identifier input = then (read 6 input) (λ it. cond (is_object_identifier it.0.now) (Some it) None)
+
+-- A BIT STRING without unused bits: a zero byte, and then its bytes.
+abbrev pub after_zero : List ℕ → Option Slice
+after_zero [] = None
+after_zero (unused ∷ bytes) = cond (eqb unused 0) (Some (ref bytes)) None
+
+unfoldable pub octets : List ℕ → Option (Slice × Slice)
+octets input = then (read 3 input) (λ it. then (after_zero it.0.now) (λ bytes. Some (bytes, it.1)))
+
+-- The number whose digits are written here without its leading zeros.
+abbrev pub magnitude : List ℕ → Option Slice
+magnitude [] = None
+magnitude (first ∷ rest) =
+  cond (ltb first 128) (cond (eqb first 0) (Some (ref rest)) (Some (ref (first ∷ rest)))) None
+
+unfoldable pub unsigned : List ℕ → Option (Slice × Slice)
+unsigned input = then (integer input) (λ it. then (magnitude it.0.now) (λ digits. Some (digits, it.1)))
+
+-- A SEQUENCE of two INTEGERs from 0 up, and nothing else: RSAPublicKey (RFC 8017, A.1.1) and ECDSA-Sig-Value
+-- (RFC 3279, section 2.2.3).
+unfoldable pub two_integers : List ℕ → Option (Slice × Slice)
+two_integers input =
+  then (whole 0x30 input) (λ content.
+    then (unsigned content.now) (λ first.
+      then (unsigned first.1.now) (λ second.
+        cond (is_empty second.1.now) (Some (first.0, second.0)) None)))
+
+-- ---- Time (RFC 5280, section 4.1.2.5)
+
+-- The number that two decimal digits at this place would stand for.
+abbrev pub digits_at : ℕ → List ℕ → ℕ
+digits_at i text = 10 * (get_or text i 0 - 48) + (get_or text (i + 1) 0 - 48)
+
+-- The moment, if there is one and it writes back to the text.
+abbrev pub if_moment : (year : ℕ) (text : List ℕ) (month day hour minute second : ℕ) → Option ℕ
+if_moment year text month day hour minute second =
+  cond (is_moment year month day hour minute second && same_bytes text (clock_text month day hour minute second))
+    (Some (seconds year month day hour minute second)) None
+
+-- MMDDHHMMSSZ
+unfoldable pub clock : (year : ℕ) (text : List ℕ) → Option ℕ
+clock year text =
+  if_moment year text (digits_at 0 text) (digits_at 2 text) (digits_at 4 text) (digits_at 6 text) (digits_at 8 text)
+
+-- UTCTime: a year from 50 on is of the 20th century, and one below of the 21st (4.1.2.5.1).
+unfoldable pub utc : List ℕ → Option ℕ
+utc text =
+  let year = digits_at 0 text in
+  cond (ltb year 100 && same_bytes text (two_digits year ++ drop 2 text))
+    (clock (cond (ltb year 50) (2000 + year) (1900 + year)) (drop 2 text)) None
+
+-- GeneralizedTime, only from 2050 on (4.1.2.5).
+unfoldable pub generalized : List ℕ → Option ℕ
+generalized text =
+  let century = digits_at 0 text in
+  let year = digits_at 2 text in
+  cond (ltb century 100 && (ltb year 100 && (leb 2050 (100 * century + year)
+      && same_bytes text (two_digits century ++ two_digits year ++ drop 4 text))))
+    (clock (100 * century + year) (drop 4 text)) None
+
+-- In seconds since the start of the year 0.
+unfoldable pub time : List ℕ → Option (ℕ × Slice)
+time input =
+  then (element input) (λ it.
+    cond (eqb it.0 23) (then (utc it.1.now) (λ moment. Some (moment, it.2)))
+      (cond (eqb it.0 24) (then (generalized it.1.now) (λ moment. Some (moment, it.2))) None))

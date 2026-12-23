@@ -1,0 +1,99 @@
+-- Which server a certificate is for (RFC 6125, section 6.4, and RFC 9525, section 6), as functions.
+-- `WrittenNames.antt` says what they mean.
+
+from Rattle.der.specs.Elements use starts_with
+from Rattle.x509.specs.Reading use Slice, ref, same_bytes, then
+from Rattle.x509.types use Address, Certificate, Dns, GeneralName, Host, Ip, Other, ServerName
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, not, true, ℕ, ◌&&◌, ◌+◌, ◌||◌, ◌∷◌
+
+-- ---- Host names
+
+abbrev pub is_digit : ℕ → Bool
+is_digit c = leb 48 c && leb c 57
+
+abbrev pub is_ldh : ℕ → Bool
+is_ldh c = is_digit c || (leb 65 c && leb c 90) || (leb 97 c && leb c 122) || eqb c 45
+
+-- Labels with a dot between every two. `at_start` says that a label starts here.
+abbrev pub has_labels : (at_start : Bool) → List ℕ → Bool
+has_labels at_start [] = not at_start
+has_labels at_start (c ∷ rest) =
+  cond (eqb c 46) (not at_start && has_labels true rest) (is_ldh c && has_labels false rest)
+
+-- There are only digits after the last dot. `number` says so for what is before here.
+abbrev pub ends_in_number : (number : Bool) → List ℕ → Bool
+ends_in_number number [] = number
+ends_in_number number (c ∷ rest) = cond (eqb c 46) (ends_in_number true rest) (ends_in_number (number && is_digit c) rest)
+
+unfoldable pub is_host_name : List ℕ → Bool
+is_host_name name = has_labels true name && not (ends_in_number true name)
+
+-- ---- One entry
+
+abbrev pub lower : ℕ → ℕ
+lower c = cond (leb 65 c && leb c 90) (c + 32) c
+
+abbrev pub same_text : List ℕ → List ℕ → Bool
+same_text [] [] = true
+same_text [] (_ ∷ _) = false
+same_text (_ ∷ _) [] = false
+same_text (x ∷ xs) (y ∷ ys) = eqb (lower x) (lower y) && same_text xs ys
+
+abbrev pub after_dot : List ℕ → Option Slice
+after_dot [] = None
+after_dot (c ∷ rest) = cond (eqb c 46) (Some (ref rest)) (after_dot rest)
+
+abbrev pub after_star : List ℕ → Option Slice
+after_star entry =
+  cond (starts_with entry 42) (cond (starts_with (drop 1 entry) 46) (Some (ref (drop 1 (drop 1 entry)))) None) None
+
+abbrev pub is_there : Option Slice → Bool
+is_there None = false
+is_there (Some _) = true
+
+abbrev pub tails_match : Option Slice → Option Slice → Bool
+tails_match None _ = false
+tails_match (Some tail) None = false
+tails_match (Some tail) (Some parent) = is_there (after_dot parent.now) && same_text tail.now parent.now
+
+unfoldable pub wildcard_covers : (entry name : List ℕ) → Bool
+wildcard_covers entry name = tails_match (after_star entry) (after_dot name)
+
+abbrev pub covers : GeneralName → List ℕ → Bool
+covers (Dns pattern) name = same_text pattern.now name || wildcard_covers pattern.now name
+covers (Ip _) name = false
+covers (Other _ _) name = false
+
+-- ---- All of them
+
+abbrev pub any_covers : List GeneralName → List ℕ → Bool
+any_covers [] name = false
+any_covers (entry ∷ rest) name = covers entry name || any_covers rest name
+
+abbrev pub names_cover : Option (List GeneralName) → List ℕ → Bool
+names_cover None name = false
+names_cover (Some list) name = any_covers list name
+
+unfoldable pub matches_dns_name : Certificate → List ℕ → Bool
+matches_dns_name c name = is_host_name name && names_cover c.extensions.names name
+
+abbrev pub is_address : GeneralName → List ℕ → Bool
+is_address (Dns _) address = false
+is_address (Ip bytes) address = same_bytes bytes.now address
+is_address (Other _ _) address = false
+
+abbrev pub any_address : List GeneralName → List ℕ → Bool
+any_address [] address = false
+any_address (entry ∷ rest) address = is_address entry address || any_address rest address
+
+abbrev pub names_address : Option (List GeneralName) → List ℕ → Bool
+names_address None address = false
+names_address (Some list) address = any_address list address
+
+unfoldable pub matches_ip_address : Certificate → List ℕ → Bool
+matches_ip_address c address = names_address c.extensions.names address
+
+abbrev pub matches : Certificate → ServerName → Bool
+matches c (Host name) = matches_dns_name c name.now
+matches c (Address bytes) = matches_ip_address c bytes.now

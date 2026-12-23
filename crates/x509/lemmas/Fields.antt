@@ -1,0 +1,145 @@
+-- Each reader accepts just what is written: `-sound` says that what it finds is there, and `-written` that what
+-- is there is found.
+
+from Rattle.der.specs.Contents use is_integer
+from Rattle.der.specs.Elements use Tlv, encode_length, encode_tlv, is_tag
+from Rattle.der.specs.Lemmas.Reading use element_size
+from Rattle.der.specs.Time use GeneralizedTime, UtcTime
+from Rattle.x509.specs.Reading use
+    Slice, after_zero, integer, is_empty, octets, raw, read, ref, then, time, whole
+from Rattle.x509.specs.Written use IsSequence, IsTime
+from Rattle.x509.specs.Lemmas.Elements use read-complete, read-sound, read-written
+from Rattle.x509.specs.Lemmas.Integers use whole-complete, whole-sound
+from Rattle.x509.specs.Lemmas.Steps use cond_some, cond_yes, equal_number, then_is, then_some
+from Rattle.x509.specs.Lemmas.Times use time-complete, time-sound
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    drop_left, elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append,
+    length-take_of_le, lengths, replicate, set, take-append-drop, take-length, take_left
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Sizes: an element and what follows it are smaller than both together
+
+pub fits : (tag : ℕ) (value rest : List ℕ) → length (encode_tlv tag value ++ rest) < 16777216
+    → (length value < 16777216) × (length rest < 16777216)
+fits tag value rest small =
+    let whole = length-append (encode_tlv tag value) rest in
+    let one = element_size tag value in
+    (omega only (small, whole, one), omega only (small, whole, one))
+
+pub fits_alone : (tag : ℕ) (value : List ℕ) → length (encode_tlv tag value) < 16777216 → length value < 16777216
+fits_alone tag value small = let one = element_size tag value in omega only (small, one)
+
+pub fits_after : (front rest : List ℕ) → length (front ++ rest) < 16777216 → length rest < 16777216
+fits_after front rest small = let whole = length-append front rest in omega only (small, whole)
+
+pub fits_before : (front rest : List ℕ) → length (front ++ rest) < 16777216 → length front < 16777216
+fits_before front rest small = let whole = length-append front rest in omega only (small, whole)
+
+pub resized : (one other : List ℕ) → one ≡ other → length one < 16777216 → length other < 16777216
+resized one other same small = subst (λ l. length l < 16777216) same small
+
+-- ---- `whole`
+
+pub whole-is : (tag : ℕ) (input : List ℕ) (it : Slice) → whole tag input ≡ Some it → input ≡ encode_tlv tag it.now
+whole-is tag input it h = (whole-sound tag input it h).2 ∙ append-nil (encode_tlv tag it.now)
+
+pub whole-written : (tag : ℕ) (value : List ℕ) → is_tag tag ≡ true → length value < 16777216
+    → whole tag (encode_tlv tag value) ≡ Some (ref value)
+whole-written tag value tagged small =
+    whole-complete tag (encode_tlv tag value) value (tagged, small, sym (append-nil (encode_tlv tag value)))
+
+-- ---- `raw`
+
+pub raw-sound : (tag : ℕ) (input : List ℕ) (it : Slice × Slice) → raw tag input ≡ Some it
+    → (value : List ℕ) × (it.0.now ≡ encode_tlv tag value) × (input ≡ it.0.now ++ it.1.now)
+unfolding raw
+raw-sound tag input it h =
+    let a = then_some (read tag input) _ it h in
+    let same : ◌≡◌ {A = Slice × Slice} (ref (encode_tlv tag a.0.0.now), a.0.1) it = cc only a.2 in
+    let right = read-sound tag input a.0 a.1 in
+    subst (λ (it : Slice × Slice). (value : List ℕ) × (it.0.now ≡ encode_tlv tag value) × (input ≡ it.0.now ++ it.1.now)) same
+      (a.0.0.now, refl, right.2)
+
+pub raw-written : (tag : ℕ) (bytes value rest : List ℕ) → is_tag tag ≡ true → bytes ≡ encode_tlv tag value
+    → length (bytes ++ rest) < 16777216 → raw tag (bytes ++ rest) ≡ Some (ref bytes, ref rest)
+unfolding raw
+raw-written tag bytes value rest tagged is small =
+    let front : bytes ++ rest ≡ encode_tlv tag value ++ rest = ap (λ l. l ++ rest) is in
+    let size = fits tag value rest (resized (bytes ++ rest) (encode_tlv tag value ++ rest) front small) in
+    then_is (read tag (bytes ++ rest)) _ (ref value, ref rest)
+        (ap (read tag) front ∙ read-written tag value rest tagged size.0)
+      ∙ (λ i. Some (ref (sym is i), ref rest))
+
+-- ---- INTEGER and BIT STRING
+
+pub integer-sound : (input : List ℕ) (it : Slice × Slice) → integer input ≡ Some it
+    → (is_integer it.0.now ≡ true) × (input ≡ encode_tlv 2 it.0.now ++ it.1.now)
+unfolding integer
+integer-sound input it h =
+    let a = then_some (read 2 input) _ it h in
+    let b = cond_some (is_integer a.0.0.now) a.0 it a.2 in
+    subst (λ (it : Slice × Slice). (is_integer it.0.now ≡ true) × (input ≡ encode_tlv 2 it.0.now ++ it.1.now)) b.1
+      (b.0, (read-sound 2 input a.0 a.1).2)
+
+pub integer-written : (value rest : List ℕ) → is_integer value ≡ true
+    → length (encode_tlv 2 value ++ rest) < 16777216 → integer (encode_tlv 2 value ++ rest) ≡ Some (ref value, ref rest)
+unfolding integer
+integer-written value rest good small =
+    then_is (read 2 (encode_tlv 2 value ++ rest)) _ (ref value, ref rest)
+        (read-written 2 value rest refl (fits 2 value rest small).0)
+      ∙ cond_yes (is_integer value) (Some (ref value, ref rest)) None good
+
+after_zero-is : (content : List ℕ) (bytes : Slice) → after_zero content ≡ Some bytes → content ≡ 0 ∷ bytes.now
+after_zero-is [] bytes h = absurd (cc only h)
+after_zero-is (unused ∷ rest) bytes h =
+    let made = cond_some (eqb unused 0) (ref rest) bytes h in
+    (λ i. equal_number unused 0 made.0 i ∷ (made.1 i).now)
+
+pub octets-sound : (input : List ℕ) (it : Slice × Slice) → octets input ≡ Some it
+    → input ≡ encode_tlv 3 (0 ∷ it.0.now) ++ it.1.now
+unfolding octets
+octets-sound input it h =
+    let a = then_some (read 3 input) _ it h in
+    let b = then_some (after_zero a.0.0.now) _ it a.2 in
+    let same : ◌≡◌ {A = Slice × Slice} (b.0, a.0.1) it = cc only b.2 in
+    subst (λ (it : Slice × Slice). input ≡ encode_tlv 3 (0 ∷ it.0.now) ++ it.1.now) same
+      ((read-sound 3 input a.0 a.1).2 ∙ ap (λ l. encode_tlv 3 l ++ a.0.1.now) (after_zero-is a.0.0.now b.0 b.1))
+
+pub octets-written : (bytes rest : List ℕ) → length (encode_tlv 3 (0 ∷ bytes) ++ rest) < 16777216
+    → octets (encode_tlv 3 (0 ∷ bytes) ++ rest) ≡ Some (ref bytes, ref rest)
+unfolding octets
+octets-written bytes rest small =
+    then_is (read 3 (encode_tlv 3 (0 ∷ bytes) ++ rest)) _ (ref (0 ∷ bytes), ref rest)
+      (read-written 3 (0 ∷ bytes) rest refl (fits 3 (0 ∷ bytes) rest small).0)
+
+-- ---- Time
+
+pub time-is : (input : List ℕ) (it : ℕ × Slice) → time input ≡ Some it
+    → (bytes : List ℕ) × IsTime bytes it.0 × (input ≡ bytes ++ it.1.now)
+time-is input it h = go (time-sound input it h).0 (time-sound input it h).1
+  where
+    go : (text : List ℕ)
+        → (Tlv input 23 text it.1.now × UtcTime text it.0) ⊎ (Tlv input 24 text it.1.now × GeneralizedTime 2050 text it.0)
+        → (bytes : List ℕ) × IsTime bytes it.0 × (input ≡ bytes ++ it.1.now)
+    go text (inl (whole, moment)) = (encode_tlv 23 text, (text, inl (refl, moment)), whole.2)
+    go text (inr (whole, moment)) = (encode_tlv 24 text, (text, inr (refl, moment)), whole.2)
+
+pub time-written : (bytes rest : List ℕ) (moment : ℕ) → IsTime bytes moment → length (bytes ++ rest) < 16777216
+    → time (bytes ++ rest) ≡ Some (moment, ref rest)
+time-written bytes rest moment (text, inl (is, right)) small =
+    let front : bytes ++ rest ≡ encode_tlv 23 text ++ rest = ap (λ l. l ++ rest) is in
+    let size = fits 23 text rest (resized (bytes ++ rest) (encode_tlv 23 text ++ rest) front small) in
+    time-complete (bytes ++ rest) (moment, ref rest) (text, inl ((refl, size.0, front), right))
+time-written bytes rest moment (text, inr (is, right)) small =
+    let front : bytes ++ rest ≡ encode_tlv 24 text ++ rest = ap (λ l. l ++ rest) is in
+    let size = fits 24 text rest (resized (bytes ++ rest) (encode_tlv 24 text ++ rest) front small) in
+    time-complete (bytes ++ rest) (moment, ref rest) (text, inr ((refl, size.0, front), right))

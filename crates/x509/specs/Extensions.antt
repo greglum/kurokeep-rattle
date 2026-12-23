@@ -1,0 +1,178 @@
+-- Extensions (RFC 5280, section 4.2), read one after the other. `WrittenExtensions.antt` says the same by
+-- writing.
+
+from Rattle.der.specs.Contents use all_ascii, is_named_bits
+from Rattle.der.specs.Elements use starts_with
+from Rattle.x509.specs.Lists use all
+from Rattle.x509.specs.Reading use
+    Slice, and_then, element, identifier, is_empty, or_error, read, ref, same_bytes, then, whole
+from Rattle.x509.specs.Structure use body
+from Rattle.x509.types use
+    BadExtension, BasicConstraints, Body, Certificate, Dns, DuplicateExtension, Error, Extension, Extensions, GeneralName,
+    Ip, Other, UnknownCriticalExtension
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, length, ltb, not, true, ℕ, ◌&&◌, ◌*◌, ◌+◌,
+    ◌||◌, ◌∷◌
+
+-- ---- One extension
+
+-- BOOLEAN DEFAULT FALSE: absent, or TRUE. DER doesn't write the default (X.690, section 11.5).
+unfoldable pub flag : List ℕ → Option (Bool × Slice)
+flag input =
+  cond (starts_with input 1)
+    (then (read 1 input) (λ it. cond (same_bytes it.0.now [ 0xFF ]) (Some (true, it.1)) None))
+    (Some (false, ref input))
+
+-- SEQUENCE { extnID OBJECT IDENTIFIER, critical BOOLEAN DEFAULT FALSE, extnValue OCTET STRING }
+unfoldable pub extension : List ℕ → Option (Extension × Slice)
+extension input =
+  then (read 0x30 input) (λ content.
+    then (identifier content.0.now) (λ oid.
+      then (flag oid.1.now) (λ critical.
+        then (read 4 critical.1.now) (λ value.
+          cond (is_empty value.1.now)
+            (Some (record { oid = oid.0; critical = critical.0; value = value.0; }, content.1)) None))))
+
+unfoldable pub extension_list : List ℕ → Option (List Extension)
+extension_list input = all extension input
+
+-- ---- The list
+
+-- id-ce with this number: {2 5 29 number}.
+abbrev pub is_standard : List ℕ → ℕ → Bool
+is_standard oid number = same_bytes oid [ 0x55, 0x1d, number ]
+
+-- basicConstraints, keyUsage, extKeyUsage, subjectAltName, nameConstraints, authorityKeyIdentifier and
+-- subjectKeyIdentifier.
+abbrev pub is_recognized : List ℕ → Bool
+is_recognized oid =
+  is_standard oid 19 || (is_standard oid 15 || (is_standard oid 37 || (is_standard oid 17 || (is_standard oid 30
+    || (is_standard oid 35 || is_standard oid 14)))))
+
+abbrev pub mentions : List Extension → List ℕ → Bool
+mentions [] oid = false
+mentions (x ∷ xs) oid = same_bytes x.oid.now oid || mentions xs oid
+
+abbrev pub all_distinct : List Extension → Bool
+all_distinct [] = true
+all_distinct (x ∷ xs) = not (mentions xs x.oid.now) && all_distinct xs
+
+abbrev pub all_understood : List Extension → Bool
+all_understood [] = true
+all_understood (x ∷ xs) = (not x.critical || is_recognized x.oid.now) && all_understood xs
+
+abbrev pub found : List Extension → ℕ → Option Slice
+found [] number = None
+found (x ∷ xs) number = cond (is_standard x.oid.now number) (Some x.value) (found xs number)
+
+unfoldable pub usable : List ℕ → Result (List Extension) Error
+usable input =
+  and_then (or_error BadExtension (extension_list input)) (λ list.
+    cond (eqb (length list) 0) (Err BadExtension)
+      (cond (ltb 64 (length list)) (Err BadExtension)
+        (cond (all_distinct list) (cond (all_understood list) (Ok list) (Err UnknownCriticalExtension))
+          (Err DuplicateExtension))))
+
+-- ---- What they say
+
+-- An INTEGER from 0 to 127.
+abbrev pub one_small : List ℕ → Option ℕ
+one_small [] = None
+one_small (n ∷ []) = cond (ltb n 128) (Some n) None
+one_small (_ ∷ (_ ∷ _)) = None
+
+unfoldable pub small_number : List ℕ → Option ℕ
+small_number input = then (whole 2 input) (λ content. one_small content.now)
+
+-- 4.2.1.9
+unfoldable pub basic_constraints : List ℕ → Option BasicConstraints
+basic_constraints value =
+  then (whole 0x30 value) (λ content.
+    then (flag content.now) (λ ca.
+      cond (is_empty ca.1.now) (Some (record { ca = ca.0; path_len = None; }))
+        (cond ca.0 (then (small_number ca.1.now) (λ n. Some (record { ca = true; path_len = Some n; }))) None)))
+
+-- 4.2.1.3: one byte, or two with decipherOnly. Bit 0 of the RFC is the highest of 16.
+abbrev pub usage_bits : List ℕ → Option ℕ
+usage_bits [] = None
+usage_bits (a ∷ []) = Some (a * 256)
+usage_bits (a ∷ (b ∷ [])) = Some (a * 256 + b)
+usage_bits (_ ∷ (_ ∷ (_ ∷ _))) = None
+
+abbrev pub usage_content : List ℕ → Option ℕ
+usage_content [] = None
+usage_content (unused ∷ bytes) = cond (is_named_bits unused bytes) (usage_bits bytes) None
+
+unfoldable pub key_usage : List ℕ → Option ℕ
+key_usage value = then (whole 3 value) (λ content. usage_content content.now)
+
+-- 4.2.1.12
+unfoldable pub identifier_list : List ℕ → Option (List Slice)
+identifier_list input = all identifier input
+
+unfoldable pub purposes : List ℕ → Option (List Slice)
+purposes value =
+  then (whole 0x30 value) (λ content. cond (is_empty content.now) None (identifier_list content.now))
+
+-- 4.2.1.6: otherName [0], rfc822Name [1], x400Address [3], directoryName [4], ediPartyName [5],
+-- uniformResourceIdentifier [6] and registeredID [8].
+abbrev pub is_other_form : ℕ → Bool
+is_other_form tag =
+  eqb tag 0xA0 || (eqb tag 0x81 || (eqb tag 0xA3 || (eqb tag 0xA4 || (eqb tag 0xA5 || (eqb tag 0x86 || eqb tag 0x88)))))
+
+unfoldable pub general_name : List ℕ → Option (GeneralName × Slice)
+general_name input =
+  then (element input) (λ it.
+    cond (eqb it.0 0x82) (cond (all_ascii it.1.now) (Some (Dns it.1, it.2)) None)
+      (cond (eqb it.0 0x87)
+        (cond (eqb (length it.1.now) 4 || eqb (length it.1.now) 16) (Some (Ip it.1, it.2)) None)
+        (cond (is_other_form it.0) (Some (Other it.0 it.1, it.2)) None)))
+
+unfoldable pub name_list : List ℕ → Option (List GeneralName)
+name_list input = all general_name input
+
+unfoldable pub alternative_names : List ℕ → Option (List GeneralName)
+alternative_names value =
+  then (whole 0x30 value) (λ content. cond (is_empty content.now) None (name_list content.now))
+
+-- ---- All of them
+
+-- An extension that may be absent: `Some None` if it is, and `None` if it is there and can't be read.
+abbrev pub optional : {A : Type 0} → (List ℕ → Option A) → Option Slice → Option (Option A)
+optional read_it None = Some None
+optional read_it (Some value) = then (read_it value.now) (λ it. Some (Some it))
+
+unfoldable pub basic_of : List Extension → Option (Option BasicConstraints)
+basic_of list = optional basic_constraints (found list 19)
+
+unfoldable pub usage_of : List Extension → Option (Option ℕ)
+usage_of list = optional key_usage (found list 15)
+
+unfoldable pub purposes_of : List Extension → Option (Option (List Slice))
+purposes_of list = optional purposes (found list 37)
+
+unfoldable pub names_of : List Extension → Option (Option (List GeneralName))
+names_of list = optional alternative_names (found list 17)
+
+unfoldable pub extensions : List ℕ → Result Extensions Error
+extensions input =
+  and_then (usable input) (λ list.
+    and_then (or_error BadExtension (basic_of list)) (λ basic.
+      and_then (or_error BadExtension (usage_of list)) (λ key_usage.
+        and_then (or_error BadExtension (purposes_of list)) (λ purposes.
+          and_then (or_error BadExtension (names_of list)) (λ names.
+            Ok (record {
+              list = list;
+              basic = basic;
+              key_usage = key_usage;
+              purposes = purposes;
+              names = names;
+              name_constraints = found list 30;
+              authority_key = found list 35;
+              subject_key = found list 14;
+            }))))))
+
+unfoldable pub certificate : List ℕ → Result Certificate Error
+certificate input =
+  and_then (body input) (λ b.
+    and_then (extensions b.raw_extensions.now) (λ x. Ok (record { body = b; extensions = x; })))

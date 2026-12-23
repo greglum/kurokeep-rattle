@@ -1,0 +1,194 @@
+-- Lists of purposes and of names: each reader finds just what is written.
+
+from Rattle.der.specs.Contents use all_ascii
+from Rattle.der.specs.Elements use encode_tlv, is_tag
+from Rattle.der.specs.Lemmas.Reading use element_size
+from Rattle.x509.specs.Extensions use
+    alternative_names, general_name, identifier_list, is_other_form, name_list, purposes
+from Rattle.x509.specs.Lists use Listed, all
+from Rattle.x509.specs.Reading use Slice, element, identifier, is_empty, ref, then, whole
+from Rattle.x509.specs.WrittenExtensions use IsGeneralName, IsNames, IsPurpose, IsPurposes
+from Rattle.x509.specs.Lemmas.Elements use element-complete, element-sound
+from Rattle.x509.specs.Lemmas.Extension use cond_no, purpose-long, purpose-sound, purpose-written
+from Rattle.x509.specs.Lemmas.Fields use fits, fits_alone, resized, whole-is, whole-written
+from Rattle.x509.specs.Lemmas.Lists use ItemLong, ItemSound, ItemWritten, all-written, many-sound
+from Rattle.x509.specs.Lemmas.Steps use cond_some, cond_yes, equal_number, equal_yes, then_is, then_some
+from Rattle.x509.types use Dns, GeneralName, Ip, Other
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    drop_left, elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append,
+    length-take_of_le, lengths, replicate, set, take-append-drop, take-length, take_left
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub or_true : (a b : Bool) → (a || b) ≡ true → (a ≡ true) ⊎ (b ≡ true)
+or_true true b h = inl refl
+or_true false b h = inr h
+
+pub or_left : (a b : Bool) → a ≡ true → (a || b) ≡ true
+or_left true b h = refl
+or_left false b h = absurd (cc only h)
+
+pub or_right : (a b : Bool) → b ≡ true → (a || b) ≡ true
+or_right true b h = refl
+or_right false b h = h
+
+-- ---- GeneralName
+
+-- What is true of each of some tags is true of a tag that is one of them.
+one_of : (P : ℕ → Type 0) (tag n : ℕ) (more : Bool) → P n → (more ≡ true → P tag) → (eqb tag n || more) ≡ true → P tag
+one_of P tag n more here there h = go (or_true (eqb tag n) more h)
+  where
+    go : (eqb tag n ≡ true) ⊎ (more ≡ true) → P tag
+    go (inl same) = subst P (sym (equal_number tag n same)) here
+    go (inr h) = there h
+
+abbrev pub Other_tag : ℕ → Type 0
+Other_tag n = (is_tag n ≡ true) × (eqb n 0x82 ≡ false) × (eqb n 0x87 ≡ false)
+
+other_tag : (tag : ℕ) → is_other_form tag ≡ true → Other_tag tag
+other_tag tag =
+    one_of Other_tag tag 0xA0 _ (refl, refl, refl)
+      (one_of Other_tag tag 0x81 _ (refl, refl, refl)
+        (one_of Other_tag tag 0xA3 _ (refl, refl, refl)
+          (one_of Other_tag tag 0xA4 _ (refl, refl, refl)
+            (one_of Other_tag tag 0xA5 _ (refl, refl, refl)
+              (one_of Other_tag tag 0x86 _ (refl, refl, refl)
+                (λ same. subst Other_tag (sym (equal_number tag 0x88 same)) (refl, refl, refl)))))))
+
+pub general_name-sound : (input : List ℕ) (it : GeneralName × Slice) → general_name input ≡ Some it
+    → (bytes : List ℕ) × IsGeneralName bytes it.0 × (input ≡ bytes ++ it.1.now)
+unfolding general_name
+general_name-sound input it h =
+    let a = then_some (element input) _ it h in
+    let right = element-sound input a.0 a.1 in
+    go a.0.0 a.0.1 a.0.2 right.2 (eqb a.0.0 0x82) refl (eqb a.0.0 0x87) refl a.2
+  where
+    Goal : GeneralName × Slice → Type 0
+    Goal it = (bytes : List ℕ) × IsGeneralName bytes it.0 × (input ≡ bytes ++ it.1.now)
+    go : (tag : ℕ) (value rest : Slice) → input ≡ encode_tlv tag value.now ++ rest.now
+        → (dns : Bool) → eqb tag 0x82 ≡ dns → (ip : Bool) → eqb tag 0x87 ≡ ip
+        → cond dns (cond (all_ascii value.now) (Some (Dns value, rest)) None)
+            (cond ip (cond (eqb (length value.now) 4 || eqb (length value.now) 16) (Some (Ip value, rest)) None)
+              (cond (is_other_form tag) (Some (Other tag value, rest)) None)) ≡ Some it
+        → Goal it
+    go tag value rest is true dns _ _ h =
+        let made = cond_some (all_ascii value.now) (Dns value, rest) it h in
+        subst Goal made.1
+          (encode_tlv tag value.now, (made.0, ap (λ t. encode_tlv t value.now) (equal_number tag 0x82 dns)), is)
+    go tag value rest is false _ true ip h =
+        let made = cond_some (eqb (length value.now) 4 || eqb (length value.now) 16) (Ip value, rest) it h in
+        subst Goal made.1
+          (encode_tlv tag value.now,
+            (size (or_true _ _ made.0), ap (λ t. encode_tlv t value.now) (equal_number tag 0x87 ip)), is)
+      where
+        size : (eqb (length value.now) 4 ≡ true) ⊎ (eqb (length value.now) 16 ≡ true)
+            → (length value.now ≡ 4) ⊎ (length value.now ≡ 16)
+        size (inl h) = inl (equal_number _ 4 h)
+        size (inr h) = inr (equal_number _ 16 h)
+    go tag value rest is false _ false _ h =
+        let made = cond_some (is_other_form tag) (Other tag value, rest) it h in
+        subst Goal made.1 (encode_tlv tag value.now, (made.0, refl), is)
+
+name_front : (bytes rest value : List ℕ) (tag : ℕ) → is_tag tag ≡ true → bytes ≡ encode_tlv tag value
+    → length (bytes ++ rest) < 16777216 → element (bytes ++ rest) ≡ Some (tag, ref value, ref rest)
+name_front bytes rest value tag tagged is small =
+    let front : bytes ++ rest ≡ encode_tlv tag value ++ rest = ap (λ l. l ++ rest) is in
+    let size = fits tag value rest (resized (bytes ++ rest) (encode_tlv tag value ++ rest) front small) in
+    element-complete (bytes ++ rest) tag value rest (tagged, size.0, front)
+
+pub general_name-written : (bytes rest : List ℕ) (n : GeneralName) → IsGeneralName bytes n
+    → length (bytes ++ rest) < 16777216 → general_name (bytes ++ rest) ≡ Some (n, ref rest)
+unfolding general_name
+general_name-written bytes rest (Dns name) (ascii, is) small =
+    then_is (element (bytes ++ rest)) _ (0x82, name, ref rest) (name_front bytes rest name.now 0x82 refl is small)
+      ∙ cond_yes (all_ascii name.now) (Some (Dns name, ref rest)) None ascii
+general_name-written bytes rest (Ip address) (size, is) small =
+    then_is (element (bytes ++ rest)) _ (0x87, address, ref rest) (name_front bytes rest address.now 0x87 refl is small)
+      ∙ cond_yes (eqb (length address.now) 4 || eqb (length address.now) 16) (Some (Ip address, ref rest)) None (go size)
+  where
+    go : (length address.now ≡ 4) ⊎ (length address.now ≡ 16)
+        → (eqb (length address.now) 4 || eqb (length address.now) 16) ≡ true
+    go (inl h) = or_left _ _ (equal_yes _ 4 h)
+    go (inr h) = or_right _ _ (equal_yes _ 16 h)
+general_name-written bytes rest (Other tag value) (form, is) small =
+    let right = other_tag tag form in
+    then_is (element (bytes ++ rest)) _ (tag, value, ref rest) (name_front bytes rest value.now tag right.0 is small)
+      ∙ cond_no (eqb tag 0x82) (cond (all_ascii value.now) (Some (Dns value, ref rest)) None) _ right.1
+      ∙ cond_no (eqb tag 0x87)
+          (cond (eqb (length value.now) 4 || eqb (length value.now) 16) (Some (Ip value, ref rest)) None) _ right.2
+      ∙ cond_yes (is_other_form tag) (Some (Other tag value, ref rest)) None form
+
+long_enough : (tag : ℕ) (bytes value : List ℕ) → bytes ≡ encode_tlv tag value → 1 ≤ length bytes
+long_enough tag bytes value is =
+    let one = element_size tag value in let same = ap length is in omega only (one, same)
+
+pub general_name-long : (bytes : List ℕ) (n : GeneralName) → IsGeneralName bytes n → 1 ≤ length bytes
+general_name-long bytes (Dns name) (_, is) = long_enough 0x82 bytes name.now is
+general_name-long bytes (Ip address) (_, is) = long_enough 0x87 bytes address.now is
+general_name-long bytes (Other tag value) (_, is) = long_enough tag bytes value.now is
+
+-- ---- SEQUENCE SIZE (1..MAX) OF
+
+not_empty : (xs : List ℕ) → is_empty xs ≡ false → xs ≢ []
+not_empty xs h = λ is. absurd (cc only (sym h ∙ ap is_empty is))
+
+is_not_empty : (xs : List ℕ) → xs ≢ [] → is_empty xs ≡ false
+is_not_empty [] h = absurd (h refl)
+is_not_empty (_ ∷ _) h = refl
+
+abbrev pub Several : {A : Type 0} → (List ℕ → A → Type 0) → List ℕ → List A → Type 0
+Several IsItem value list =
+  (content : List ℕ) × (content ≢ []) × Listed IsItem content list × (value ≡ encode_tlv 0x30 content)
+
+abbrev pub some_of : {A : Type 0} → (List ℕ → Option (A × Slice)) → List ℕ → Option (List A)
+some_of item value =
+  then (whole 0x30 value) (λ content. cond (is_empty content.now) None (all item content.now))
+
+several-sound : {A : Type 0} (IsItem : List ℕ → A → Type 0) (item : List ℕ → Option (A × Slice))
+    → ItemSound IsItem item → (value : List ℕ) (list : List A) → some_of item value ≡ Some list
+    → Several IsItem value list
+several-sound {A} IsItem item sound value list h =
+    let a = then_some (whole 0x30 value) _ list h in
+    go a.0.now (whole-is 0x30 value a.0 a.1) (is_empty a.0.now) refl a.2
+  where
+    go : (content : List ℕ) → value ≡ encode_tlv 0x30 content → (t : Bool) → is_empty content ≡ t
+        → cond t None (all item content) ≡ Some list → Several IsItem value list
+    go content is true _ h = absurd (cc only h)
+    go content is false some h =
+        (content, not_empty content some, many-sound IsItem item sound content (length content) list h, is)
+
+several-written : {A : Type 0} (IsItem : List ℕ → A → Type 0) (item : List ℕ → Option (A × Slice))
+    → ItemSound IsItem item → ItemLong IsItem → ItemWritten IsItem item
+    → (value : List ℕ) (list : List A) → Several IsItem value list → length value < 16777216
+    → some_of item value ≡ Some list
+several-written IsItem item sound long written value list (content, some, listed, is) small =
+    let size = fits_alone 0x30 content (resized value (encode_tlv 0x30 content) is small) in
+    then_is (whole 0x30 value) _ (ref content) (ap (whole 0x30) is ∙ whole-written 0x30 content refl size)
+      ∙ cond_no (is_empty content) None (all item content) (is_not_empty content some)
+      ∙ all-written IsItem item sound long written content list listed size
+
+pub purposes-sound : (value : List ℕ) (list : List Slice) → purposes value ≡ Some list → IsPurposes value list
+unfolding purposes identifier_list
+purposes-sound = several-sound IsPurpose identifier purpose-sound
+
+pub purposes-written : (value : List ℕ) (list : List Slice) → IsPurposes value list → length value < 16777216
+    → purposes value ≡ Some list
+unfolding purposes identifier_list
+purposes-written = several-written IsPurpose identifier purpose-sound purpose-long purpose-written
+
+pub names-sound : (value : List ℕ) (list : List GeneralName) → alternative_names value ≡ Some list → IsNames value list
+unfolding alternative_names name_list
+names-sound = several-sound IsGeneralName general_name general_name-sound
+
+pub names-written : (value : List ℕ) (list : List GeneralName) → IsNames value list → length value < 16777216
+    → alternative_names value ≡ Some list
+unfolding alternative_names name_list
+names-written = several-written IsGeneralName general_name general_name-sound general_name-long general_name-written

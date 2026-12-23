@@ -1,0 +1,92 @@
+-- What the extensions of a certificate are, said by writing them (RFC 5280, sections 4.1 and 4.2).
+-- `lemmas/ExtensionsExact.antt` proves that `certificate` in `Extensions.antt` gives `Ok c` exactly if
+-- `IsWhole input c`.
+
+from Rattle.der.specs.Contents use all_ascii, is_named_bits, is_object_identifier
+from Rattle.der.specs.Elements use encode_tlv
+from Rattle.x509.specs.Extensions use all_distinct, all_understood, found, is_other_form
+from Rattle.x509.specs.Lists use Listed
+from Rattle.x509.specs.Reading use Slice
+from Rattle.x509.specs.Written use IsCertificate
+from Rattle.x509.types use
+    BasicConstraints, Certificate, Dns, Extension, Extensions, GeneralName, Ip, Other
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], false, length, true, ℕ, ⊤, ◌*◌, ◌++◌, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+
+-- BOOLEAN DEFAULT FALSE
+abbrev pub IsFlag : List ℕ → Bool → Type 0
+IsFlag bytes false = bytes ≡ []
+IsFlag bytes true = bytes ≡ encode_tlv 1 [ 0xFF ]
+
+-- Extension ::= SEQUENCE { extnID OBJECT IDENTIFIER, critical BOOLEAN DEFAULT FALSE, extnValue OCTET STRING }
+abbrev pub IsExtension : List ℕ → Extension → Type 0
+IsExtension bytes x =
+  (mark : List ℕ)
+    × IsFlag mark x.critical
+    × (is_object_identifier x.oid.now ≡ true)
+    × (bytes ≡ encode_tlv 0x30 (encode_tlv 6 x.oid.now ++ (mark ++ encode_tlv 4 x.value.now)))
+
+-- BasicConstraints ::= SEQUENCE { cA BOOLEAN DEFAULT FALSE, pathLenConstraint INTEGER (0..MAX) OPTIONAL }
+-- with a pathLenConstraint only if cA is TRUE, and only up to 127.
+abbrev pub IsPathLen : List ℕ → Bool → Option ℕ → Type 0
+IsPathLen bytes ca None = bytes ≡ []
+IsPathLen bytes ca (Some n) = (ca ≡ true) × (n < 128) × (bytes ≡ encode_tlv 2 [ n ])
+
+abbrev pub IsBasic : List ℕ → BasicConstraints → Type 0
+IsBasic value b =
+  (mark : List ℕ) × (number : List ℕ)
+    × IsFlag mark b.ca × IsPathLen number b.ca b.path_len × (value ≡ encode_tlv 0x30 (mark ++ number))
+
+-- KeyUsage ::= BIT STRING, with no zero bits at its end, and with one byte or two.
+abbrev pub IsUsage : List ℕ → ℕ → Type 0
+IsUsage value usage =
+  (unused : ℕ) × (bytes : List ℕ)
+    × (is_named_bits unused bytes ≡ true)
+    × (((a : ℕ) × (bytes ≡ [ a ]) × (usage ≡ a * 256))
+      ⊎ ((a : ℕ) × (b : ℕ) × (bytes ≡ [ a, b ]) × (usage ≡ a * 256 + b)))
+    × (value ≡ encode_tlv 3 (unused ∷ bytes))
+
+-- ExtKeyUsageSyntax ::= SEQUENCE SIZE (1..MAX) OF OBJECT IDENTIFIER
+abbrev pub IsPurpose : List ℕ → Slice → Type 0
+IsPurpose bytes oid = (is_object_identifier oid.now ≡ true) × (bytes ≡ encode_tlv 6 oid.now)
+
+abbrev pub IsPurposes : List ℕ → List Slice → Type 0
+IsPurposes value list =
+  (content : List ℕ) × (content ≢ []) × Listed IsPurpose content list × (value ≡ encode_tlv 0x30 content)
+
+-- GeneralNames ::= SEQUENCE SIZE (1..MAX) OF GeneralName
+abbrev pub IsGeneralName : List ℕ → GeneralName → Type 0
+IsGeneralName bytes (Dns name) = (all_ascii name.now ≡ true) × (bytes ≡ encode_tlv 0x82 name.now)
+IsGeneralName bytes (Ip address) =
+  ((length address.now ≡ 4) ⊎ (length address.now ≡ 16)) × (bytes ≡ encode_tlv 0x87 address.now)
+IsGeneralName bytes (Other tag value) = (is_other_form tag ≡ true) × (bytes ≡ encode_tlv tag value.now)
+
+abbrev pub IsNames : List ℕ → List GeneralName → Type 0
+IsNames value list =
+  (content : List ℕ) × (content ≢ []) × Listed IsGeneralName content list × (value ≡ encode_tlv 0x30 content)
+
+-- What is said about an extension that may be absent.
+abbrev pub Says : {A : Type 0} → (List ℕ → A → Type 0) → Option Slice → Option A → Type 0
+Says IsIt None None = ⊤
+Says IsIt None (Some _) = ⊥
+Says IsIt (Some _) None = ⊥
+Says IsIt (Some value) (Some it) = IsIt value.now it
+
+-- Extensions ::= SEQUENCE SIZE (1..MAX) OF Extension, here with at most 64.
+abbrev pub IsExtensions : List ℕ → Extensions → Type 0
+IsExtensions input x =
+  Listed IsExtension input x.list
+    × (1 ≤ length x.list)
+    × (length x.list ≤ 64)
+    × (all_distinct x.list ≡ true)
+    × (all_understood x.list ≡ true)
+    × Says IsBasic (found x.list 19) x.basic
+    × Says IsUsage (found x.list 15) x.key_usage
+    × Says IsPurposes (found x.list 37) x.purposes
+    × Says IsNames (found x.list 17) x.names
+    × (x.name_constraints ≡ found x.list 30)
+    × (x.authority_key ≡ found x.list 35)
+    × (x.subject_key ≡ found x.list 14)
+
+abbrev pub IsWhole : List ℕ → Certificate → Type 0
+IsWhole input c = IsCertificate input c.body × IsExtensions c.body.raw_extensions.now c.extensions

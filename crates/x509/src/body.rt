@@ -1,0 +1,112 @@
+//! Certificate and TBSCertificate (RFC 5280, section 4.1), apart from what the extensions say.
+
+use crate::key::public_key;
+use crate::read::{integer, octets, raw, read, same, time, whole};
+use crate::{Body, Error};
+
+/// The three parts of a Certificate: the tbsCertificate and the AlgorithmIdentifier with their tags, and the
+/// bytes of the signature.
+#[total]
+fn parts(input: &[u8]) -> Option<(&[u8], &[u8], &[u8])>
+    ensures { result ≡ specs.parts input.now }
+{
+    let Some(content) = whole(input, 0x30) else { return None };
+    let Some((signed, after)) = raw(content, 0x30) else { return None };
+    let Some((algorithm, last)) = raw(after, 0x30) else { return None };
+    let Some((signature, more)) = octets(last) else { return None };
+    if more.len() != 0 {
+        return None;
+    }
+    Some((signed, algorithm, signature))
+}
+
+/// What follows the version, if that is v3.
+#[total]
+fn version(input: &[u8]) -> Option<&[u8]>
+    ensures { result ≡ specs.version input.now }
+{
+    let Some((value, rest)) = read(input, 0xA0) else { return None };
+    if !same(value, &[2, 1, 2]) {
+        return None;
+    }
+    Some(rest)
+}
+
+/// The serial number, the AlgorithmIdentifier and what follows them.
+#[total]
+fn head(signed: &[u8]) -> Result<(&[u8], &[u8], &[u8]), Error>
+    ensures { result ≡ specs.head signed.now }
+{
+    let Some(content) = whole(signed, 0x30) else { return Err(Error::Malformed) };
+    let Some(numbered) = version(content) else { return Err(Error::UnsupportedVersion) };
+    let Some((serial, after)) = integer(numbered) else { return Err(Error::Malformed) };
+    let Some((algorithm, rest)) = raw(after, 0x30) else { return Err(Error::Malformed) };
+    Ok((serial, algorithm, rest))
+}
+
+/// notBefore, notAfter and what follows the Validity.
+#[total]
+fn validity(input: &[u8]) -> Option<(u64, u64, &[u8])>
+    ensures { result ≡ specs.validity input.now }
+{
+    let Some((content, rest)) = read(input, 0x30) else { return None };
+    let Some((not_before, after)) = time(content) else { return None };
+    let Some((not_after, more)) = time(after) else { return None };
+    if more.len() != 0 {
+        return None;
+    }
+    Some((not_before, not_after, rest))
+}
+
+/// The issuer, the validity, the subject and what follows them.
+#[total]
+fn names(input: &[u8]) -> Option<(&[u8], u64, u64, &[u8], &[u8])>
+    ensures { result ≡ specs.names input.now }
+{
+    let Some((issuer, after)) = raw(input, 0x30) else { return None };
+    let Some((not_before, not_after, last)) = validity(after) else { return None };
+    let Some((subject, rest)) = raw(last, 0x30) else { return None };
+    Some((issuer, not_before, not_after, subject, rest))
+}
+
+/// The elements of the SEQUENCE of extensions, which is the last field.
+#[total]
+fn extensions_field(input: &[u8]) -> Option<&[u8]>
+    ensures { result ≡ specs.extensions_field input.now }
+{
+    let Some(inner) = whole(input, 0xA3) else { return None };
+    whole(inner, 0x30)
+}
+
+/// Everything but the meaning of the extensions.
+#[total]
+pub fn parse_body<'a>(input: &'a [u8]) -> Result<Body<'a>, Error>
+    ensures { result ≡ specs.body input.now }
+{
+    let Some((signed, algorithm, signature)) = parts(input) else { return Err(Error::Malformed) };
+    let (serial, inner_algorithm, after) = match head(signed) {
+        Ok(it) => it,
+        Err(e) => return Err(e),
+    };
+    if !same(inner_algorithm, algorithm) {
+        return Err(Error::AlgorithmMismatch);
+    }
+    let Some((issuer, not_before, not_after, subject, last)) = names(after) else { return Err(Error::Malformed) };
+    let (key, rest) = match public_key(last) {
+        Ok(it) => it,
+        Err(e) => return Err(e),
+    };
+    let Some(raw_extensions) = extensions_field(rest) else { return Err(Error::Malformed) };
+    Ok(Body {
+        signed,
+        serial,
+        algorithm,
+        issuer,
+        not_before,
+        not_after,
+        subject,
+        key,
+        raw_extensions,
+        signature,
+    })
+}

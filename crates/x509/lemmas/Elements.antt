@@ -1,0 +1,123 @@
+-- `element` and `read` find just the readings that the der crate's `Tlv` allows.
+
+from Rattle.der.specs.Elements use Tlv, encode_length, encode_tlv, is_tag
+from Rattle.der.specs.Lemmas.Reading use after_tag
+from Rattle.x509.specs.Reading use Slice, element, if_written, length_in, read, ref, same_bytes, then
+from Rattle.x509.specs.Lemmas.Steps use
+    and_true, below_is, below_yes, both_true, cond_some, cond_yes, equal_number, equal_yes, same_bytes_is,
+    same_bytes_yes, then_is, then_some
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    drop_left, elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append,
+    length-take_of_le, lengths, replicate, set, take-append-drop, take-length, take_left
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The length
+
+-- The number is read back from its own encoding, whatever comes after.
+pub length_in-encoded : (n : ℕ) (after : List ℕ) → n < 16777216 → length_in (encode_length n ++ after) ≡ n
+length_in-encoded n after small =
+    let cases : (n < 128) ⊎ ((128 ≤ n) × (n < 256)) ⊎ ((256 ≤ n) × (n < 65536)) ⊎ (65536 ≤ n) = omega in
+    elim cases [
+      inl a ↦
+        let one : ltb n 128 ≡ true = grind only a in
+        rw (one, one) refl
+      | inr (inl b) ↦
+        let one : ltb n 128 ≡ false = grind only b in
+        let two : ltb n 256 ≡ true = grind only b in
+        rw (one, two) refl
+      | inr (inr (inl c)) ↦
+        let one : ltb n 128 ≡ false = grind only c in
+        let two : ltb n 256 ≡ false = grind only c in
+        let three : ltb n 65536 ≡ true = grind only c in
+        rw (one, two, three) omega
+      | inr (inr (inr d)) ↦
+        let one : ltb n 128 ≡ false = grind only d in
+        let two : ltb n 256 ≡ false = grind only d in
+        let three : ltb n 65536 ≡ false = grind only d in
+        rw (one, two, three) omega
+    ]
+
+-- ---- `element`
+
+if_written-sound : (input : List ℕ) (tag : ℕ) (value rest : List ℕ) (it : ℕ × Slice × Slice)
+    → if_written input tag value rest ≡ Some it → Tlv input it.0 it.1.now it.2.now
+if_written-sound input tag value rest it h =
+    let found : ℕ × Slice × Slice = (tag, ref value, ref rest) in
+    let small = ltb (length value) 16777216 in
+    let written = same_bytes input (encode_tlv tag value ++ rest) in
+    let made = cond_some (is_tag tag && (small && written)) found it h in
+    let tests = and_true (is_tag tag) (small && written) made.0 in
+    let more = and_true small written tests.1 in
+    subst (λ (it : ℕ × Slice × Slice). Tlv input it.0 it.1.now it.2.now) made.1
+      (tests.0, below_is (length value) 16777216 more.0, same_bytes_is input (encode_tlv tag value ++ rest) more.1)
+
+if_written-complete : (input : List ℕ) (tag : ℕ) (value rest : List ℕ) → Tlv input tag value rest
+    → if_written input tag value rest ≡ Some (tag, ref value, ref rest)
+if_written-complete input tag value rest h =
+    let small = ltb (length value) 16777216 in
+    let written = same_bytes input (encode_tlv tag value ++ rest) in
+    cond_yes (is_tag tag && (small && written)) (Some (tag, ref value, ref rest)) None
+      (both_true (is_tag tag) (small && written) h.0
+        (both_true small written (below_yes (length value) 16777216 h.1)
+          (same_bytes_yes input (encode_tlv tag value ++ rest) h.2)))
+
+pub element-sound : (input : List ℕ) (it : ℕ × Slice × Slice) → element input ≡ Some it
+    → Tlv input it.0 it.1.now it.2.now
+unfolding element
+element-sound input it h =
+    let n = length_in (drop 1 input) in
+    let after = drop (length (encode_length n)) (drop 1 input) in
+    if_written-sound input (get_or input 0 0) (take n after) (drop n after) it h
+
+pub element-complete : (input : List ℕ) (tag : ℕ) (value rest : List ℕ) → Tlv input tag value rest
+    → element input ≡ Some (tag, ref value, ref rest)
+unfolding element
+element-complete input tag value rest h =
+    let size = length value in
+    let first : get_or input 0 0 ≡ tag = ap (λ l. get_or l 0 0) h.2 in
+    let later : drop 1 input ≡ encode_length size ++ (value ++ rest) = after_tag input tag value rest h in
+    let n : length_in (drop 1 input) ≡ size =
+      ap length_in later ∙ length_in-encoded size (value ++ rest) h.1 in
+    let after : drop (length (encode_length (length_in (drop 1 input)))) (drop 1 input) ≡ value ++ rest =
+      (λ i. drop (length (encode_length (n i))) (later i)) ∙ drop_left (encode_length size) (value ++ rest) in
+    let front : take (length_in (drop 1 input)) (drop (length (encode_length (length_in (drop 1 input)))) (drop 1 input)) ≡ value =
+      (λ i. take (n i) (after i)) ∙ take_left value rest in
+    let back : drop (length_in (drop 1 input)) (drop (length (encode_length (length_in (drop 1 input)))) (drop 1 input)) ≡ rest =
+      (λ i. drop (n i) (after i)) ∙ drop_left value rest in
+    (λ i. if_written input (first i) (front i) (back i)) ∙ if_written-complete input tag value rest h
+
+-- ---- `read`
+
+pub read-sound : (tag : ℕ) (input : List ℕ) (it : Slice × Slice) → read tag input ≡ Some it
+    → Tlv input tag it.0.now it.1.now
+unfolding read
+read-sound tag input it h =
+    let found = then_some (element input) (λ it. cond (eqb it.0 tag) (Some (it.1, it.2)) None) it h in
+    let right = element-sound input found.0 found.1 in
+    let made = cond_some (eqb found.0.0 tag) (found.0.1, found.0.2) it found.2 in
+    let same = equal_number found.0.0 tag made.0 in
+    subst (λ (it : Slice × Slice). Tlv input tag it.0.now it.1.now) made.1
+      (subst (λ t. Tlv input t found.0.1.now found.0.2.now) same right)
+
+pub read-complete : (tag : ℕ) (input value rest : List ℕ) → Tlv input tag value rest
+    → read tag input ≡ Some (ref value, ref rest)
+unfolding read
+read-complete tag input value rest h =
+    then_is (element input) (λ it. cond (eqb it.0 tag) (Some (it.1, it.2)) None) (tag, ref value, ref rest)
+        (element-complete input tag value rest h)
+      ∙ cond_yes (eqb tag tag) (Some (ref value, ref rest)) None (equal_yes tag tag refl)
+
+-- What is written can be read.
+pub read-written : (tag : ℕ) (value rest : List ℕ) → is_tag tag ≡ true → length value < 16777216
+    → read tag (encode_tlv tag value ++ rest) ≡ Some (ref value, ref rest)
+read-written tag value rest tagged small =
+    read-complete tag (encode_tlv tag value ++ rest) value rest (tagged, small, refl)

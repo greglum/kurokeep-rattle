@@ -1,0 +1,84 @@
+//! The certificates of RFC 8448, sections 3 and 6: the DER inside the Certificate messages of the server, as in
+//! vectors/tls13/rfc8448.json. What `openssl x509 -text` says about them is what is expected here.
+
+use super::*;
+
+const RSA_1024: &[u8] = b"308201ac30820115a003020102020102300d06092a864886f70d01010b0500300e310c300a06035504031303727361301e170d3136303733303031323335395a170d3236303733303031323335395a300e310c300a0603550403130372736130819f300d06092a864886f70d010101050003818d0030818902818100b4bb498f8279303d980836399b36c6988c0c68de55e1bdb826d3901a2461eafd2de49a91d015abbc9a95137ace6c1af19eaa6af98c7ced43120998e187a80ee0ccb0524b1b018c3e0b63264d449a6d38e22a5fda430846748030530ef0461c8ca9d9efbfae8ea6d1d03e2bd193eff0ab9a8002c47428a6d35a8d88d79f7f1e3f0203010001a31a301830090603551d1304023000300b0603551d0f0404030205a0300d06092a864886f70d01010b05000381810085aad2a0e5b9276b908c65f73a7267170618a54c5f8a7b337d2df7a594365417f2eae8f8a58c8f8172f9319cf36b7fd6c55b80f21a03015156726096fd335e5e67f2dbf102702e608ccae6bec1fc63a42a99be5c3eb7107c3c54e9b9eb2bd5203b1c3b84e0a8b2f759409ba3eac9d91d402dcc0cc8f8961229ac9187b42b4de1";
+
+const P256: &[u8] = b"3082012e3081d5a003020102020107300a06082a8648ce3d04030230133111300f060355040313086563647361323536301e170d3136303733303031323430305a170d3236303733303031323430305a30133111300f0603550403130865636473613235363059301306072a8648ce3d020106082a8648ce3d0301070342000408d530161575f4cfe7f154ee3448180086001e88431a79ee62ee6e2f83ef38ba61e9fb37f34e007a7df4d2f5b56d1f04ece45d621f468406f5c3a15158948dd0a31a301830090603551d1304023000300b0603551d0f040403020780300a06082a8648ce3d0403020348003045022100df30fd4507f5edd22c1a6ff86db479ca693feeca3b71b3f9ef556b2937c0594d022062e2a47250d320fea83c7e2dcb5b76a50e0200c09adbd13fee946e513e011d11";
+
+// Section 3: every field.
+#[test]
+fn fields_of_the_rsa_certificate() {
+    let der = hex::decode(RSA_1024).unwrap();
+    let certificate = parsed(&der);
+    let body = certificate.body;
+    assert!(body.signed == &der[4..285]);
+    assert!(body.serial == &[2]);
+    assert!(body.algorithm == &hex::decode(b"300d06092a864886f70d01010b0500").unwrap()[..]);
+    assert!(body.issuer == &hex::decode(b"300e310c300a06035504031303727361").unwrap()[..]);
+    assert!(body.subject == body.issuer);
+    // 2016-07-30 01:23:59 and 2026-07-30 01:23:59.
+    assert!(body.not_before == der::UNIX_EPOCH + 1469841839);
+    assert!(body.not_after == der::UNIX_EPOCH + 1785374639);
+    let PublicKey::Rsa { n, e } = body.key else { panic!() };
+    assert!(n.len() == 128 && n[0] == 0xb4 && n[127] == 0x3f);
+    assert!(e == &[1, 0, 1]);
+    assert!(body.signature == &der[der.len() - 128..]);
+}
+
+#[test]
+fn extensions_of_the_rsa_certificate() {
+    let der = hex::decode(RSA_1024).unwrap();
+    let extensions = parsed(&der).extensions;
+    assert!(extensions.list.len() == 2);
+    assert!(extensions.list[0].oid == &[0x55, 0x1d, 19]);
+    assert!(!extensions.list[0].critical);
+    assert!(extensions.list[0].value == &[0x30, 0]);
+    let Some(basic) = extensions.basic else { panic!() };
+    assert!(!basic.ca && basic.path_len == None);
+    // digitalSignature and keyEncipherment.
+    assert!(extensions.key_usage == Some(0xa000));
+    assert!(extensions.purposes.is_none());
+    assert!(extensions.names.is_none());
+    assert!(extensions.name_constraints.is_none());
+    assert!(extensions.authority_key.is_none());
+    assert!(extensions.subject_key.is_none());
+}
+
+// Section 3: the key has 1024 bits, which the rsa crate refuses.
+#[test]
+fn a_signature_of_rsa_1024() {
+    let der = hex::decode(RSA_1024).unwrap();
+    let certificate = parsed(&der);
+    assert!(signature_algorithm(&certificate) == Ok(Algorithm::RsaSha256));
+    assert!(!verify_signed_by(&certificate, certificate.body.key));
+}
+
+// Section 6: the certificate is signed with its own key.
+#[test]
+fn a_signature_of_ecdsa() {
+    let der = hex::decode(P256).unwrap();
+    let certificate = parsed(&der);
+    assert!(signature_algorithm(&certificate) == Ok(Algorithm::EcdsaSha256));
+    assert!(verify_signed_by(&certificate, certificate.body.key));
+    let other = hex::decode(RSA_1024).unwrap();
+    assert!(!verify_signed_by(&certificate, parsed(&other).body.key));
+}
+
+// Section 6: self-signed, and its own trust anchor. It has no subjectAltName, so it is for no server.
+#[test]
+fn a_certificate_without_names() {
+    let found = outcome(P256, &[], &[P256], 1785374640, host(b"ecdsa256"), 8);
+    assert!(found == Some(ChainError::WrongName));
+    // It ended on 2026-07-30 at 01:24:00.
+    assert!(outcome(P256, &[], &[P256], 1785374641, host(b"ecdsa256"), 8) == Some(ChainError::Expired));
+}
+
+// RFC 5280, section 4.1: the certificate with one byte less at the end.
+#[test]
+fn every_byte_is_needed() {
+    let der = hex::decode(P256).unwrap();
+    assert!(parse_certificate(&der[..der.len() - 1]).is_err());
+    assert!(parse_certificate(&[]).is_err());
+}

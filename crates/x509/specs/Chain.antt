@@ -1,0 +1,122 @@
+-- Path validation (RFC 5280, section 6.1), as functions: they say which error comes first. `WrittenChain.antt` says
+-- what a trusted chain is.
+
+from Rattle.x509.specs.Algorithms use algorithm_of
+from Rattle.x509.specs.Names use matches
+from Rattle.x509.specs.Reading use Slice, and_then, same_bytes
+from Rattle.x509.specs.Signatures use is_signed_by
+from Rattle.x509.types use
+    Algorithm, Anchor, BadSignature, BasicConstraints, Certificate, ChainError, Expired, IssuerMismatch, NameConstraints,
+    NotAuthority, NotYetValid, PathTooLong, PublicKey, ServerName, TooLong, UnknownAlgorithm, UntrustedRoot, WrongName,
+    WrongPurpose, WrongUsage
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, leb, length, ltb, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌+◌,
+    ◌/◌, ◌||◌, ◌∷◌
+
+-- From the start of the year 0 to that of 1970, in seconds.
+abbrev pub epoch : ℕ
+epoch = 62167219200
+
+abbrev pub check_dates : Certificate → (now : ℕ) → Result ⊤ ChainError
+check_dates c now =
+  cond (leb c.body.not_before (now + epoch)) (cond (leb (now + epoch) c.body.not_after) (Ok tt) (Err Expired))
+    (Err NotYetValid)
+
+-- The bit of keyUsage with this value is set, or there is no keyUsage.
+abbrev pub usage_allows : Option ℕ → (value : ℕ) → Bool
+usage_allows None value = true
+usage_allows (Some usage) value = eqb (usage / value % 2) 1
+
+-- {1 3 6 1 5 5 7 3 1} and {2 5 29 37 0}
+abbrev pub server_auth : List ℕ
+server_auth = [ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01 ]
+
+abbrev pub any_purpose : List ℕ
+any_purpose = [ 0x55, 0x1d, 0x25, 0x00 ]
+
+abbrev pub lists : List Slice → List ℕ → Bool
+lists [] oid = false
+lists (x ∷ rest) oid = same_bytes x.now oid || lists rest oid
+
+abbrev pub is_for_servers : Option (List Slice) → Bool
+is_for_servers None = true
+is_for_servers (Some purposes) = lists purposes server_auth
+
+abbrev pub is_above_servers : Option (List Slice) → Bool
+is_above_servers None = true
+is_above_servers (Some purposes) = lists purposes server_auth || lists purposes any_purpose
+
+abbrev pub is_absent : Option Slice → Bool
+is_absent None = true
+is_absent (Some _) = false
+
+unfoldable pub check_leaf : Certificate → (now : ℕ) → ServerName → Result ⊤ ChainError
+check_leaf leaf now server =
+  and_then (check_dates leaf now) (λ _.
+    cond (is_absent leaf.extensions.name_constraints)
+      (cond (usage_allows leaf.extensions.key_usage 0x8000)
+        (cond (is_for_servers leaf.extensions.purposes)
+          (cond (matches leaf server) (Ok tt) (Err WrongName)) (Err WrongPurpose)) (Err WrongUsage)) (Err NameConstraints))
+
+abbrev pub is_authority : Option BasicConstraints → Bool
+is_authority None = false
+is_authority (Some basic) = basic.ca
+
+abbrev pub within : Option ℕ → ℕ → Bool
+within None below = true
+within (Some most) below = leb below most
+
+abbrev pub path_fits : Option BasicConstraints → ℕ → Bool
+path_fits None below = true
+path_fits (Some basic) below = within basic.path_len below
+
+unfoldable pub check_authority : Certificate → (now below : ℕ) → Result ⊤ ChainError
+check_authority ca now below =
+  and_then (check_dates ca now) (λ _.
+    cond (is_absent ca.extensions.name_constraints)
+      (cond (is_authority ca.extensions.basic)
+        (cond (usage_allows ca.extensions.key_usage 0x0400)
+          (cond (is_above_servers ca.extensions.purposes)
+            (cond (path_fits ca.extensions.basic below) (Ok tt) (Err PathTooLong)) (Err WrongPurpose)) (Err WrongUsage))
+        (Err NotAuthority)) (Err NameConstraints))
+
+abbrev pub refusal : Option Algorithm → ChainError → ChainError
+refusal None otherwise = UnknownAlgorithm
+refusal (Some _) otherwise = otherwise
+
+unfoldable pub check_signature : Certificate → PublicKey → Result ⊤ ChainError
+check_signature child key =
+  cond (is_signed_by child key) (Ok tt) (Err (refusal (algorithm_of child.body.algorithm.now) BadSignature))
+
+unfoldable pub check_step : (child ca : Certificate) → (now below : ℕ) → Result ⊤ ChainError
+check_step child ca now below =
+  cond (same_bytes child.body.issuer.now ca.body.subject.now)
+    (and_then (check_authority ca now below) (λ _. check_signature child ca.body.key)) (Err IssuerMismatch)
+
+abbrev pub any_anchor : List Anchor → Certificate → Bool
+any_anchor [] top = false
+any_anchor (anchor ∷ rest) top =
+  (same_bytes anchor.name.now top.body.issuer.now && is_signed_by top anchor.key) || any_anchor rest top
+
+unfoldable pub check_top : Certificate → List Anchor → Result ⊤ ChainError
+check_top top anchors =
+  cond (any_anchor anchors top) (Ok tt) (Err (refusal (algorithm_of top.body.algorithm.now) UntrustedRoot))
+
+-- A certificate counts for the length of the path if it isn't self-issued (6.1.4 (l)).
+abbrev pub counted : Certificate → ℕ
+counted ca = cond (same_bytes ca.body.issuer.now ca.body.subject.now) 0 1
+
+-- From `child` up to the top. `below` counts the certificates between the next one and the leaf.
+abbrev pub climb : List Certificate → (child : Certificate) → List Anchor → (now below : ℕ) → Result ⊤ ChainError
+climb [] child anchors now below = check_top child anchors
+climb (ca ∷ rest) child anchors now below =
+  and_then (check_step child ca now below) (λ _. climb rest ca anchors now (below + counted ca))
+
+abbrev pub anchor_of : Certificate → Anchor
+anchor_of c = record { name = c.body.subject; key = c.body.key; }
+
+unfoldable pub validate_chain :
+  (leaf : Certificate) → List Certificate → List Anchor → (now : ℕ) → ServerName → (most : ℕ) → Result ⊤ ChainError
+validate_chain leaf intermediates anchors now server most =
+  cond (ltb (length intermediates) most)
+    (and_then (check_leaf leaf now server) (λ _. climb intermediates leaf anchors now 0)) (Err TooLong)
