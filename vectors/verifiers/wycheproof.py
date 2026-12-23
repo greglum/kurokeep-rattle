@@ -1,4 +1,8 @@
-"""Verifier for Project Wycheproof test vector files."""
+"""Verifier for Project Wycheproof test vector files.
+
+Every field a check uses is read before any `try`, and a `try` catches only what the library raises
+to refuse an input. So a missing or malformed field fails the file and never counts as a refusal.
+"""
 
 from __future__ import annotations
 
@@ -7,13 +11,39 @@ import hmac
 import struct
 from typing import Any
 
-from .common import hash_alg_crypto, hash_alg_stdlib, hkdf_expand, hkdf_extract
+from .common import from_hex, hash_alg_crypto, hash_alg_stdlib, hkdf_expand, hkdf_extract
+
+RESULTS = ("valid", "invalid", "acceptable")
+
+
+def hex_fields(t: dict[str, Any], *names: str) -> list[bytes]:
+    return [from_hex(t[name]) for name in names]
+
+
+def size(obj: dict[str, Any], name: str) -> int:
+    value = obj[name]
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{name} is not a size: {value!r}")
+    return value
+
+
+def expected_result(t: dict[str, Any]) -> str:
+    if t["result"] not in RESULTS:
+        raise ValueError(f"tcId {t['tcId']}: unknown result {t['result']!r}")
+    return t["result"]
+
+
+def judge(filename: str, t: dict[str, Any], what: str, res: str, ok: bool) -> None:
+    if res == "valid" and not ok:
+        raise AssertionError(f"{filename} tcId={t['tcId']}: {what} expected valid, failed")
+    if res == "invalid" and ok:
+        raise AssertionError(f"{filename} tcId={t['tcId']}: {what} expected invalid, succeeded")
 
 
 def verify_wycheproof(filename: str, doc: dict[str, Any]) -> tuple[int, int]:
     from cryptography.exceptions import InvalidSignature, InvalidTag, UnsupportedAlgorithm
     from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa, utils
+    from cryptography.hazmat.primitives.asymmetric import ec, padding, utils
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -81,23 +111,25 @@ def verify_wycheproof(filename: str, doc: dict[str, Any]) -> tuple[int, int]:
 
     if schema == "aead_test_schema.json":
         alg = doc["algorithm"]
+        if alg not in ("AES-GCM", "CHACHA20-POLY1305"):
+            raise ValueError(f"Unsupported AEAD algorithm: {alg!r}")
         for g in doc["testGroups"]:
-            tag_bytes = g["tagSize"] // 8
+            tag_bytes = size(g, "tagSize") // 8
             for t in g["tests"]:
                 total += 1
-                key = bytes.fromhex(t["key"])
-                iv = bytes.fromhex(t["iv"])
-                aad = bytes.fromhex(t["aad"])
-                msg = bytes.fromhex(t["msg"])
-                ct = bytes.fromhex(t["ct"])
-                tag = bytes.fromhex(t["tag"])
-                res = t["result"]
+                res = expected_result(t)
+                key, iv, aad, msg, ct, tag = hex_fields(t, "key", "iv", "aad", "msg", "ct", "tag")
+                # Refused without a call: an empty GCM IV, and any ChaCha20 nonce that is not 12
+                # bytes (those cases may come without a tag).
+                usable = len(iv) != 0 if alg == "AES-GCM" else len(iv) == 12
+                if usable and len(tag) != tag_bytes:
+                    raise ValueError(f"tcId {t['tcId']}: tag is not {tag_bytes} bytes")
                 ok = False
-                try:
-                    if alg == "AES-GCM":
-                        if len(iv) == 0:
-                            raise ValueError("empty IV")
-                        if 8 <= len(iv) <= 128:
+                if usable:
+                    try:
+                        if alg == "CHACHA20-POLY1305":
+                            pt = ChaCha20Poly1305(key).decrypt(iv, ct + tag, aad)
+                        elif 8 <= len(iv) <= 128:
                             dec = Cipher(
                                 algorithms.AES(key), modes.GCM(iv, tag, min_tag_length=tag_bytes)
                             ).decryptor()
@@ -106,54 +138,40 @@ def verify_wycheproof(filename: str, doc: dict[str, Any]) -> tuple[int, int]:
                             pt = dec.update(ct) + dec.finalize()
                         else:
                             pt = gcm_sp800_38d_decrypt(key, iv, ct, aad, tag)
-                    elif alg == "CHACHA20-POLY1305":
-                        if len(iv) != 12 or len(tag) != 16:
-                            raise ValueError("invalid nonce/tag length")
-                        pt = ChaCha20Poly1305(key).decrypt(iv, ct + tag, aad)
-                    else:
-                        raise ValueError(f"Unsupported AEAD algorithm: {alg}")
-                    ok = pt == msg
-                except (InvalidTag, ValueError):
-                    ok = False
-                if res == "valid" and not ok:
-                    raise AssertionError(f"{filename} tcId={t['tcId']}: expected valid, failed")
-                if res == "invalid" and ok:
-                    raise AssertionError(f"{filename} tcId={t['tcId']}: expected invalid, succeeded")
+                        ok = pt == msg
+                    except InvalidTag:
+                        ok = False
+                judge(filename, t, "AEAD", res, ok)
                 passed += 1
 
     elif schema == "hkdf_test_schema.json":
         hname = doc["algorithm"].replace("HKDF-", "").lower()
+        limit = 255 * hash_alg_stdlib(hname)().digest_size
         for g in doc["testGroups"]:
             for t in g["tests"]:
                 total += 1
-                res = t["result"]
+                res = expected_result(t)
+                salt, ikm, info, want = hex_fields(t, "salt", "ikm", "info", "okm")
+                length = size(t, "size")
+                # RFC 5869 section 2.3 refuses more than 255 hash lengths.
                 ok = False
-                try:
-                    prk = hkdf_extract(hname, bytes.fromhex(t["salt"]), bytes.fromhex(t["ikm"]))
-                    okm = hkdf_expand(hname, prk, bytes.fromhex(t["info"]), t["size"])
-                    ok = okm.hex() == t["okm"]
-                except ValueError:
-                    ok = False
-                if res == "valid" and not ok:
-                    raise AssertionError(f"{filename} tcId={t['tcId']}: HKDF expected valid, failed")
-                if res == "invalid" and ok:
-                    raise AssertionError(f"{filename} tcId={t['tcId']}: HKDF expected invalid, succeeded")
+                if length <= limit:
+                    ok = hkdf_expand(hname, hkdf_extract(hname, salt, ikm), info, length) == want
+                judge(filename, t, "HKDF", res, ok)
                 passed += 1
 
     elif schema == "mac_test_schema.json":
         hname = doc["algorithm"].replace("HMAC", "").lower()
         hfn = hash_alg_stdlib(hname)
         for g in doc["testGroups"]:
-            tag_bytes = g["tagSize"] // 8
+            tag_bytes = size(g, "tagSize") // 8
             for t in g["tests"]:
                 total += 1
-                got = hmac.new(bytes.fromhex(t["key"]), bytes.fromhex(t["msg"]), hfn).digest()[:tag_bytes]
-                ok = got.hex() == t["tag"]
-                res = t["result"]
-                if res == "valid" and not ok:
-                    raise AssertionError(f"{filename} tcId={t['tcId']}: HMAC expected valid, failed")
-                if res == "invalid" and ok:
-                    raise AssertionError(f"{filename} tcId={t['tcId']}: HMAC expected invalid, succeeded")
+                res = expected_result(t)
+                key, msg, tag = hex_fields(t, "key", "msg", "tag")
+                if len(tag) != tag_bytes:
+                    raise ValueError(f"tcId {t['tcId']}: tag is not {tag_bytes} bytes")
+                judge(filename, t, "HMAC", res, hmac.new(key, msg, hfn).digest()[:tag_bytes] == tag)
                 passed += 1
 
     elif schema == "pbkdf_test_schema.json":
@@ -161,161 +179,111 @@ def verify_wycheproof(filename: str, doc: dict[str, Any]) -> tuple[int, int]:
         for g in doc["testGroups"]:
             for t in g["tests"]:
                 total += 1
-                dk = hashlib.pbkdf2_hmac(
-                    hname,
-                    bytes.fromhex(t["password"]),
-                    bytes.fromhex(t["salt"]),
-                    t["iterationCount"],
-                    dklen=t["dkLen"],
-                )
-                ok = dk.hex() == t["dk"]
-                res = t["result"]
-                if res == "valid" and not ok:
-                    raise AssertionError(f"{filename} tcId={t['tcId']}: PBKDF2 expected valid, failed")
-                if res == "invalid" and ok:
-                    raise AssertionError(f"{filename} tcId={t['tcId']}: PBKDF2 expected invalid, succeeded")
+                res = expected_result(t)
+                password, salt, want = hex_fields(t, "password", "salt", "dk")
+                iterations, length = size(t, "iterationCount"), size(t, "dkLen")
+                if len(want) != length:
+                    raise ValueError(f"tcId {t['tcId']}: dk is not {length} bytes")
+                dk = hashlib.pbkdf2_hmac(hname, password, salt, iterations, dklen=length)
+                judge(filename, t, "PBKDF2", res, dk == want)
                 passed += 1
 
     elif schema == "xdh_comp_schema.json":
         for g in doc["testGroups"]:
             for t in g["tests"]:
                 total += 1
-                res = t["result"]
-                ok = False
+                res = expected_result(t)
+                private, public, want = hex_fields(t, "private", "public", "shared")
+                priv = X25519PrivateKey.from_private_bytes(private)
+                pub = X25519PublicKey.from_public_bytes(public)
                 try:
-                    priv = X25519PrivateKey.from_private_bytes(bytes.fromhex(t["private"]))
-                    pub = X25519PublicKey.from_public_bytes(bytes.fromhex(t["public"]))
-                    shared = priv.exchange(pub)
-                    ok = shared.hex() == t["shared"]
-                except ValueError:
+                    ok = priv.exchange(pub) == want
+                except ValueError:  # the library refuses an all-zero shared secret
                     ok = False
-                if res == "valid" and not ok:
-                    raise AssertionError(f"{filename} tcId={t['tcId']}: X25519 expected valid, failed")
-                if res == "invalid" and ok:
-                    raise AssertionError(f"{filename} tcId={t['tcId']}: X25519 expected invalid, succeeded")
+                judge(filename, t, "X25519", res, ok)
                 passed += 1
 
     elif schema in ("ecdh_test_schema.json", "ecdh_ecpoint_test_schema.json"):
         for g in doc["testGroups"]:
             for t in g["tests"]:
                 total += 1
-                res = t["result"]
-                ok = False
+                res = expected_result(t)
+                private, public, want = hex_fields(t, "private", "public", "shared")
+                priv = ec.derive_private_key(int.from_bytes(private, "big"), ec.SECP256R1())
                 try:
-                    d = int.from_bytes(bytes.fromhex(t["private"]), "big", signed=False)
-                    if d <= 0:
-                        raise ValueError("non-positive scalar")
-                    priv = ec.derive_private_key(d, ec.SECP256R1())
-                    pub_bytes = bytes.fromhex(t["public"])
                     if schema == "ecdh_test_schema.json":
-                        pub = serialization.load_der_public_key(pub_bytes)
-                        if not isinstance(pub, ec.EllipticCurvePublicKey) or not isinstance(pub.curve, ec.SECP256R1):
-                            raise ValueError("wrong key type/curve")
+                        pub = serialization.load_der_public_key(public)
                     else:
-                        pub = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), pub_bytes)
-                    shared = priv.exchange(ec.ECDH(), pub)
-                    ok = shared.hex() == t["shared"]
-                except (ValueError, TypeError, UnsupportedAlgorithm):
-                    ok = False
-                if res == "valid" and not ok:
-                    raise AssertionError(f"{filename} tcId={t['tcId']}: ECDH expected valid, failed")
-                if res == "invalid" and ok:
-                    raise AssertionError(f"{filename} tcId={t['tcId']}: ECDH expected invalid, succeeded")
+                        pub = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), public)
+                except (ValueError, UnsupportedAlgorithm):
+                    pub = None
+                # A key of another type or curve is refused too.
+                ok = (
+                    isinstance(pub, ec.EllipticCurvePublicKey)
+                    and isinstance(pub.curve, ec.SECP256R1)
+                    and priv.exchange(ec.ECDH(), pub) == want
+                )
+                judge(filename, t, "ECDH", res, ok)
                 passed += 1
 
     elif schema in ("ecdsa_verify_schema.json", "ecdsa_p1363_verify_schema.json"):
         for g in doc["testGroups"]:
             h = hash_alg_crypto(g["sha"])
-            pub = serialization.load_der_public_key(bytes.fromhex(g["publicKeyDer"]))
+            pub = serialization.load_der_public_key(from_hex(g["publicKeyDer"]))
             for t in g["tests"]:
                 total += 1
-                res = t["result"]
-                sig = bytes.fromhex(t["sig"])
-                msg = bytes.fromhex(t["msg"])
+                res = expected_result(t)
+                sig, msg = hex_fields(t, "sig", "msg")
+                der_sig = sig
+                if schema == "ecdsa_p1363_verify_schema.json":
+                    # Refused without a call: not 64 bytes, or r or s is zero.
+                    r, s = int.from_bytes(sig[:32], "big"), int.from_bytes(sig[32:], "big")
+                    der_sig = utils.encode_dss_signature(r, s) if len(sig) == 64 and r and s else None
                 ok = False
-                try:
-                    if schema == "ecdsa_p1363_verify_schema.json":
-                        if len(sig) != 64:
-                            raise ValueError("bad P1363 length")
-                        r = int.from_bytes(sig[:32], "big")
-                        s = int.from_bytes(sig[32:], "big")
-                        if r == 0 or s == 0:
-                            raise ValueError("zero r or s")
-                        der_sig = utils.encode_dss_signature(r, s)
-                    else:
-                        der_sig = sig
-                    pub.verify(der_sig, msg, ec.ECDSA(h))
-                    ok = True
-                except (InvalidSignature, ValueError):
-                    ok = False
-                if res == "valid" and not ok:
-                    raise AssertionError(f"{filename} tcId={t['tcId']}: ECDSA expected valid, failed")
-                if res == "invalid" and ok:
-                    raise AssertionError(f"{filename} tcId={t['tcId']}: ECDSA expected invalid, succeeded")
+                if der_sig is not None:
+                    try:
+                        pub.verify(der_sig, msg, ec.ECDSA(h))
+                        ok = True
+                    except InvalidSignature:
+                        ok = False
+                judge(filename, t, "ECDSA", res, ok)
                 passed += 1
 
     elif schema == "eddsa_verify_schema.json":
         for g in doc["testGroups"]:
-            pk_bytes = bytes.fromhex(g["publicKey"]["pk"])
-            pub = Ed25519PublicKey.from_public_bytes(pk_bytes)
+            pub = Ed25519PublicKey.from_public_bytes(from_hex(g["publicKey"]["pk"]))
             for t in g["tests"]:
                 total += 1
-                res = t["result"]
-                ok = False
+                res = expected_result(t)
+                sig, msg = hex_fields(t, "sig", "msg")
                 try:
-                    pub.verify(bytes.fromhex(t["sig"]), bytes.fromhex(t["msg"]))
+                    pub.verify(sig, msg)
                     ok = True
-                except (InvalidSignature, ValueError):
+                except InvalidSignature:
                     ok = False
-                if res == "valid" and not ok:
-                    raise AssertionError(f"{filename} tcId={t['tcId']}: Ed25519 expected valid, failed")
-                if res == "invalid" and ok:
-                    raise AssertionError(f"{filename} tcId={t['tcId']}: Ed25519 expected invalid, succeeded")
+                judge(filename, t, "Ed25519", res, ok)
                 passed += 1
 
-    elif schema == "rsassa_pkcs1_verify_schema.json":
+    elif schema in ("rsassa_pkcs1_verify_schema.json", "rsassa_pss_verify_schema.json"):
+        pss = schema == "rsassa_pss_verify_schema.json"
         for g in doc["testGroups"]:
             h = hash_alg_crypto(g["sha"])
-            pub = serialization.load_der_public_key(bytes.fromhex(g["publicKeyDer"]))
+            if pss:
+                mgf = padding.MGF1(hash_alg_crypto(g["mgfSha"]))
+                pad = padding.PSS(mgf=mgf, salt_length=size(g, "sLen"))
+            else:
+                pad = padding.PKCS1v15()
+            pub = serialization.load_der_public_key(from_hex(g["publicKeyDer"]))
             for t in g["tests"]:
                 total += 1
-                res = t["result"]
-                ok = False
+                res = expected_result(t)
+                sig, msg = hex_fields(t, "sig", "msg")
                 try:
-                    pub.verify(bytes.fromhex(t["sig"]), bytes.fromhex(t["msg"]), padding.PKCS1v15(), h)
+                    pub.verify(sig, msg, pad, h)
                     ok = True
-                except (InvalidSignature, ValueError):
+                except InvalidSignature:
                     ok = False
-                if res == "valid" and not ok:
-                    raise AssertionError(f"{filename} tcId={t['tcId']}: RSA PKCS1 expected valid, failed")
-                if res == "invalid" and ok:
-                    raise AssertionError(f"{filename} tcId={t['tcId']}: RSA PKCS1 expected invalid, succeeded")
-                passed += 1
-
-    elif schema == "rsassa_pss_verify_schema.json":
-        for g in doc["testGroups"]:
-            h = hash_alg_crypto(g["sha"])
-            mgf_h = hash_alg_crypto(g["mgfSha"])
-            s_len = g["sLen"]
-            pub = serialization.load_der_public_key(bytes.fromhex(g["publicKeyDer"]))
-            for t in g["tests"]:
-                total += 1
-                res = t["result"]
-                ok = False
-                try:
-                    pub.verify(
-                        bytes.fromhex(t["sig"]),
-                        bytes.fromhex(t["msg"]),
-                        padding.PSS(mgf=padding.MGF1(mgf_h), salt_length=s_len),
-                        h,
-                    )
-                    ok = True
-                except (InvalidSignature, ValueError):
-                    ok = False
-                if res == "valid" and not ok:
-                    raise AssertionError(f"{filename} tcId={t['tcId']}: RSA-PSS expected valid, failed")
-                if res == "invalid" and ok:
-                    raise AssertionError(f"{filename} tcId={t['tcId']}: RSA-PSS expected invalid, succeeded")
+                judge(filename, t, "RSA-PSS" if pss else "RSA PKCS1", res, ok)
                 passed += 1
 
     else:
