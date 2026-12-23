@@ -70,7 +70,7 @@ def rules(folder: Path, pool: dict[str, bytes]) -> list[dict]:
     for ident, base, expect, why in [
         ("base_empty_name", tlv(0x82), "OK", "An empty name means each name."),
         ("base_last_dot", tlv(0x82, b"example.com."), bad, "A dot at the end."),
-        ("base_first_dot", tlv(0x82, b".example.com"), bad, "The RFC has no such form for a dNSName."),
+        ("base_first_dot", tlv(0x82, b".example.com"), "OK", "The names below example.com."),
         ("base_wildcard", tlv(0x82, b"*.example.com"), bad, "A constraint has no wildcards."),
         ("base_space", tlv(0x82, b" "), bad, "No host name."),
         ("base_not_ascii", tlv(0x82, b"\xfc.example"), bad, "IA5String."),
@@ -103,7 +103,7 @@ def rules(folder: Path, pool: dict[str, bytes]) -> list[dict]:
     case("root_only_cuts", "OK", "keyUsage without keyCertSign.", [basic(), usage(0x02, 1)], root=no)
     case("root_signs", "OK", "keyUsage of a server.", [SIGNS], root=no)
     case("root_of_a_server", "OK", "Both.", [basic(b""), SIGNS, *fine], root=no)
-    case("root_no_basic", "OK", "No basicConstraints: an old root may leave it out.", [CERTIFIES], root="OK")
+    case("root_no_basic", "OK", "No basicConstraints, and keyUsage isn't enough.", [CERTIFIES], root=no)
     case("root_no_usage", "OK", "No keyUsage.", [basic()], root="OK")
-    case("root_neither", "OK", "None of the two.", [ext(14, octets(b"\x01"))], root="OK")
+    case("root_neither", "OK", "None of the two.", [ext(14, octets(b"\x01"))], root=no)
     return out

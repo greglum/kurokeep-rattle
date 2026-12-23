@@ -74,6 +74,7 @@ const OPS: &[(&str, bool, Handler)] = &[
     ("x509-host-name", true, x509_ops::host_name),
     ("x509-match-dns", true, x509_ops::match_dns),
     ("x509-match-ip", true, x509_ops::match_ip),
+    ("x509-suffix-rules", false, x509_ops::suffix_rules),
     ("x509-chain", true, x509_ops::chain),
     ("base64-encode", false, text::base64_encode),
     ("base64-decode", true, text::base64_decode),

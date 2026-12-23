@@ -137,9 +137,16 @@ def is_identifier(content: bytes) -> bool:
     return all(byte != 0x80 or i > 0 and content[i - 1] >= 0x80 for i, byte in enumerate(content))
 
 
+# The crate's own limits, which are in its README. The RFC has none for these, but for the length of a name in the DNS (RFC 1035,
+# section 2.3.4).
+MOST_BYTES, MOST_PARTS, MOST_NAMES, MOST_PURPOSES, MOST_SUBTREES, MOST_DNS = 65536, 32, 2048, 64, 1024, 253
+
+
 def check_name(name: bytes, reason: str) -> None:
     """Name (section 4.1.2.4), from its tag on."""
-    for tag, content, _ in elements(one(name, 0x30, reason), reason):
+    parts = elements(one(name, 0x30, reason), reason)
+    need(len(parts) <= MOST_PARTS, reason)
+    for tag, content, _ in parts:
         need(tag == 0x31, reason)
         attributes = elements(content, reason)
         need(len(attributes) > 0, reason)
@@ -162,7 +169,7 @@ def check_general_name(tag: int, content: bytes, bad: str) -> None:
     if tag in (0x81, 0x86):
         need(ascii_only(content), bad)
     elif tag == 0x82:
-        need(all(0x20 <= byte < 0x7F for byte in content), bad)
+        need(all(0x20 <= byte < 0x7F for byte in content) and len(content) <= MOST_DNS, bad)
     elif tag == 0xA4:
         check_name(content, bad)
     elif tag == 0x87:
@@ -183,15 +190,21 @@ def is_host(name: bytes) -> bool:
     return good and len(name) <= 253 and not labels[-1].isdigit()
 
 
+def is_mapped(address: bytes) -> bool:
+    """An IPv4 address that is written as one of IPv6 (RFC 4291, section 2.5.5.2)."""
+    return len(address) == 16 and address[:12] == bytes(10) + b"\xff\xff"
+
+
 def check_base(tag: int, content: bytes, bad: str) -> None:
-    """The base of a subtree (section 4.2.1.10). A dNSName is a host name or empty: the section has the form with a dot at the
-    start only for URIs. An iPAddress is an address and a mask in the style of RFC 4632, so its ones come first."""
+    """The base of a subtree (section 4.2.1.10). A dNSName is a host name or empty. The section has the form with a dot at the
+    start only for URIs, and there it means the names below: it is read in the same way here. An iPAddress is an address and a mask in the
+    style of RFC 4632, so its ones come first. An IPv4 address has the form of 8 bytes, and not one inside of `::ffff:0:0/96`."""
     if tag == 0x82:
-        need(content == b"" or is_host(content), bad)
+        need(content == b"" or is_host(content.removeprefix(b".")), bad)
     elif tag == 0x87:
         need(len(content) in (8, 32), bad)
         mask = "".join(f"{byte:08b}" for byte in content[len(content) // 2 :])
-        need("01" not in mask, bad)
+        need("01" not in mask and not is_mapped(content[: len(content) // 2]), bad)
     else:
         check_general_name(tag, content, bad)
 
@@ -202,7 +215,7 @@ def check_constraints(value: bytes, bad: str) -> None:
     need([f[0] for f in fields] in ([0xA0], [0xA1], [0xA0, 0xA1]), bad)
     for _, subtrees, _ in fields:
         trees = elements(subtrees, bad)
-        need(len(trees) > 0, bad)
+        need(1 <= len(trees) <= MOST_SUBTREES, bad)
         for tag, tree, _ in trees:
             base = elements(tree, bad) if tag == 0x30 else []
             need(len(base) == 1, bad)
@@ -223,10 +236,10 @@ def check_extension(number: int, value: bytes) -> None:
         need(len(bits) == 2 or bits[0] == 7, bad)  # There are 9 bits.
     elif number == 37:
         parts = elements(one(value, 0x30, bad), bad)
-        need(len(parts) > 0 and all(p[0] == 6 and is_identifier(p[1]) for p in parts), bad)
+        need(1 <= len(parts) <= MOST_PURPOSES and all(p[0] == 6 and is_identifier(p[1]) for p in parts), bad)
     elif number == 17:
         parts = elements(one(value, 0x30, bad), bad)
-        need(len(parts) > 0, bad)
+        need(1 <= len(parts) <= MOST_NAMES, bad)
         for tag, content, _ in parts:
             check_general_name(tag, content, bad)
     elif number == 30:
@@ -288,6 +301,7 @@ def is_authority(extensions: dict[int, bytes]) -> bool:
 def read(der: bytes, root: bool = False) -> Certificate:
     """`root` is for the certificate of a trust anchor, which may be of version 1, may have no extensions, and may have critical
     key identifiers."""
+    need(len(der) <= MOST_BYTES, "TooLarge")
     outer = elements(one(der, 0x30), "Malformed")
     need([p[0] for p in outer] == [0x30, 0x30, 3] and outer[2][1][:1] == b"\x00")
     algorithm = elements(outer[1][1], "Malformed")
@@ -319,7 +333,7 @@ def read(der: bytes, root: bool = False) -> Certificate:
     named = len(subject[1]) > 0 or 17 in critical and not is_authority(extensions)
     need(len(issuer[1]) > 0 and named, "EmptyName")
     if root:
-        # What says that it isn't one of an authority: cA is FALSE, or there is a keyUsage without keyCertSign.
-        need(19 not in extensions or is_authority(extensions), "AnchorNotAuthority")
+        # With extensions it has to say that it is one of an authority: cA is TRUE (section 4.2.1.9). keyUsage has keyCertSign if it is there.
+        need(not more or is_authority(extensions), "AnchorNotAuthority")
         need(15 not in extensions or one(extensions[15], 3)[1] & 0x04 != 0, "AnchorNotAuthority")
     return Certificate(outer[0][2], fields[1][2], issuer[2], start, end, subject[2], key, extensions, critical, outer[2][1][1:])

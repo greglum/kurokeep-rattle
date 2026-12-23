@@ -1,4 +1,4 @@
--- Which server a certificate is for (RFC 6125, section 6.4, and RFC 9525, section 6), as functions.
+-- Which server a certificate is for (RFC 9525, section 6), as functions.
 -- `WrittenNames.antt` says what they mean.
 
 from Rattle.der.specs.Elements use starts_with
@@ -6,7 +6,7 @@ from Rattle.x509.specs.Reading use Slice, is_empty, ref, same_bytes, then
 from Rattle.x509.types use Address, Certificate, Dns, GeneralName, Host, Ip, Other, Policy, ServerName, SuffixRules
 from RattleOwnership.References use RefValue
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, ltb, not, true, ℕ, ◌&&◌, ◌+◌, ◌||◌, ◌∷◌
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, ltb, not, take, true, ℕ, ◌&&◌, ◌+◌, ◌||◌, ◌∷◌
 
 -- ---- Host names
 
@@ -109,13 +109,28 @@ any_spans (rule ∷ rest) name = spans rule.now name || any_spans rest name
 unfoldable pub is_public_suffix : List Slice → List ℕ → Bool
 is_public_suffix rules name = not (any_exempt rules name) && (any_spans rules name || not (is_there (after_dot name)))
 
-abbrev pub is_suffix_there : List Slice → Option Slice → Bool
-is_suffix_there rules None = false
-is_suffix_there rules (Some parent) = is_public_suffix rules parent.now
+-- The rule `*.` and this name.
+abbrev pub star_by : (tail : Option Slice) (name : List ℕ) → Bool
+star_by None name = false
+star_by (Some tail) name = same_text tail.now name
 
--- What follows the first label of the name isn't a public suffix.
+abbrev pub is_star : (rule name : List ℕ) → Bool
+is_star rule name = star_by (after_star rule) name
+
+abbrev pub any_star : List Slice → List ℕ → Bool
+any_star [] name = false
+any_star (rule ∷ rest) name = is_star rule.now name || any_star rest name
+
+abbrev pub is_open_below : List Slice → Option Slice → Bool
+is_open_below rules None = false
+is_open_below rules (Some parent) = not (is_public_suffix rules parent.now) && not (any_star rules parent.now)
+
+-- The name isn't a public suffix, nor is what follows its first label, and no rule makes the names right below that public
+-- suffixes.
 unfoldable pub allows_wildcard : Policy → List ℕ → Bool
-allows_wildcard policy name = policy.wildcards && not (is_suffix_there policy.suffixes.rules.now (after_dot name))
+allows_wildcard policy name =
+  policy.wildcards
+    && (not (is_public_suffix policy.suffixes.rules.now name) && is_open_below policy.suffixes.rules.now (after_dot name))
 
 -- ---- The rules themselves
 
@@ -137,6 +152,11 @@ is_rule rule = is_rule_by (after_star rule) rule
 abbrev pub all_rules : List Slice → Bool
 all_rules [] = true
 all_rules (rule ∷ rest) = is_rule rule.now && all_rules rest
+
+-- The index of the first that is none, if `before` more come before these.
+abbrev pub first_bad : (before : ℕ) → List Slice → Option ℕ
+first_bad before [] = None
+first_bad before (rule ∷ rest) = cond (is_rule rule.now) (first_bad (before + 1) rest) (Some before)
 
 unfoldable pub suffix_rules : RefValue (List Slice) → Option SuffixRules
 suffix_rules rules = cond (all_rules rules.now) (Some (record { rules = rules; })) None
@@ -171,8 +191,15 @@ abbrev pub names_address : Option (List GeneralName) → List ℕ → Bool
 names_address None address = false
 names_address (Some list) address = any_address list address
 
+-- ::ffff:0:0/96, the IPv4 addresses written as those of IPv6 (RFC 4291, section 2.5.5.2).
+abbrev pub mapped_prefix : List ℕ
+mapped_prefix = [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF ]
+
+unfoldable pub is_mapped : List ℕ → Bool
+is_mapped address = eqb (length address) 16 && same_bytes (take 12 address) mapped_prefix
+
 unfoldable pub matches_ip_address : Certificate → List ℕ → Bool
-matches_ip_address c address = names_address c.extensions.names address
+matches_ip_address c address = not (is_mapped address) && names_address c.extensions.names address
 
 abbrev pub matches : Policy → Certificate → ServerName → Bool
 matches policy c (Host name) = is_named policy c name.now

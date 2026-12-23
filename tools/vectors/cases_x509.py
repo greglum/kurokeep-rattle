@@ -136,7 +136,7 @@ def most_of(case: dict[str, Any], pool: dict[str, bytes]) -> int:
 
 
 def asked(purpose: str = "Required", wildcards: bool = True, suffixes: Iterable[str] = (),
-          lifetime: int | None = None, work: int = 250000) -> tuple[str, str, str, str, str]:
+          lifetime: int | None = None, work: int = 250000, signatures: int = 32) -> tuple[str, ...]:
     """The fields of a request that say the policy. Without arguments they are what a client of the public
     web asks, without a list of suffixes and without a limit for the lifetime of the leaf: many leaves of
     x509-limbo are valid for a thousand years."""
@@ -146,6 +146,7 @@ def asked(purpose: str = "Required", wildcards: bool = True, suffixes: Iterable[
         ",".join(suffix.encode("ascii").hex() for suffix in suffixes),
         "-" if lifetime is None else str(lifetime),
         str(work),
+        str(signatures),
     )
 
 

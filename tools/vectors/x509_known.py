@@ -4,7 +4,8 @@ that pass. A case whose answer changes fails the run, so that its line is looked
 disagreement that is not listed here.
 
 Measured on 2026-12-23 against crates/x509 as of this change, with the suite at commit 815c1fbd, and
-with what a client of the public web asks: `public_policy`, without a list of suffixes. `ok`
+with what a client of the public web asks: the fields of `public_policy`, but no rules for public suffixes
+and no limit for the lifetime. The suite has no list, and leaves that are valid for years. `ok`
 means that the crate accepts what the suite refuses, and `refused` that it refuses what the suite
 accepts. Each finding is a choice of the crate, see the decisions in its README. A number is not used
 again for another finding, so some are missing.
@@ -15,9 +16,9 @@ from __future__ import annotations
 # finding -> (why the two differ, the crate's answer, the cases)
 FINDINGS: dict[str, tuple[str, str, list[str]]] = {
     "F3": ("of a trust anchor only the dates, the purposes, the path length and name constraints are checked, and an "
-           "extKeyUsage with serverAuth is taken; the other rules for authorities are not applied to it", "ok", [
+           "extKeyUsage with serverAuth is taken; it needs basicConstraints with cA, but the other rules for authorities "
+           "are not applied to it", "ok", [
         "rfc5280::aki::cross-signed-root-missing-aki",
-        "rfc5280::root-missing-basic-constraints",
         "rfc5280::root-non-critical-basic-constraints",
         "rfc5280::ski::root-missing-ski",
         "webpki::aki::root-with-aki-all-fields",
@@ -69,13 +70,13 @@ FINDINGS: dict[str, tuple[str, str, list[str]]] = {
             "the list it refuses this chain, which a probe checks", "ok", [
         "webpki::san::public-suffix-multi-label-wildcard-san",
     ]),
-    "F15": ("a critical nameConstraints about a form of name that the crate does not process is refused at once, also if no "
-            "name of that form is below", "refused UnsupportedConstraints", [
-        "rfc5280::nc::nc-forbids-othername-noop",
-    ]),
     "F16": ("nameConstraints that is not critical is processed and not refused, as in the other case about it, "
             "webpki::nc::permitted-dns-match-noncritical", "ok", [
         "rfc5280::nc::permitted-dns-match-noncritical",
+    ]),
+    "F17": ("a dNSName in nameConstraints with a dot at the start holds the names below it. RFC 5280 has that form only for "
+            "URIs, but authorities write it, and other implementations read it so. The name of this chain is below", "ok", [
+        "rfc5280::nc::invalid-dnsname-leading-period",
     ]),
 }
 

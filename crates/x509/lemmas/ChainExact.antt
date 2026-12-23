@@ -5,11 +5,10 @@ from Rattle.x509.specs.Allowed use check_names
 from Rattle.x509.specs.Chain use
     check_authority, check_ca_names, check_leaf, check_names_by, check_signature, check_step, climb, counted, validate_chain
 from Rattle.x509.specs.Anchors use any_anchor, check_top, first_limit, or_untrusted
-from Rattle.x509.specs.Extensions use has_critical
 from Rattle.x509.specs.Purposes use refusal
 from Rattle.x509.specs.Reading use Slice, and_then, same_bytes
 from Rattle.x509.specs.Signatures use is_signed_by
-from Rattle.x509.specs.Work use is_within, load_of
+from Rattle.x509.specs.Work use has_few_signatures, is_within, load_of
 from Rattle.x509.specs.WrittenAllowed use Respects
 from Rattle.x509.specs.WrittenChain use AsksOf, Climbs, IsTrusted, IsUsable, IsWithin, MaxPathLength
 from Rattle.x509.specs.WrittenNames use In
@@ -20,7 +19,7 @@ from Rattle.x509.specs.Lemmas.Lists use append_one
 from Rattle.x509.specs.Lemmas.PathLength use Fits, fits-down, fits-up, start-down, total, total_most
 from Rattle.x509.specs.Lemmas.Steps use
     and_then_is, and_then_ok, below_is, below_yes, cond_ok, cond_yes, same_bytes_is, same_bytes_yes
-from Rattle.x509.specs.Lemmas.Work use within-exact
+from Rattle.x509.specs.Lemmas.Work use few-exact, within-exact
 from Rattle.x509.types use
     Anchor, BadSignature, Certificate, ChainError, Constraints, IssuerMismatch, Load, Policy, ServerName, TooLong,
     TooMuchWork, UntrustedRoot
@@ -44,16 +43,16 @@ from std.Path use ap, subst, sym, ◌∙◌
 
 ca_names-sound : (ca leaf : Certificate) (between : List Certificate) → check_ca_names ca leaf between ≡ Ok tt → AsksOf ca leaf between
 ca_names-sound ca leaf between h it has =
-    names-sound it (has_critical ca.extensions.list 30) leaf between
-      (sym (ap (λ o. check_names_by o (has_critical ca.extensions.list 30) leaf between) has) ∙ h)
+    names-sound it leaf between
+      (sym (ap (λ o. check_names_by o leaf between) has) ∙ h)
 
 ca_names-written : (ca leaf : Certificate) (between : List Certificate) → AsksOf ca leaf between → check_ca_names ca leaf between ≡ Ok tt
 ca_names-written ca leaf between asks = go ca.extensions.name_constraints refl
   where
     go : (o : Option Constraints) → ca.extensions.name_constraints ≡ o
-        → check_names_by o (has_critical ca.extensions.list 30) leaf between ≡ Ok tt
+        → check_names_by o leaf between ≡ Ok tt
     go None _ = refl
-    go (Some it) has = names-written it (has_critical ca.extensions.list 30) leaf between (asks it has)
+    go (Some it) has = names-written it leaf between (asks it has)
 
 -- Each certificate of the path constrains those before it: `seen` are the ones before the first.
 abbrev Obeys : (path : List Certificate) (leaf : Certificate) (seen : List Certificate) → Type 0
@@ -183,29 +182,33 @@ climb-written (ca ∷ above) others child anchors anchor now below leaf seen loa
     either true = refl
     either false = refl
 
--- `work` of the policy has 32 bits. That is a hypothesis here, because the specification has numbers without a limit.
+-- `work` and `signatures` of the policy have 32 bits. That is a hypothesis here, because the specification has numbers without a
+-- limit.
 pub chain-exact :
     (leaf : Certificate) (chain : List Certificate) (anchors : List Anchor) (now : ℕ) (server : ServerName) (policy : Policy)
-    → policy.work < 4294967296
+    → policy.work < 4294967296 → policy.signatures < 4294967296
     → (validate_chain leaf chain anchors now server policy ≡ Ok tt) ↔ IsTrusted leaf chain anchors now server policy
 unfolding validate_chain
-chain-exact leaf chain anchors now server policy small =
+chain-exact leaf chain anchors now server policy small less =
     (λ h.
         let a = cond_ok (ltb (length chain) policy.most) _ TooLong tt h in
-        let w = cond_ok (is_within load 0) _ TooMuchWork tt a.1 in
+        let s = cond_ok (has_few_signatures leaf chain anchors policy.signatures) _ TooMuchWork tt a.1 in
+        let w = cond_ok (is_within load 0) _ TooMuchWork tt s.1 in
         let b = and_then_ok (check_leaf leaf now server policy) _ tt w.1 in
         let it = climb-sound chain leaf anchors now 0 leaf [] load b.2 in
         let few = total_most it.0 0 in
         let start = start-down it.2 (length it.0 + 1) (total it.0 0) it.6 (omega only few) in
         let length_ = fits-down it.0 0 start.0 it.8 start.1 in
-        (below_is _ _ a.0, (room 0).0 w.0, leaf-sound leaf now server policy b.1,
+        (below_is _ _ a.0, (few-exact leaf chain anchors policy less).0 s.0, (room 0).0 w.0, leaf-sound leaf now server policy b.1,
           (it.0, it.1, it.2, it.3, it.4, it.5, it.7, obeys-each it.0 leaf [] it.9,
             (λ limits value same has. let (one, is, few, good) = it.10 limits value same has in (one, is, (room _).0 few, good)),
             (start.0, length_.0, start.2, length_.2))),
-      λ (short, work, good, (path, others, anchor, is, there, usable, up, names, asks, (first, left, (_, limit, _), last))).
+      λ (short, signatures, work, good, (path, others, anchor, is, there, usable, up, names, asks, (first, left, (_, limit, _), last))).
         let fits = fits-up path 0 first left last (omega) in
         let enough = fits.1 in
         cond_yes (ltb (length chain) policy.most) _ (Err TooLong) (below_yes _ _ short)
+          ∙ cond_yes (has_few_signatures leaf chain anchors policy.signatures) _ (Err TooMuchWork)
+              ((few-exact leaf chain anchors policy less).1 signatures)
           ∙ cond_yes (is_within load 0) _ (Err TooMuchWork) ((room 0).1 work)
           ∙ and_then_is (check_leaf leaf now server policy) _ tt (leaf-written leaf now server policy good)
           ∙ ap (λ chain. climb chain leaf anchors now 0 leaf [] load) is

@@ -7,6 +7,7 @@ use x509::{Certificate, ChainError, Error, GeneralName, LeafPurpose, Policy, Pub
 
 fn error_name(error: Error) -> &'static str {
     match error {
+        Error::TooLarge => "TooLarge",
         Error::Malformed => "Malformed",
         Error::UnsupportedVersion => "UnsupportedVersion",
         Error::AlgorithmMismatch => "AlgorithmMismatch",
@@ -252,15 +253,34 @@ fn items(field: &[u8]) -> Result<Vec<Vec<u8>>, Stop> {
     Ok(out)
 }
 
-/// The fields before the certificates.
-const ASKED: usize = 10;
+/// `ok` if `suffix_rules` takes these, and otherwise the index of the first one that it doesn't.
+pub fn suffix_rules(args: &[&[u8]]) -> Answer {
+    let [field] = args else { return Err(ARITY) };
+    let listed = items(field)?;
+    let mut rules: Vec<&[u8]> = Vec::new();
+    for i in 0..listed.len() {
+        rules.push(&listed[i]);
+    }
+    match x509::first_bad_rule(&rules) {
+        Some(index) => {
+            let mut out = Vec::new();
+            decimal(&mut out, index as u64);
+            Ok(out)
+        }
+        None => accept_if(x509::suffix_rules(&rules).is_some(), b"ok", "BadSuffixRules"),
+    }
+}
 
-/// `<now> <most> required|if-present wildcards|no-wildcards <suffixes> <lifetime> <work> dns|ip
-/// <name> <count> <leaf> <count intermediates> <anchors>`. The suffixes are rules of a public suffix
-/// list, the lifetime is in seconds, or `-` for no limit, and the work is the limit for name
-/// constraints. An anchor is read with `parse_anchor`. One that cannot be read is left out, as a
-/// store of anchors would be loaded; if then no anchor signed the chain, the answer says why one was
-/// left out.
+/// The fields before the certificates.
+const ASKED: usize = 11;
+
+/// `<now> <most> required|if-present wildcards|no-wildcards <suffixes> <lifetime> <work>
+/// <signatures> dns|ip <name> <count> <leaf> <count intermediates> <anchors>`. The suffixes are
+/// rules of a public suffix list, the lifetime is in seconds, or `-` for no limit, the work is
+/// the limit for name constraints, and the signatures are the one for the checks of signatures.
+/// An anchor is read with `parse_anchor`. One that cannot be read is left out, as a store of
+/// anchors would be loaded; if then no anchor signed the chain, the answer says why one was left
+/// out.
 pub fn chain(args: &[&[u8]]) -> Answer {
     if args.len() < ASKED + 1 {
         return Err(ARITY);
@@ -290,20 +310,17 @@ pub fn chain(args: &[&[u8]]) -> Answer {
         return Err(Stop::Refused("BadSuffixRules"));
     };
     let max_lifetime = if args[5] == b"-" { None } else { Some(number(args[5])? as u64) };
-    let work = number(args[6])? as u64;
-    if work > u32::MAX as u64 {
-        return Err(Stop::Protocol("the work has more than 32 bits"));
-    }
-    let policy = Policy { purpose, wildcards, suffixes, max_lifetime, most, work: work as u32 };
-    let name = bytes(args[8])?;
-    let server = if args[7] == b"dns" {
+    let (work, signatures) = (number(args[6])?, number(args[7])?);
+    let policy = Policy { purpose, wildcards, suffixes, max_lifetime, most, work, signatures };
+    let name = bytes(args[9])?;
+    let server = if args[8] == b"dns" {
         ServerName::Host { name: &name }
-    } else if args[7] == b"ip" {
+    } else if args[8] == b"ip" {
         ServerName::Address { bytes: &name }
     } else {
         return Err(Stop::Protocol("unknown server kind"));
     };
-    let count = number(args[9])? as usize;
+    let count = number(args[10])? as usize;
     if count > args.len() - ASKED - 1 {
         return Err(ARITY);
     }

@@ -11,13 +11,15 @@ use crate::signature::verify_signed_by;
 use crate::work::{count_trees, is_within};
 use crate::{Anchor, Body, Certificate, ChainError, Error, Extensions, Limits, Load, PublicKey};
 
-/// An anchor without limits, for a name and a key that are no certificate: it is trusted at any time, for every server and
-/// for a path of any length. No other function makes one like this. If there is a certificate, `parse_anchor` and `anchor_of`
-/// keep what it says. `name` is a Name with its tag and its
-/// length, and has to be written byte for byte as the certificates have it that the anchor signed.
+/// An anchor without limits: this key may sign certificates for every server, at any time, and with any number of authorities
+/// between. No other function makes one like this. It is for a caller that has a name and a key and no certificate, and that
+/// means to trust them for all of that. If there is a certificate, `parse_anchor` and `anchor_of` keep the limits it states, and
+/// if they refuse it this isn't a way around: the certificate says that its key isn't one for signing certificates.
+/// `name` is a Name with its tag and its length, and has to be written byte for byte as the certificates have it that the
+/// anchor signed.
 #[total]
-pub fn bare_anchor<'a>(name: &'a [u8], key: PublicKey<'a>) -> Anchor<'a>
-    ensures { result ≡ specs.bare_anchor name key }
+pub fn unlimited_anchor<'a>(name: &'a [u8], key: PublicKey<'a>) -> Anchor<'a>
+    ensures { result ≡ specs.unlimited_anchor name key }
 {
     Anchor { name, key, limits: None }
 }
@@ -31,8 +33,9 @@ fn path_len(extensions: &Extensions) -> Option<u8>
     basic.path_len
 }
 
-/// Whether the extensions leave it open that this is the certificate of an authority: cA isn't FALSE, and if there is a
-/// keyUsage, keyCertSign is set. An old root may have neither extension.
+/// Whether this may be the certificate of an authority. If it has any extension, basicConstraints is one of them and says
+/// that cA is TRUE, and if there is a keyUsage, keyCertSign is set. A certificate without extensions, as each one of version
+/// 1 is, has no place to say it.
 #[total]
 fn may_anchor(extensions: &Extensions) -> bool
     ensures { result ≡ specs.may_anchor extensions.now }
@@ -40,7 +43,7 @@ fn may_anchor(extensions: &Extensions) -> bool
     if !may_certify(extensions.key_usage) {
         return false;
     }
-    let Some(basic) = extensions.basic else { return true };
+    let Some(basic) = extensions.basic else { return extensions.list.len() == 0 };
     basic.ca
 }
 
@@ -63,8 +66,9 @@ fn limited<'a>(body: Body<'a>, extensions: &Extensions<'a>) -> Result<Anchor<'a>
 }
 
 /// A trust anchor with the name and the key of this certificate, and with what it says about its use. To call this is to trust
-/// it: no signature is checked here. The answer is `Err(AnchorNotAuthority)` if the certificate says that it isn't one of an
-/// authority. For the key of such a certificate there is `bare_anchor`.
+/// it: no signature is checked here. A `Certificate` is of version 3 and has extensions, so it needs basicConstraints with a cA
+/// that is TRUE, and keyCertSign if it has a keyUsage. The answer is `Err(AnchorNotAuthority)` for any other, such as the
+/// certificate of a server, and there is no way in this crate to trust just that one certificate.
 #[total]
 pub fn anchor_of<'a>(certificate: &Certificate<'a>) -> Result<Anchor<'a>, Error>
     ensures { result ≡ specs.anchor_of certificate.now }
@@ -79,9 +83,10 @@ pub fn anchor_of<'a>(certificate: &Certificate<'a>) -> Result<Anchor<'a>, Error>
 /// Read the certificate of an authority that is trusted, as from a store of roots.
 ///
 /// It takes what `parse_certificate` takes, and three things more that old roots need: version 1, version 3 without
-/// extensions, and an authorityKeyIdentifier or a subjectKeyIdentifier that is critical. It refuses a certificate that says
-/// it isn't one of an authority, by a cA that is FALSE or by a keyUsage without keyCertSign. The key still has to be of a kind
-/// that is known here. No signature is checked, and nothing says that the authority deserves trust: to call this is to trust it.
+/// extensions, and an authorityKeyIdentifier or a subjectKeyIdentifier that is critical. A certificate that has extensions has to
+/// say that it is one of an authority: basicConstraints with a cA that is TRUE, and keyCertSign if there is a keyUsage. The key
+/// still has to be of a kind that is known here. No signature is checked, and nothing says that the authority deserves trust: to
+/// call this is to trust it.
 ///
 /// The answer is `Ok(a)` exactly if `IsRoot` in `specs/WrittenExtensions.antt` holds.
 #[total]
@@ -129,7 +134,7 @@ fn check_anchor_names(anchor: Anchor, leaf: &Certificate, between: &[Certificate
     if !is_within(load, count_trees(&it)) {
         return Err(ChainError::TooMuchWork);
     }
-    check_names(&it, limits.critical, leaf, between)
+    check_names(&it, leaf, between)
 }
 
 /// Whether the certificate has the name of the anchor as its issuer, and is signed with its key.
@@ -171,37 +176,28 @@ pub fn any_anchor(
     false
 }
 
-/// Why the first anchor that signed the certificate may not be used for that.
+/// What is wrong with an anchor that signed the certificate.
 #[total]
-fn first_limit(
-    anchors: &[Anchor],
-    top: &Certificate,
+fn check_use(
+    anchor: Anchor,
     now: u64,
     below: usize,
     leaf: &Certificate,
     between: &[Certificate],
     load: Load,
-) -> Option<ChainError>
-    ensures { result ≡ specs.first_limit anchors.now top.now now below leaf.now between.now load }
+) -> Result<(), ChainError>
+    ensures { result ≡ specs.check_use anchor now below leaf.now between.now load }
 {
-    let mut i: usize = 0;
-    while i < anchors.len() {
-        if is_from(anchors[i], top) {
-            match check_limits(anchors[i], now, below) {
-                Ok(_) => {}
-                Err(e) => return Some(e),
-            }
-            match check_anchor_names(anchors[i], leaf, between, load) {
-                Ok(_) => return None,
-                Err(e) => return Some(e),
-            }
-        }
-        i += 1;
+    match check_limits(anchor, now, below) {
+        Ok(_) => {}
+        Err(e) => return Err(e),
     }
-    None
+    check_anchor_names(anchor, leaf, between, load)
 }
 
-/// The end of the path: an anchor signed this certificate, and there is no other above it.
+/// The end of the path: an anchor signed this certificate, and there is no other above it. If none of the anchors that signed
+/// it may be used, the error says what is wrong with the first of them. Each anchor is looked at once, so no signature is
+/// checked twice.
 #[total]
 pub fn check_top(
     top: &Certificate,
@@ -214,10 +210,22 @@ pub fn check_top(
 ) -> Result<(), ChainError>
     ensures { result ≡ specs.check_top top.now anchors.now now below leaf.now between.now load }
 {
-    if any_anchor(anchors, top, now, below, leaf, between, load) {
-        return Ok(());
+    let mut first: Option<ChainError> = None;
+    let mut i: usize = 0;
+    while i < anchors.len() {
+        if is_from(anchors[i], top) {
+            match check_use(anchors[i], now, below, leaf, between, load) {
+                Ok(_) => return Ok(()),
+                Err(e) => {
+                    if first.is_none() {
+                        first = Some(e);
+                    }
+                }
+            }
+        }
+        i += 1;
     }
-    if let Some(e) = first_limit(anchors, top, now, below, leaf, between, load) {
+    if let Some(e) = first {
         return Err(e);
     }
     Err(refusal(top, ChainError::UntrustedRoot))

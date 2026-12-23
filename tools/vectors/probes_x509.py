@@ -15,6 +15,10 @@ VECTORS = Path(__file__).resolve().parent.parent.parent / "vectors"
 NOW = 1798000000
 
 
+def listed(*rules: str) -> str:
+    return ",".join(rule.encode().hex() for rule in rules)
+
+
 def x509_probes() -> Iterator[Case]:
     pool = json.loads((VECTORS / "x509/certificates.json").read_text(encoding="utf-8"))["certificates"]
     fields = json.loads((VECTORS / "x509/fields.json").read_text(encoding="utf-8"))["cases"]
@@ -64,8 +68,13 @@ def x509_probes() -> Iterator[Case]:
     yield chain("x509-chain with a short lifetime", "LifetimeTooLong", NOW, 8, "dns", name, whole, 1, lifetime=86400)
     yield chain("x509-chain with no work allowed", "ok", NOW, 8, "dns", name, whole, 1, work=0)
     limited = [pool["n-leaf"], pool["n-two-trees"], pool["n-root"]]
-    yield chain("x509-chain with name constraints", "ok", NOW, 8, "dns", name, limited, 1, work=2)
-    yield chain("x509-chain with too many of them", "TooMuchWork", NOW, 8, "dns", name, limited, 1, work=1)
+    yield chain("x509-chain with name constraints", "ok", NOW, 8, "dns", name, limited, 1, work=6)
+    yield chain("x509-chain with too many of them", "TooMuchWork", NOW, 8, "dns", name, limited, 1, work=5)
+    yield chain("x509-chain with as many signatures as it needs", "ok", NOW, 8, "dns", name, whole, 1, signatures=2)
+    yield chain("x509-chain with one less", "TooMuchWork", NOW, 8, "dns", name, whole, 1, signatures=1)
+    yield gives("x509-suffix-rules takes a list", "ok", "x509-suffix-rules", listed("com", "*.ck", "!www.ck"))
+    yield gives("x509-suffix-rules takes no rules", "ok", "x509-suffix-rules", "-")
+    yield gives("x509-suffix-rules finds the first bad rule", "1", "x509-suffix-rules", listed("com", "a.*.com", "Com"))
     yield chain("x509-chain with a list in capitals", "BadSuffixRules", NOW, 8, "dns", name, whole, 1, suffixes=["Com"])
     yield chain("x509-chain without an anchor", "UntrustedRoot", NOW, 8, "dns", name, [leaf, middle], 1)
     yield chain("x509-chain without the intermediate", "UntrustedRoot", NOW, 8, "dns", name,

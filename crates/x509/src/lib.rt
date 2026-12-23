@@ -19,6 +19,7 @@ mod key_policy;
 mod lists;
 mod meaning;
 mod names;
+mod prefixes;
 mod pss;
 mod read;
 mod signature;
@@ -27,15 +28,15 @@ mod suffixes;
 mod work;
 
 pub use algorithm::signature_algorithm;
-pub use anchor::{anchor_of, bare_anchor, parse_anchor};
+pub use anchor::{anchor_of, parse_anchor, unlimited_anchor};
 pub use certificate::parse_certificate;
-pub use chain::{USUAL_LENGTH, USUAL_WORK, private_policy, public_policy, validate_chain};
+pub use chain::{USUAL_LENGTH, USUAL_SIGNATURES, USUAL_WORK, private_policy, public_policy, server_to_server_policy, validate_chain};
 /// The start of the year 1970 in seconds since the start of the year 0. The moments in `Body` and `Limits` count from the
 /// year 0, and `now` counts from 1970.
 pub use der::UNIX_EPOCH;
 pub use names::{is_host_name, matches_dns_name, matches_ip_address};
 pub use signature::verify_signed_by;
-pub use suffixes::suffix_rules;
+pub use suffixes::{first_bad_rule, suffix_rules};
 
 /// The public key of a certificate, in the four forms that are known here.
 #[derive(Copy, Clone)]
@@ -103,10 +104,15 @@ pub enum GeneralName<'a> {
 pub enum Subtree<'a> {
     /// dNSName: the names that are this one or end with it at a dot. It is a host name, or empty, which means each name.
     Domain { name: &'a [u8] },
+    /// dNSName with a dot at its start: the names that have one label or more before this one, and not this one itself. `name` is
+    /// what follows the dot, a host name.
+    Below { name: &'a [u8] },
     /// iPAddress: the addresses that have the same bits as `address` where `mask` has a 1. Both have 4 bytes, or both 16, and in
-    /// the mask no 1 comes after a 0.
+    /// the mask no 1 comes after a 0. It isn't an IPv4 address written as one of IPv6 (`::ffff:0:0/96`).
     Network { address: &'a [u8], mask: &'a [u8] },
-    /// Another form, with its tag, as in `GeneralName`.
+    /// directoryName: the names that begin with the parts of this one. It is a Name with its tag and its length.
+    Directory { name: &'a [u8] },
+    /// Another form, with its tag, as in `GeneralName`. It isn't directoryName.
     Unread { tag: u8, value: &'a [u8] },
 }
 
@@ -145,7 +151,8 @@ pub struct Certificate<'a> {
 pub enum ServerName<'a> {
     /// A host name, as `is_host_name` says it.
     Host { name: &'a [u8] },
-    /// An IP address: 4 or 16 bytes, not text.
+    /// An IP address: 4 or 16 bytes, not text. No certificate is for an IPv4 address that is written as one of IPv6
+    /// (`::ffff:0:0/96`): it has to have its 4 bytes.
     Address { bytes: &'a [u8] },
 }
 
@@ -171,6 +178,8 @@ pub enum Algorithm {
 /// Why a certificate was refused.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum Error {
+    /// It has more than 65536 bytes.
+    TooLarge,
     /// It isn't the DER of a certificate with the fields that are needed here.
     Malformed,
     /// It isn't of version 3.
@@ -179,7 +188,8 @@ pub enum Error {
     AlgorithmMismatch,
     /// The public key is of another kind, or isn't in the one form that is known here.
     UnsupportedKey,
-    /// The list of extensions is empty or longer than 64, or one of them isn't the DER of what it should be.
+    /// The list of extensions is empty or longer than 64, or one of them isn't the DER of what it should be. Also: a dNSName has
+    /// more than 253 bytes, or there are more than 2048 names, 64 purposes or 1024 subtrees of one kind.
     BadExtension,
     /// An extension is there twice.
     DuplicateExtension,
@@ -194,14 +204,15 @@ pub enum Error {
     UnsupportedAlgorithm,
     /// The algorithm is known, but not with these parameters. `parse_certificate` doesn't say this either.
     UnsupportedParameters,
-    /// The certificate can't be the one of a trust anchor, because it says that it isn't one of an authority: cA of its
-    /// basicConstraints is FALSE, or its keyUsage has no keyCertSign. Only `parse_anchor` and `anchor_of` say this.
+    /// The certificate can't be the one of a trust anchor. It has extensions, and there is no basicConstraints with a cA that is
+    /// TRUE, or it has a keyUsage without keyCertSign. Only `parse_anchor` and `anchor_of` say this.
     AnchorNotAuthority,
 }
 
 /// A name and a key that are trusted for signing certificates (RFC 5280, section 6.1.1 (d)), and for how long and for
-/// what. `anchor_of` and `parse_anchor` make one from a certificate, with the limits that it states. Only `bare_anchor` makes
-/// one without limits, from a name and a key. The fields are read with the functions of the same names, in src/access.rt.
+/// what. `anchor_of` and `parse_anchor` make one from a certificate, with the limits that it states. Only
+/// `unlimited_anchor` makes one without limits, from a name and a key. The fields are read with the functions of the same
+/// names, in src/access.rt.
 #[derive(Copy, Clone)]
 pub struct Anchor<'a> {
     name: &'a [u8],
@@ -248,16 +259,18 @@ pub struct SuffixRules<'a> {
     pub ghost good: { specs.AreRules rules.now },
 }
 
-/// What the caller asks of a chain apart from the time and the server. `public_policy` makes the one for the public web, and
-/// `private_policy` the one that asks for the least.
+/// What the caller asks of a chain apart from the time and the server. `public_policy` makes the one for the public web, if there
+/// are rules for public suffixes, `server_to_server_policy` the one for calls to other servers without such rules, and
+/// `private_policy` the one for a private authority.
 #[derive(Copy, Clone)]
 pub struct Policy<'a> {
     pub purpose: LeafPurpose,
     /// Whether a dNSName with a wildcard counts at all.
     pub wildcards: bool,
-    /// The names right below which anybody can get one, such as `co.uk`, as the rules of the Public Suffix List. A wildcard
-    /// right below one of them doesn't count: `*.co.uk` is for no server if `co.uk` is a rule, or `*.uk`. This crate has no
-    /// such list. Without rules nothing is checked.
+    /// The names right below which anybody can get one, such as `co.uk`, as the rules of the Public Suffix List. A
+    /// wildcard is for no name that is one of them, and for none right below one: `*.co.uk` is for no server if `co.uk`
+    /// is a rule, or `*.uk`. If `*.uk` is a rule, `*.uk` in a certificate is for no server either, also if there is an
+    /// exception. This crate has no such list. Without rules only names of one label are public suffixes.
     pub suffixes: SuffixRules<'a>,
     /// For how long the certificate of the server may be valid at most, in seconds, with both ends of its validity. `None`
     /// means that any time is allowed.
@@ -266,8 +279,11 @@ pub struct Policy<'a> {
     pub most: usize,
     /// How much work nameConstraints may be. Each name of the certificates that were sent may have to be compared with each subtree
     /// of the intermediates that were sent and of the trust anchor. This is the largest product of the two numbers. A name is an
-    /// entry of subjectAltName, of any form.
+    /// entry of subjectAltName, of any form, or the subject.
     pub work: u32,
+    /// How many signatures may have to be checked. Each certificate that was sent counts once for each anchor that has
+    /// the name of its issuer, and each intermediate certificate counts once for the one before it.
+    pub signatures: u32,
 }
 
 /// Why a chain was refused.
@@ -286,9 +302,10 @@ pub enum ChainError {
     /// nameConstraints of an intermediate certificate or of the trust anchor don't allow a name of a certificate below it.
     ForbiddenName,
     /// nameConstraints of an intermediate certificate or of the trust anchor are about a form of name that isn't processed here,
-    /// which is each one but dNSName and iPAddress. They are critical, or a certificate below has a name of that form.
+    /// which is each one but dNSName, iPAddress and directoryName, and a certificate below has a name of that form. Or those of
+    /// the trust anchor can't be read.
     UnsupportedConstraints,
-    /// There are more names and subtrees to compare than `Policy` allows.
+    /// There are more names and subtrees to compare, or more signatures to check, than `Policy` allows.
     TooMuchWork,
     /// The certificate of the server is one of a certification authority.
     LeafIsAuthority,

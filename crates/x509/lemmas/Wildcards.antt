@@ -3,14 +3,15 @@
 
 from Rattle.x509.specs.Names use
     after_dot, after_star, allows_wildcard, any_covers, any_exempt, any_spans, covers, is_host_name, is_named, is_public_suffix,
-    is_suffix_there, is_there, lower, matches_dns_name, names_cover, same_text, tails_match, wildcard_covers
+    is_open_below, is_there, lower, matches_dns_name, names_cover, same_text, tails_match, wildcard_covers
 from Rattle.x509.specs.Reading use Slice, ref
 from Rattle.x509.specs.WrittenNames use
-    CoversBy, HostName, In, IsNamedBy, IsPublicSuffix, MatchesException, Wildcard, Within, count_labels, dots, has_no_dot,
-    lowered
-from Rattle.x509.specs.Lemmas.Dots use dots_append, dots_same, no_dots, within_few
-from Rattle.x509.specs.Lemmas.Host use host_name-exact
+    CoversBy, HostName, In, IsNamedBy, IsPublicSuffix, IsStarred, MatchesException, Wildcard, Within, count_labels, dots,
+    has_no_dot, lowered
+from Rattle.x509.specs.Lemmas.Dots use dot-written, dots_append, dots_same, no_dots, within_few
+from Rattle.x509.specs.Lemmas.Host use host_name-exact, text-sound, text-written
 from Rattle.x509.specs.Lemmas.Matching use named-exact
+from Rattle.x509.specs.Lemmas.Stars use starred_text
 from Rattle.x509.specs.Lemmas.Steps use and_true, not_yes, same_truth
 from Rattle.x509.specs.Lemmas.Suffixes use is_suffix_text, rule_few
 from Rattle.x509.types use Certificate, Dns, GeneralName, Ip, Other, Policy
@@ -54,9 +55,59 @@ pub wildcard-below-suffix : (policy : Policy) (entry name : List ℕ) → IsBelo
     → HostName name → CoversBy policy entry name → ⊥
 wildcard-below-suffix policy entry name (tail, is, _) host (inl same) =
     no_star name (46 ∷ lowered tail) host (sym same ∙ is)
-wildcard-below-suffix policy entry name (tail, is, suffix) host (inr ((own, _, _, is_entry, _, _, _, _), (_, free))) =
+wildcard-below-suffix policy entry name (tail, is, suffix) host (inr ((own, _, _, is_entry, _, _, _, _), (_, _, above))) =
     let same : lowered tail ≡ lowered own = ap (drop 2) (sym is ∙ ap lowered is_entry) in
-    free own is_entry (is_suffix_text policy.suffixes.rules.now tail own same suffix)
+    (above own is_entry).0 (is_suffix_text policy.suffixes.rules.now tail own same suffix)
+
+-- Whatever the rules in a `Policy` are, and `suffix_rules` accepted them: if a certificate is for a name by an entry that isn't
+-- the name itself, the name isn't a public suffix, and neither is its parent, which is what follows its first label. The names
+-- right below the parent aren't public suffixes by a rule either.
+pub wildcard-serves : (policy : Policy) (entry name label parent : List ℕ) → CoversBy policy entry name
+    → (lowered entry ≡ lowered name → ⊥) → name ≡ label ++ (46 ∷ parent) → has_no_dot label
+    → (IsPublicSuffix policy.suffixes.rules.now name → ⊥)
+      × (IsPublicSuffix policy.suffixes.rules.now parent → ⊥)
+      × (IsStarred policy.suffixes.rules.now parent → ⊥)
+wildcard-serves policy entry name label parent (inl same) other _ _ = absurd (other same)
+wildcard-serves policy entry name label parent (inr ((tail, first, rest, is_entry, is_name, one, _, same), (_, free, above))) _ is none =
+    let rules = policy.suffixes.rules.now in
+    let twice : ◌≡◌ {A = Option Slice} (Some (ref rest)) (Some (ref parent)) =
+      sym (ap after_dot is_name ∙ dot-written first rest one) ∙ ap after_dot is ∙ dot-written label parent none in
+    let slices : ref rest ≡ ref parent = cc only twice in
+    let up : lowered parent ≡ lowered tail = sym (same ∙ ap (λ (s : Slice). lowered s.now) slices) in
+    (free, (λ listed. (above tail is_entry).0 (is_suffix_text rules parent tail up listed)),
+      λ starred. (above tail is_entry).1 (starred_text rules parent tail up starred))
+
+-- So a certificate for a public suffix, for a name right below one, or for one that is an exception to a rule with a star, has
+-- an entry that is this very name.
+pub suffix-by-itself : (policy : Policy) (c : Certificate) (name label parent : List ℕ) → is_named policy c name ≡ true
+    → name ≡ label ++ (46 ∷ parent) → has_no_dot label
+    → IsPublicSuffix policy.suffixes.rules.now name ⊎ IsPublicSuffix policy.suffixes.rules.now parent
+        ⊎ IsStarred policy.suffixes.rules.now parent
+    → (list : List GeneralName) × (entry : Slice) × (c.extensions.names ≡ Some list) × In (Dns entry) list
+      × (lowered entry.now ≡ lowered name)
+suffix-by-itself policy c name label parent h is none listed =
+    let (host, (list, entry, there, one, covered)) = (named-exact policy c name).0 h in
+    (list, entry, there, one, go entry.now covered)
+  where
+    go : (entry : List ℕ) → CoversBy policy entry name → lowered entry ≡ lowered name
+    go entry (inl same) = same
+    go entry (inr wild) = by (same_text entry name) refl
+      where
+        refuse : (lowered entry ≡ lowered name → ⊥) → ⊥
+        refuse other =
+            let it = wildcard-serves policy entry name label parent (inr wild) other is none in which it.0 it.1 it.2 listed
+          where
+            which : (IsPublicSuffix policy.suffixes.rules.now name → ⊥) → (IsPublicSuffix policy.suffixes.rules.now parent → ⊥)
+                → (IsStarred policy.suffixes.rules.now parent → ⊥)
+                → IsPublicSuffix policy.suffixes.rules.now name ⊎ IsPublicSuffix policy.suffixes.rules.now parent
+                  ⊎ IsStarred policy.suffixes.rules.now parent
+                → ⊥
+            which a _ _ (inl h) = a h
+            which _ b _ (inr (inl h)) = b h
+            which _ _ c (inr (inr h)) = c h
+        by : (t : Bool) → same_text entry name ≡ t → lowered entry ≡ lowered name
+        by true same = text-sound entry name same
+        by false differ = absurd (refuse (λ same. cc only (sym differ ∙ text-written entry name same)))
 
 -- A certificate with only such names is for no server with a host name.
 pub suffixes-only : (policy : Policy) (c : Certificate) (name : List ℕ)
@@ -75,25 +126,22 @@ suffixes-only policy c name below = go (is_named policy c name) refl
 
 -- Then only a name of one label is a public suffix, and a wildcard needs two after it in any case.
 same_cover : (pattern name : List ℕ)
-    → (not (is_suffix_there [] (after_dot name)) && wildcard_covers pattern name) ≡ wildcard_covers pattern name
+    → ((not (is_public_suffix [] name) && is_open_below [] (after_dot name)) && wildcard_covers pattern name)
+      ≡ wildcard_covers pattern name
 unfolding wildcard_covers is_public_suffix
-same_cover pattern name = go (after_dot name)
+same_cover pattern name = go (after_star pattern) (after_dot name)
   where
     either : (tail : Option Slice) (parent : Slice) (t : Bool) → is_there (after_dot parent.now) ≡ t
-        → (t && tails_match tail (Some parent)) ≡ tails_match tail (Some parent)
+        → ((not (not t) && true) && tails_match tail (Some parent)) ≡ tails_match tail (Some parent)
     either None parent true _ = refl
     either None parent false _ = refl
     either (Some tail) parent true _ = refl
     either (Some tail) parent false is = sym (ap (λ t. t && same_text tail.now parent.now) is)
-    twice : (b : Bool) → not (not b) ≡ b
-    twice true = refl
-    twice false = refl
-    go : (parent : Option Slice)
-        → (not (is_suffix_there [] parent) && tails_match (after_star pattern) parent) ≡ tails_match (after_star pattern) parent
-    go None = refl
-    go (Some parent) =
-        ap (λ t. t && tails_match (after_star pattern) (Some parent)) (twice (is_there (after_dot parent.now)))
-          ∙ either (after_star pattern) parent (is_there (after_dot parent.now)) refl
+    go : (tail parent : Option Slice)
+        → ((not (not (is_there parent)) && is_open_below [] parent) && tails_match tail parent) ≡ tails_match tail parent
+    go None None = refl
+    go (Some _) None = refl
+    go tail (Some parent) = either tail parent (is_there (after_dot parent.now)) refl
 
 pub no-rules : (policy : Policy) (c : Certificate) (name : List ℕ) → policy.wildcards ≡ true
     → policy.suffixes.rules.now ≡ [] → is_named policy c name ≡ matches_dns_name c name
@@ -101,9 +149,11 @@ unfolding is_named matches_dns_name allows_wildcard
 no-rules policy c name set none = ap (λ b. is_host_name name && b) (whole_ c.extensions.names)
   where
     allowed : Bool
-    allowed = policy.wildcards && not (is_suffix_there policy.suffixes.rules.now (after_dot name))
-    plain : allowed ≡ not (is_suffix_there [] (after_dot name))
-    plain = λ i. set i && not (is_suffix_there (none i) (after_dot name))
+    allowed =
+        policy.wildcards
+          && (not (is_public_suffix policy.suffixes.rules.now name) && is_open_below policy.suffixes.rules.now (after_dot name))
+    plain : allowed ≡ (not (is_public_suffix [] name) && is_open_below [] (after_dot name))
+    plain = λ i. set i && (not (is_public_suffix (none i) name) && is_open_below (none i) (after_dot name))
     one : (entry : GeneralName) → covers allowed entry name ≡ covers true entry name
     one (Dns pattern) =
         ap (λ b. same_text pattern.now name || b)

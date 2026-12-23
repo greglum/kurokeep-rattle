@@ -1,0 +1,344 @@
+-- The bounds on what one call of `validate_chain` costs. `Checks.antt` in `specs` says what is counted.
+
+from Rattle.x509.specs.Anchors use any_anchor, check_anchor_names, check_limits, check_use, is_from, is_ok
+from Rattle.x509.specs.Chain use check_authority, check_leaf, check_step, counted
+from Rattle.x509.specs.Checks use
+    Cost, any_checks, anchors_cost, asked_by, asks, climb_checks, costs, entries_bytes, entries_of, entry_size, base_size, if_started,
+    limits_cost, name_bytes, pair_bytes, pairs, read_cost, sent_by_all, sent_cost, shorter, signature_checks, sizes, sum_of,
+    top_checks, trees_bytes, trusted_by_all, trusted_cost, value_cost
+from Rattle.x509.specs.Constraints use constraints
+from Rattle.x509.specs.Reading use Slice, same_bytes
+from Rattle.x509.specs.Work use
+    all_names, all_signers, all_trees, count_names, count_signatures, count_signers, count_trees, has_few_signatures, is_within, load_of,
+    trees_in, trees_of
+from Rattle.x509.specs.Lemmas.Steps use and_true
+from Rattle.x509.specs.Lemmas.Work use few-exact, within-exact
+from Rattle.x509.types use Anchor, Certificate, Constraints, GeneralName, Limits, Load, Policy, ServerName, Subtree
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Numbers
+
+either : (b : Bool) (x y most : ℕ) → (b ≡ true → x ≤ most) → (b ≡ false → y ≤ most) → cond b x y ≤ most
+either true x y most yes_ no_ = yes_ refl
+either false x y most yes_ no_ = no_ refl
+
+none : (n : ℕ) → 0 ≤ n
+none n = omega
+
+next : (t a : ℕ) → suc t * a ≡ a + t * a
+next t a = grind
+
+apart : (a b n : ℕ) → (a + b) * n ≡ a * n + b * n
+apart zero b n = grind
+apart (suc a) b n =
+    let one = apart a b n in
+    let same : suc a + b ≡ suc (a + b) = omega in
+    let left : (suc a + b) * n ≡ n + (a + b) * n = ap (λ m. m * n) same ∙ next (a + b) n in
+    let right = next a n in omega only (one, left, right)
+
+more : (t a b : ℕ) → a ≤ b → t * a ≤ t * b
+more zero a b h = omega
+more (suc t) a b h =
+    let one = more t a b h in let left = next t a in let right = next t b in omega only (one, left, right, h)
+
+both : (t a b : ℕ) → t * (a + b) ≡ t * a + t * b
+both zero a b = omega
+both (suc t) a b =
+    let one = both t a b in let x = next t (a + b) in let y = next t a in let z = next t b in omega only (one, x, y, z)
+
+wider : (a b n : ℕ) → a ≤ b → a * n ≤ b * n
+wider zero b n h = grind
+wider (suc a) zero n h = absurd (omega only h)
+wider (suc a) (suc b) n h =
+    let one = wider a b n (omega only h) in let x = next a n in let y = next b n in omega only (one, x, y)
+
+-- ---- Checks of a signature
+
+any-few : (anchors : List Anchor) (top : Certificate) (now below : ℕ) (leaf : Certificate) (between : List Certificate) (load : Load)
+    → any_checks anchors top now below leaf between load ≤ count_signers anchors top
+any-few [] top now below leaf between load = none 0
+any-few (anchor ∷ rest) top now below leaf between load =
+    let later = any-few rest top now below leaf between load in
+    let R = any_checks rest top now below leaf between load in
+    let S = count_signers rest top in
+    let one = either (is_from anchor top && is_ok (check_anchor_names anchor.limits leaf between load)) 0 R S (λ _. none S) (λ _. later) in
+    either (is_ok (check_limits anchor.limits now below)) _ R (asks anchor top + S) (λ _. omega only one) (λ _. omega only later)
+
+top-few : (anchors : List Anchor) (top : Certificate) (now below : ℕ) (leaf : Certificate) (between : List Certificate) (load : Load)
+    → top_checks anchors top now below leaf between load ≤ count_signers anchors top
+top-few [] top now below leaf between load = none 0
+top-few (anchor ∷ rest) top now below leaf between load =
+    let later = top-few rest top now below leaf between load in
+    let S = count_signers rest top in
+    let one = either (is_from anchor top && is_ok (check_use anchor now below leaf between load)) 0
+          (top_checks rest top now below leaf between load) S (λ _. none S) (λ _. later) in
+    omega only one
+
+climb-few : (list : List Certificate) (child : Certificate) (anchors : List Anchor) (now below : ℕ) (leaf : Certificate)
+    (seen : List Certificate) (load : Load)
+    → climb_checks list child anchors now below leaf seen load ≤ length list + count_signers anchors child + all_signers anchors list
+climb-few [] child anchors now below leaf seen load =
+    let top = top-few anchors child now below leaf seen load in omega only top
+climb-few (ca ∷ rest) child anchors now below leaf seen load =
+    let any = any-few anchors child now below leaf seen load in
+    let later = climb-few rest ca anchors now (below + counted ca) leaf (seen ++ [ ca ]) load in
+    let M = length rest + count_signers anchors ca + all_signers anchors rest in
+    let on = cond (is_ok (check_step child ca now below leaf seen))
+          (climb_checks rest ca anchors now (below + counted ca) leaf (seen ++ [ ca ]) load) 0 in
+    let go : on ≤ M = either (is_ok (check_step child ca now below leaf seen))
+          (climb_checks rest ca anchors now (below + counted ca) leaf (seen ++ [ ca ]) load) 0 M (λ _. later) (λ _. none M) in
+    let up = either (any_anchor anchors child now below leaf seen load) 0 (1 + on) (1 + M) (λ _. none (1 + M)) (λ _. omega only go) in
+    omega only (any, up)
+
+-- What comes after the first questions may use their answers.
+started : (leaf : Certificate) (list : List Certificate) (anchors : List Anchor) (now : ℕ) (server : ServerName) (policy : Policy)
+    (count most : ℕ)
+    → (has_few_signatures leaf list anchors policy.signatures ≡ true → is_within (load_of leaf list policy.work) 0 ≡ true → count ≤ most)
+    → if_started leaf list anchors now server policy count ≤ most
+started leaf list anchors now server policy count most h =
+    either (ltb (length list) policy.most) _ 0 most
+      (λ _. either (has_few_signatures leaf list anchors policy.signatures) _ 0 most
+        (λ few. either (is_within (load_of leaf list policy.work) 0) _ 0 most
+          (λ within. either (is_ok (check_leaf leaf now server policy)) count 0 most (λ _. h few within) (λ _. none most))
+          (λ _. none most))
+        (λ _. none most))
+      (λ _. none most)
+
+-- One call checks no more signatures than the policy says.
+pub checks-few : (leaf : Certificate) (list : List Certificate) (anchors : List Anchor) (now : ℕ) (server : ServerName)
+    (policy : Policy) → policy.signatures < 4294967296 → signature_checks leaf list anchors now server policy ≤ policy.signatures
+checks-few leaf list anchors now server policy small =
+    started leaf list anchors now server policy _ policy.signatures
+      (λ few _.
+        let most : count_signatures leaf list anchors ≤ policy.signatures = (few-exact leaf list anchors policy small).0 few in
+        let all_ = climb-few list leaf anchors now 0 leaf [] (load_of leaf list policy.work) in
+        omega only (most, all_))
+
+-- ---- Comparisons
+
+-- What a list of constraints costs for one certificate is at most this for each subtree.
+abbrev pub Sized : Cost → (Certificate → ℕ) → Type 0
+Sized cost size = (it : Constraints) (c : Certificate) → cost it c ≤ count_trees it * size c
+
+costs-few : (cost : Cost) (size : Certificate → ℕ) → Sized cost size → (it : Constraints) (list : List Certificate)
+    → costs cost it list ≤ count_trees it * sum_of size list
+costs-few cost size sized it [] = none _
+costs-few cost size sized it (c ∷ rest) =
+    let one = sized it c in
+    let later = costs-few cost size sized it rest in
+    let sum = both (count_trees it) (size c) (sum_of size rest) in
+    omega only (one, later, sum)
+
+below-few : (cost : Cost) (size : Certificate → ℕ) → Sized cost size → (it : Constraints) (leaf : Certificate)
+    (between : List Certificate) (most : ℕ) → size leaf + sum_of size between ≤ most
+    → cost it leaf + costs cost it between ≤ count_trees it * most
+below-few cost size sized it leaf between most fits =
+    let one = sized it leaf in
+    let later = costs-few cost size sized it between in
+    let sum = both (count_trees it) (size leaf) (sum_of size between) in
+    let up = more (count_trees it) (size leaf + sum_of size between) most fits in
+    omega only (one, later, sum, up)
+
+asked-few : (cost : Cost) (size : Certificate → ℕ) → Sized cost size → (o : Option Constraints) (leaf : Certificate)
+    (between : List Certificate) (most : ℕ) → size leaf + sum_of size between ≤ most
+    → asked_by cost o leaf between ≤ trees_in o * most
+asked-few cost size sized None leaf between most fits = none _
+asked-few cost size sized (Some it) leaf between most fits = below-few cost size sized it leaf between most fits
+
+sum-end : (size : Certificate → ℕ) (list : List Certificate) (c : Certificate) → sum_of size (list ++ [ c ]) ≡ sum_of size list + size c
+sum-end size [] c = omega
+sum-end size (x ∷ xs) c = let later = sum-end size xs c in omega only later
+
+sent-few : (cost : Cost) (size : Certificate → ℕ) → Sized cost size
+    → (list : List Certificate) (child : Certificate) (anchors : List Anchor) (now below : ℕ) (leaf : Certificate)
+      (seen : List Certificate) (load : Load) (most : ℕ) → size leaf + sum_of size seen + sum_of size list ≤ most
+    → sent_cost cost list child anchors now below leaf seen load ≤ all_trees list * most
+sent-few cost size sized [] child anchors now below leaf seen load most fits = none _
+sent-few cost size sized (ca ∷ rest) child anchors now below leaf seen load most fits =
+    let T = trees_of ca * most in
+    let L = all_trees rest * most in
+    let end = sum-end size seen ca in
+    let later = sent-few cost size sized rest ca anchors now (below + counted ca) leaf (seen ++ [ ca ]) load most
+          (omega only (fits, end)) in
+    let here = asked-few cost size sized ca.extensions.name_constraints leaf seen most (omega only fits) in
+    let one = either (same_bytes child.body.issuer.now ca.body.subject.now && is_ok (check_authority ca now below))
+          (asked_by cost ca.extensions.name_constraints leaf seen) 0 T (λ _. here) (λ _. none T) in
+    let two = either (is_ok (check_step child ca now below leaf seen))
+          (sent_cost cost rest ca anchors now (below + counted ca) leaf (seen ++ [ ca ]) load) 0 L (λ _. later) (λ _. none L) in
+    let step = cond (same_bytes child.body.issuer.now ca.body.subject.now && is_ok (check_authority ca now below))
+          (asked_by cost ca.extensions.name_constraints leaf seen) 0 in
+    let on = cond (is_ok (check_step child ca now below leaf seen))
+          (sent_cost cost rest ca anchors now (below + counted ca) leaf (seen ++ [ ca ]) load) 0 in
+    let sum = apart (trees_of ca) (all_trees rest) most in
+    let here_or_not = either (any_anchor anchors child now below leaf seen load) 0 (step + on) (T + L) (λ _. none (T + L)) (λ _. omega only (one, two)) in
+    omega only (here_or_not, sum)
+
+-- The constraints of one anchor cost no more than all the names and subtrees may.
+abbrev Room : Load → (most limit : ℕ) → Type 0
+Room load most limit = (trees : ℕ) → is_within load trees ≡ true → trees * most ≤ limit
+
+limits-few : (cost : Cost) (size : Certificate → ℕ) → Sized cost size → (o : Option Limits) (leaf : Certificate)
+    (between : List Certificate) (load : Load) (most limit : ℕ) → size leaf + sum_of size between ≤ most → Room load most limit
+    → limits_cost cost o leaf between load ≤ limit
+limits-few cost size sized None leaf between load most limit fits room = none _
+limits-few cost size sized (Some limits) leaf between load most limit fits room = value limits.constraints
+  where
+    read_ : (o : Option Constraints) → read_cost cost o leaf between load ≤ limit
+    read_ None = none _
+    read_ (Some it) =
+        either (is_within load (count_trees it)) _ 0 limit
+          (λ within. let a = room (count_trees it) within in let b = below-few cost size sized it leaf between most fits in omega only (a, b))
+          (λ _. none limit)
+    value : (o : Option Slice) → value_cost cost o leaf between load ≤ limit
+    value None = none _
+    value (Some bytes) = read_ (constraints bytes.now)
+
+from_name : (anchor : Anchor) (top : Certificate) → is_from anchor top ≡ true
+    → same_bytes anchor.name.now top.body.issuer.now ≡ true
+unfolding is_from
+from_name anchor top h = (and_true _ _ h).0
+
+anchors-few : (cost : Cost) (size : Certificate → ℕ) → Sized cost size
+    → (anchors : List Anchor) (top : Certificate) (now below : ℕ) (leaf : Certificate) (between : List Certificate) (load : Load)
+      (most limit : ℕ) → size leaf + sum_of size between ≤ most → Room load most limit
+    → anchors_cost cost anchors top now below leaf between load ≤ count_signers anchors top * limit
+anchors-few cost size sized [] top now below leaf between load most limit fits room = none _
+anchors-few cost size sized (anchor ∷ rest) top now below leaf between load most limit fits room =
+    let later = anchors-few cost size sized rest top now below leaf between load most limit fits room in
+    let here = limits-few cost size sized anchor.limits leaf between load most limit fits room in
+    let R = anchors_cost cost rest top now below leaf between load in
+    let S = count_signers rest top * limit in
+    let after = either (is_ok (check_anchor_names anchor.limits leaf between load)) 0 R S (λ _. none S) (λ _. later) in
+    let sum = apart (asks anchor top) (count_signers rest top) limit in
+    either (is_from anchor top && is_ok (check_limits anchor.limits now below)) _ R (count_signers (anchor ∷ rest) top * limit)
+      (λ h.
+        let one = signer anchor top (and_true _ _ h).0 in
+        let once : asks anchor top * limit ≡ limit = ap (λ n. n * limit) one ∙ single limit in
+        omega only (here, after, sum, once))
+      (λ _. omega only (later, sum))
+  where
+    single : (n : ℕ) → 1 * n ≡ n
+    single n = grind
+    signer : (anchor : Anchor) (top : Certificate) → is_from anchor top ≡ true → asks anchor top ≡ 1
+    signer anchor top h = ap (λ t. cond t 1 0) (from_name anchor top h)
+
+trusted-few : (cost : Cost) (size : Certificate → ℕ) → Sized cost size
+    → (list : List Certificate) (child : Certificate) (anchors : List Anchor) (now below : ℕ) (leaf : Certificate)
+      (seen : List Certificate) (load : Load) (most limit : ℕ) → size leaf + sum_of size seen + sum_of size list ≤ most
+    → Room load most limit
+    → trusted_cost cost list child anchors now below leaf seen load ≤ (count_signers anchors child + all_signers anchors list) * limit
+trusted-few cost size sized [] child anchors now below leaf seen load most limit fits room =
+    let here = anchors-few cost size sized anchors child now below leaf seen load most limit (omega only fits) room in
+    let sum = apart (count_signers anchors child) 0 limit in
+    omega only (here, sum)
+trusted-few cost size sized (ca ∷ rest) child anchors now below leaf seen load most limit fits room =
+    let here = anchors-few cost size sized anchors child now below leaf seen load most limit (omega only fits) room in
+    let end = sum-end size seen ca in
+    let later = trusted-few cost size sized rest ca anchors now (below + counted ca) leaf (seen ++ [ ca ]) load most limit
+          (omega only (fits, end)) room in
+    let M = (count_signers anchors ca + all_signers anchors rest) * limit in
+    let step = either (is_ok (check_step child ca now below leaf seen))
+          (trusted_cost cost rest ca anchors now (below + counted ca) leaf (seen ++ [ ca ]) load) 0 M (λ _. later) (λ _. none M) in
+    let on = cond (is_ok (check_step child ca now below leaf seen))
+          (trusted_cost cost rest ca anchors now (below + counted ca) leaf (seen ++ [ ca ]) load) 0 in
+    let up = either (any_anchor anchors child now below leaf seen load) 0 on M (λ _. none M) (λ _. step) in
+    let sum = apart (count_signers anchors child) (count_signers anchors ca + all_signers anchors rest) limit in
+    omega only (here, up, sum)
+
+-- ---- Pairs of a name and a subtree
+
+names-all : (list : List Certificate) → sum_of count_names list ≡ all_names list
+names-all [] = refl
+names-all (c ∷ rest) = ap (λ n. count_names c + n) (names-all rest)
+
+pairs-sized : Sized pairs count_names
+pairs-sized it c = omega
+
+swapped : (a b : ℕ) → a * b ≡ b * a
+swapped a b = grind
+
+-- What the policy allows is enough for all the names and so many subtrees.
+room : (leaf : Certificate) (list : List Certificate) (policy : Policy) → policy.work < 4294967296 → (trees : ℕ)
+    → is_within (load_of leaf list policy.work) trees ≡ true
+    → (all_trees list + trees) * (count_names leaf + all_names list) ≤ policy.work
+room leaf list policy small trees h =
+    subst (λ n. n ≤ policy.work) (swapped (count_names leaf + all_names list) (all_trees list + trees))
+      ((within-exact leaf list policy trees small).0 h)
+
+-- For the constraints of all the certificates that were sent, one call compares no more pairs of a name and a subtree than the policy
+-- says.
+pub pairs-few : (leaf : Certificate) (list : List Certificate) (anchors : List Anchor) (now : ℕ) (server : ServerName)
+    (policy : Policy) → policy.work < 4294967296 → sent_by_all pairs leaf list anchors now server policy ≤ policy.work
+pairs-few leaf list anchors now server policy small =
+    started leaf list anchors now server policy _ policy.work
+      (λ _ within.
+        let N = count_names leaf + all_names list in
+        let same = names-all list in
+        let all_ = sent-few pairs count_names pairs-sized list leaf anchors now 0 leaf [] (load_of leaf list policy.work) N
+              (omega only same) in
+        let most = room leaf list policy small 0 within in
+        let sum = apart (all_trees list) 0 N in
+        omega only (all_, most, sum))
+
+-- For those of the trust anchors, it is as many for each check of a signature at most.
+pub anchor_pairs-few : (leaf : Certificate) (list : List Certificate) (anchors : List Anchor) (now : ℕ) (server : ServerName)
+    (policy : Policy) → policy.work < 4294967296 → policy.signatures < 4294967296
+    → trusted_by_all pairs leaf list anchors now server policy ≤ policy.signatures * policy.work
+anchor_pairs-few leaf list anchors now server policy small also =
+    started leaf list anchors now server policy _ (policy.signatures * policy.work)
+      (λ few _.
+        let N = count_names leaf + all_names list in
+        let same = names-all list in
+        let all_ = trusted-few pairs count_names pairs-sized list leaf anchors now 0 leaf [] (load_of leaf list policy.work) N policy.work
+              (omega only same)
+              (λ trees h.
+                let most = room leaf list policy small trees h in
+                let sum = apart (all_trees list) trees N in
+                omega only (most, sum)) in
+        let few : count_signatures leaf list anchors ≤ policy.signatures = (few-exact leaf list anchors policy also).0 few in
+        let up = wider (count_signers anchors leaf + all_signers anchors list) policy.signatures policy.work (omega only few) in
+        omega only (all_, up))
+
+-- ---- Bytes
+
+shorter-first : (a b : ℕ) → shorter a b ≤ a
+shorter-first a b = either (leb a b) a b a (λ _. omega) (λ h. grind only h)
+
+shorter-last : (a b : ℕ) → shorter a b ≤ b
+shorter-last a b = either (leb a b) a b b (λ h. grind only h) (λ _. omega)
+
+entries-few : (base : ℕ) (list : List GeneralName) → entries_bytes base list ≤ sizes list
+entries-few base [] = none _
+entries-few base (entry ∷ rest) =
+    let one = shorter-last base (entry_size entry) in let later = entries-few base rest in omega only (one, later)
+
+trees-few : (trees : List Subtree) (c : Certificate) → trees_bytes trees c ≤ length trees * name_bytes c
+trees-few [] c = none _
+trees-few (tree ∷ rest) c =
+    let later = trees-few rest c in
+    let one = shorter-last (base_size tree) (length c.body.subject.now) in
+    let two = entries-few (base_size tree) (entries_of c.extensions.names) in
+    let sum : length (tree ∷ rest) * name_bytes c ≡ name_bytes c + length rest * name_bytes c = next (length rest) (name_bytes c) in
+    omega only (later, one, two, sum)
+
+-- For one certificate, no more bytes are compared than its names have, for each subtree.
+pub bytes-sized : (it : Constraints) (c : Certificate) → pair_bytes it c ≤ count_trees it * name_bytes c
+bytes-sized it c =
+    let one = trees-few it.permitted c in
+    let two = trees-few it.excluded c in
+    let sum = apart (length it.permitted) (length it.excluded) (name_bytes c) in
+    omega only (one, two, sum)
+
+-- And in one call no more than all the names have, for each subtree of the certificates that were sent.
+pub bytes-few : (leaf : Certificate) (list : List Certificate) (anchors : List Anchor) (now : ℕ) (server : ServerName) (policy : Policy)
+    → sent_by_all pair_bytes leaf list anchors now server policy ≤ all_trees list * (name_bytes leaf + sum_of name_bytes list)
+bytes-few leaf list anchors now server policy =
+    started leaf list anchors now server policy _ (all_trees list * (name_bytes leaf + sum_of name_bytes list))
+      (λ _ _.
+        sent-few pair_bytes name_bytes bytes-sized list leaf anchors now 0 leaf [] (load_of leaf list policy.work)
+          (name_bytes leaf + sum_of name_bytes list) (omega only (none 0)))

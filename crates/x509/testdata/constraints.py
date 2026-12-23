@@ -127,17 +127,19 @@ def constraints(folder: Path, pool: dict[str, bytes]) -> list[dict]:
     under("network_for_names", one, OK, "A name isn't an iPAddress.", [ten])
     case("for_addresses", [all_, free], OK, "And an address isn't a dNSName.", **v4)
 
-    # The forms that aren't processed.
-    under("mail_critical", one, NEVER, "rfc822Name isn't processed.", [mail("example.com")])
-    under("mail_critical_excluded", one, NEVER, "The same, excluded, beside a dNSName that is fine.", [host("example.com")], [mail("example.com")])
+    # The forms that aren't processed count only if a certificate below has one, critical or not.
+    strict = under("mail_critical", one, OK, "rfc822Name isn't processed, and none is there.", [mail("example.com")])
+    case("mail_critical_there", [with_mail, strict], NEVER, "One is there.")
+    under("mail_critical_excluded", one, OK, "The same, excluded, beside a dNSName that is fine.", [host("example.com")], [mail("example.com")])
     soft = under("mail_not_critical", one, OK, "No certificate below has one.", [mail("example.com")], critical=b"")
     case("mail_not_critical_there", [with_mail, soft], NEVER, "The certificate of the server has one.")
     urls = under("uri_not_critical_there", with_uri, NEVER, "The same for uniformResourceIdentifier.", None, [uri("example.org")], critical=b"")
     case("uri_not_critical", [with_mail, urls], OK, "Another form is there.")
-    people = under("directory_not_critical", one, NEVER, "The subject is a directoryName.", [directory], critical=b"")
+    people = under("directory_not_critical", one, OK, "The subject is the one that is permitted.", [directory], critical=b"")
     case("directory_not_critical_no_subject", [nobody, people], OK, "The subject is empty.")
-    case("directory_not_critical_in_names", [with_name, people], NEVER, "The subject is empty, and subjectAltName has one.")
-    under("mail_and_forbidden", one, NEVER, "The form is looked at first.", [mail("example.com"), host("example.org")])
+    case("directory_not_critical_in_names", [with_name, people], OK, "The subject is empty, and subjectAltName has it.")
+    both_forms = under("mail_and_forbidden", one, NO, "No rfc822Name is there, and the dNSName isn't permitted.", [mail("example.com"), host("example.org")])
+    case("mail_and_forbidden_there", [with_mail, both_forms], NEVER, "The form is looked at first.")
 
     # More than one certificate between. "n int" is the lower one here.
     def lower(ident, *more, subject="n int", key=middle):
@@ -163,8 +165,8 @@ def constraints(folder: Path, pool: dict[str, bytes]) -> list[dict]:
     add("n-again", "n int", middle, "n int", middle, [*ca, named])
     case("of_self_issued", [one, "n-again", free], OK, "A self-issued certificate may have any name (section 6.1.3).")
     case("of_self_issued_leaf", [itself, part], NO, "But not the last one.")
-    case("mail_of_authority", [one, plain, upper("mail", limits([mail("example.com")], critical=b""))], NEVER,
-         "The lower one has no subjectAltName, so its subject might have an address.")
+    case("mail_of_authority", [one, plain, upper("mail", limits([mail("example.com")], critical=b""))], OK,
+         "The lower one has no subjectAltName, and no emailAddress in its subject.")
 
     # Trust anchors.
     def anchor(ident, *more):
@@ -177,24 +179,26 @@ def constraints(folder: Path, pool: dict[str, bytes]) -> list[dict]:
     case("anchor_excluded", [one, "n-int"], NO, "It excludes it.", anchor("not-com", limits(None, [host("example.com")])))
     case("anchor_far", [one, plain, "n-high-com"], NO, "It counts for all below.", root_org)
     case("anchor_and_authority", [one, free], NO, "Only the certificate between permits it.", root_org)
-    case("anchor_mail", [one, "n-int"], NEVER, "rfc822Name isn't processed.", anchor("mail", limits([mail("example.com")])))
-    case("anchor_mail_not_critical", [one, "n-int"], NEVER, "A subject might have an address.",
+    case("anchor_mail", [one, "n-int"], OK, "rfc822Name isn't processed, and none is there.", anchor("mail", limits([mail("example.com")])))
+    case("anchor_mail_there", [with_mail, "n-int"], NEVER, "One is there.", "n-root-mail")
+    case("anchor_mail_not_critical", [one, "n-int"], OK, "The same, not critical.",
          anchor("mail-too", limits([host("example.com"), mail("example.com")], critical=b"")))
     case("anchor_second", [one, "n-int"], OK, "The second anchor permits it.", root_org, root_com)
-    case("anchor_both_other", [one, "n-int"], NO, "The error is that of the first one.", root_org, "n-root-mail")
+    case("anchor_both_other", [with_mail, "n-int"], NO, "The error is that of the first one.", root_org, "n-root-mail")
     case("anchor_of_leaf", ["n-direct"], NO, "Nothing is between.", root_org)
     add("n-direct", "n root", root, "n leaf", leaf, [names(mine), *good])
 
-    # The limit for the work: the names of all certificates, times the subtrees of all of them and of the anchor.
+    # The limit for the work: the names of all certificates, times the subtrees of all of them and of the anchor. The subject of each
+    # certificate counts as a name.
     both = add("n-two-trees", "n root", root, "n int", middle, [*ca, limits([host("example.com")], [host("example.org")])])
-    case("work", [one, both], OK, "One name and two subtrees.", work=2)
-    case("work_over", [one, both], WORK, "One less.", work=1)
-    case("work_two_names", [two, "n-permitted-two"], WORK, "Two names and two subtrees.", work=3)
-    case("work_two_names_enough", [two, "n-permitted-two"], OK, "The same.", work=4)
-    case("work_of_authority", [one, "n-named"], WORK, "The names of the certificates between count.", work=1)
+    case("work", [one, both], OK, "Three names, one of them in subjectAltName, and two subtrees.", work=6)
+    case("work_over", [one, both], WORK, "One less.", work=5)
+    case("work_two_names", [two, "n-permitted-two"], WORK, "Four names and two subtrees.", work=7)
+    case("work_two_names_enough", [two, "n-permitted-two"], OK, "The same.", work=8)
+    case("work_of_authority", [one, "n-named"], WORK, "The names of the certificates between count: four, and one subtree.", work=3)
     case("work_none", [one, "n-int"], OK, "There are no subtrees.", work=0)
-    case("work_with_anchor", [one, both], OK, "Two subtrees, and one of the anchor.", root_com, work=3)
-    case("work_with_anchor_over", [one, both], WORK, "One less.", root_com, work=2)
-    case("work_second_anchor", [one, both], OK, "The second anchor has no subtrees.", root_com, "n-root", work=2)
-    case("work_of_what_is_not_used", [one, "n-int", both], WORK, "What was sent above the anchor counts too.", work=1)
+    case("work_with_anchor", [one, both], OK, "Two subtrees, and one of the anchor.", root_com, work=9)
+    case("work_with_anchor_over", [one, both], WORK, "One less.", root_com, work=8)
+    case("work_second_anchor", [one, both], OK, "The second anchor has no subtrees.", root_com, "n-root", work=6)
+    case("work_of_what_is_not_used", [one, "n-int", both], WORK, "What was sent above the anchor counts too: four names and two subtrees.", work=7)
     return out

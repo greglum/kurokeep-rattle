@@ -5,9 +5,9 @@ from Rattle.der.specs.Elements use Element, Tlv, encode_tlv
 from Rattle.der.specs.Lemmas.Reading use element_reads, element_size
 from Rattle.der.specs.Ordering use AllElements, SetOf, is_ascending, joined
 from Rattle.x509.specs.Directory use
-    any_element, apart_from, are_apart, attribute, attributes, bytes_of, ends, in_a_row, in_order, is_name, is_read, name,
+    any_element, apart_from, are_apart, attribute, attributes, bytes_of, ends, in_a_row, in_order, is_name, is_read, is_short, name,
     relative, relatives, set_of
-from Rattle.x509.specs.Lists use Listed, all
+from Rattle.x509.specs.Lists use Listed, all, many
 from Rattle.x509.specs.Reading use
     Slice, algorithm_parts, element, ends_after, identifier, is_empty, raw, read, ref, same_bytes, then, whole
 from Rattle.x509.specs.Strings use is_value
@@ -19,7 +19,7 @@ from Rattle.x509.specs.Lemmas.Fields use
     fits, fits_after, fits_alone, fits_before, raw-sound, raw-written, resized, whole-is, whole-written
 from Rattle.x509.specs.Lemmas.Lists use
     ItemLong, ItemSound, ItemWritten, all-written, all_empty, all_next, all_none, many-sound, shrinks
-from Rattle.x509.specs.Lemmas.Steps use and_true, cond_some, cond_yes, empty_is, then_is, then_some
+from Rattle.x509.specs.Lemmas.Steps use and_true, at_most_is, at_most_yes, cond_some, cond_yes, empty_is, then_is, then_some
 from Rattle.x509.specs.Lemmas.Strings use value-sound, value-written
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
@@ -188,6 +188,28 @@ pub read_empty : {A : Type 0} (item : List ℕ → Option (A × Slice)) (input :
     → is_read (all item input) ≡ true
 read_empty item input none = ap is_read (all_empty item input none)
 
+-- The same if the elements are counted, and there are 32 before.
+pub short_full : (input : List ℕ) (before : ℕ) → 1 ≤ length input → before ≡ 32 → is_short before (all relative input) ≡ false
+short_full [] before some _ = absurd (omega only some)
+short_full (x ∷ xs) before _ is = go (relative (x ∷ xs))
+  where
+    go : (o : Option (Slice × Slice))
+        → is_short before (then o (λ it. then (many relative it.1.now (length xs)) (λ more. Some (it.0 ∷ more)))) ≡ false
+    go None = refl
+    go (Some it) = more (many relative it.1.now (length xs))
+      where
+        more : (o : Option (List Slice)) → is_short before (then o (λ more. Some (it.0 ∷ more))) ≡ false
+        more None = refl
+        more (Some list) = grind only is
+
+pub short_none : (input : List ℕ) (before : ℕ) → 1 ≤ length input → relative input ≡ None
+    → is_short before (all relative input) ≡ false
+short_none input before some none = ap (is_short before) (all_none relative input some none)
+
+pub short_empty : (input : List ℕ) (before : ℕ) → length input < 1 → before ≤ 32 → is_short before (all relative input) ≡ true
+short_empty input before none few =
+    ap (is_short before) (all_empty relative input none) ∙ at_most_yes (before + 0) 32 (omega only few)
+
 -- ---- SET OF
 
 abbrev pub IsAny : List ℕ → Slice → Type 0
@@ -338,31 +360,47 @@ pub relative-long : (bytes : List ℕ) (content : Slice) → IsRelative bytes co
 relative-long bytes content (_, _, _, _, is) =
     let one = element_size 0x31 content.now in let same = ap length is in omega only (one, same)
 
+-- One more is counted.
+pub short_step : (input : List ℕ) (it : Slice × Slice) (before : ℕ) → 1 ≤ length input → relative input ≡ Some it
+    → is_short before (all relative input) ≡ is_short (before + 1) (all relative it.1.now)
+short_step input it before some found =
+    ap (is_short before) (all_next relative (shrinks IsRelative relative relative-sound relative-long) input it some found)
+      ∙ go (all relative it.1.now)
+  where
+    go : (o : Option (List Slice)) → is_short before (then o (λ more. Some (it.0 ∷ more))) ≡ is_short (before + 1) o
+    go None = refl
+    go (Some list) = let same : before + length (it.0 ∷ list) ≡ before + 1 + length list = omega in ap (λ n. leb n 32) same
+
+short-is : (o : Option (List Slice)) → is_short 0 o ≡ true → (list : List Slice) × (o ≡ Some list) × (length list ≤ 32)
+short-is None h = absurd (cc only h)
+short-is (Some list) h = let few = at_most_is (0 + length list) 32 h in (list, refl, omega only few)
+
 pub name-sound : (input : List ℕ) (it : Slice × Slice) → name input ≡ Some it
     → IsName it.0.now × (input ≡ it.0.now ++ it.1.now)
 unfolding name relatives raw
 name-sound input it h =
     let a = then_some (read 0x30 input) _ it h in
     let b = cond_first (relatives a.0.0.now) (raw 0x30 input) it a.2 in
-    let list = read-is (all relative a.0.0.now) b.0 in
+    let list = short-is (all relative a.0.0.now) b.0 in
     let made : raw 0x30 input ≡ Some (ref (encode_tlv 0x30 a.0.0.now), a.0.1) = then_is (read 0x30 input) _ a.0 a.1 in
     let same : ◌≡◌ {A = Slice × Slice} (ref (encode_tlv 0x30 a.0.0.now), a.0.1) it = cc only (sym made ∙ b.1) in
     subst (λ (it : Slice × Slice). IsName it.0.now × (input ≡ it.0.now ++ it.1.now)) same
       ((a.0.0.now,
-          (list.0, many-sound IsRelative relative relative-sound a.0.0.now (length a.0.0.now) list.0 list.1), refl),
+          (list.0, many-sound IsRelative relative relative-sound a.0.0.now (length a.0.0.now) list.0 list.1, list.2), refl),
         (read-sound 0x30 input a.0 a.1).2)
 
 pub name-written : (bytes rest : List ℕ) → IsName bytes → length (bytes ++ rest) < 16777216
     → name (bytes ++ rest) ≡ Some (ref bytes, ref rest)
 unfolding name relatives
-name-written bytes rest (content, (list, listed), is) small =
+name-written bytes rest (content, (list, listed, few), is) small =
     let front : bytes ++ rest ≡ encode_tlv 0x30 content ++ rest = ap (λ l. l ++ rest) is in
     let size = fits 0x30 content rest (resized (bytes ++ rest) (encode_tlv 0x30 content ++ rest) front small) in
     then_is (read 0x30 (bytes ++ rest)) _ (ref content, ref rest)
         (ap (read 0x30) front ∙ read-written 0x30 content rest refl size.0)
       ∙ cond_yes (relatives content) (raw 0x30 (bytes ++ rest)) None
-          (ap is_read
-            (all-written IsRelative relative relative-sound relative-long relative-written content list listed size.0))
+          (ap (is_short 0)
+              (all-written IsRelative relative relative-sound relative-long relative-written content list listed size.0)
+            ∙ at_most_yes (0 + length list) 32 (omega only few))
       ∙ raw-written 0x30 bytes content rest refl is small
 
 pub is_name-sound : (input : List ℕ) → is_name input ≡ true → IsName input

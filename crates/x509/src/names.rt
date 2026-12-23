@@ -1,7 +1,7 @@
-//! Which server a certificate is for (RFC 6125, section 6.4, and RFC 9525, section 6).
+//! Which server a certificate is for (RFC 9525, section 6).
 
 use crate::read::same;
-use crate::suffixes::is_public_suffix;
+use crate::suffixes::{any_star, is_public_suffix};
 use crate::{Certificate, GeneralName, Policy, ServerName};
 
 #[total]
@@ -163,7 +163,10 @@ fn wildcard_covers(entry: &[u8], name: &[u8]) -> bool
     same_text(tail, parent)
 }
 
-/// Whether a wildcard may stand for the first label of this name.
+/// Whether a wildcard may stand for the first label of this name. Neither the name nor its parent may be a public suffix, and no
+/// rule `*.` and the parent may be there: such a rule makes the names right below the parent public suffixes, so a certificate
+/// for all of them is for the servers of many owners. That holds for its exceptions too: with `*.kobe.jp` and
+/// `!city.kobe.jp`, `*.kobe.jp` isn't for `city.kobe.jp`.
 #[total]
 pub fn allows_wildcard(policy: Policy, name: &[u8]) -> bool
     ensures { result ≡ specs.allows_wildcard policy name.now }
@@ -171,8 +174,12 @@ pub fn allows_wildcard(policy: Policy, name: &[u8]) -> bool
     if !policy.wildcards {
         return false;
     }
-    let Some(parent) = after_dot(name) else { return true };
-    !is_public_suffix(policy.suffixes.rules, parent)
+    let rules = policy.suffixes.rules;
+    if is_public_suffix(rules, name) {
+        return false;
+    }
+    let Some(parent) = after_dot(name) else { return false };
+    !is_public_suffix(rules, parent) && !any_star(rules, parent)
 }
 
 /// `wild` says whether a wildcard counts.
@@ -255,13 +262,32 @@ pub fn any_address(list: &[GeneralName], address: &[u8]) -> bool
     false
 }
 
+/// `::ffff:0:0/96` (RFC 4291, section 2.5.5.2).
+const MAPPED: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
+
+/// Whether this is an IPv4 address that is written as one of IPv6. Both would be the same server, but not for a comparison of
+/// bytes, so no certificate is for such an address, and name constraints never permit it.
+#[total]
+pub fn is_mapped(address: &[u8]) -> bool
+    ensures { result ≡ specs.is_mapped address.now }
+{
+    if address.len() != 16 {
+        return false;
+    }
+    same(&address[..12], &MAPPED)
+}
+
 /// Whether an iPAddress of subjectAltName has just these bytes: 4 for IPv4, 16 for IPv6. No other kind of entry
-/// matches an address.
+/// matches an address. The answer is always `false` for an IPv4 address that is written as one of IPv6, `::ffff:192.0.2.1`:
+/// ask for its 4 bytes.
 #[total]
 pub fn matches_ip_address(certificate: &Certificate, address: &[u8]) -> bool
     ensures { result ≡ specs.matches_ip_address certificate.now address.now }
     ensures exact { (result ≡ true) ↔ specs.IsAddressed certificate.now address.now }
 {
+    if is_mapped(address) {
+        return false;
+    }
     let Some(list) = &certificate.extensions.names else { return false };
     any_address(list, address)
 }

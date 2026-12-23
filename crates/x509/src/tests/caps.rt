@@ -1,0 +1,110 @@
+//! The limits on what one certificate may hold, each at its last good number and one above. They bound the work of reading
+//! it. The probes of tools/vectors send whole certificates at the same limits.
+
+use super::*;
+
+/// This element of DER, with its length in the shortest form.
+fn wrap(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(tag);
+    let size = content.len();
+    if size < 128 {
+        out.push(size as u8);
+    } else if size < 256 {
+        out.push(0x81);
+        out.push(size as u8);
+    } else {
+        assert!(size < 65536);
+        out.push(0x82);
+        out.push((size / 256) as u8);
+        out.push((size % 256) as u8);
+    }
+    out.extend_from_slice(content);
+    out
+}
+
+/// These bytes so many times.
+fn many(part: &[u8], count: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < count {
+        out.extend_from_slice(part);
+        i += 1;
+    }
+    out
+}
+
+// The size comes first: nothing of a certificate that is too large is read.
+#[test]
+fn bytes_of_a_certificate() {
+    let most = many(&[0], 65536);
+    let above = many(&[0], 65537);
+    assert!(parse_certificate(&most).err() == Some(Error::Malformed));
+    assert!(parse_certificate(&above).err() == Some(Error::TooLarge));
+    assert!(parse_anchor(&above).err() == Some(Error::TooLarge));
+}
+
+#[test]
+fn parts_of_a_name() {
+    // One RelativeDistinguishedName: the common name "a".
+    let part = [0x31, 0x0a, 0x30, 0x08, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x01, 0x61];
+    assert!(directory::is_name(&wrap(0x30, &many(&part, 32))));
+    assert!(!directory::is_name(&wrap(0x30, &many(&part, 33))));
+}
+
+#[test]
+fn bytes_of_a_dns_name() {
+    let most = wrap(0x82, &many(b"a", 253));
+    let above = wrap(0x82, &many(b"a", 254));
+    assert!(meaning::general_name(&most).is_some());
+    assert!(meaning::general_name(&above).is_none());
+}
+
+#[test]
+fn names_of_a_certificate() {
+    let part = [0x82, 0x01, 0x61];
+    assert!(meaning::alternative_names(&wrap(0x30, &many(&part, 2048))).is_some());
+    assert!(meaning::alternative_names(&wrap(0x30, &many(&part, 2049))).is_none());
+}
+
+#[test]
+fn purposes_of_a_certificate() {
+    let part = [0x06, 0x01, 0x2a];
+    assert!(meaning::purposes(&wrap(0x30, &many(&part, 64))).is_some());
+    assert!(meaning::purposes(&wrap(0x30, &many(&part, 65))).is_none());
+}
+
+fn permits(count: usize) -> bool {
+    let list = wrap(0xa0, &many(&[0x30, 0x03, 0x82, 0x01, 0x61], count));
+    constraints::constraints(&wrap(0x30, &list)).is_some()
+}
+
+fn excludes(count: usize) -> bool {
+    let list = wrap(0xa1, &many(&[0x30, 0x03, 0x82, 0x01, 0x61], count));
+    constraints::constraints(&wrap(0x30, &list)).is_some()
+}
+
+#[test]
+fn subtrees_of_a_field() {
+    assert!(permits(1024));
+    assert!(!permits(1025));
+    assert!(excludes(1024));
+    assert!(!excludes(1025));
+}
+
+/// So many unknown extensions, no two with the same identifier.
+fn takes_extensions(count: u8) -> bool {
+    let mut content = Vec::new();
+    let mut i: u8 = 0;
+    while i < count {
+        content.extend_from_slice(&[0x30, 0x07, 0x06, 0x03, 0x2a, 0x03, i, 0x04, 0x00]);
+        i += 1;
+    }
+    extensions::parse_extensions(&content, false).is_ok()
+}
+
+#[test]
+fn extensions_of_a_certificate() {
+    assert!(takes_extensions(64));
+    assert!(!takes_extensions(65));
+}

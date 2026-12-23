@@ -11,12 +11,12 @@ from Rattle.x509.specs.Signatures use is_signed_by
 from Rattle.x509.specs.Work use count_trees, is_within
 from Rattle.x509.types use
     Anchor, AnchorExpired, AnchorNotAuthority, AnchorNotYetValid, AnchorPathTooLong, AnchorPurpose, BasicConstraints, Body, Certificate,
-    ChainError, Constraints, Error, Extensions, Limits, Load, PublicKey, TooMuchWork, UnsupportedConstraints, UntrustedRoot
+    ChainError, Constraints, Error, Extension, Extensions, Limits, Load, PublicKey, TooMuchWork, UnsupportedConstraints, UntrustedRoot
 from RattleGenerated.Prelude use
-    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, false, leb, true, ℕ, ⊤, ◌&&◌, ◌+◌, ◌||◌, ◌∷◌
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, leb, length, true, ℕ, ⊤, ◌&&◌, ◌+◌, ◌||◌, ◌∷◌
 
-abbrev pub bare_anchor : (name : Slice) → PublicKey → Anchor
-bare_anchor name key = record { name = name; key = key; limits = None; }
+abbrev pub unlimited_anchor : (name : Slice) → PublicKey → Anchor
+unlimited_anchor name key = record { name = name; key = key; limits = None; }
 
 abbrev pub path_len_of : Option BasicConstraints → Option ℕ
 path_len_of None = None
@@ -37,14 +37,14 @@ anchor_with b x = record {
   });
 }
 
--- cA isn't FALSE.
-abbrev pub is_open : Option BasicConstraints → Bool
-is_open None = true
-is_open (Some basic) = basic.ca
+-- cA is TRUE, or there is no extension at all.
+abbrev pub is_open : Option BasicConstraints → List Extension → Bool
+is_open None list = eqb (length list) 0
+is_open (Some basic) list = basic.ca
 
 -- keyCertSign (0x0400) is set, or there is no keyUsage.
 unfoldable pub may_anchor : Extensions → Bool
-may_anchor x = usage_allows x.key_usage 0x0400 && is_open x.basic
+may_anchor x = usage_allows x.key_usage 0x0400 && is_open x.basic x.list
 
 abbrev pub limited : Body → Extensions → Result Anchor Error
 limited b x = cond (may_anchor x) (Ok (anchor_with b x)) (Err AnchorNotAuthority)
@@ -66,18 +66,18 @@ check_limits (Some limits) now below =
     (Err AnchorNotYetValid)
 
 -- What the nameConstraints of an anchor ask of the certificates below it.
-abbrev pub check_read : Option Constraints → (critical : Bool) (leaf : Certificate) → List Certificate → Load → Result ⊤ ChainError
-check_read None critical leaf between load = Err UnsupportedConstraints
-check_read (Some it) critical leaf between load =
-  cond (is_within load (count_trees it)) (check_names it critical leaf between) (Err TooMuchWork)
+abbrev pub check_read : Option Constraints → (leaf : Certificate) → List Certificate → Load → Result ⊤ ChainError
+check_read None leaf between load = Err UnsupportedConstraints
+check_read (Some it) leaf between load =
+  cond (is_within load (count_trees it)) (check_names it leaf between) (Err TooMuchWork)
 
-abbrev pub check_value : Option Slice → (critical : Bool) (leaf : Certificate) → List Certificate → Load → Result ⊤ ChainError
-check_value None critical leaf between load = Ok tt
-check_value (Some value) critical leaf between load = check_read (constraints value.now) critical leaf between load
+abbrev pub check_value : Option Slice → (leaf : Certificate) → List Certificate → Load → Result ⊤ ChainError
+check_value None leaf between load = Ok tt
+check_value (Some value) leaf between load = check_read (constraints value.now) leaf between load
 
 abbrev pub check_anchor_names : Option Limits → (leaf : Certificate) (between : List Certificate) → Load → Result ⊤ ChainError
 check_anchor_names None leaf between load = Ok tt
-check_anchor_names (Some limits) leaf between load = check_value limits.constraints limits.critical leaf between load
+check_anchor_names (Some limits) leaf between load = check_value limits.constraints leaf between load
 
 abbrev pub is_ok : Result ⊤ ChainError → Bool
 is_ok (Ok _) = true
@@ -94,6 +94,10 @@ any_anchor (anchor ∷ rest) top now below leaf between load =
       && (is_from anchor top && is_ok (check_anchor_names anchor.limits leaf between load)))
     || any_anchor rest top now below leaf between load
 
+abbrev pub check_use : Anchor → (now below : ℕ) (leaf : Certificate) → List Certificate → Load → Result ⊤ ChainError
+check_use anchor now below leaf between load =
+  and_then (check_limits anchor.limits now below) (λ _. check_anchor_names anchor.limits leaf between load)
+
 abbrev pub error_in : Result ⊤ ChainError → Option ChainError
 error_in (Ok _) = None
 error_in (Err e) = Some e
@@ -104,8 +108,11 @@ abbrev pub first_limit :
 first_limit [] top now below leaf between load = None
 first_limit (anchor ∷ rest) top now below leaf between load =
   cond (is_from anchor top)
-    (error_in (and_then (check_limits anchor.limits now below) (λ _. check_anchor_names anchor.limits leaf between load)))
-    (first_limit rest top now below leaf between load)
+    (error_in (check_use anchor now below leaf between load)) (first_limit rest top now below leaf between load)
+
+abbrev pub or_first : (found later : Option ChainError) → Option ChainError
+or_first None later = later
+or_first (Some e) later = Some e
 
 abbrev pub or_untrusted : Option ChainError → Certificate → Result ⊤ ChainError
 or_untrusted (Some e) top = Err e

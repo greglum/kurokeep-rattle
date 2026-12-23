@@ -102,10 +102,12 @@ def dns(*names: bytes) -> bytes:
 
 
 def policy(purpose: str = "Required", wildcards: bool = True, suffixes: list[str] | None = None, lifetime: int | None = None,
-           work: int = 250000) -> dict:
-    """What the caller of `validate_chain` asks, apart from `most`. Without arguments it is `public_policy` with no list and
-    without its limit for the lifetime of the leaf, which is in seconds. `work` is the limit for nameConstraints."""
-    return {"purpose": purpose, "wildcards": wildcards, "suffixes": suffixes or [], "lifetime": lifetime, "work": work}
+           work: int = 250000, signatures: int = 32) -> dict:
+    """What the caller of `validate_chain` asks, apart from `most`. Without arguments it is `for_public` with no list and
+    without its limit for the lifetime of the leaf, which is in seconds. `work` is the limit for nameConstraints, and `signatures` the
+    one for the checks of signatures."""
+    return {"purpose": purpose, "wildcards": wildcards, "suffixes": suffixes or [], "lifetime": lifetime, "work": work,
+            "signatures": signatures}
 
 
 def key_id(info: bytes) -> bytes:

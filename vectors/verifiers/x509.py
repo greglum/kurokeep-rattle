@@ -12,7 +12,7 @@ from typing import Any
 
 from .common import from_hex
 from .x509_constraints import check_names, count_names, count_subtrees
-from .x509_read import ED25519, Certificate, Refused, elements, is_authority, is_host, need, one, read
+from .x509_read import ED25519, Certificate, Refused, elements, is_authority, is_host, is_mapped, need, one, read
 
 SERVER = bytes.fromhex("2b06010505070301")
 PSS_SHA256 = bytes.fromhex(
@@ -29,6 +29,17 @@ ALGORITHMS = {
 }
 
 
+# The limit of the crate for the public exponent. The authorities of the public web use 65537, and some old roots 3.
+MOST_EXPONENT = 65537
+
+
+def rsa_numbers(info: bytes) -> tuple[int, int]:
+    """The modulus and the exponent in a subjectPublicKeyInfo."""
+    pair = elements(one(info, 0x30), "UnsupportedKey")[1][1][1:]
+    n, e = (int.from_bytes(number[1], "big") for number in elements(one(pair, 0x30), "UnsupportedKey"))
+    return n, e
+
+
 def signed_by(child: Certificate, key: tuple[str, bytes]) -> bool:
     from cryptography.exceptions import InvalidSignature
     from cryptography.hazmat.primitives import hashes, serialization
@@ -37,7 +48,7 @@ def signed_by(child: Certificate, key: tuple[str, bytes]) -> bool:
     kind, algorithm = key[0], ALGORITHMS[child.algorithm]
     takes = {"rsa": ("rsa",), "pss": ("rsa",), "ecdsa-sha256": ("p256", "p384"), "ecdsa-sha384": ("p256", "p384"),
              "eddsa": ("ed25519",)}
-    if kind not in takes[algorithm]:
+    if kind not in takes[algorithm] or kind == "rsa" and rsa_numbers(key[1])[1] > MOST_EXPONENT:
         return False
     sha = hashes.SHA384() if algorithm == "ecdsa-sha384" else hashes.SHA256()
     if kind == "rsa":
@@ -83,10 +94,9 @@ def is_good_key(key: tuple[str, bytes]) -> bool:
 
     kind, data = key
     if kind == "rsa":
-        pair = elements(one(data, 0x30), "UnsupportedKey")[1][1][1:]
-        n, e = (int.from_bytes(number[1], "big") for number in elements(one(pair, 0x30), "UnsupportedKey"))
+        n, e = rsa_numbers(data)
         size = n.bit_length()
-        return 2048 <= size <= 4096 and size % 8 == 0 and n % 2 == 1 and e % 2 == 1 and 3 <= e <= 2**32 + 1
+        return 2048 <= size <= 4096 and size % 8 == 0 and n % 2 == 1 and e % 2 == 1 and 3 <= e <= MOST_EXPONENT
     if kind == "ed25519":
         return not small_or_no_point(data)
     try:
@@ -120,7 +130,7 @@ def for_servers(certificate: Certificate, absent: bool) -> bool:
 def is_public_suffix(name: str, rules: list[str]) -> bool:
     """The algorithm of the Public Suffix List, as its page about the format has it. Of all rules that match the end of the
     name, an exception counts first, and then the one with the most labels. The suffix has as many labels as the rule, and one
-    less for an exception. Its last step, a rule `*` for names without any, is left out: the caller gave no such rule."""
+    less for an exception. If no rule matches, the rule is `*`."""
     labels = name.split(".")[::-1]
     sizes = {}
     for rule in rules:
@@ -130,17 +140,22 @@ def is_public_suffix(name: str, rules: list[str]) -> bool:
     exceptions = [rule for rule in sizes if rule.startswith("!")]
     if exceptions:
         return len(labels) == sizes[exceptions[0]] - 1
-    return bool(sizes) and len(labels) == max(sizes.values())
+    return len(labels) == max(sizes.values(), default=1)
 
 
 def is_for(certificate: Certificate, case: dict[str, Any]) -> bool:
     names = values(certificate, 17) or []
     if "ip" in case:
-        return (0x87, ipaddress.ip_address(case["ip"]).packed) in names
+        address = ipaddress.ip_address(case["ip"]).packed
+        return not is_mapped(address) and (0x87, address) in names
     host = case["host"].lower()
     wanted = {host}
     parent = host.partition(".")[2]
-    if "." in parent and case["policy"]["wildcards"] and not is_public_suffix(parent, case["policy"]["suffixes"]):
+    # A wildcard is for no name that is a public suffix, for none right below one, and for none that the list has a rule `*.` for, which
+    # says that the names there belong to many owners.
+    rules = case["policy"]["suffixes"]
+    shared = is_public_suffix(host, rules) or is_public_suffix(parent, rules) or "*." + parent in rules
+    if "." in parent and case["policy"]["wildcards"] and not shared:
         wanted.add("*." + parent)
     return any(tag == 0x82 and name.decode("ascii").lower() in wanted for tag, name in names)
 
@@ -173,7 +188,7 @@ def check_anchor(anchor: Certificate, now: int, below: int, leaf: Certificate, b
     need(most is None or below <= most, "AnchorPathTooLong")
     need(count_subtrees(anchor) <= room, "TooMuchWork")
     if 30 in anchor.extensions:
-        check_names(anchor.extensions[30], 30 in anchor.critical, leaf, between)
+        check_names(anchor.extensions[30], leaf, between)
 
 
 def anchored(child: Certificate, anchors: list[Certificate], *rest: Any) -> str:
@@ -194,10 +209,13 @@ def anchored(child: Certificate, anchors: list[Certificate], *rest: Any) -> str:
 def walk(leaf: Certificate, middle: list[Certificate], anchors: list[Certificate], case: dict[str, Any]) -> None:
     now = case["now"]
     need(len(middle) < case["most"], "TooLong")
+    # Each certificate may be signed by each anchor with the name of its issuer, and by the certificate after it.
+    signers = sum(anchor.subject == child.issuer for child in [leaf, *middle] for anchor in anchors)
+    need(len(middle) + signers <= case["policy"]["signatures"], "TooMuchWork")
     # Each name of the chain with each subtree of the chain and of the anchor: so many comparisons are allowed.
     names, trees, work = count_names(leaf, middle), sum(map(count_subtrees, middle)), case["policy"]["work"]
     need(names * trees <= work, "TooMuchWork")
-    room = work // names - trees if names else 2**64
+    room = work // names - trees
     check_leaf(leaf, case)
     child, below = leaf, 0
     for at, issuer in enumerate(middle):
@@ -213,7 +231,7 @@ def walk(leaf: Certificate, middle: list[Certificate], anchors: list[Certificate
         most = path_length(issuer)
         need(most is None or below <= most, "PathTooLong")
         if 30 in issuer.extensions:
-            check_names(issuer.extensions[30], 30 in issuer.critical, leaf, middle[:at])
+            check_names(issuer.extensions[30], leaf, middle[:at])
         need(child.algorithm in ALGORITHMS, "UnknownAlgorithm")
         need(signed_by(child, issuer.key), "BadSignature")
         below += issuer.issuer != issuer.subject
@@ -237,14 +255,14 @@ def check_fields(case: dict[str, Any], pool: dict[str, bytes]) -> None:
     if type(case["now"]) is not int or type(case["most"]) is not int or not isinstance(case["openssl"], str):
         raise ValueError(f"{label}: now and most are numbers, and openssl is a text")
     asked = case["policy"]
-    if set(asked) != {"purpose", "wildcards", "suffixes", "lifetime", "work"} or asked["purpose"] not in ("Required", "IfPresent"):
+    if set(asked) != {"purpose", "wildcards", "suffixes", "lifetime", "work", "signatures"} or asked["purpose"] not in ("Required", "IfPresent"):
         raise ValueError(f"{label}: the policy has other fields")
     if type(asked["wildcards"]) is not bool or not all(isinstance(s, str) and s.isascii() for s in asked["suffixes"]):
         raise ValueError(f"{label}: wildcards is true or false, and suffixes are names")
     if asked["lifetime"] is not None and type(asked["lifetime"]) is not int:
         raise ValueError(f"{label}: lifetime is a number of seconds, or null")
-    if type(asked["work"]) is not int:
-        raise ValueError(f"{label}: work is a number of comparisons")
+    if type(asked["work"]) is not int or type(asked["signatures"]) is not int:
+        raise ValueError(f"{label}: work is a number of comparisons, and signatures one of checks")
     if not all(is_host(s.removeprefix("!" if s[:1] == "!" else "*.").encode()) and s == s.lower() for s in asked["suffixes"]):
         raise ValueError(f"{label}: one of the suffixes is no rule")
     if ("ip" in case) == ("host" in case):

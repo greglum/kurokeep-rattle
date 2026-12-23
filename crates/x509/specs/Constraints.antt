@@ -4,15 +4,15 @@
 from Rattle.der.specs.Contents use all_ascii, is_object_identifier
 from Rattle.der.specs.Elements use encode_tlv, starts_with
 from Rattle.x509.specs.Directory use is_name
-from Rattle.x509.specs.Lists use Listed, all
-from Rattle.x509.specs.Names use is_host_name
+from Rattle.x509.specs.Lists use Listed, all, at_most
+from Rattle.x509.specs.Names use is_host_name, is_mapped
 from Rattle.x509.specs.Reading use Slice, element, is_empty, read, ref, then, whole
 from Rattle.x509.specs.Written use IsName
-from Rattle.x509.specs.WrittenNames use HostName
-from Rattle.x509.types use Constraints, Domain, Network, Subtree, Unread
+from Rattle.x509.specs.WrittenNames use HostName, IsMapped
+from Rattle.x509.types use Below, Constraints, Directory, Domain, Network, Subtree, Unread
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, drop, eqb, false, length, ltb, take, true, ℕ, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌,
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, length, ltb, not, take, true, ℕ, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌,
     ◌/◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 
 -- ---- Read
@@ -36,17 +36,26 @@ is_mask ones [] = true
 is_mask true (b ∷ rest) = cond (eqb b 255) (is_mask true rest) (is_edge b && is_mask false rest)
 is_mask false (b ∷ rest) = eqb b 0 && is_mask false rest
 
--- 4 or 16 bytes of an address, and as many of a mask.
+-- 4 or 16 bytes of an address, and as many of a mask. The address doesn't map one of IPv4.
 unfoldable pub network : List ℕ → Option Subtree
 network value =
   let half = length value / 2 in
   cond (eqb (length value) 8 || eqb (length value) 32)
-    (cond (is_mask true (drop half value)) (Some (Network (ref (take half value)) (ref (drop half value)))) None) None
+    (cond (is_mask true (drop half value) && not (is_mapped (take half value)))
+      (Some (Network (ref (take half value)) (ref (drop half value)))) None) None
+
+-- Below a name if there is a dot (46) before it.
+unfoldable pub domain : Slice → Option Subtree
+domain value =
+  cond (starts_with value.now 46) (cond (is_host_name (drop 1 value.now)) (Some (Below (ref (drop 1 value.now)))) None)
+    (cond (is_empty value.now || is_host_name value.now) (Some (Domain value)) None)
 
 unfoldable pub base : (tag : ℕ) → Slice → Option Subtree
 base tag value =
-  cond (eqb tag 0x82) (cond (is_empty value.now || is_host_name value.now) (Some (Domain value)) None)
-    (cond (eqb tag 0x87) (network value.now) (cond (is_other_form tag value.now) (Some (Unread tag value)) None))
+  cond (eqb tag 0x82) (domain value)
+    (cond (eqb tag 0x87) (network value.now)
+      (cond (eqb tag 0xA4) (cond (is_name value.now) (Some (Directory value)) None)
+        (cond (is_other_form tag value.now) (Some (Unread tag value)) None)))
 
 unfoldable pub subtree : List ℕ → Option (Subtree × Slice)
 subtree input =
@@ -57,12 +66,12 @@ subtree input =
 unfoldable pub subtree_list : List ℕ → Option (List Subtree)
 subtree_list input = all subtree input
 
--- The subtrees in the field with this tag, which may be absent, and what follows it.
+-- The subtrees in the field with this tag, which may be absent, and what follows it. There are at most 1024.
 unfoldable pub field : (tag : ℕ) → List ℕ → Option (List Subtree × Slice)
 field tag input =
   cond (starts_with input tag)
     (then (read tag input) (λ it.
-      cond (is_empty it.0.now) None (then (subtree_list it.0.now) (λ list. Some (list, it.1)))))
+      cond (is_empty it.0.now) None (then (at_most 1024 (subtree_list it.0.now)) (λ list. Some (list, it.1)))))
     (Some ([], ref input))
 
 unfoldable pub constraints : List ℕ → Option Constraints
@@ -95,17 +104,24 @@ IsMask mask = (bits : ℕ) × (bits ≤ 8 * length mask) × (mask ≡ first_bits
 
 -- What a subtree is about.
 --
--- A dNSName is a host name or empty. A name with a dot at its start isn't one, and neither is one with a star.
+-- A dNSName is a host name or empty, or a dot (46) and a host name. The RFC has the dot for URIs only, but certificates have it
+-- here too, for all names below the one that follows. A name with a star isn't a base.
 --
 -- An iPAddress is an address and a mask of the same size, 4 bytes for IPv4 and 16 for IPv6, in the style of RFC 4632 (CIDR):
 -- the mask is a number of ones and then zeros. What the address has where the mask is 0 doesn't matter.
+-- An IPv6 address that maps one of IPv4 isn't read.
+--
+-- A directoryName is a Name.
 abbrev pub IsBase : (tag : ℕ) (value : List ℕ) → Subtree → Type 0
 IsBase tag value (Domain name) = (tag ≡ 0x82) × (value ≡ name.now) × ((name.now ≡ []) ⊎ HostName name.now)
+IsBase tag value (Below name) = (tag ≡ 0x82) × (value ≡ 46 ∷ name.now) × HostName name.now
 IsBase tag value (Network address mask) =
   (tag ≡ 0x87) × (value ≡ address.now ++ mask.now)
     × (((length address.now ≡ 4) × (length mask.now ≡ 4)) ⊎ ((length address.now ≡ 16) × (length mask.now ≡ 16)))
     × IsMask mask.now
-IsBase tag value (Unread form content) = (tag ≡ form) × (value ≡ content.now) × IsOther tag value
+    × (IsMapped address.now → ⊥)
+IsBase tag value (Directory name) = (tag ≡ 0xA4) × (value ≡ name.now) × IsName value
+IsBase tag value (Unread form content) = (tag ≡ form) × (value ≡ content.now) × IsOther tag value × (tag ≢ 0xA4)
 
 -- GeneralSubtree ::= SEQUENCE { base GeneralName, minimum [0] BaseDistance DEFAULT 0, maximum [1] BaseDistance OPTIONAL }
 -- minimum has to be 0, which DER leaves out, and maximum has to be absent.
@@ -113,10 +129,11 @@ abbrev pub IsSubtree : (bytes : List ℕ) → Subtree → Type 0
 IsSubtree bytes it =
   (tag : ℕ) × (value : List ℕ) × IsBase tag value it × (bytes ≡ encode_tlv 0x30 (encode_tlv tag value))
 
--- GeneralSubtrees ::= SEQUENCE SIZE (1..MAX) OF GeneralSubtree, here with the tag of its field, or absent.
+-- GeneralSubtrees ::= SEQUENCE SIZE (1..MAX) OF GeneralSubtree, here with the tag of its field, or absent. MAX is 1024.
 abbrev pub IsField : (tag : ℕ) (bytes : List ℕ) → List Subtree → Type 0
 IsField tag bytes [] = bytes ≡ []
-IsField tag bytes (one ∷ more) = (content : List ℕ) × Listed IsSubtree content (one ∷ more) × (bytes ≡ encode_tlv tag content)
+IsField tag bytes (one ∷ more) =
+  (content : List ℕ) × Listed IsSubtree content (one ∷ more) × (length (one ∷ more) ≤ 1024) × (bytes ≡ encode_tlv tag content)
 
 -- NameConstraints ::= SEQUENCE {
 --   permittedSubtrees [0] GeneralSubtrees OPTIONAL, excludedSubtrees [1] GeneralSubtrees OPTIONAL }

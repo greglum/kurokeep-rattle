@@ -2,13 +2,14 @@
 
 from Rattle.der.specs.Elements use starts_with
 from Rattle.x509.specs.Extensions use is_empty_name
-from Rattle.x509.specs.Names use after_dot, after_star, ends_in, is_host_name, same_text
+from Rattle.x509.specs.Names use after_dot, after_star, ends_in, is_host_name, is_mapped, same_text
+from Rattle.x509.specs.Prefixes use contains, email_address, is_under
 from Rattle.x509.specs.Reading use Slice, is_empty, same_bytes
 from Rattle.x509.types use
-    Certificate, ChainError, Constraints, Dns, Domain, ForbiddenName, GeneralName, Ip, Network, Other, Subtree, Unread,
-    UnsupportedConstraints
+    Below, Certificate, ChainError, Constraints, Directory, Dns, Domain, ForbiddenName, GeneralName, Ip, Network, Other, Subtree,
+    Unread, UnsupportedConstraints
 from RattleGenerated.Prelude use
-    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, cond, eqb, false, length, not, true, ℕ, ⊤, ◌&&◌, ◌||◌, ◌∷◌
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, cond, eqb, false, length, ltb, not, true, ℕ, ⊤, ◌&&◌, ◌||◌, ◌∷◌
 
 -- ---- One subtree and one name
 
@@ -36,6 +37,24 @@ holds_by (Some tail) base entry = is_host_name tail.now && in_domain base tail.n
 unfoldable pub holds_name : (base entry : List ℕ) → Bool
 holds_name base entry = holds_by (after_star entry) base entry
 
+-- The name has more labels before the base.
+abbrev pub below_domain : (base name : List ℕ) → Bool
+below_domain base name = ltb (length base) (length name) && ends_in true base name
+
+abbrev pub touches_below_by : (tail : Option Slice) (base entry : List ℕ) → Bool
+touches_below_by None base entry = below_domain base entry
+touches_below_by (Some tail) base entry = ends_in true base tail.now
+
+unfoldable pub touches_below : (base entry : List ℕ) → Bool
+touches_below base entry = touches_below_by (after_star entry) base entry
+
+abbrev pub holds_below_by : (tail : Option Slice) (base entry : List ℕ) → Bool
+holds_below_by None base entry = is_host_name entry && below_domain base entry
+holds_below_by (Some tail) base entry = is_host_name tail.now && ends_in true base tail.now
+
+unfoldable pub holds_below : (base entry : List ℕ) → Bool
+holds_below base entry = holds_below_by (after_star entry) base entry
+
 -- The bits where the mask has a 1.
 abbrev pub same_masked : (network mask address : List ℕ) → Bool
 same_masked network mask [] = true
@@ -51,27 +70,45 @@ abbrev pub is_same_form : Subtree → GeneralName → Bool
 is_same_form (Domain _) (Dns _) = true
 is_same_form (Domain _) (Ip _) = false
 is_same_form (Domain _) (Other _ _) = false
+is_same_form (Below _) (Dns _) = true
+is_same_form (Below _) (Ip _) = false
+is_same_form (Below _) (Other _ _) = false
 is_same_form (Network _ _) (Dns _) = false
 is_same_form (Network _ _) (Ip _) = true
 is_same_form (Network _ _) (Other _ _) = false
+is_same_form (Directory _) (Dns _) = false
+is_same_form (Directory _) (Ip _) = false
+is_same_form (Directory _) (Other tag _) = eqb tag 0xA4
 is_same_form (Unread _ _) entry = false
 
 abbrev pub touches : Subtree → GeneralName → Bool
 touches (Domain base) (Dns name) = touches_name base.now name.now
 touches (Domain _) (Ip _) = false
 touches (Domain _) (Other _ _) = false
+touches (Below base) (Dns name) = touches_below base.now name.now
+touches (Below _) (Ip _) = false
+touches (Below _) (Other _ _) = false
 touches (Network _ _) (Dns _) = false
-touches (Network network mask) (Ip address) = in_network network.now mask.now address.now
+touches (Network network mask) (Ip address) = in_network network.now mask.now address.now || is_mapped address.now
 touches (Network _ _) (Other _ _) = false
+touches (Directory _) (Dns _) = false
+touches (Directory _) (Ip _) = false
+touches (Directory _) (Other tag _) = eqb tag 0xA4
 touches (Unread _ _) entry = false
 
 abbrev pub holds_entry : Subtree → GeneralName → Bool
 holds_entry (Domain base) (Dns name) = holds_name base.now name.now
 holds_entry (Domain _) (Ip _) = false
 holds_entry (Domain _) (Other _ _) = false
+holds_entry (Below base) (Dns name) = holds_below base.now name.now
+holds_entry (Below _) (Ip _) = false
+holds_entry (Below _) (Other _ _) = false
 holds_entry (Network _ _) (Dns _) = false
-holds_entry (Network network mask) (Ip address) = in_network network.now mask.now address.now
+holds_entry (Network network mask) (Ip address) = not (is_mapped address.now) && in_network network.now mask.now address.now
 holds_entry (Network _ _) (Other _ _) = false
+holds_entry (Directory _) (Dns _) = false
+holds_entry (Directory _) (Ip _) = false
+holds_entry (Directory base) (Other tag value) = eqb tag 0xA4 && is_under base.now value.now
 holds_entry (Unread _ _) entry = false
 
 -- ---- One certificate
@@ -100,8 +137,10 @@ abbrev pub passes_all : Constraints → Option (List GeneralName) → Bool
 passes_all it None = true
 passes_all it (Some entries) = all_admitted it entries
 
+-- The subject is a directoryName (0xA4), unless it is empty.
 unfoldable pub passes : Constraints → Certificate → Bool
-passes it below = passes_all it below.extensions.names
+passes it below =
+  (is_empty_name below.body.subject.now || is_admitted it (Other 0xA4 below.body.subject)) && passes_all it below.extensions.names
 
 abbrev pub is_other : GeneralName → (form : ℕ) → Bool
 is_other (Dns _) form = false
@@ -112,34 +151,37 @@ abbrev pub any_other : List GeneralName → (form : ℕ) → Bool
 any_other [] form = false
 any_other (entry ∷ rest) form = is_other entry form || any_other rest form
 
--- The subject is a directoryName (0xA4), and if there is no subjectAltName it may have an rfc822Name (0x81).
-abbrev pub has_form_by : Option (List GeneralName) → (subject : List ℕ) (form : ℕ) → Bool
-has_form_by (Some entries) subject form = any_other entries form || (eqb form 0xA4 && not (is_empty_name subject))
-has_form_by None subject form = (eqb form 0xA4 || eqb form 0x81) && not (is_empty_name subject)
+-- An entry of the form of one of the subtrees, which isn't processed.
+abbrev pub is_unread_in : Subtree → List GeneralName → Bool
+is_unread_in (Domain _) entries = false
+is_unread_in (Below _) entries = false
+is_unread_in (Network _ _) entries = false
+is_unread_in (Directory _) entries = false
+is_unread_in (Unread tag _) entries = any_other entries tag
 
-unfoldable pub has_form : Certificate → (form : ℕ) → Bool
-has_form below form = has_form_by below.extensions.names below.body.subject.now form
+abbrev pub any_unread_in : List Subtree → List GeneralName → Bool
+any_unread_in [] entries = false
+any_unread_in (tree ∷ rest) entries = is_unread_in tree entries || any_unread_in rest entries
 
-abbrev pub is_unread : Subtree → Bool
-is_unread (Domain _) = false
-is_unread (Network _ _) = false
-is_unread (Unread _ _) = true
+-- One for rfc822Name (0x81).
+abbrev pub is_mail : Subtree → Bool
+is_mail (Domain _) = false
+is_mail (Below _) = false
+is_mail (Network _ _) = false
+is_mail (Directory _) = false
+is_mail (Unread tag _) = eqb tag 0x81
 
-abbrev pub any_unread : List Subtree → Bool
-any_unread [] = false
-any_unread (tree ∷ rest) = is_unread tree || any_unread rest
+abbrev pub any_mail : List Subtree → Bool
+any_mail [] = false
+any_mail (tree ∷ rest) = is_mail tree || any_mail rest
 
-abbrev pub is_unread_form : Subtree → Certificate → Bool
-is_unread_form (Domain _) below = false
-is_unread_form (Network _ _) below = false
-is_unread_form (Unread tag _) below = has_form below tag
-
-abbrev pub any_unread_form : List Subtree → Certificate → Bool
-any_unread_form [] below = false
-any_unread_form (tree ∷ rest) below = is_unread_form tree below || any_unread_form rest below
+-- If there is no subjectAltName, the subject may have an rfc822Name.
+abbrev pub clashes_by : Option (List GeneralName) → Constraints → (subject : List ℕ) → Bool
+clashes_by (Some entries) it subject = any_unread_in it.permitted entries || any_unread_in it.excluded entries
+clashes_by None it subject = (any_mail it.permitted || any_mail it.excluded) && contains email_address subject
 
 unfoldable pub clashes : Constraints → Certificate → Bool
-clashes it below = any_unread_form it.permitted below || any_unread_form it.excluded below
+clashes it below = clashes_by below.extensions.names it below.body.subject.now
 
 -- ---- All the certificates below one
 
@@ -154,11 +196,7 @@ abbrev pub all_pass : Constraints → List Certificate → Bool
 all_pass it [] = true
 all_pass it (c ∷ rest) = (is_self_issued c || passes it c) && all_pass it rest
 
-unfoldable pub is_unsupported : Constraints → (critical : Bool) (leaf : Certificate) (between : List Certificate) → Bool
-is_unsupported it critical leaf between =
-  (critical && (any_unread it.permitted || any_unread it.excluded)) || (clashes it leaf || any_clashes it between)
-
-unfoldable pub check_names : Constraints → (critical : Bool) (leaf : Certificate) (between : List Certificate) → Result ⊤ ChainError
-check_names it critical leaf between =
-  cond (is_unsupported it critical leaf between) (Err UnsupportedConstraints)
+unfoldable pub check_names : Constraints → (leaf : Certificate) (between : List Certificate) → Result ⊤ ChainError
+check_names it leaf between =
+  cond (clashes it leaf || any_clashes it between) (Err UnsupportedConstraints)
     (cond (passes it leaf && all_pass it between) (Ok tt) (Err ForbiddenName))

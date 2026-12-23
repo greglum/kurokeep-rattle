@@ -10,9 +10,9 @@ Usage: python3 testdata/make.py made|strict --add | --check | --tests | --anew
     --tests   Only write the tests again, from the stored file.
     --anew    Make every certificate of the set anew.
 
-The set `made` is from cases.py, policies.py, fields.py, rules.py and constraints.py, and is stored in
-vectors/x509/certificates.json. The set `strict` is from strict.py, and is stored in crates/x509/testdata/strict.json. The keys are thrown away each time, so a stored certificate
-can't be signed again: to change one, add another in a new group.
+The set `made` is from cases.py, policies.py, fields.py, rules.py, constraints.py, forms.py and bounds.py, and is stored in
+vectors/x509/certificates.json. The set `strict` is from strict.py, and is stored in crates/x509/testdata/strict.json. The keys
+are thrown away each time, so a stored certificate can't be signed again: to change one, add another in a new group.
 """
 
 from __future__ import annotations
@@ -25,10 +25,12 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
+from bounds import bounds
 from build import openssl
 from cases import chains, malformed
 from constraints import constraints
 from fields import fields
+from forms import forms
 from issue import COMMANDS
 from policies import policies
 from rules import rules
@@ -37,7 +39,7 @@ from strict import readings, strict_chains
 HERE = Path(__file__).resolve().parent
 STORES = {"made": HERE.parents[2] / "vectors" / "x509" / "certificates.json", "strict": HERE / "strict.json"}
 # The groups of cases. No two groups of a set share a certificate.
-SOURCES = {"made": (chains, malformed, policies, fields, rules, constraints), "strict": (strict_chains, readings)}
+SOURCES = {"made": (chains, malformed, policies, fields, rules, constraints, forms, bounds), "strict": (strict_chains, readings)}
 
 
 def ask(folder: Path, pool: dict[str, str], case: dict) -> str:
@@ -79,6 +81,7 @@ def policy_text(case: dict) -> str:
     fields += ["wildcards: false"] if not asked["wildcards"] else []
     fields += [f"max_lifetime: Some({asked['lifetime']})"] if asked["lifetime"] is not None else []
     fields += [f"work: {asked['work']}"] if asked["work"] != 250000 else []
+    fields += [f"signatures: {asked['signatures']}"] if asked["signatures"] != 32 else []
     fields += [f"most: {case['most']}"] if case["most"] != 8 else []
     usual = f"public_policy(&[{suffixes}])"
     return f"Policy {{ {', '.join(fields)}, ..{usual} }}" if fields else usual
@@ -137,6 +140,10 @@ def write_tests(kind: str, doc: dict) -> None:
     tests = [parse_test(c) for c in doc["cases"] if c["kind"] != "chain"]
     for at in range(0, len(tests), 60):
         (folder / f"{kind}_readings_{at // 60}.rt").write_text(first + uses + "use super::*;\n\n" + "\n".join(tests[at : at + 60]))
+    declared = (folder.parent / "tests.rt").read_text()
+    missing = [f.stem for f in sorted(folder.glob("*.rt")) if f"mod {f.stem};" not in declared]
+    if missing:
+        raise SystemExit(f"src/tests.rt doesn't declare {missing}, so their tests wouldn't run")
 
 
 def gather(folder: Path, kind: str, stored: dict[str, str] | None) -> tuple[dict[str, str], list[dict]]:

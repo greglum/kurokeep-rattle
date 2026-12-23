@@ -50,8 +50,8 @@ def policies(folder: Path, pool: dict[str, bytes]) -> list[dict]:
          suffixes=["example", "co.example"])
     case("suffix_in_capitals", *wild, "WrongName", "The case of the letters of the name doesn't count.", host="A.CO.example",
          suffixes=["co.example"])
-    case("wildcard_without_a_list", *wild, "OK", "No list means no such check.", host="a.co.example")
-    case("wildcard_below_other_suffixes", *wild, "OK", "Only the parent of the wildcard is looked for.", host="a.co.example",
+    case("wildcard_without_a_list", *wild, "OK", "No list means that only names of one label are suffixes.", host="a.co.example")
+    case("wildcard_below_other_suffixes", *wild, "OK", "Neither the name nor the parent of the wildcard is a suffix.", host="a.co.example",
          suffixes=["example", "o.example", "shop.co.example"])
     case("wildcard_two_below_a_suffix", *wild, "OK", "*.shop.co.example has a label between.", host="a.shop.co.example",
          suffixes=["co.example"])
@@ -67,6 +67,10 @@ def policies(folder: Path, pool: dict[str, bytes]) -> list[dict]:
          suffixes=["*.example", "!no.example"])
     case("longest_rule", *wild, "WrongName", "*.co.example is longer than example.", host="a.shop.co.example",
          suffixes=["example", "*.co.example"])
+    case("wildcard_rule_for_the_name", *wild, "WrongName", "*.co.example makes a.co.example a suffix, and co.example is none.",
+         host="a.co.example", suffixes=["example", "*.co.example"])
+    case("wildcard_rule_and_exception", *wild, "WrongName", "a.co.example is an exception, and *.co.example is a rule.",
+         host="a.co.example", suffixes=["example", "*.co.example", "!a.co.example"])
     case("exception_to_the_longest", *wild, "OK", "An exception counts before a longer rule.", host="a.shop.co.example",
          suffixes=["*.co.example", "co.example", "!shop.co.example"])
 

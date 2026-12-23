@@ -5,12 +5,12 @@ use crate::algorithm::refusal;
 use crate::allowed::{check_names, is_self_issued};
 use crate::anchor::{any_anchor, check_top};
 use crate::certificate::is_authority;
-use crate::extension::has_critical;
 use crate::key_policy::is_good_key;
 use crate::names::matches;
 use crate::read::same;
 use crate::signature::verify_signed_by;
-use crate::work::{is_within, load_of};
+use crate::suffixes::no_rules;
+use crate::work::{has_few_signatures, is_within, load_of};
 use crate::{
     Anchor, BasicConstraints, Certificate, ChainError, LeafPurpose, Load, Policy, PublicKey, ServerName, SuffixRules,
 };
@@ -21,23 +21,60 @@ pub const USUAL_LENGTH: usize = 8;
 /// A limit for the work of nameConstraints in `Policy`, if there is no reason for another one: 100 names with 2,500 subtrees.
 pub const USUAL_WORK: u32 = 250000;
 
+/// A limit for the checks of signatures in `Policy`, if there is no reason for another one: 7 certificates that sign the one
+/// before them, and 25 trust anchors that may have signed one.
+pub const USUAL_SIGNATURES: u32 = 32;
+
 /// What a client asks of a server on the public web: the certificate is meant for servers, it is valid for at most 398 days,
-/// and no wildcard stands right below a public suffix. The caller has to bring the rules, which `suffix_rules` checks. Without
-/// any, `*.co.uk` is for each name below `co.uk`.
+/// and a wildcard is for no name that is a public suffix, or right below one. The caller has to bring the rules of the Public
+/// Suffix List, which `suffix_rules` checks. This crate can't tell whether the list is whole. The answer is `None` if it has no
+/// rule at all, because then `*.co.uk` would be for each name right below `co.uk`.
 #[total]
-pub fn public_policy<'a>(suffixes: SuffixRules<'a>) -> Policy<'a>
+pub fn public_policy<'a>(suffixes: SuffixRules<'a>) -> Option<Policy<'a>>
     ensures { result ≡ specs.public_policy suffixes }
+    ensures exact { (it : types.Policy) → (result ≡ Some it) ↔ ((suffixes.rules.now ≢ []) × (it ≡ specs.for_public suffixes)) }
 {
-    Policy { purpose: LeafPurpose::Required, wildcards: true, suffixes, max_lifetime: Some(34387200), most: 8, work: 250000 }
+    if suffixes.rules.len() == 0 {
+        return None;
+    }
+    Some(Policy {
+        purpose: LeafPurpose::Required,
+        wildcards: true,
+        suffixes,
+        max_lifetime: Some(34387200),
+        most: 8,
+        work: 250000,
+        signatures: 32,
+    })
 }
 
 /// What a client may ask of a server of a private authority: extKeyUsage may be absent, the certificate may be valid for any
-/// time, and a wildcard counts below each name of two labels or more that isn't a public suffix.
+/// time, and the list of suffixes may have no rules. Then a wildcard counts below each name of two labels or more.
 #[total]
 pub fn private_policy<'a>(suffixes: SuffixRules<'a>) -> Policy<'a>
     ensures { result ≡ specs.private_policy suffixes }
 {
-    Policy { purpose: LeafPurpose::IfPresent, wildcards: true, suffixes, max_lifetime: None, most: 8, work: 250000 }
+    Policy {
+        purpose: LeafPurpose::IfPresent,
+        wildcards: true,
+        suffixes,
+        max_lifetime: None,
+        most: 8,
+        work: 250000,
+        signatures: 32,
+    }
+}
+
+/// For calls from one server to another over the public internet, such as to the API of a vendor: what TLS libraries
+/// without a list of public suffixes ask. It is `private_policy` without rules. So `*.co.uk` in a certificate is for
+/// `a.co.uk`: the caller relies on the authorities, which may not give such a certificate to anybody. No limit is on the
+/// time that a certificate is valid. An extKeyUsage may be absent, and needs serverAuth if it is there.
+#[total]
+pub fn server_to_server_policy<'a>() -> Policy<'a>
+    ensures { result ≡ specs.private_policy result.suffixes }
+    ensures bare { result.suffixes.rules.now ≡ [] }
+{
+    private_policy(no_rules())
 }
 
 /// id-kp-serverAuth, {1 3 6 1 5 5 7 3 1}.
@@ -219,7 +256,7 @@ fn check_ca_names(ca: &Certificate, leaf: &Certificate, between: &[Certificate])
     ensures { result ≡ specs.check_ca_names ca.now leaf.now between.now }
 {
     let Some(it) = &ca.extensions.name_constraints else { return Ok(()) };
-    check_names(it, has_critical(&ca.extensions.list, 30), leaf, between)
+    check_names(it, leaf, between)
 }
 
 /// One step up. The signature is last, because it costs the most. `between` are the certificates between `ca` and the leaf, with
@@ -316,6 +353,9 @@ pub fn validate_chain(
 {
     if intermediates.len() >= policy.most {
         return Err(ChainError::TooLong);
+    }
+    if !has_few_signatures(leaf, intermediates, anchors, policy.signatures) {
+        return Err(ChainError::TooMuchWork);
     }
     let load = load_of(leaf, intermediates, policy.work);
     if !is_within(load, 0) {

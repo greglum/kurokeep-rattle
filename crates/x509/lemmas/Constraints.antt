@@ -3,23 +3,27 @@
 from Rattle.der.specs.Elements use encode_tlv, is_tag, starts_with
 from Rattle.der.specs.Lemmas.Reading use element_size
 from Rattle.x509.specs.Constraints use
-    IsBase, IsConstraints, IsField, IsMask, IsSubtree, base, constraints, field, is_mask, is_other_form, network, subtree,
+    IsBase, IsConstraints, IsField, IsMask, IsSubtree, base, constraints, domain, field, is_mask, is_other_form, network, subtree,
     subtree_list
-from Rattle.x509.specs.Lists use Listed, all
-from Rattle.x509.specs.Names use is_host_name
+from Rattle.x509.specs.Directory use is_name
+from Rattle.x509.specs.Lists use Listed, all, at_most
+from Rattle.x509.specs.Names use is_host_name, is_mapped
 from Rattle.x509.specs.Reading use Slice, element, is_empty, read, ref, then, whole
-from Rattle.x509.specs.WrittenNames use HostName
-from Rattle.x509.specs.Lemmas.Directory use cond_first, cond_other, is_not_empty, not_empty
+from Rattle.x509.specs.WrittenNames use HostName, IsMapped
+from Rattle.x509.specs.Lemmas.Directory use cond_first, cond_other, is_name-sound, is_name-written, is_not_empty, not_empty
 from Rattle.x509.specs.Lemmas.Elements use element-complete, element-sound, read-sound, read-written
 from Rattle.x509.specs.Lemmas.Extension use cond_no
 from Rattle.x509.specs.Lemmas.Fields use fits, fits_after, fits_alone, resized, whole-is, whole-written
-from Rattle.x509.specs.Lemmas.Host use host_name-exact
-from Rattle.x509.specs.Lemmas.Lists use all-written, many-sound
+from Rattle.x509.specs.Lemmas.Host use host_name-exact, no_dot_first
+from Rattle.x509.specs.Lemmas.Lists use all-written, many-sound, most-is
+from Rattle.x509.specs.Lemmas.Mapped use mapped-exact
 from Rattle.x509.specs.Lemmas.Masks use mask-exact
 from Rattle.x509.specs.Lemmas.Names use other-sound, other-written, other_tag
 from Rattle.x509.specs.Lemmas.Steps use
-    cond_some, cond_yes, empty_is, equal_number, equal_yes, or_left, or_right, or_true, then_is, then_some
-from Rattle.x509.types use Constraints, Domain, Network, Subtree, Unread
+    and_true, at_most_yes, both_true, cond_some, cond_yes, empty_is, equal_number, equal_yes, not_true, not_yes, or_left, or_right, or_true, then_is,
+    then_some
+from Rattle.x509.specs.Lemmas.Suffixes use not_so
+from Rattle.x509.types use Below, Constraints, Directory, Domain, Network, Subtree, Unread
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -54,11 +58,14 @@ unfolding network
 network-sound value it h =
     let half = length value / 2 in
     let a = cond_first (eqb (length value) 8 || eqb (length value) 32) _ it h in
-    let b = cond_some (is_mask true (drop half value)) (Network (ref (take half value)) (ref (drop half value))) it a.1 in
+    let b = cond_some (is_mask true (drop half value) && not (is_mapped (take half value)))
+          (Network (ref (take half value)) (ref (drop half value))) it a.1 in
+    let both = and_true (is_mask true (drop half value)) (not (is_mapped (take half value))) b.0 in
     let size = or_true _ _ a.0 in
     let cut = cut_sizes value half (omega) in
     subst (IsBase 0x87 value) b.1
-      (refl, sym (take-append-drop half value), sizes size cut.0 cut.1, (mask-exact (drop half value)).0 b.0)
+      (refl, sym (take-append-drop half value), sizes size cut.0 cut.1, (mask-exact (drop half value)).0 both.0,
+        (λ maps. cc only (sym (not_true _ both.1) ∙ (mapped-exact (take half value)).1 maps)))
   where
     sizes : (eqb (length value) 8 ≡ true) ⊎ (eqb (length value) 32 ≡ true)
         → length (take (length value / 2) value) ≡ length value / 2
@@ -69,13 +76,14 @@ network-sound value it h =
     sizes (inr h) one two =
         let all_ = equal_number (length value) 32 h in inr (omega only (all_, one), omega only (all_, one, two))
 
-network-written : (address mask : List ℕ) → Sizes address mask → IsMask mask
+network-written : (address mask : List ℕ) → Sizes address mask → IsMask mask → (IsMapped address → ⊥)
     → network (address ++ mask) ≡ Some (Network (ref address) (ref mask))
 unfolding network
-network-written address mask sizes good =
+network-written address mask sizes good other =
     cond_yes (eqb (length (address ++ mask)) 8 || eqb (length (address ++ mask)) 32) _ None (go sizes)
-      ∙ (λ i. cond (is_mask true (right i)) (Some (Network (ref (left i)) (ref (right i)))) None)
-      ∙ cond_yes (is_mask true mask) (Some (Network (ref address) (ref mask))) None ((mask-exact mask).1 good)
+      ∙ (λ i. cond (is_mask true (right i) && not (is_mapped (left i))) (Some (Network (ref (left i)) (ref (right i)))) None)
+      ∙ cond_yes (is_mask true mask && not (is_mapped address)) (Some (Network (ref address) (ref mask))) None
+          (both_true _ _ ((mask-exact mask).1 good) (not_yes _ (not_so _ (λ h. other ((mapped-exact address).0 h)))))
   where
     all_ : length (address ++ mask) ≡ length address + length mask
     all_ = length-append address mask
@@ -92,49 +100,97 @@ network-written address mask sizes good =
 
 -- ---- The base
 
-base-sound : (tag : ℕ) (value : Slice) (it : Subtree) → base tag value ≡ Some it → IsBase tag value.now it
-unfolding base
-base-sound tag value it h = go (eqb tag 0x82) refl (eqb tag 0x87) refl h
+domain-sound : (value : Slice) (it : Subtree) → domain value ≡ Some it → IsBase 0x82 value.now it
+unfolding domain
+domain-sound (record { now = [] }) it h = one it (cc only h)
   where
-    empty_or : (is_empty value.now ≡ true) ⊎ (is_host_name value.now ≡ true) → (value.now ≡ []) ⊎ HostName value.now
-    empty_or (inl h) = inl (empty_is value.now h)
-    empty_or (inr h) = inr ((host_name-exact value.now).0 h)
-    go : (dns : Bool) → eqb tag 0x82 ≡ dns → (ip : Bool) → eqb tag 0x87 ≡ ip
-        → cond dns (cond (is_empty value.now || is_host_name value.now) (Some (Domain value)) None)
-            (cond ip (network value.now) (cond (is_other_form tag value.now) (Some (Unread tag value)) None)) ≡ Some it
-        → IsBase tag value.now it
-    go true dns _ _ h =
-        let made = cond_some (is_empty value.now || is_host_name value.now) (Domain value) it h in
-        subst (IsBase tag value.now) made.1 (equal_number tag 0x82 dns, refl, empty_or (or_true _ _ made.0))
-    go false _ true ip h =
-        subst (λ t. IsBase t value.now it) (sym (equal_number tag 0x87 ip)) (network-sound value.now it h)
-    go false _ false _ h =
-        let made = cond_some (is_other_form tag value.now) (Unread tag value) it h in
-        subst (IsBase tag value.now) made.1 (refl, refl, other-sound tag value.now made.0)
+    one : (it : Subtree) → Domain (ref []) ≡ it → IsBase 0x82 [] it
+    one it made = subst (IsBase 0x82 []) made (refl, refl, inl refl)
+domain-sound (record { now = c ∷ rest }) it h = go (eqb c 46) refl h
+  where
+    go : (dot : Bool) → eqb c 46 ≡ dot
+        → cond dot (cond (is_host_name rest) (Some (Below (ref rest))) None)
+            (cond (is_host_name (c ∷ rest)) (Some (Domain (ref (c ∷ rest)))) None) ≡ Some it
+        → IsBase 0x82 (c ∷ rest) it
+    go true is h =
+        let made = cond_some (is_host_name rest) (Below (ref rest)) it h in
+        subst (IsBase 0x82 (c ∷ rest)) made.1
+          (refl, (λ i. equal_number c 46 is i ∷ rest), (host_name-exact rest).0 made.0)
+    go false _ h =
+        let made = cond_some (is_host_name (c ∷ rest)) (Domain (ref (c ∷ rest))) it h in
+        subst (IsBase 0x82 (c ∷ rest)) made.1 (refl, refl, inr ((host_name-exact (c ∷ rest)).0 made.0))
 
-base-written : (tag : ℕ) (value : List ℕ) (it : Subtree) → IsBase tag value it → length value < 16777216
-    → base tag (ref value) ≡ Some it
-unfolding base
-base-written tag value (Domain name) (is, same, good) small =
-    (λ i. base (is i) (ref (same i)))
+domain-written : (name : Slice) → (name.now ≡ []) ⊎ HostName name.now → domain name ≡ Some (Domain name)
+unfolding domain
+domain-written name good =
+    cond_no (starts_with name.now 46) (cond (is_host_name (drop 1 name.now)) (Some (Below (ref (drop 1 name.now)))) None) _
+        (first good)
       ∙ cond_yes (is_empty name.now || is_host_name name.now) (Some (Domain name)) None (go good)
   where
     go : (name.now ≡ []) ⊎ HostName name.now → (is_empty name.now || is_host_name name.now) ≡ true
     go (inl none) = or_left _ _ (ap is_empty none)
     go (inr host) = or_right _ _ ((host_name-exact name.now).1 host)
-base-written tag value (Network address mask) (is, same, sizes, good) small =
-    (λ i. base (is i) (ref (same i))) ∙ network-written address.now mask.now sizes good
-base-written tag value (Unread form content) (is, same, other) small =
+    dot : (l : List ℕ) → starts_with l 46 ≡ true → (rest : List ℕ) × (l ≡ 46 ∷ rest)
+    dot [] h = absurd (cc only h)
+    dot (c ∷ rest) h = (rest, λ i. equal_number c 46 h i ∷ rest)
+    first : (name.now ≡ []) ⊎ HostName name.now → starts_with name.now 46 ≡ false
+    first (inl none) = ap (λ l. starts_with l 46) none
+    first (inr host) = not_so _ (λ h. let it = dot name.now h in no_dot_first name.now it.0 host it.1)
+
+below-written : (name : Slice) → HostName name.now → domain (ref (46 ∷ name.now)) ≡ Some (Below name)
+unfolding domain
+below-written name good = cond_yes (is_host_name name.now) (Some (Below name)) None ((host_name-exact name.now).1 good)
+
+base-sound : (tag : ℕ) (value : Slice) (it : Subtree) → base tag value ≡ Some it → IsBase tag value.now it
+unfolding base
+base-sound tag value it h = go (eqb tag 0x82) refl (eqb tag 0x87) refl (eqb tag 0xA4) refl h
+  where
+    go : (dns : Bool) → eqb tag 0x82 ≡ dns → (ip : Bool) → eqb tag 0x87 ≡ ip → (dn : Bool) → eqb tag 0xA4 ≡ dn
+        → cond dns (domain value)
+            (cond ip (network value.now)
+              (cond dn (cond (is_name value.now) (Some (Directory value)) None)
+                (cond (is_other_form tag value.now) (Some (Unread tag value)) None))) ≡ Some it
+        → IsBase tag value.now it
+    go true dns _ _ _ _ h =
+        subst (λ t. IsBase t value.now it) (sym (equal_number tag 0x82 dns)) (domain-sound value it h)
+    go false _ true ip _ _ h =
+        subst (λ t. IsBase t value.now it) (sym (equal_number tag 0x87 ip)) (network-sound value.now it h)
+    go false _ false _ true dn h =
+        let made = cond_some (is_name value.now) (Directory value) it h in
+        subst (IsBase tag value.now) made.1 (equal_number tag 0xA4 dn, refl, is_name-sound value.now made.0)
+    go false _ false _ false other h =
+        let made = cond_some (is_other_form tag value.now) (Unread tag value) it h in
+        subst (IsBase tag value.now) made.1
+          (refl, refl, other-sound tag value.now made.0, (λ is. cc only (sym other ∙ equal_yes tag 0xA4 is)))
+
+base-written : (tag : ℕ) (value : List ℕ) (it : Subtree) → IsBase tag value it → length value < 16777216
+    → base tag (ref value) ≡ Some it
+unfolding base
+base-written tag value (Domain name) (is, same, good) small =
+    (λ i. base (is i) (ref (same i))) ∙ domain-written name good
+base-written tag value (Below name) (is, same, good) small =
+    (λ i. base (is i) (ref (same i))) ∙ below-written name good
+base-written tag value (Network address mask) (is, same, sizes, good, other) small =
+    (λ i. base (is i) (ref (same i))) ∙ network-written address.now mask.now sizes good other
+base-written tag value (Directory name) (is, same, one) small =
+    (λ i. base (is i) (ref value))
+      ∙ cond_yes (is_name value) (Some (Directory (ref value))) None (is_name-written value one small)
+      ∙ (λ i. Some (Directory (ref (same i))))
+base-written tag value (Unread form content) (is, same, other, no_name) small =
     let right = other_tag tag value other in
-    cond_no (eqb tag 0x82) (cond (is_empty value || is_host_name value) (Some (Domain (ref value))) None) _ right.1
+    cond_no (eqb tag 0x82) (domain (ref value)) _ right.1
       ∙ cond_no (eqb tag 0x87) (network value) _ right.2
+      ∙ cond_no (eqb tag 0xA4) (cond (is_name value) (Some (Directory (ref value))) None) _
+          (not_so _ (λ h. no_name (equal_number tag 0xA4 h)))
       ∙ cond_yes (is_other_form tag value) (Some (Unread tag (ref value))) None (other-written tag value other small)
       ∙ (λ i. Some (Unread (is i) (ref (same i))))
 
 base_tag : (tag : ℕ) (value : List ℕ) (it : Subtree) → IsBase tag value it → is_tag tag ≡ true
 base_tag tag value (Domain _) (is, _, _) = ap is_tag is
-base_tag tag value (Network _ _) (is, _, _, _) = ap is_tag is
-base_tag tag value (Unread _ _) (_, _, other) = (other_tag tag value other).0
+base_tag tag value (Below _) (is, _, _) = ap is_tag is
+base_tag tag value (Network _ _) (is, _, _, _, _) = ap is_tag is
+base_tag tag value (Directory _) (is, _, _) = ap is_tag is
+base_tag tag value (Unread _ _) (_, _, other, _) = (other_tag tag value other).0
 
 -- ---- GeneralSubtree
 
@@ -181,24 +237,25 @@ field-sound tag input it h = go (starts_with input tag) h
   where
     Goal : List Subtree × Slice → Type 0
     Goal it = (bytes : List ℕ) × IsField tag bytes it.0 × (input ≡ bytes ++ it.1.now)
-    some_ : (content : List ℕ) (list : List Subtree) → content ≢ [] → Listed IsSubtree content list
+    some_ : (content : List ℕ) (list : List Subtree) → content ≢ [] → Listed IsSubtree content list → length list ≤ 1024
         → IsField tag (encode_tlv tag content) list
-    some_ content [] some listed = absurd (some listed)
-    some_ content (one ∷ more) some listed = (content, listed, refl)
+    some_ content [] some listed _ = absurd (some listed)
+    some_ content (one ∷ more) some listed few = (content, listed, few, refl)
     go : (t : Bool)
         → cond t (then (read tag input) (λ it.
-              cond (is_empty it.0.now) None (then (all subtree it.0.now) (λ list. Some (list, it.1)))))
+              cond (is_empty it.0.now) None (then (at_most 1024 (all subtree it.0.now)) (λ list. Some (list, it.1)))))
             (Some ([], ref input)) ≡ Some it
         → Goal it
     go true h =
         let a = then_some (read tag input) _ it h in
         let b = cond_other (is_empty a.0.0.now) _ it a.2 in
-        let c = then_some (all subtree a.0.0.now) _ it b.1 in
+        let c = then_some (at_most 1024 (all subtree a.0.0.now)) _ it b.1 in
+        let few = most-is 1024 (all subtree a.0.0.now) c.0 c.1 in
         let made : ◌≡◌ {A = List Subtree × Slice} (c.0, a.0.1) it = cc only c.2 in
         subst Goal made
           (encode_tlv tag a.0.0.now,
             some_ a.0.0.now c.0 (not_empty a.0.0.now b.0)
-              (many-sound IsSubtree subtree subtree-sound a.0.0.now (length a.0.0.now) c.0 c.1),
+              (many-sound IsSubtree subtree subtree-sound a.0.0.now (length a.0.0.now) c.0 few.0) few.1,
             (read-sound tag input a.0 a.1).2)
     go false h =
         let made : ◌≡◌ {A = List Subtree × Slice} ([], ref input) it = cc only h in subst Goal made ([], refl, refl)
@@ -210,7 +267,7 @@ unfolding field subtree_list
 field-written tag bytes rest [] tagged none other small =
     ap (λ l. field tag (l ++ rest)) none
       ∙ cond_no (starts_with rest tag) _ (Some ([], ref rest)) other
-field-written tag bytes rest (one ∷ more) tagged (content, listed, is) other small =
+field-written tag bytes rest (one ∷ more) tagged (content, listed, few, is) other small =
     let list = one ∷ more in
     let front : bytes ++ rest ≡ encode_tlv tag content ++ rest = ap (λ l. l ++ rest) is in
     let size = fits tag content rest (resized (bytes ++ rest) (encode_tlv tag content ++ rest) front small) in
@@ -220,8 +277,9 @@ field-written tag bytes rest (one ∷ more) tagged (content, listed, is) other s
       ∙ then_is (read tag (encode_tlv tag content ++ rest)) _ (ref content, ref rest)
           (read-written tag content rest tagged size.0)
       ∙ cond_no (is_empty content) None _ (is_not_empty content (some_ listed))
-      ∙ then_is (all subtree content) _ list
-          (all-written IsSubtree subtree subtree-sound subtree-long subtree-written content list listed size.0)
+      ∙ then_is (at_most 1024 (all subtree content)) _ list
+          (ap (at_most 1024) (all-written IsSubtree subtree subtree-sound subtree-long subtree-written content list listed size.0)
+            ∙ cond_yes (leb (length list) 1024) (Some list) None (at_most_yes _ _ few))
   where
     some_ : Listed IsSubtree content (one ∷ more) → content ≢ []
     some_ (first, after, both, good, _) none =
@@ -250,7 +308,7 @@ constraints-sound value it h =
 
 other_field : (bytes : List ℕ) (list : List Subtree) → IsField 0xA1 bytes list → starts_with bytes 0xA0 ≡ false
 other_field bytes [] none = ap (λ l. starts_with l 0xA0) none
-other_field bytes (_ ∷ _) (content, _, is) = ap (λ l. starts_with l 0xA0) is
+other_field bytes (_ ∷ _) (content, _, _, is) = ap (λ l. starts_with l 0xA0) is
 
 pub constraints-written : (value : List ℕ) (it : Constraints) → IsConstraints value it → length value < 16777216
     → constraints value ≡ Some it

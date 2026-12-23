@@ -8,6 +8,7 @@ from __future__ import annotations
 from typing import Iterator
 
 from core import Case
+from probes_caps import cap_probes
 from probes_keys import kdf_probes
 from probes_signatures import signature_probes
 from probes_text import text_probes
@@ -19,3 +20,4 @@ def probes() -> Iterator[Case]:
     yield from signature_probes()
     yield from text_probes()
     yield from x509_probes()
+    yield from cap_probes()

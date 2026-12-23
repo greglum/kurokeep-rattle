@@ -39,7 +39,7 @@ def chains(folder: Path, pool: dict[str, bytes]) -> list[dict]:
             case("mutated_tbs_byte", "ed-bad-serial", ["ed-int"], "BadSignature", "Another serial number.")
 
     ed = ["ed-int"]
-    # Names (RFC 6125, section 6.4, and RFC 9525, section 6).
+    # Names (RFC 9525, section 6).
     case("name_in_capitals", "ed-leaf", ed, "OK", "The case of letters doesn't count.", host="SERVER.Example.COM")
     case("name_of_a_wildcard", "ed-leaf", ed, "OK", "*.wild.example.com.", host="a.wild.example.com")
     case("wildcard_for_no_label", "ed-leaf", ed, "WrongName", "*.wild.example.com needs a label.", host="wild.example.com")

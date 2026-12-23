@@ -102,7 +102,9 @@ python3 tools/vectors/run.py --limbo /path/to/limbo.json
 [limbo_suite.py](limbo_suite.py) holds the commit and the hash.
 
 The cases run as a client of the public web would ask: the leaf needs an extKeyUsage with serverAuth,
-and wildcards count. The suite names no public suffixes, so the list is empty. Two of its cases say
+and wildcards count. The suite names no public suffixes, so the list is empty, which
+`public_policy` itself would refuse. Many of its leaves are valid for years, so there is no limit for
+the lifetime either. Two of its cases say
 the opposite about a leaf without extKeyUsage (`rfc5280::eku::ee-without-eku` and
 `webpki::eku::ee-without-eku`), so one of them is always a disagreement.
 

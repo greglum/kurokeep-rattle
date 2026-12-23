@@ -2,7 +2,7 @@
 
 use crate::directory::is_name;
 use crate::lists::subtree_list;
-use crate::names::is_host_name;
+use crate::names::{is_host_name, is_mapped};
 use crate::read::{element, read, whole};
 use crate::{Constraints, Subtree};
 
@@ -58,7 +58,7 @@ fn is_mask(mask: &[u8]) -> bool
     true
 }
 
-/// An iPAddress: an address and a mask, each of 4 or of 16 bytes.
+/// An iPAddress: an address and a mask, each of 4 or of 16 bytes. An IPv6 address that maps one of IPv4 is refused.
 #[total]
 fn network<'a>(value: &'a [u8]) -> Option<Subtree<'a>>
     ensures { result ≡ specs.network value.now }
@@ -69,27 +69,48 @@ fn network<'a>(value: &'a [u8]) -> Option<Subtree<'a>>
     let half = value.len() / 2;
     let address = &value[..half];
     let mask = &value[half..];
-    if !is_mask(mask) {
+    if !is_mask(mask) || is_mapped(address) {
         return None;
     }
     Some(Subtree::Network { address, mask })
 }
 
-/// What the subtree is about. A dNSName is a host name, or empty.
+/// A dNSName: a host name, or nothing, or a dot and a host name.
+#[total]
+fn domain<'a>(value: &'a [u8]) -> Option<Subtree<'a>>
+    ensures { result ≡ specs.domain value }
+{
+    if der::is_next(value, 46) {
+        let name = &value[1..];
+        if !is_host_name(name) {
+            return None;
+        }
+        return Some(Subtree::Below { name });
+    }
+    if value.len() != 0 {
+        if !is_host_name(value) {
+            return None;
+        }
+    }
+    Some(Subtree::Domain { name: value })
+}
+
+/// What the subtree is about.
 #[total]
 fn base<'a>(tag: u8, value: &'a [u8]) -> Option<Subtree<'a>>
     ensures { result ≡ specs.base tag value }
 {
     if tag == 0x82 {
-        if value.len() != 0 {
-            if !is_host_name(value) {
-                return None;
-            }
-        }
-        return Some(Subtree::Domain { name: value });
+        return domain(value);
     }
     if tag == 0x87 {
         return network(value);
+    }
+    if tag == 0xA4 {
+        if !is_name(value) {
+            return None;
+        }
+        return Some(Subtree::Directory { name: value });
     }
     if !is_other_form(tag, value) {
         return None;
@@ -112,7 +133,10 @@ pub fn subtree<'a>(input: &'a [u8]) -> Option<(Subtree<'a>, &'a [u8])>
     Some((one, rest))
 }
 
-/// The subtrees in the field with this tag, which may be absent, and what follows it. A field has at least one.
+/// More subtrees than this in one field are refused.
+const MOST_SUBTREES: usize = 1024;
+
+/// The subtrees in the field with this tag, which may be absent, and what follows it. A field has at least one, and at most 1024.
 #[total]
 fn field<'a>(input: &'a [u8], tag: u8) -> Option<(Vec<Subtree<'a>>, &'a [u8])>
     ensures { result ≡ specs.field tag input.now }
@@ -125,6 +149,9 @@ fn field<'a>(input: &'a [u8], tag: u8) -> Option<(Vec<Subtree<'a>>, &'a [u8])>
         return None;
     }
     let Some(list) = subtree_list(content) else { return None };
+    if list.len() > MOST_SUBTREES {
+        return None;
+    }
     Some((list, rest))
 }
 

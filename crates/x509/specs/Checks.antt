@@ -1,0 +1,178 @@
+-- What one call of `validate_chain` costs: how often it checks a signature, and how much it compares for name constraints. These
+-- functions go the way of the ones in `Anchors.antt` and `Chain.antt`, stop where those stop, and count. `lemmas/Checks.antt` proves
+-- the bounds. That the code does what is counted here, and no more, is by reading: a contract speaks of the answer and not of the
+-- steps to it.
+
+from Rattle.x509.specs.Anchors use any_anchor, check_anchor_names, check_limits, check_use, is_from, is_ok
+from Rattle.x509.specs.Chain use check_authority, check_leaf, check_step, counted
+from Rattle.x509.specs.Constraints use constraints
+from Rattle.x509.specs.Reading use Slice, same_bytes
+from Rattle.x509.specs.Work use count_names, count_trees, has_few_signatures, is_within, load_of
+from Rattle.x509.types use
+    Anchor, Below, Certificate, Constraints, Directory, Dns, Domain, GeneralName, Ip, Limits, Load, Network, Other, Policy, ServerName,
+    Subtree, Unread
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, leb, length, ltb, ℕ, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌∷◌
+
+-- What `validate_chain` asks before it looks at any name constraint and any signature.
+abbrev pub if_started :
+  (leaf : Certificate) → List Certificate → List Anchor → (now : ℕ) → ServerName → Policy → (count : ℕ) → ℕ
+if_started leaf list anchors now server policy count =
+  cond (ltb (length list) policy.most)
+    (cond (has_few_signatures leaf list anchors policy.signatures)
+      (cond (is_within (load_of leaf list policy.work) 0) (cond (is_ok (check_leaf leaf now server policy)) count 0) 0) 0) 0
+
+-- ---- Checks of a signature
+
+-- `is_from` checks one if the names are the same.
+abbrev pub asks : Anchor → Certificate → ℕ
+asks anchor c = cond (same_bytes anchor.name.now c.body.issuer.now) 1 0
+
+abbrev pub any_checks : List Anchor → Certificate → (now below : ℕ) (leaf : Certificate) → List Certificate → Load → ℕ
+any_checks [] top now below leaf between load = 0
+any_checks (anchor ∷ rest) top now below leaf between load =
+  cond (is_ok (check_limits anchor.limits now below))
+    (asks anchor top
+      + cond (is_from anchor top && is_ok (check_anchor_names anchor.limits leaf between load)) 0
+        (any_checks rest top now below leaf between load))
+    (any_checks rest top now below leaf between load)
+
+abbrev pub top_checks : List Anchor → Certificate → (now below : ℕ) (leaf : Certificate) → List Certificate → Load → ℕ
+top_checks [] top now below leaf between load = 0
+top_checks (anchor ∷ rest) top now below leaf between load =
+  asks anchor top
+    + cond (is_from anchor top && is_ok (check_use anchor now below leaf between load)) 0
+      (top_checks rest top now below leaf between load)
+
+-- At most one for each step, and none if something else is wrong with it already. It is counted as one here all the same.
+abbrev pub climb_checks :
+  List Certificate → (child : Certificate) → List Anchor → (now below : ℕ) (leaf : Certificate) (seen : List Certificate) → Load → ℕ
+climb_checks [] child anchors now below leaf seen load = top_checks anchors child now below leaf seen load
+climb_checks (ca ∷ rest) child anchors now below leaf seen load =
+  any_checks anchors child now below leaf seen load
+    + cond (any_anchor anchors child now below leaf seen load) 0
+      (1 + cond (is_ok (check_step child ca now below leaf seen))
+        (climb_checks rest ca anchors now (below + counted ca) leaf (seen ++ [ ca ]) load) 0)
+
+-- All the checks of a signature in one call.
+abbrev pub signature_checks : (leaf : Certificate) → List Certificate → List Anchor → (now : ℕ) → ServerName → Policy → ℕ
+signature_checks leaf list anchors now server policy =
+  if_started leaf list anchors now server policy
+    (climb_checks list leaf anchors now 0 leaf [] (load_of leaf list policy.work))
+
+-- ---- Comparisons for name constraints. `cost` says what those of one certificate cost for one list of constraints.
+
+abbrev pub Cost : Type 0
+Cost = Constraints → Certificate → ℕ
+
+abbrev pub costs : Cost → Constraints → List Certificate → ℕ
+costs cost it [] = 0
+costs cost it (c ∷ rest) = cost it c + costs cost it rest
+
+abbrev pub asked_by : Cost → Option Constraints → (leaf : Certificate) → List Certificate → ℕ
+asked_by cost None leaf between = 0
+asked_by cost (Some it) leaf between = cost it leaf + costs cost it between
+
+-- For the constraints of the certificates that were sent.
+abbrev pub sent_cost :
+  Cost → List Certificate → (child : Certificate) → List Anchor → (now below : ℕ) (leaf : Certificate) (seen : List Certificate)
+    → Load → ℕ
+sent_cost cost [] child anchors now below leaf seen load = 0
+sent_cost cost (ca ∷ rest) child anchors now below leaf seen load =
+  cond (any_anchor anchors child now below leaf seen load) 0
+    (cond (same_bytes child.body.issuer.now ca.body.subject.now && is_ok (check_authority ca now below))
+        (asked_by cost ca.extensions.name_constraints leaf seen) 0
+      + cond (is_ok (check_step child ca now below leaf seen))
+        (sent_cost cost rest ca anchors now (below + counted ca) leaf (seen ++ [ ca ]) load) 0)
+
+-- For those of a trust anchor, which are read and counted first.
+abbrev pub read_cost : Cost → Option Constraints → (leaf : Certificate) → List Certificate → Load → ℕ
+read_cost cost None leaf between load = 0
+read_cost cost (Some it) leaf between load = cond (is_within load (count_trees it)) (cost it leaf + costs cost it between) 0
+
+abbrev pub value_cost : Cost → Option Slice → (leaf : Certificate) → List Certificate → Load → ℕ
+value_cost cost None leaf between load = 0
+value_cost cost (Some value) leaf between load = read_cost cost (constraints value.now) leaf between load
+
+abbrev pub limits_cost : Cost → Option Limits → (leaf : Certificate) → List Certificate → Load → ℕ
+limits_cost cost None leaf between load = 0
+limits_cost cost (Some limits) leaf between load = value_cost cost limits.constraints leaf between load
+
+abbrev pub anchors_cost : Cost → List Anchor → Certificate → (now below : ℕ) (leaf : Certificate) → List Certificate → Load → ℕ
+anchors_cost cost [] top now below leaf between load = 0
+anchors_cost cost (anchor ∷ rest) top now below leaf between load =
+  cond (is_from anchor top && is_ok (check_limits anchor.limits now below))
+    (limits_cost cost anchor.limits leaf between load
+      + cond (is_ok (check_anchor_names anchor.limits leaf between load)) 0
+        (anchors_cost cost rest top now below leaf between load))
+    (anchors_cost cost rest top now below leaf between load)
+
+abbrev pub trusted_cost :
+  Cost → List Certificate → (child : Certificate) → List Anchor → (now below : ℕ) (leaf : Certificate) (seen : List Certificate)
+    → Load → ℕ
+trusted_cost cost [] child anchors now below leaf seen load = anchors_cost cost anchors child now below leaf seen load
+trusted_cost cost (ca ∷ rest) child anchors now below leaf seen load =
+  anchors_cost cost anchors child now below leaf seen load
+    + cond (any_anchor anchors child now below leaf seen load) 0
+      (cond (is_ok (check_step child ca now below leaf seen))
+        (trusted_cost cost rest ca anchors now (below + counted ca) leaf (seen ++ [ ca ]) load) 0)
+
+-- Each name of a certificate, with each subtree.
+abbrev pub pairs : Cost
+pairs it c = count_trees it * count_names c
+
+-- Comparing two texts looks at no more bytes than the shorter one has. To find the dots of a name, and to see whether it is a host
+-- name, the code goes through the name itself a few times more. `bytes-few` counts all of its bytes for each subtree.
+abbrev pub shorter : ℕ → ℕ → ℕ
+shorter a b = cond (leb a b) a b
+
+abbrev pub base_size : Subtree → ℕ
+base_size (Domain name) = length name.now
+base_size (Below name) = length name.now
+base_size (Network address _) = length address.now
+base_size (Directory name) = length name.now
+base_size (Unread _ _) = 0
+
+abbrev pub entry_size : GeneralName → ℕ
+entry_size (Dns name) = length name.now
+entry_size (Ip address) = length address.now
+entry_size (Other _ value) = length value.now
+
+abbrev pub entries_of : Option (List GeneralName) → List GeneralName
+entries_of None = []
+entries_of (Some list) = list
+
+abbrev pub sizes : List GeneralName → ℕ
+sizes [] = 0
+sizes (entry ∷ rest) = entry_size entry + sizes rest
+
+-- The subject and the entries of subjectAltName.
+abbrev pub name_bytes : Certificate → ℕ
+name_bytes c = length c.body.subject.now + sizes (entries_of c.extensions.names)
+
+abbrev pub entries_bytes : (base : ℕ) → List GeneralName → ℕ
+entries_bytes base [] = 0
+entries_bytes base (entry ∷ rest) = shorter base (entry_size entry) + entries_bytes base rest
+
+abbrev pub trees_bytes : List Subtree → Certificate → ℕ
+trees_bytes [] c = 0
+trees_bytes (tree ∷ rest) c =
+  shorter (base_size tree) (length c.body.subject.now) + entries_bytes (base_size tree) (entries_of c.extensions.names)
+    + trees_bytes rest c
+
+abbrev pub pair_bytes : Cost
+pair_bytes it c = trees_bytes it.permitted c + trees_bytes it.excluded c
+
+abbrev pub sum_of : (Certificate → ℕ) → List Certificate → ℕ
+sum_of size [] = 0
+sum_of size (c ∷ rest) = size c + sum_of size rest
+
+abbrev pub sent_by_all :
+  Cost → (leaf : Certificate) → List Certificate → List Anchor → (now : ℕ) → ServerName → Policy → ℕ
+sent_by_all cost leaf list anchors now server policy =
+  if_started leaf list anchors now server policy (sent_cost cost list leaf anchors now 0 leaf [] (load_of leaf list policy.work))
+
+abbrev pub trusted_by_all :
+  Cost → (leaf : Certificate) → List Certificate → List Anchor → (now : ℕ) → ServerName → Policy → ℕ
+trusted_by_all cost leaf list anchors now server policy =
+  if_started leaf list anchors now server policy (trusted_cost cost list leaf anchors now 0 leaf [] (load_of leaf list policy.work))
