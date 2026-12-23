@@ -8,7 +8,7 @@ from Rattle.x509.specs.Reading use
     Slice, and_then, element, identifier, is_empty, or_error, read, ref, same_bytes, then, whole
 from Rattle.x509.specs.Structure use body
 from Rattle.x509.types use
-    BadExtension, BasicConstraints, Body, Certificate, Dns, DuplicateExtension, Error, Extension, Extensions, GeneralName,
+    BadExtension, BasicConstraints, Body, Certificate, Dns, DuplicateExtension, EmptyName, Error, Extension, Extensions, GeneralName,
     Ip, Other, UnknownCriticalExtension
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, length, ltb, not, true, ℕ, ◌&&◌, ◌*◌, ◌+◌,
@@ -42,12 +42,11 @@ extension_list input = all extension input
 abbrev pub is_standard : List ℕ → ℕ → Bool
 is_standard oid number = same_bytes oid [ 0x55, 0x1d, number ]
 
--- basicConstraints, keyUsage, extKeyUsage, subjectAltName, nameConstraints, authorityKeyIdentifier and
--- subjectKeyIdentifier.
+-- The extensions that may be critical: basicConstraints, keyUsage, extKeyUsage and subjectAltName, which are read below,
+-- and nameConstraints, for which `validate_chain` refuses the certificate.
 abbrev pub is_recognized : List ℕ → Bool
 is_recognized oid =
-  is_standard oid 19 || (is_standard oid 15 || (is_standard oid 37 || (is_standard oid 17 || (is_standard oid 30
-    || (is_standard oid 35 || is_standard oid 14)))))
+  is_standard oid 19 || (is_standard oid 15 || (is_standard oid 37 || (is_standard oid 17 || is_standard oid 30)))
 
 abbrev pub mentions : List Extension → List ℕ → Bool
 mentions [] oid = false
@@ -64,6 +63,11 @@ all_understood (x ∷ xs) = (not x.critical || is_recognized x.oid.now) && all_u
 abbrev pub found : List Extension → ℕ → Option Slice
 found [] number = None
 found (x ∷ xs) number = cond (is_standard x.oid.now number) (Some x.value) (found xs number)
+
+-- The one with this number is there and critical.
+abbrev pub has_critical : List Extension → ℕ → Bool
+has_critical [] number = false
+has_critical (x ∷ xs) number = (is_standard x.oid.now number && x.critical) || has_critical xs number
 
 unfoldable pub usable : List ℕ → Result (List Extension) Error
 usable input =
@@ -92,11 +96,11 @@ basic_constraints value =
       cond (is_empty ca.1.now) (Some (record { ca = ca.0; path_len = None; }))
         (cond ca.0 (then (small_number ca.1.now) (λ n. Some (record { ca = true; path_len = Some n; }))) None)))
 
--- 4.2.1.3: one byte, or two with decipherOnly. Bit 0 of the RFC is the highest of 16.
+-- 4.2.1.3: one byte, or two with decipherOnly, which is bit 8 and the last. Bit 0 of the RFC is the highest of 16.
 abbrev pub usage_bits : List ℕ → Option ℕ
 usage_bits [] = None
 usage_bits (a ∷ []) = Some (a * 256)
-usage_bits (a ∷ (b ∷ [])) = Some (a * 256 + b)
+usage_bits (a ∷ (b ∷ [])) = cond (eqb b 0x80) (Some (a * 256 + 0x80)) None
 usage_bits (_ ∷ (_ ∷ (_ ∷ _))) = None
 
 abbrev pub usage_content : List ℕ → Option ℕ
@@ -172,7 +176,28 @@ extensions input =
               subject_key = found list 14;
             }))))))
 
+-- ---- The whole certificate
+
+abbrev pub is_authority : Option BasicConstraints → Bool
+is_authority None = false
+is_authority (Some basic) = basic.ca
+
+-- The Name without parts, SEQUENCE {}.
+abbrev pub is_empty_name : List ℕ → Bool
+is_empty_name name = same_bytes name [ 0x30, 0 ]
+
+-- The issuer isn't empty (4.1.2.4). The subject may be if this isn't an authority, and if there is a critical
+-- subjectAltName (4.1.2.6 and 4.2.1.6).
+unfoldable pub has_names : Certificate → Bool
+has_names c =
+  cond (is_empty_name c.body.issuer.now) false
+    (cond (is_empty_name c.body.subject.now)
+      (cond (is_authority c.extensions.basic) false (has_critical c.extensions.list 17)) true)
+
+abbrev pub if_named : Certificate → Result Certificate Error
+if_named c = cond (has_names c) (Ok c) (Err EmptyName)
+
 unfoldable pub certificate : List ℕ → Result Certificate Error
 certificate input =
   and_then (body input) (λ b.
-    and_then (extensions b.raw_extensions.now) (λ x. Ok (record { body = b; extensions = x; })))
+    and_then (extensions b.raw_extensions.now) (λ x. if_named (record { body = b; extensions = x; })))

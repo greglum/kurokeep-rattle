@@ -1,21 +1,27 @@
-//! The AlgorithmIdentifiers of signatures (RFC 4055, sections 3.1 and 5; RFC 5758, section 3.2; RFC 8410, section 3).
-//! The ones of RSA with NULL are as `openssl req -x509` writes them. The others are written by hand.
+//! The AlgorithmIdentifiers of signatures (RFC 4055, sections 2.1, 3.1 and 5; RFC 5758, section 3.2; RFC 8410, section 3).
+//! The ones of RSA with NULL are as `openssl req -x509` writes them. The others are put together here.
 
 use super::made_certificates_0::*;
 use super::*;
 
-fn known(identifier: &[u8]) -> Option<Algorithm> {
+fn answer(identifier: &[u8]) -> Result<Algorithm, Error> {
     let der = hex::decode(RSA_LEAF).unwrap();
     let bytes = hex::decode(identifier).unwrap();
     let mut certificate = parsed(&der);
     certificate.body.algorithm = &bytes;
-    match signature_algorithm(&certificate) {
-        Ok(algorithm) => Some(algorithm),
-        Err(error) => {
-            assert!(error == Error::UnsupportedAlgorithm);
-            None
-        }
-    }
+    signature_algorithm(&certificate)
+}
+
+fn known(identifier: &[u8]) -> Option<Algorithm> {
+    answer(identifier).ok()
+}
+
+fn is_unknown(identifier: &[u8]) -> bool {
+    answer(identifier) == Err(Error::UnsupportedAlgorithm)
+}
+
+fn has_wrong_parameters(identifier: &[u8]) -> bool {
+    answer(identifier) == Err(Error::UnsupportedParameters)
 }
 
 #[test]
@@ -25,11 +31,30 @@ fn pkcs_1() {
     assert!(known(b"300d06092a864886f70d01010d0500") == Some(Algorithm::RsaSha512));
 }
 
-// sha1WithRSAEncryption, and sha256WithRSAEncryption without its NULL.
+// RFC 4055, section 5: clients have to take them without NULL too.
 #[test]
-fn refused_pkcs_1() {
-    assert!(known(b"300d06092a864886f70d0101050500") == None);
-    assert!(known(b"300b06092a864886f70d01010b") == None);
+fn pkcs_1_without_null() {
+    assert!(known(b"300b06092a864886f70d01010b") == Some(Algorithm::RsaSha256));
+    assert!(known(b"300b06092a864886f70d01010c") == Some(Algorithm::RsaSha384));
+    assert!(known(b"300b06092a864886f70d01010d") == Some(Algorithm::RsaSha512));
+}
+
+// An empty SEQUENCE, a NULL with a byte in it, and an empty OCTET STRING.
+#[test]
+fn pkcs_1_with_other_parameters() {
+    assert!(has_wrong_parameters(b"300d06092a864886f70d01010b3000"));
+    assert!(has_wrong_parameters(b"300e06092a864886f70d01010b050100"));
+    assert!(has_wrong_parameters(b"300d06092a864886f70d01010b0400"));
+}
+
+// md2, md5, sha1 and sha224 with RSA, and rsaEncryption.
+#[test]
+fn old_algorithms() {
+    assert!(is_unknown(b"300d06092a864886f70d0101020500"));
+    assert!(is_unknown(b"300d06092a864886f70d0101040500"));
+    assert!(is_unknown(b"300d06092a864886f70d0101050500"));
+    assert!(is_unknown(b"300d06092a864886f70d01010e0500"));
+    assert!(is_unknown(b"300d06092a864886f70d0101010500"));
 }
 
 #[test]
@@ -39,27 +64,95 @@ fn pss() {
     assert!(known(b"304106092a864886f70d01010a3034a00f300d06096086480165030402030500a11c301a06092a864886f70d010108300d06096086480165030402030500a203020140") == Some(Algorithm::PssSha512));
 }
 
-// The parameters of the hash may be absent (RFC 4055, section 2.1).
+// The parameters of the hash may be absent (RFC 4055, section 2.1): in both places, only in the hash, and only in MGF1.
 #[test]
 fn pss_without_null() {
     assert!(known(b"303d06092a864886f70d01010a3030a00d300b0609608648016503040201a11a301806092a864886f70d010108300b0609608648016503040201a203020120") == Some(Algorithm::PssSha256));
     assert!(known(b"303d06092a864886f70d01010a3030a00d300b0609608648016503040202a11a301806092a864886f70d010108300b0609608648016503040202a203020130") == Some(Algorithm::PssSha384));
     assert!(known(b"303d06092a864886f70d01010a3030a00d300b0609608648016503040203a11a301806092a864886f70d010108300b0609608648016503040203a203020140") == Some(Algorithm::PssSha512));
+    assert!(known(b"303f06092a864886f70d01010a3032a00d300b0609608648016503040201a11c301a06092a864886f70d010108300d06096086480165030402010500a203020120") == Some(Algorithm::PssSha256));
+    assert!(known(b"303f06092a864886f70d01010a3032a00f300d06096086480165030402010500a11a301806092a864886f70d010108300b0609608648016503040201a203020120") == Some(Algorithm::PssSha256));
 }
 
-// Salts of 20 bytes, which is the default, and of 48 with SHA-256. No parameters at all, which means SHA-1.
+// trailerField 1 is the default. RFC 4055, section 3.1, asks for both forms to be read.
 #[test]
-fn refused_pss() {
-    assert!(known(b"303c06092a864886f70d01010a302fa00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500") == None);
-    assert!(known(b"304106092a864886f70d01010a3034a00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a203020130") == None);
-    assert!(known(b"300d06092a864886f70d01010a3000") == None);
+fn pss_with_trailer() {
+    assert!(known(b"304606092a864886f70d01010a3039a00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a203020120a303020101") == Some(Algorithm::PssSha256));
 }
 
-// ecdsa-with-SHA256, ecdsa-with-SHA384, Ed25519 and Ed448.
+// trailerField 2, 0, twice, and something after it.
+#[test]
+fn pss_other_trailers() {
+    assert!(has_wrong_parameters(b"304606092a864886f70d01010a3039a00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a203020120a303020102"));
+    assert!(has_wrong_parameters(b"304606092a864886f70d01010a3039a00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a203020120a303020100"));
+    assert!(has_wrong_parameters(b"304b06092a864886f70d01010a303ea00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a203020120a303020101a303020101"));
+    assert!(has_wrong_parameters(b"304806092a864886f70d01010a303ba00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a203020120a3030201010500"));
+}
+
+// SHA-256 with MGF1 over SHA-384, and the other way round.
+#[test]
+fn pss_two_hashes() {
+    assert!(has_wrong_parameters(b"304106092a864886f70d01010a3034a00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402020500a203020120"));
+    assert!(has_wrong_parameters(b"304106092a864886f70d01010a3034a00f300d06096086480165030402020500a11c301a06092a864886f70d010108300d06096086480165030402010500a203020130"));
+}
+
+// Salts of 0, 20, 31, 33 and 48 bytes with SHA-256, one of 32 with SHA-512, and 32 written in two bytes.
+#[test]
+fn pss_other_salts() {
+    assert!(has_wrong_parameters(b"304106092a864886f70d01010a3034a00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a203020100"));
+    assert!(has_wrong_parameters(b"304106092a864886f70d01010a3034a00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a203020114"));
+    assert!(has_wrong_parameters(b"304106092a864886f70d01010a3034a00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a20302011f"));
+    assert!(has_wrong_parameters(b"304106092a864886f70d01010a3034a00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a203020121"));
+    assert!(has_wrong_parameters(b"304106092a864886f70d01010a3034a00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a203020130"));
+    assert!(has_wrong_parameters(b"304106092a864886f70d01010a3034a00f300d06096086480165030402030500a11c301a06092a864886f70d010108300d06096086480165030402030500a203020120"));
+    assert!(has_wrong_parameters(b"304206092a864886f70d01010a3035a00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a20402020020"));
+}
+
+// What is left out stands for SHA-1, MGF1 over SHA-1, or a salt of 20 bytes. The last one leaves out everything.
+#[test]
+fn pss_defaults() {
+    assert!(has_wrong_parameters(b"303006092a864886f70d01010a3023a11c301a06092a864886f70d010108300d06096086480165030402010500a203020120"));
+    assert!(has_wrong_parameters(b"302306092a864886f70d01010a3016a00f300d06096086480165030402010500a203020120"));
+    assert!(has_wrong_parameters(b"303c06092a864886f70d01010a302fa00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500"));
+    assert!(has_wrong_parameters(b"300d06092a864886f70d01010a3000"));
+}
+
+// SHA-1 and SHA-224, and a mask generation function that is no MGF1.
+#[test]
+fn pss_other_hashes() {
+    assert!(has_wrong_parameters(b"303906092a864886f70d01010a302ca00b300906052b0e03021a0500a118301606092a864886f70d010108300906052b0e03021a0500a203020114"));
+    assert!(has_wrong_parameters(b"304106092a864886f70d01010a3034a00f300d06096086480165030402040500a11c301a06092a864886f70d010108300d06096086480165030402040500a20302011c"));
+    assert!(has_wrong_parameters(b"304106092a864886f70d01010a3034a00f300d06096086480165030402010500a11c301a06092a864886f70d010109300d06096086480165030402010500a203020120"));
+}
+
+// They are needed in a signature (RFC 4055, section 3.1). NULL is no form of them.
+#[test]
+fn pss_without_parameters() {
+    assert!(has_wrong_parameters(b"300b06092a864886f70d01010a"));
+    assert!(has_wrong_parameters(b"300d06092a864886f70d01010a0500"));
+}
+
+// ecdsa-with-SHA256, ecdsa-with-SHA384 and Ed25519.
 #[test]
 fn curves() {
     assert!(known(b"300a06082a8648ce3d040302") == Some(Algorithm::EcdsaSha256));
-    assert!(known(b"300a06082a8648ce3d040303") == None);
+    assert!(known(b"300a06082a8648ce3d040303") == Some(Algorithm::EcdsaSha384));
     assert!(known(b"300506032b6570") == Some(Algorithm::EdDsa));
-    assert!(known(b"300506032b6571") == None);
+}
+
+// ecdsa-with-SHA1, ecdsa-with-SHA224, ecdsa-with-SHA512, and Ed448.
+#[test]
+fn unknown_curves() {
+    assert!(is_unknown(b"300906072a8648ce3d0401"));
+    assert!(is_unknown(b"300a06082a8648ce3d040301"));
+    assert!(is_unknown(b"300a06082a8648ce3d040304"));
+    assert!(is_unknown(b"300506032b6571"));
+}
+
+// They have no parameters, not even NULL.
+#[test]
+fn curves_with_null() {
+    assert!(has_wrong_parameters(b"300c06082a8648ce3d0403020500"));
+    assert!(has_wrong_parameters(b"300c06082a8648ce3d0403030500"));
+    assert!(has_wrong_parameters(b"300706032b65700500"));
 }

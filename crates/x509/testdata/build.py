@@ -50,12 +50,19 @@ RSA_SHA256 = seq(oid("2a864886f70d01010b"), NULL)
 RSA_KEY = seq(oid("2a864886f70d010101"), NULL)
 EC_KEY = seq(oid("2a8648ce3d0201"), oid("2a8648ce3d030107"))
 P384_KEY = seq(oid("2a8648ce3d0201"), oid("2b81040022"))
+ECDSA_SHA256 = seq(oid("2a8648ce3d040302"))
+ECDSA_SHA384 = seq(oid("2a8648ce3d040303"))
 
 SERVER = oid("2b06010505070301")
 CLIENT = oid("2b06010505070302")
+ANYTHING = oid("551d2500")
 
 
-def name(common: str) -> bytes:
+def name(common: str | bytes) -> bytes:
+    """A Name of two parts. Bytes are taken for a Name that is written already."""
+    if isinstance(common, bytes):
+        return common
+
     def part(attribute: str, text: str) -> bytes:
         return tlv(0x31, seq(oid(attribute), tlv(12, text.encode())))
 
@@ -118,11 +125,11 @@ class Key:
         openssl("genpkey", *(args or ("-algorithm", "ED25519")), "-out", str(self.path))
         self.info = openssl("pkey", "-in", str(self.path), "-pubout", "-outform", "DER")
 
-    def sign(self, message: bytes) -> bytes:
-        """Ed25519, or ECDSA with SHA-256."""
+    def sign(self, message: bytes, digest: str = "sha256") -> bytes:
+        """Ed25519, or ECDSA or RSASSA-PKCS1-v1_5 with this hash."""
         source = self.path.with_suffix(".message")
         source.write_bytes(message)
-        hashed = () if b"\x2b\x65\x70" in self.info[:12] else ("-digest", "sha256")
+        hashed = () if b"\x2b\x65\x70" in self.info[:12] else ("-digest", digest)
         return openssl("pkeyutl", "-sign", "-rawin", *hashed, "-inkey", str(self.path), "-in", str(source))
 
 
@@ -132,7 +139,7 @@ UNTIL = utc("270601000000Z")
 LONG = general("20551231235959Z")
 
 
-def certificate(issuer: str, signer: Key, subject: str, info: bytes, extensions: list[bytes] | None, **change) -> bytes:
+def certificate(issuer: str | bytes, signer: Key, subject: str | bytes, info: bytes, extensions: list[bytes] | None, **change) -> bytes:
     """`change` replaces one field with other bytes."""
     inner = change.get("inner", ED25519)
     fields = [
@@ -148,7 +155,8 @@ def certificate(issuer: str, signer: Key, subject: str, info: bytes, extensions:
     if extensions is not None:
         fields.append(tlv(0xA3, seq(*extensions)))
     signed = seq(*fields)
-    signature = signer.sign(signed)
+    signature = signer.sign(signed, change.get("digest", "sha256"))
     if "signature" in change:
         signature = change["signature"](signature)
-    return seq(signed, change.get("outer", inner), bits(signature)) + change.get("after", b"")
+    done = seq(signed, change.get("outer", inner), change.get("bits", bits(signature))) + change.get("after", b"")
+    return change["whole"](done) if "whole" in change else done

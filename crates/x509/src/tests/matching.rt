@@ -1,0 +1,111 @@
+//! Which dNSName and iPAddress stand for which server (RFC 9525, sections 6.3 and 6.5). The certificate is one of the
+//! stored ones with another subjectAltName put into it.
+
+use super::made_certificates_0::*;
+use super::*;
+
+fn with_names(server: ServerName, names: Vec<GeneralName>) -> bool {
+    let der = hex::decode(RSA_LEAF).unwrap();
+    let mut certificate = parsed(&der);
+    certificate.extensions.names = Some(names);
+    names::matches(&certificate, server)
+}
+
+/// Whether a certificate with this one dNSName is for the host.
+fn covers(entry: &[u8], name: &[u8]) -> bool {
+    let mut names = Vec::new();
+    names.push(GeneralName::Dns { name: entry });
+    with_names(host(name), names)
+}
+
+fn has_address(entry: &[u8], address: &[u8]) -> bool {
+    let mut names = Vec::new();
+    names.push(GeneralName::Ip { address: entry });
+    with_names(ServerName::Address { bytes: address }, names)
+}
+
+// A wildcard is the whole first label, or it is none.
+#[test]
+fn wildcards() {
+    assert!(covers(b"*.example.com", b"www.example.com"));
+    assert!(covers(b"*.EXAMPLE.com", b"WWW.example.COM"));
+    assert!(!covers(b"*.example.com", b"example.com"));
+    assert!(!covers(b"w*.example.com", b"www.example.com"));
+    assert!(!covers(b"*w.example.com", b"www.example.com"));
+    assert!(!covers(b"w*w.example.com", b"www.example.com"));
+    assert!(!covers(b"**.example.com", b"www.example.com"));
+    assert!(!covers(b"*", b"example"));
+    assert!(!covers(b"*.", b"example"));
+    assert!(!covers(b"*.com", b"example.com"));
+}
+
+// A name whose first label is none of a host doesn't meet a wildcard.
+#[test]
+fn wildcards_for_no_host() {
+    assert!(!covers(b"*.example.com", b"-a.example.com"));
+    assert!(!covers(b"*.example.com", b"a-.example.com"));
+    assert!(!covers(b"*.example.com", b"-.example.com"));
+    assert!(!covers(b"*.example.com", b"*.example.com"));
+    assert!(!covers(b"*.example.com", b"a_b.example.com"));
+    assert!(!covers(b"*.example.com", b".example.com"));
+    assert!(!covers(b"*.example.com", b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example.com"));
+}
+
+// xn--bcher-kva is an A-label. A wildcard stands for one, and not for a part of one.
+#[test]
+fn internationalized_names() {
+    assert!(covers(b"xn--bcher-kva.example.com", b"XN--bcher-KVA.example.com"));
+    assert!(covers(b"*.example.com", b"xn--bcher-kva.example.com"));
+    assert!(covers(b"*.xn--bcher-kva.example", b"www.xn--bcher-kva.example"));
+    assert!(!covers(b"xn--*.example.com", b"xn--bcher-kva.example.com"));
+    assert!(!covers(b"xn--bcher-*.example.com", b"xn--bcher-kva.example.com"));
+    assert!(!covers(b"*-kva.example.com", b"xn--bcher-kva.example.com"));
+    assert!(!covers(b"b\xc3\xbccher.example.com", b"b\xc3\xbccher.example.com"));
+}
+
+// The same bytes on both sides, but no host name.
+#[test]
+fn names_that_are_none() {
+    assert!(!covers(b"example.com.", b"example.com."));
+    assert!(!covers(b"example.com", b"example.com."));
+    assert!(!covers(b"example.com.", b"example.com"));
+    assert!(!covers(b"", b""));
+    assert!(!covers(b" ", b" "));
+    assert!(!covers(b" ", b""));
+    assert!(!covers(b"-a.example.com", b"-a.example.com"));
+}
+
+// An address that is written as a dNSName stands for nothing: not for the text, and not for the address.
+#[test]
+fn address_as_a_name() {
+    assert!(!covers(b"192.0.2.7", b"192.0.2.7"));
+    assert!(!covers(b"2001:db8::7", b"2001:db8::7"));
+    assert!(!covers(b"*.0.2.7", b"192.0.2.7"));
+    let mut names = Vec::new();
+    names.push(GeneralName::Dns { name: b"192.0.2.7" });
+    assert!(!with_names(ServerName::Address { bytes: &[192, 0, 2, 7] }, names));
+}
+
+// The bytes have to be the same, and as many.
+#[test]
+fn addresses() {
+    assert!(has_address(&[192, 0, 2, 7], &[192, 0, 2, 7]));
+    assert!(!has_address(&[192, 0, 2, 7], &[192, 0, 2]));
+    assert!(!has_address(&[192, 0, 2, 7], &[192, 0, 2, 7, 0]));
+    assert!(!has_address(&[192, 0, 2, 7], &[]));
+    // The form of IPv6 for the same address of IPv4.
+    assert!(!has_address(&[192, 0, 2, 7], &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 0, 2, 7]));
+}
+
+// Another form with the bytes of the host name.
+#[test]
+fn other_forms() {
+    let mut names = Vec::new();
+    names.push(GeneralName::Other { tag: 0x86, value: b"example.com" });
+    names.push(GeneralName::Other { tag: 0x88, value: b"example.com" });
+    assert!(!with_names(host(b"example.com"), names));
+    let mut names = Vec::new();
+    names.push(GeneralName::Other { tag: 0x81, value: b"example.com" });
+    names.push(GeneralName::Dns { name: b"example.com" });
+    assert!(with_names(host(b"example.com"), names));
+}

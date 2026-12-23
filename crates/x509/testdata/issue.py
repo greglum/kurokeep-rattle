@@ -1,4 +1,4 @@
-"""Four chains of root, intermediate and server certificate, issued by the openssl command."""
+"""Five chains of root, intermediate and server certificate, issued by the openssl command."""
 
 from __future__ import annotations
 
@@ -33,6 +33,8 @@ KINDS = {
     "ec": (("-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"), ("-sha256",)),
     "ed": (("-algorithm", "ED25519"), ()),
 }
+# The one of strict.py. The others belong to cases.py.
+P384 = (("-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-384"), ("-sha384",))
 
 
 def issue(folder: Path, label: str, subject: str, signer: str | None, serial: int, start: str, end: str, text: str, how) -> bytes:
@@ -49,8 +51,8 @@ def issue(folder: Path, label: str, subject: str, signer: str | None, serial: in
     return Path(out).read_bytes()
 
 
-def chain(folder: Path, kind: str) -> dict[str, bytes]:
-    key, how = KINDS[kind]
+def chain(folder: Path, kind: str, made_with: tuple | None = None) -> dict[str, bytes]:
+    key, how = made_with or KINDS[kind]
     for role in ("root", "int", "leaf"):
         openssl("genpkey", *key, "-out", str(folder / f"{kind}-{role}.key"))
     r, i, leaf = (f"{kind}-{x}" for x in ("root", "int", "leaf"))

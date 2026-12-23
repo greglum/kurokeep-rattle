@@ -1,0 +1,180 @@
+-- What is asked of one certificate of a chain: the functions of `Chain.antt` accept just what `WrittenChain.antt` says.
+
+from Rattle.x509.specs.Chain use
+    check_authority, check_dates, check_leaf, epoch, is_absent, is_for_servers, lists, path_fits, server_auth,
+    usage_allows, usage_sets
+from Rattle.x509.specs.Extensions use is_authority
+from Rattle.x509.specs.Keys use is_good_key
+from Rattle.x509.specs.Names use matches
+from Rattle.x509.specs.Reading use Slice, and_then, same_bytes
+from Rattle.x509.specs.WrittenChain use Allows, IsAuthority, IsCurrent, IsFor, IsLeaf, IsMeantFor, Omits
+from Rattle.x509.specs.WrittenNames use In
+from Rattle.x509.specs.Lemmas.ExtensionsExact use authority-by, authority-yes
+from Rattle.x509.specs.Lemmas.Extension use cond_no
+from Rattle.x509.specs.Lemmas.Keys use good_key-exact
+from Rattle.x509.specs.Lemmas.Matching use dns-exact, ip-exact
+from Rattle.x509.specs.Lemmas.Names use or_left, or_right, or_true
+from Rattle.x509.specs.Lemmas.PathLength use FitsOne, fits_one-sound, fits_one-written
+from Rattle.x509.specs.Lemmas.Steps use
+    and_then_is, and_then_ok, at_most_is, at_most_yes, cond_ok, cond_yes, equal_number, equal_yes, same_bytes_is, same_bytes_yes
+from Rattle.x509.types use
+    Address, BadKey, BasicConstraints, Certificate, ChainError, Expired, Host, LeafIsAuthority, NameConstraints,
+    NotAuthority, NotYetValid, PathTooLong, ServerName, WrongName, WrongPurpose, WrongUsage
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    drop_left, elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append,
+    length-take_of_le, lengths, replicate, set, take-append-drop, take-length, take_left
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- One condition
+
+dates-sound : (c : Certificate) (now : ℕ) → check_dates c now ≡ Ok tt → IsCurrent c now
+dates-sound c now h =
+    let a = cond_ok (leb c.body.not_before (now + epoch)) _ NotYetValid tt h in
+    let b = cond_ok (leb (now + epoch) c.body.not_after) (Ok tt) Expired tt a.1 in
+    (at_most_is _ _ a.0, at_most_is _ _ b.0)
+
+dates-written : (c : Certificate) (now : ℕ) → IsCurrent c now → check_dates c now ≡ Ok tt
+dates-written c now (from, until) =
+    cond_yes (leb c.body.not_before (now + epoch)) _ (Err NotYetValid) (at_most_yes _ _ from)
+      ∙ cond_yes (leb (now + epoch) c.body.not_after) (Ok tt) (Err Expired) (at_most_yes _ _ until)
+
+usage-sound : (usage : Option ℕ) (value : ℕ) → usage_allows usage value ≡ true → Allows usage value
+usage-sound None value h bits is = absurd (cc only is)
+usage-sound (Some u) value h bits is =
+    let same : u ≡ bits = cc only is in
+    subst (λ u. u / value % 2 ≡ 1) same (equal_number _ 1 h)
+
+usage-written : (usage : Option ℕ) (value : ℕ) → Allows usage value → usage_allows usage value ≡ true
+usage-written None value h = refl
+usage-written (Some u) value h = equal_yes _ 1 (h u refl)
+
+-- A bit is 0 or 1.
+omits-sound : (usage : Option ℕ) (value : ℕ) → usage_sets usage value ≡ false → Omits usage value
+omits-sound None value h bits is = absurd (cc only is)
+omits-sound (Some u) value h bits is =
+    let same : u ≡ bits = cc only is in
+    subst (λ u. u / value % 2 ≡ 0) same (go (u / value) h)
+  where
+    go : (n : ℕ) → eqb (n % 2) 1 ≡ false → n % 2 ≡ 0
+    go n h = grind
+
+omits-written : (usage : Option ℕ) (value : ℕ) → Omits usage value → usage_sets usage value ≡ false
+omits-written None value h = refl
+omits-written (Some u) value h = ap (λ n. eqb n 1) (h u refl)
+
+abbrev Lists : List Slice → List ℕ → Type 0
+Lists purposes oid = (x : Slice) × In x purposes × (x.now ≡ oid)
+
+lists-sound : (purposes : List Slice) (oid : List ℕ) → lists purposes oid ≡ true → Lists purposes oid
+lists-sound [] oid h = absurd (cc only h)
+lists-sound (x ∷ rest) oid h = go (or_true _ _ h) (lists-sound rest oid)
+  where
+    go : (same_bytes x.now oid ≡ true) ⊎ (lists rest oid ≡ true) → (lists rest oid ≡ true → Lists rest oid)
+        → Lists (x ∷ rest) oid
+    go (inl h) _ = (x, inl refl, same_bytes_is x.now oid h)
+    go (inr h) next = let found = next h in (found.0, inr found.1, found.2)
+
+lists-written : (purposes : List Slice) (oid : List ℕ) → Lists purposes oid → lists purposes oid ≡ true
+lists-written [] oid (x, there, same) = absurd there
+lists-written (y ∷ rest) oid (x, inl is, same) =
+    or_left _ _ (ap (λ (y : Slice). same_bytes y.now oid) is ∙ same_bytes_yes x.now oid same)
+lists-written (y ∷ rest) oid (x, inr there, same) = or_right _ _ (lists-written rest oid (x, there, same))
+
+servers-sound : (o : Option (List Slice)) → is_for_servers o ≡ true → IsMeantFor o server_auth
+servers-sound None h purposes is = absurd (cc only is)
+servers-sound (Some list) h purposes is =
+    let same : list ≡ purposes = cc only is in
+    subst (λ l. Lists l server_auth) same (lists-sound list server_auth h)
+
+servers-written : (o : Option (List Slice)) → IsMeantFor o server_auth → is_for_servers o ≡ true
+servers-written None h = refl
+servers-written (Some list) h = lists-written list server_auth (h list refl)
+
+absent-is : (o : Option Slice) → is_absent o ≡ true → o ≡ None
+absent-is None h = refl
+absent-is (Some _) h = absurd (cc only h)
+
+for-exact : (c : Certificate) (server : ServerName) → (matches c server ≡ true) ↔ IsFor c server
+for-exact c (Host name) = dns-exact c name.now
+for-exact c (Address bytes) = ip-exact c bytes.now
+
+false_or_true : (b : Bool) → (b ≡ true → ⊥) → b ≡ false
+false_or_true true h = absurd (h refl)
+false_or_true false h = refl
+
+not_both : (b : Bool) → b ≡ false → b ≡ true → ⊥
+not_both b no_ yes_ = cc only (sym no_ ∙ yes_)
+
+-- A step with the error first.
+pub cond_past : {A E : Type 0} (t : Bool) (e : E) (r : Result A E) (a : A) → cond t (Err e) r ≡ Ok a
+    → (t ≡ false) × (r ≡ Ok a)
+cond_past true e r a h = absurd (cc only h)
+cond_past false e r a h = (refl, h)
+
+-- ---- The certificate of the server
+
+pub leaf-sound : (leaf : Certificate) (now : ℕ) (server : ServerName) → check_leaf leaf now server ≡ Ok tt
+    → IsLeaf leaf now server
+unfolding check_leaf
+leaf-sound leaf now server h =
+    let a = and_then_ok (check_dates leaf now) _ tt h in
+    let b = cond_ok (is_absent leaf.extensions.name_constraints) _ NameConstraints tt a.2 in
+    let c = cond_past (is_authority leaf.extensions.basic) LeafIsAuthority _ tt b.1 in
+    let d = cond_ok (usage_allows leaf.extensions.key_usage 0x8000) _ WrongUsage tt c.1 in
+    let e = cond_past (usage_sets leaf.extensions.key_usage 0x0400) WrongUsage _ tt d.1 in
+    let f = cond_ok (is_for_servers leaf.extensions.purposes) _ WrongPurpose tt e.1 in
+    let g = cond_ok (matches leaf server) _ WrongName tt f.1 in
+    let k = cond_ok (is_good_key leaf.body.key) (Ok tt) BadKey tt g.1 in
+    (dates-sound leaf now a.1, absent-is _ b.0,
+      λ basic. not_both _ c.0 (authority-yes leaf.extensions.basic basic),
+      usage-sound _ 0x8000 d.0, omits-sound _ 0x0400 e.0, servers-sound _ f.0, (for-exact leaf server).0 g.0,
+      (good_key-exact leaf.body.key).0 k.0)
+
+pub leaf-written : (leaf : Certificate) (now : ℕ) (server : ServerName) → IsLeaf leaf now server
+    → check_leaf leaf now server ≡ Ok tt
+unfolding check_leaf
+leaf-written leaf now server (current, absent, other, usage, signs, purposes, right, key) =
+    and_then_is (check_dates leaf now) _ tt (dates-written leaf now current)
+      ∙ cond_yes (is_absent leaf.extensions.name_constraints) _ (Err NameConstraints) (ap is_absent absent)
+      ∙ cond_no (is_authority leaf.extensions.basic) (Err LeafIsAuthority) _
+          (false_or_true _ (λ h. other (authority-by leaf.extensions.basic h)))
+      ∙ cond_yes (usage_allows leaf.extensions.key_usage 0x8000) _ (Err WrongUsage) (usage-written _ 0x8000 usage)
+      ∙ cond_no (usage_sets leaf.extensions.key_usage 0x0400) (Err WrongUsage) _ (omits-written _ 0x0400 signs)
+      ∙ cond_yes (is_for_servers leaf.extensions.purposes) _ (Err WrongPurpose) (servers-written _ purposes)
+      ∙ cond_yes (matches leaf server) _ (Err WrongName) ((for-exact leaf server).1 right)
+      ∙ cond_yes (is_good_key leaf.body.key) (Ok tt) (Err BadKey) ((good_key-exact leaf.body.key).1 key)
+
+-- ---- One that signs others
+
+pub authority-sound : (ca : Certificate) (now below : ℕ) → check_authority ca now below ≡ Ok tt
+    → IsAuthority ca now × FitsOne ca below
+unfolding check_authority
+authority-sound ca now below h =
+    let a = and_then_ok (check_dates ca now) _ tt h in
+    let b = cond_ok (is_absent ca.extensions.name_constraints) _ NameConstraints tt a.2 in
+    let c = cond_ok (is_authority ca.extensions.basic) _ NotAuthority tt b.1 in
+    let d = cond_ok (usage_allows ca.extensions.key_usage 0x0400) _ WrongUsage tt c.1 in
+    let e = cond_ok (is_for_servers ca.extensions.purposes) _ WrongPurpose tt d.1 in
+    let f = cond_ok (path_fits ca.extensions.basic below) (Ok tt) PathTooLong tt e.1 in
+    ((dates-sound ca now a.1, absent-is _ b.0, authority-by _ c.0, usage-sound _ 0x0400 d.0, servers-sound _ e.0),
+      fits_one-sound ca below f.0)
+
+pub authority-written : (ca : Certificate) (now below : ℕ) → IsAuthority ca now → FitsOne ca below
+    → check_authority ca now below ≡ Ok tt
+unfolding check_authority
+authority-written ca now below (current, absent, basic, usage, purposes) fits =
+    and_then_is (check_dates ca now) _ tt (dates-written ca now current)
+      ∙ cond_yes (is_absent ca.extensions.name_constraints) _ (Err NameConstraints) (ap is_absent absent)
+      ∙ cond_yes (is_authority ca.extensions.basic) _ (Err NotAuthority) (authority-yes _ basic)
+      ∙ cond_yes (usage_allows ca.extensions.key_usage 0x0400) _ (Err WrongUsage) (usage-written _ 0x0400 usage)
+      ∙ cond_yes (is_for_servers ca.extensions.purposes) _ (Err WrongPurpose) (servers-written _ purposes)
+      ∙ cond_yes (path_fits ca.extensions.basic below) (Ok tt) (Err PathTooLong) (fits_one-written ca below fits)

@@ -4,14 +4,16 @@
 
 from Rattle.der.specs.Contents use all_ascii, is_named_bits, is_object_identifier
 from Rattle.der.specs.Elements use encode_tlv
-from Rattle.x509.specs.Extensions use all_distinct, all_understood, found, is_other_form
+from Rattle.x509.specs.Extensions use is_other_form
 from Rattle.x509.specs.Lists use Listed
 from Rattle.x509.specs.Reading use Slice
 from Rattle.x509.specs.Written use IsCertificate
+from Rattle.x509.specs.WrittenNames use In
+from native.List use get_elem?
 from Rattle.x509.types use
     BasicConstraints, Certificate, Dns, Extension, Extensions, GeneralName, Ip, Other
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], false, length, true, ℕ, ⊤, ◌*◌, ◌++◌, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+    Bool, List, None, Option, Some, [], false, length, true, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 
 -- BOOLEAN DEFAULT FALSE
 abbrev pub IsFlag : List ℕ → Bool → Type 0
@@ -37,13 +39,14 @@ IsBasic value b =
   (mark : List ℕ) × (number : List ℕ)
     × IsFlag mark b.ca × IsPathLen number b.ca b.path_len × (value ≡ encode_tlv 0x30 (mark ++ number))
 
--- KeyUsage ::= BIT STRING, with no zero bits at its end, and with one byte or two.
+-- KeyUsage ::= BIT STRING, with no zero bits at its end, and with one byte, or with two if bit 8, decipherOnly, is set.
+-- There are no bits after that one.
 abbrev pub IsUsage : List ℕ → ℕ → Type 0
 IsUsage value usage =
   (unused : ℕ) × (bytes : List ℕ)
     × (is_named_bits unused bytes ≡ true)
     × (((a : ℕ) × (bytes ≡ [ a ]) × (usage ≡ a * 256))
-      ⊎ ((a : ℕ) × (b : ℕ) × (bytes ≡ [ a, b ]) × (usage ≡ a * 256 + b)))
+      ⊎ ((a : ℕ) × (bytes ≡ [ a, 0x80 ]) × (usage ≡ a * 256 + 0x80)))
     × (value ≡ encode_tlv 3 (unused ∷ bytes))
 
 -- ExtKeyUsageSyntax ::= SEQUENCE SIZE (1..MAX) OF OBJECT IDENTIFIER
@@ -65,12 +68,32 @@ abbrev pub IsNames : List ℕ → List GeneralName → Type 0
 IsNames value list =
   (content : List ℕ) × (content ≢ []) × Listed IsGeneralName content list × (value ≡ encode_tlv 0x30 content)
 
--- What is said about an extension that may be absent.
-abbrev pub Says : {A : Type 0} → (List ℕ → A → Type 0) → Option Slice → Option A → Type 0
-Says IsIt None None = ⊤
-Says IsIt None (Some _) = ⊥
-Says IsIt (Some _) None = ⊥
-Says IsIt (Some value) (Some it) = IsIt value.now it
+-- id-ce with this number: {2 5 29 number}.
+abbrev pub id_ce : ℕ → List ℕ
+id_ce number = [ 0x55, 0x1d, number ]
+
+-- 4.2: no two have the same OBJECT IDENTIFIER.
+abbrev pub AreDistinct : List Extension → Type 0
+AreDistinct list =
+  (i j : ℕ) (x y : Extension) → get_elem? list i ≡ Some x → get_elem? list j ≡ Some y → x.oid.now ≡ y.oid.now → i ≡ j
+
+-- basicConstraints, keyUsage, extKeyUsage and subjectAltName are read below. A certificate with nameConstraints is refused
+-- by `IsTrusted`.
+abbrev pub IsKnown : List ℕ → Type 0
+IsKnown oid = (oid ≡ id_ce 19) ⊎ (oid ≡ id_ce 15) ⊎ (oid ≡ id_ce 37) ⊎ (oid ≡ id_ce 17) ⊎ (oid ≡ id_ce 30)
+
+-- 4.2: each critical one is known.
+abbrev pub AreUnderstood : List Extension → Type 0
+AreUnderstood list = (x : Extension) → In x list → x.critical ≡ true → IsKnown x.oid.now
+
+-- What is said about the extension with this number, which may be absent.
+abbrev pub Says : {A : Type 0} → (List ℕ → A → Type 0) → List Extension → (number : ℕ) → Option A → Type 0
+Says IsIt list number None = (x : Extension) → In x list → x.oid.now ≡ id_ce number → ⊥
+Says IsIt list number (Some it) = (x : Extension) × In x list × (x.oid.now ≡ id_ce number) × IsIt x.value.now it
+
+-- The bytes as they are.
+abbrev pub IsUnread : List ℕ → Slice → Type 0
+IsUnread value it = it.now ≡ value
 
 -- Extensions ::= SEQUENCE SIZE (1..MAX) OF Extension, here with at most 64.
 abbrev pub IsExtensions : List ℕ → Extensions → Type 0
@@ -78,15 +101,31 @@ IsExtensions input x =
   Listed IsExtension input x.list
     × (1 ≤ length x.list)
     × (length x.list ≤ 64)
-    × (all_distinct x.list ≡ true)
-    × (all_understood x.list ≡ true)
-    × Says IsBasic (found x.list 19) x.basic
-    × Says IsUsage (found x.list 15) x.key_usage
-    × Says IsPurposes (found x.list 37) x.purposes
-    × Says IsNames (found x.list 17) x.names
-    × (x.name_constraints ≡ found x.list 30)
-    × (x.authority_key ≡ found x.list 35)
-    × (x.subject_key ≡ found x.list 14)
+    × AreDistinct x.list
+    × AreUnderstood x.list
+    × Says IsBasic x.list 19 x.basic
+    × Says IsUsage x.list 15 x.key_usage
+    × Says IsPurposes x.list 37 x.purposes
+    × Says IsNames x.list 17 x.names
+    × Says IsUnread x.list 30 x.name_constraints
+    × Says IsUnread x.list 35 x.authority_key
+    × Says IsUnread x.list 14 x.subject_key
+
+-- cA of basicConstraints is TRUE.
+abbrev pub IsAuthorityBy : Option BasicConstraints → Type 0
+IsAuthorityBy o = (basic : BasicConstraints) × (o ≡ Some basic) × (basic.ca ≡ true)
+
+-- The issuer isn't empty (4.1.2.4). If the subject is, the certificate isn't one of an authority, and it has a critical
+-- subjectAltName (4.1.2.6 and 4.2.1.6). So a certificate of an authority is never self-issued by having no names.
+abbrev pub no_name : List ℕ
+no_name = encode_tlv 0x30 []
+
+abbrev pub HasNames : Certificate → Type 0
+HasNames c =
+  (c.body.issuer.now ≢ no_name)
+    × (c.body.subject.now ≡ no_name
+        → (IsAuthorityBy c.extensions.basic → ⊥)
+          × ((x : Extension) × In x c.extensions.list × (x.oid.now ≡ id_ce 17) × (x.critical ≡ true)))
 
 abbrev pub IsWhole : List ℕ → Certificate → Type 0
-IsWhole input c = IsCertificate input c.body × IsExtensions c.body.raw_extensions.now c.extensions
+IsWhole input c = IsCertificate input c.body × IsExtensions c.body.raw_extensions.now c.extensions × HasNames c

@@ -116,7 +116,7 @@ def chains(folder: Path, pool: dict[str, bytes]) -> list[dict]:
     authority("basic_without_ca", "NotAuthority", "cA is absent.", [basic(b""), SIGNS])
     authority("not_for_signing", "WrongUsage", "keyUsage without keyCertSign.", [basic(), SIGNS])
     authority("authority_for_clients", "WrongPurpose", "extKeyUsage without serverAuth.", [basic(), CERTIFIES, purposes(CLIENT)])
-    authority("authority_for_any", "OK", "anyExtendedKeyUsage.", [basic(), CERTIFIES, purposes(oid("551d2500"))])
+    authority("authority_for_any", "WrongPurpose", "anyExtendedKeyUsage without serverAuth.", [basic(), CERTIFIES, purposes(oid("551d2500"))])
     constraint = seq(tlv(0xA0, seq(tlv(0x82, b"example.com"))))
     authority("constrained", "NameConstraints", "nameConstraints that allow the name.", [basic(), CERTIFIES, ext(30, constraint, TRUE)])
     authority("constrained_not_critical", "NameConstraints", "The same, not critical.", [basic(), CERTIFIES, ext(30, constraint)])
@@ -137,7 +137,7 @@ def chains(folder: Path, pool: dict[str, bytes]) -> list[dict]:
 
     # ECDSA.
     pool["ec-sha384"] = issue(folder, "ec-leaf", "cn-only.example.com", "ec-int", 3, "20260601000000Z", "20270601000000Z", LEAF, ("-sha384",))
-    case("ecdsa_with_sha384", "ec-sha384", ["ec-int"], "UnknownAlgorithm", "ecdsa-with-SHA384 isn't known here.", anchors=["ec-root"])
+    case("ecdsa_with_sha384", "ec-sha384", ["ec-int"], "OK", "ecdsa-with-SHA384 under a P-256 key.", anchors=["ec-root"])
     curve = Key(folder, "h-curve", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256")
     ecdsa = seq(oid("2a8648ce3d040302"))
     add("curve-int", "h root", root, "h curve", curve.info, [basic(), CERTIFIES], **old)
@@ -188,7 +188,7 @@ def malformed(folder: Path, pool: dict[str, bytes]) -> list[dict]:
     case("long_serial", "Malformed", "Not the shortest form.", serial=integer(b"\x00\x05"))
     case("unique_identifier", "Malformed", "issuerUniqueID.", unique=tlv(0x81, b"\x00\x01"))
     case("time_without_z", "Malformed", "RFC 5280, section 4.1.2.5.1.", start=utc("260601000000"))
-    case("time_in_the_wrong_form", "Malformed", "GeneralizedTime before 2050.", start=general("20260601000000Z"))
+    case("time_in_the_wrong_form", "OK", "GeneralizedTime before 2050: clients read both forms (RFC 5280, section 4.1.2.5).", start=general("20260601000000Z"))
     case("month_13", "Malformed", "No such month.", end=utc("271301000000Z"))
     case("duplicate_extension", "DuplicateExtension", "RFC 5280, section 4.2.", extensions=fine + [dns(b"b.example")])
     unknown = oid("2a0304")
@@ -212,7 +212,7 @@ def malformed(folder: Path, pool: dict[str, bytes]) -> list[dict]:
     case("extensions_65", "BadExtension", "One more.", extensions=many)
     point = Key(folder, "m-curve", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256").info[-65:]
     case("compressed_point", "UnsupportedKey", "RFC 5480, section 2.2.", info=seq(EC_KEY, bits(b"\x02" + point[1:33])))
-    case("p384_key", "UnsupportedKey", "Another curve.", info=seq(P384_KEY, bits(b"\x04" + bytes(96))))
+    case("p384_key", "OK", "The parser doesn't check that the point is on the curve.", info=seq(P384_KEY, bits(b"\x04" + bytes(96))))
     numbers = seq(integer(b"\x01" * 256), integer(b"\x01\x00\x01"))
     case("rsa_without_null", "UnsupportedKey", "RFC 3279, section 2.3.1.", info=seq(seq(oid("2a864886f70d010101")), bits(numbers)))
     case("rsa_negative", "UnsupportedKey", "The modulus is negative.", info=seq(RSA_KEY, bits(seq(integer(b"\x81" * 256), integer(b"\x03")))))

@@ -1,79 +1,337 @@
--- The constants of this crate are the DER of what their comments say. The object identifiers are written as
--- their contents (X.690, section 8.19).
+-- `algorithm_of` finds just the AlgorithmIdentifiers that are written in `WrittenAlgorithms.antt`, and the constants for
+-- keys are the DER of what their comments say.
 
 from Rattle.der.specs.Elements use encode_tlv
 from Rattle.x509.specs.Algorithms use
-    ecdsa_sha256_identifier, ed25519_identifier, pss_sha256_bare_identifier, pss_sha256_identifier,
-    pss_sha384_bare_identifier, pss_sha384_identifier, pss_sha512_bare_identifier, pss_sha512_identifier,
-    rsa_sha256_identifier, rsa_sha384_identifier, rsa_sha512_identifier
-from Rattle.x509.specs.Structure use ec_p256, ed25519_only, rsa_encryption
-from RattleGenerated.Prelude use List, [], refl, ℕ, ◌++◌, ◌∷◌, ◌≡◌
-
--- {1 2 840 113549 1 1 number}
-abbrev pub pkcs1_oid : ℕ → List ℕ
-pkcs1_oid number = encode_tlv 6 [ 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, number ]
-
--- {2 16 840 1 101 3 4 2 number}
-abbrev pub sha_oid : ℕ → List ℕ
-sha_oid number = encode_tlv 6 [ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, number ]
-
-abbrev pub null : List ℕ
-null = encode_tlv 5 []
-
--- RSASSA-PSS-params ::= SEQUENCE { hashAlgorithm [0], maskGenAlgorithm [1], saltLength [2] }; the trailer
--- field is the default and so it is absent.
-abbrev pub pss_identifier : (sha : ℕ) (parameters : List ℕ) (salt : ℕ) → List ℕ
-pss_identifier sha parameters salt =
-  encode_tlv 0x30 (pkcs1_oid 10
-    ++ encode_tlv 0x30 (encode_tlv 0xA0 (encode_tlv 0x30 (sha_oid sha ++ parameters))
-      ++ (encode_tlv 0xA1 (encode_tlv 0x30 (pkcs1_oid 8 ++ encode_tlv 0x30 (sha_oid sha ++ parameters)))
-        ++ encode_tlv 0xA2 (encode_tlv 2 [ salt ]))))
-
-pub rsa_sha256_identifier-is : rsa_sha256_identifier ≡ encode_tlv 0x30 (pkcs1_oid 11 ++ null)
-rsa_sha256_identifier-is = refl
-
-pub rsa_sha384_identifier-is : rsa_sha384_identifier ≡ encode_tlv 0x30 (pkcs1_oid 12 ++ null)
-rsa_sha384_identifier-is = refl
-
-pub rsa_sha512_identifier-is : rsa_sha512_identifier ≡ encode_tlv 0x30 (pkcs1_oid 13 ++ null)
-rsa_sha512_identifier-is = refl
-
-pub pss_sha256_identifier-is : pss_sha256_identifier ≡ pss_identifier 1 null 32
-pss_sha256_identifier-is = refl
-
-pub pss_sha256_bare_identifier-is : pss_sha256_bare_identifier ≡ pss_identifier 1 [] 32
-pss_sha256_bare_identifier-is = refl
-
-pub pss_sha384_identifier-is : pss_sha384_identifier ≡ pss_identifier 2 null 48
-pss_sha384_identifier-is = refl
-
-pub pss_sha384_bare_identifier-is : pss_sha384_bare_identifier ≡ pss_identifier 2 [] 48
-pss_sha384_bare_identifier-is = refl
-
-pub pss_sha512_identifier-is : pss_sha512_identifier ≡ pss_identifier 3 null 64
-pss_sha512_identifier-is = refl
-
-pub pss_sha512_bare_identifier-is : pss_sha512_bare_identifier ≡ pss_identifier 3 [] 64
-pss_sha512_bare_identifier-is = refl
-
--- {1 2 840 10045 4 3 2}
-pub ecdsa_sha256_identifier-is : ecdsa_sha256_identifier ≡ encode_tlv 0x30 (encode_tlv 6 [ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02 ])
-ecdsa_sha256_identifier-is = refl
-
--- {1 3 101 112}
-pub ed25519_identifier-is : ed25519_identifier ≡ encode_tlv 0x30 (encode_tlv 6 [ 0x2b, 0x65, 0x70 ])
-ed25519_identifier-is = refl
+    algorithm_of, chosen, ecdsa_oid, ed25519_oid, is_null_or_absent, is_salt, is_trailer, mask_hash, needs, or_pss, or_rsa,
+    pkcs1_algorithm, pkcs1_oid, plain_algorithm, pss_algorithm, pss_fields, pss_hash, same_hash, sha2_of, sha2_oid
+from Rattle.x509.specs.Reading use
+    Slice, algorithm_parts, and_then, element, ends_after, identifier, is_empty, or_error, read, ref, same_bytes, then, whole
+from Rattle.x509.specs.Structure use ec_p256, ec_p384, ed25519_only, rsa_encryption
+from Rattle.x509.specs.WrittenAlgorithms use
+    Identifies, IsNullOrAbsent, IsPkcs1, IsPss, IsTrailer, identifier_of, pss_identifier
+from Rattle.x509.specs.Lemmas.Directory use algorithm_parts-sound, cond_first
+from Rattle.x509.specs.Lemmas.Elements use read-sound
+from Rattle.x509.specs.Lemmas.Fields use whole-is
+from Rattle.x509.specs.Lemmas.Names use or_true
+from Rattle.x509.specs.Lemmas.Steps use
+    and_then_ok, cond_ok, cond_some, empty_is, or_error_ok, same_bytes_is, then_some
+from Rattle.x509.types use
+    Algorithm, EcdsaSha256, EcdsaSha384, EdDsa, Error, PssSha256, PssSha384, PssSha512, RsaSha256, RsaSha384, RsaSha512,
+    UnsupportedAlgorithm, UnsupportedParameters
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    drop_left, elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append,
+    length-take_of_le, lengths, replicate, set, take-append-drop, take-length, take_left
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
 
 -- ---- Keys
 
-pub ed25519_only-is : ed25519_only ≡ ed25519_identifier
+-- NULL
+abbrev null : List ℕ
+null = encode_tlv 5 []
+
+-- {1 3 101 112}
+pub ed25519_only-is : ed25519_only ≡ identifier_of ed25519_oid []
 ed25519_only-is = refl
 
-pub rsa_encryption-is : rsa_encryption ≡ encode_tlv 0x30 (pkcs1_oid 1 ++ null)
+pub rsa_encryption-is : rsa_encryption ≡ identifier_of (pkcs1_oid 1) null
 rsa_encryption-is = refl
 
--- {1 2 840 10045 2 1} and {1 2 840 10045 3 1 7}
-pub ec_p256-is : ec_p256
-    ≡ encode_tlv 0x30 (encode_tlv 6 [ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01 ]
-        ++ encode_tlv 6 [ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07 ])
+-- {1 2 840 10045 2 1}
+abbrev pub ec_public_key : List ℕ
+ec_public_key = [ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01 ]
+
+-- {1 2 840 10045 3 1 7}
+pub ec_p256-is : ec_p256 ≡ identifier_of ec_public_key (encode_tlv 6 [ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07 ])
 ec_p256-is = refl
+
+-- {1 3 132 0 34}
+pub ec_p384-is : ec_p384 ≡ identifier_of ec_public_key (encode_tlv 6 [ 0x2b, 0x81, 0x04, 0x00, 0x22 ])
+ec_p384-is = refl
+
+-- ---- What is accepted is one of them
+
+null-sound : (parameters : List ℕ) → is_null_or_absent parameters ≡ true → IsNullOrAbsent parameters
+unfolding is_null_or_absent
+null-sound parameters h = go (or_true _ _ h)
+  where
+    go : (is_empty parameters ≡ true) ⊎ (same_bytes parameters [ 5, 0 ] ≡ true) → IsNullOrAbsent parameters
+    go (inl h) = inl (empty_is parameters h)
+    go (inr h) = inr (same_bytes_is parameters [ 5, 0 ] h)
+
+trailer-sound : (field : List ℕ) → is_trailer field ≡ true → IsTrailer field
+unfolding is_trailer
+trailer-sound field h = go (or_true _ _ h)
+  where
+    go : (is_empty field ≡ true) ⊎ (same_bytes field [ 0xA3, 3, 2, 1, 1 ] ≡ true) → IsTrailer field
+    go (inl h) = inl (empty_is field h)
+    go (inr h) = inr (same_bytes_is field [ 0xA3, 3, 2, 1, 1 ] h)
+
+-- A hash by its number in `sha2_oid`.
+abbrev IsSha2 : Algorithm → (oid : List ℕ) → Type 0
+IsSha2 PssSha256 oid = oid ≡ sha2_oid 1
+IsSha2 PssSha384 oid = oid ≡ sha2_oid 2
+IsSha2 PssSha512 oid = oid ≡ sha2_oid 3
+IsSha2 RsaSha256 _ = ⊥
+IsSha2 RsaSha384 _ = ⊥
+IsSha2 RsaSha512 _ = ⊥
+IsSha2 EcdsaSha256 _ = ⊥
+IsSha2 EcdsaSha384 _ = ⊥
+IsSha2 EdDsa _ = ⊥
+
+sha2-sound : (oid : List ℕ) (a : Algorithm) → sha2_of oid ≡ Some a → IsSha2 a oid
+unfolding sha2_of
+sha2-sound oid a h =
+    go (same_bytes oid (sha2_oid 1)) refl (same_bytes oid (sha2_oid 2)) refl (same_bytes oid (sha2_oid 3)) refl h
+  where
+    go : (one : Bool) → same_bytes oid (sha2_oid 1) ≡ one → (two : Bool) → same_bytes oid (sha2_oid 2) ≡ two
+        → (three : Bool) → same_bytes oid (sha2_oid 3) ≡ three
+        → cond one (Some PssSha256) (cond two (Some PssSha384) (cond three (Some PssSha512) None)) ≡ Some a
+        → IsSha2 a oid
+    go true is _ _ _ _ h = let same : PssSha256 ≡ a = cc only h in
+        subst (λ a. IsSha2 a oid) same (same_bytes_is oid (sha2_oid 1) is)
+    go false _ true is _ _ h =
+        let same : PssSha384 ≡ a = cc only h in
+        subst (λ a. IsSha2 a oid) same (same_bytes_is oid (sha2_oid 2) is)
+    go false _ false _ true is h =
+        let same : PssSha512 ≡ a = cc only h in
+        subst (λ a. IsSha2 a oid) same (same_bytes_is oid (sha2_oid 3) is)
+    go false _ false _ false _ h = absurd (cc only h)
+
+abbrev IsHash : Algorithm → List ℕ → Type 0
+IsHash a bytes =
+  (oid : List ℕ) × (parameters : List ℕ) × IsSha2 a oid × IsNullOrAbsent parameters
+    × (bytes ≡ identifier_of oid parameters)
+
+hash-sound : (bytes : List ℕ) (a : Algorithm) → pss_hash bytes ≡ Some a → IsHash a bytes
+unfolding pss_hash
+hash-sound bytes a h =
+    let p = then_some (algorithm_parts bytes) _ a h in
+    let q = cond_first (is_null_or_absent p.0.1.now) (sha2_of p.0.0.now) a p.2 in
+    (p.0.0.now, p.0.1.now, sha2-sound p.0.0.now a q.1, null-sound p.0.1.now q.0,
+      (algorithm_parts-sound bytes p.0 p.1).2)
+
+mask-sound : (bytes : List ℕ) (a : Algorithm) → mask_hash bytes ≡ Some a
+    → (inner : List ℕ) × IsHash a inner × (bytes ≡ identifier_of (pkcs1_oid 8) inner)
+unfolding mask_hash
+mask-sound bytes a h =
+    let p = then_some (algorithm_parts bytes) _ a h in
+    let q = cond_first (same_bytes p.0.0.now (pkcs1_oid 8)) (pss_hash p.0.1.now) a p.2 in
+    (p.0.1.now, hash-sound p.0.1.now a q.1,
+      (algorithm_parts-sound bytes p.0 p.1).2
+        ∙ ap (λ oid. identifier_of oid p.0.1.now) (same_bytes_is p.0.0.now (pkcs1_oid 8) q.0))
+
+same_hash-is : (a b : Algorithm) → same_hash a b ≡ true → a ≡ b
+same_hash-is a b h = grind
+
+-- The four fields in one.
+abbrev Fields : List ℕ → (Slice × Slice × Slice × Slice) → Type 0
+Fields content it =
+  content ≡ encode_tlv 0xA0 it.0.now ++ (encode_tlv 0xA1 it.1.now ++ (encode_tlv 0xA2 it.2.now ++ it.3.now))
+
+fields-sound : (content : List ℕ) (it : Slice × Slice × Slice × Slice) → pss_fields content ≡ Some it → Fields content it
+unfolding pss_fields
+fields-sound content it h =
+    let a = then_some (read 0xA0 content) _ it h in
+    let b = then_some (read 0xA1 a.0.1.now) _ it a.2 in
+    let c = then_some (read 0xA2 b.0.1.now) _ it b.2 in
+    let same : ◌≡◌ {A = Slice × Slice × Slice × Slice} (a.0.0, b.0.0, c.0.0, c.0.1) it = cc only c.2 in
+    subst (Fields content) same
+      ((read-sound 0xA0 content a.0 a.1).2
+        ∙ ap (λ l. encode_tlv 0xA0 a.0.0.now ++ l)
+            ((read-sound 0xA1 a.0.1.now b.0 b.1).2
+              ∙ ap (λ l. encode_tlv 0xA1 b.0.0.now ++ l) (read-sound 0xA2 b.0.1.now c.0 c.1).2))
+
+-- The identifier for any parts.
+abbrev written : (sha none other nothing salt trailer : List ℕ) → List ℕ
+written sha none other nothing salt trailer =
+  identifier_of (pkcs1_oid 10) (encode_tlv 0x30 (encode_tlv 0xA0 (identifier_of sha none)
+    ++ (encode_tlv 0xA1 (identifier_of (pkcs1_oid 8) (identifier_of other nothing))
+      ++ (encode_tlv 0xA2 salt ++ trailer))))
+
+pss-sound : (oid parameters : List ℕ) (a : Algorithm) → oid ≡ pkcs1_oid 10 → pss_algorithm parameters ≡ Some a
+    → Identifies (identifier_of oid parameters) a
+unfolding pss_algorithm
+pss-sound oid parameters a is h =
+    let p = then_some (whole 0x30 parameters) _ a h in
+    let q = then_some (pss_fields p.0.now) _ a p.2 in
+    let r = then_some (pss_hash q.0.0.now) _ a q.2 in
+    let s = then_some (mask_hash q.0.1.now) _ a r.2 in
+    let t = cond_first (same_hash r.0 s.0) _ a s.2 in
+    let u = cond_first (is_salt r.0 q.0.2.now) _ a t.1 in
+    let v = cond_some (is_trailer q.0.3.now) r.0 a u.1 in
+    let one = hash-sound q.0.0.now r.0 r.1 in
+    let two = mask-sound q.0.1.now s.0 s.1 in
+    let other = subst (λ b. IsHash b two.0) (sym (same_hash-is r.0 s.0 t.0)) two.1 in
+    let all : identifier_of oid parameters ≡ written one.0 one.1 other.0 other.1 q.0.2.now q.0.3.now =
+      (λ i. identifier_of (is i) (whole-is 0x30 parameters p.0 p.1 i))
+        ∙ ap (λ l. identifier_of (pkcs1_oid 10) (encode_tlv 0x30 l))
+            (fields-sound p.0.now q.0 q.1
+              ∙ (λ i. encode_tlv 0xA0 (one.4 i)
+                ++ (encode_tlv 0xA1 ((two.2 ∙ ap (identifier_of (pkcs1_oid 8)) other.4) i)
+                  ++ (encode_tlv 0xA2 q.0.2.now ++ q.0.3.now)))) in
+    subst (Identifies (identifier_of oid parameters)) v.1
+      (go r.0 one.0 one.1 other.0 other.1 q.0.2.now q.0.3.now one.2 other.2 one.3 other.3 u.0
+        (trailer-sound q.0.3.now v.0) all)
+  where
+    go : (b : Algorithm) (sha none other nothing salt trailer : List ℕ) → IsSha2 b sha → IsSha2 b other
+        → IsNullOrAbsent none → IsNullOrAbsent nothing → is_salt b salt ≡ true → IsTrailer trailer
+        → identifier_of oid parameters ≡ written sha none other nothing salt trailer
+        → Identifies (identifier_of oid parameters) b
+    go PssSha256 sha none other nothing salt trailer one two n m size last is =
+        let salted = same_bytes_is salt [ 2, 1, 32 ] size in
+        (none, nothing, trailer, n, m, last, is ∙ (λ i. written (one i) none (two i) nothing (salted i) trailer))
+    go PssSha384 sha none other nothing salt trailer one two n m size last is =
+        let salted = same_bytes_is salt [ 2, 1, 48 ] size in
+        (none, nothing, trailer, n, m, last, is ∙ (λ i. written (one i) none (two i) nothing (salted i) trailer))
+    go PssSha512 sha none other nothing salt trailer one two n m size last is =
+        let salted = same_bytes_is salt [ 2, 1, 64 ] size in
+        (none, nothing, trailer, n, m, last, is ∙ (λ i. written (one i) none (two i) nothing (salted i) trailer))
+    go RsaSha256 _ _ _ _ _ _ one _ _ _ _ _ _ = absurd one
+    go RsaSha384 _ _ _ _ _ _ one _ _ _ _ _ _ = absurd one
+    go RsaSha512 _ _ _ _ _ _ one _ _ _ _ _ _ = absurd one
+    go EcdsaSha256 _ _ _ _ _ _ one _ _ _ _ _ _ = absurd one
+    go EcdsaSha384 _ _ _ _ _ _ one _ _ _ _ _ _ = absurd one
+    go EdDsa _ _ _ _ _ _ one _ _ _ _ _ _ = absurd one
+
+plain-sound : (oid parameters : List ℕ) (a : Algorithm) → plain_algorithm oid ≡ Some a → parameters ≡ []
+    → Identifies (identifier_of oid parameters) a
+unfolding plain_algorithm
+plain-sound oid parameters a h none =
+    go (same_bytes oid (ecdsa_oid 2)) refl (same_bytes oid (ecdsa_oid 3)) refl (same_bytes oid ed25519_oid) refl h
+  where
+    Goal : Algorithm → Type 0
+    Goal a = Identifies (identifier_of oid parameters) a
+    go : (one : Bool) → same_bytes oid (ecdsa_oid 2) ≡ one → (two : Bool) → same_bytes oid (ecdsa_oid 3) ≡ two
+        → (three : Bool) → same_bytes oid ed25519_oid ≡ three
+        → cond one (Some EcdsaSha256) (cond two (Some EcdsaSha384) (cond three (Some EdDsa) None)) ≡ Some a → Goal a
+    go true is _ _ _ _ h =
+        let same : EcdsaSha256 ≡ a = cc only h in
+        subst Goal same (λ i. identifier_of (same_bytes_is oid (ecdsa_oid 2) is i) (none i))
+    go false _ true is _ _ h =
+        let same : EcdsaSha384 ≡ a = cc only h in
+        subst Goal same (λ i. identifier_of (same_bytes_is oid (ecdsa_oid 3) is i) (none i))
+    go false _ false _ true is h =
+        let same : EdDsa ≡ a = cc only h in
+        subst Goal same (λ i. identifier_of (same_bytes_is oid ed25519_oid is i) (none i))
+    go false _ false _ false _ h = absurd (cc only h)
+
+pkcs1-sound : (oid parameters : List ℕ) (a : Algorithm) → pkcs1_algorithm oid ≡ Some a → IsNullOrAbsent parameters
+    → Identifies (identifier_of oid parameters) a
+unfolding pkcs1_algorithm
+pkcs1-sound oid parameters a h none =
+    go (same_bytes oid (pkcs1_oid 11)) refl (same_bytes oid (pkcs1_oid 12)) refl (same_bytes oid (pkcs1_oid 13)) refl h
+  where
+    Goal : Algorithm → Type 0
+    Goal a = Identifies (identifier_of oid parameters) a
+    go : (one : Bool) → same_bytes oid (pkcs1_oid 11) ≡ one → (two : Bool) → same_bytes oid (pkcs1_oid 12) ≡ two
+        → (three : Bool) → same_bytes oid (pkcs1_oid 13) ≡ three
+        → cond one (Some RsaSha256) (cond two (Some RsaSha384) (cond three (Some RsaSha512) None)) ≡ Some a → Goal a
+    go true is _ _ _ _ h =
+        let same : RsaSha256 ≡ a = cc only h in
+        subst Goal same (parameters, none, λ i. identifier_of (same_bytes_is oid (pkcs1_oid 11) is i) parameters)
+    go false _ true is _ _ h =
+        let same : RsaSha384 ≡ a = cc only h in
+        subst Goal same (parameters, none, λ i. identifier_of (same_bytes_is oid (pkcs1_oid 12) is i) parameters)
+    go false _ false _ true is h =
+        let same : RsaSha512 ≡ a = cc only h in
+        subst Goal same (parameters, none, λ i. identifier_of (same_bytes_is oid (pkcs1_oid 13) is i) parameters)
+    go false _ false _ false _ h = absurd (cc only h)
+
+algorithm-sound : (identifier : List ℕ) (a : Algorithm) → algorithm_of identifier ≡ Ok a → Identifies identifier a
+unfolding algorithm_of chosen
+algorithm-sound identifier a h =
+    let p = and_then_ok (or_error UnsupportedAlgorithm (algorithm_parts identifier)) _ a h in
+    let right = algorithm_parts-sound identifier p.0 (or_error_ok _ _ p.0 p.1) in
+    subst (λ l. Identifies l a) (sym right.2)
+      (go p.0.0.now p.0.1.now (plain_algorithm p.0.0.now) refl (pkcs1_algorithm p.0.0.now) refl p.2)
+  where
+    go : (oid parameters : List ℕ) (plain : Option Algorithm) → plain_algorithm oid ≡ plain
+        → (pkcs1 : Option Algorithm) → pkcs1_algorithm oid ≡ pkcs1
+        → elim plain [
+            Some b ↦ needs (is_empty parameters) b
+            | None ↦ or_pss oid parameters pkcs1
+          ] ≡ Ok a
+        → Identifies (identifier_of oid parameters) a
+    go oid parameters (Some b) found _ _ h =
+        let made = cond_ok (is_empty parameters) (Ok b) UnsupportedParameters a h in
+        let same : b ≡ a = cc only made.1 in
+        plain-sound oid parameters a (found ∙ ap Some same) (empty_is parameters made.0)
+    go oid parameters None _ (Some b) found h =
+        let made = cond_ok (is_null_or_absent parameters) (Ok b) UnsupportedParameters a h in
+        let same : b ≡ a = cc only made.1 in
+        pkcs1-sound oid parameters a (found ∙ ap Some same) (null-sound parameters made.0)
+    go oid parameters None _ None _ h =
+        let made = cond_ok (same_bytes oid (pkcs1_oid 10)) _ UnsupportedAlgorithm a h in
+        pss-sound oid parameters a (same_bytes_is oid (pkcs1_oid 10) made.0) (or_error_ok _ _ a made.1)
+
+-- ---- Each of them is accepted: there are finitely many, and the function is run on each
+
+pkcs1-written : (identifier : List ℕ) (number : ℕ) (a : Algorithm)
+    → algorithm_of (identifier_of (pkcs1_oid number) []) ≡ Ok a
+    → algorithm_of (identifier_of (pkcs1_oid number) null) ≡ Ok a
+    → IsPkcs1 identifier number → algorithm_of identifier ≡ Ok a
+pkcs1-written identifier number a absent present (parameters, inl none, is) =
+    ap algorithm_of (is ∙ ap (identifier_of (pkcs1_oid number)) none) ∙ absent
+pkcs1-written identifier number a absent present (parameters, inr none, is) =
+    ap algorithm_of (is ∙ ap (identifier_of (pkcs1_oid number)) none) ∙ present
+
+abbrev trailer_one : List ℕ
+trailer_one = encode_tlv 0xA3 (encode_tlv 2 [ 1 ])
+
+-- The eight forms of one hash.
+abbrev AllForms : (sha salt : ℕ) (a : Algorithm) → Type 0
+AllForms sha salt a =
+  let form = pss_identifier sha salt in
+  ((algorithm_of (form [] [] []) ≡ Ok a) × (algorithm_of (form [] [] trailer_one) ≡ Ok a)
+    × (algorithm_of (form [] null []) ≡ Ok a) × (algorithm_of (form [] null trailer_one) ≡ Ok a))
+  × ((algorithm_of (form null [] []) ≡ Ok a) × (algorithm_of (form null [] trailer_one) ≡ Ok a)
+    × (algorithm_of (form null null []) ≡ Ok a) × (algorithm_of (form null null trailer_one) ≡ Ok a))
+
+pss-written : (identifier : List ℕ) (sha salt : ℕ) (a : Algorithm) → AllForms sha salt a → IsPss identifier sha salt
+    → algorithm_of identifier ≡ Ok a
+pss-written identifier sha salt a forms (none, nothing, trailer, n, m, t, is) =
+    ap algorithm_of is ∙ go n m t
+  where
+    at : {x y z : List ℕ} → none ≡ x → nothing ≡ y → trailer ≡ z → algorithm_of (pss_identifier sha salt x y z) ≡ Ok a
+        → algorithm_of (pss_identifier sha salt none nothing trailer) ≡ Ok a
+    at p q r h = (λ i. algorithm_of (pss_identifier sha salt (p i) (q i) (r i))) ∙ h
+    go : IsNullOrAbsent none → IsNullOrAbsent nothing → IsTrailer trailer
+        → algorithm_of (pss_identifier sha salt none nothing trailer) ≡ Ok a
+    go (inl p) (inl q) (inl r) = at p q r forms.0.0
+    go (inl p) (inl q) (inr r) = at p q r forms.0.1
+    go (inl p) (inr q) (inl r) = at p q r forms.0.2
+    go (inl p) (inr q) (inr r) = at p q r forms.0.3
+    go (inr p) (inl q) (inl r) = at p q r forms.1.0
+    go (inr p) (inl q) (inr r) = at p q r forms.1.1
+    go (inr p) (inr q) (inl r) = at p q r forms.1.2
+    go (inr p) (inr q) (inr r) = at p q r forms.1.3
+
+algorithm-written : (identifier : List ℕ) (a : Algorithm) → Identifies identifier a → algorithm_of identifier ≡ Ok a
+unfolding
+    algorithm_of algorithm_parts chosen element identifier is_null_or_absent is_trailer mask_hash pkcs1_algorithm plain_algorithm
+    pss_algorithm pss_fields pss_hash read sha2_of whole
+algorithm-written identifier RsaSha256 h = pkcs1-written identifier 11 RsaSha256 refl refl h
+algorithm-written identifier RsaSha384 h = pkcs1-written identifier 12 RsaSha384 refl refl h
+algorithm-written identifier RsaSha512 h = pkcs1-written identifier 13 RsaSha512 refl refl h
+algorithm-written identifier PssSha256 h =
+    pss-written identifier 1 32 PssSha256 ((refl, refl, refl, refl), (refl, refl, refl, refl)) h
+algorithm-written identifier PssSha384 h =
+    pss-written identifier 2 48 PssSha384 ((refl, refl, refl, refl), (refl, refl, refl, refl)) h
+algorithm-written identifier PssSha512 h =
+    pss-written identifier 3 64 PssSha512 ((refl, refl, refl, refl), (refl, refl, refl, refl)) h
+algorithm-written identifier EcdsaSha256 h = ap algorithm_of h
+algorithm-written identifier EcdsaSha384 h = ap algorithm_of h
+algorithm-written identifier EdDsa h = ap algorithm_of h
+
+pub algorithm-exact : (identifier : List ℕ) (a : Algorithm) → (algorithm_of identifier ≡ Ok a) ↔ Identifies identifier a
+algorithm-exact identifier a = (algorithm-sound identifier a, algorithm-written identifier a)

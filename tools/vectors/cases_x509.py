@@ -3,8 +3,8 @@ and the cases converted from x509-limbo.
 
 A limbo case is classified before it is run, from its own fields and certificates and never from an
 answer. It is skipped only where the crate has to refuse, or cannot be asked, for a reason apart from
-the point of the case. Constraints that only a trust anchor carries do not skip it: the crate takes
-just the name and key of an anchor, so those cases run.
+the point of the case. Constraints that only a trust anchor carries do not skip it: of those, the
+crate reads only the name, the key and whether there are name constraints, so those cases run.
 """
 
 from __future__ import annotations
@@ -23,13 +23,14 @@ VECTORS = Path(__file__).resolve().parent.parent.parent / "vectors"
 CLIENT = "client authentication; the crate validates servers only"
 NO_NAME = "no server name; validate_chain requires one"
 CRL = "needs CRL or OCSP, which the crate does not do"
-ALGORITHM = "unsupported key or signature algorithm (P-384, ECDSA with SHA-384, ML-DSA, DSA and others)"
+ALGORITHM = "unsupported key or signature algorithm (ML-DSA, DSA, P-192, ECDSA with SHA-1 and others)"
 CONSTRAINTS = "needs name constraints, in the leaf or an intermediate, which the crate refuses"
 PATH = "needs path building; the given order is not a chain, and another one is"
 
 KEYS = {
     "300d06092a864886f70d0101010500",  # rsaEncryption
     "301306072a8648ce3d020106082a8648ce3d030107",  # P-256
+    "301006072a8648ce3d020106052b81040022",  # P-384
     "300506032b6570",  # Ed25519
 }
 SIGNATURES = {
@@ -37,6 +38,7 @@ SIGNATURES = {
     "300d06092a864886f70d01010c0500",
     "300d06092a864886f70d01010d0500",
     "300a06082a8648ce3d040302",  # ECDSA with SHA-256
+    "300a06082a8648ce3d040303",  # ECDSA with SHA-384
     "300506032b6570",  # Ed25519
 }
 NAME_CONSTRAINTS = bytes.fromhex("551d1e")

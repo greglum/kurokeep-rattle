@@ -1,0 +1,130 @@
+-- `climb` counts the certificates below each one, from the leaf up. RFC 5280 has max_path_length instead, which goes down
+-- from the trust anchor (section 6.1.4 (l) and (m)). Both allow the same paths.
+
+from Rattle.x509.specs.Chain use counted, path_fits, within
+from Rattle.x509.specs.Reading use same_bytes
+from Rattle.x509.specs.WrittenChain use Decreases, HasPathLen, IsSelfIssued, Limits, MaxPathLength
+from Rattle.x509.specs.Lemmas.Steps use at_most_is, at_most_yes, same_bytes_is, same_bytes_yes
+from Rattle.x509.types use BasicConstraints, Certificate
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    drop_left, elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append,
+    length-take_of_le, lengths, replicate, set, take-append-drop, take-length, take_left
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- One certificate
+
+-- pathLenConstraint allows as many certificates below.
+abbrev pub FitsOne : Certificate → (below : ℕ) → Type 0
+FitsOne ca below = (n : ℕ) → HasPathLen ca n → below ≤ n
+
+pub fits_one-sound : (ca : Certificate) (below : ℕ) → path_fits ca.extensions.basic below ≡ true → FitsOne ca below
+fits_one-sound ca below h n (basic, is, long) = go basic.path_len long (ap (λ o. path_fits o below) (sym is) ∙ h)
+  where
+    go : (o : Option ℕ) → o ≡ Some n → within o below ≡ true → below ≤ n
+    go None is _ = absurd (cc only is)
+    go (Some m) is h = let same : m ≡ n = cc only is in subst (λ n. below ≤ n) same (at_most_is below m h)
+
+pub fits_one-written : (ca : Certificate) (below : ℕ) → FitsOne ca below → path_fits ca.extensions.basic below ≡ true
+fits_one-written ca below h = go ca.extensions.basic refl
+  where
+    long : (basic : BasicConstraints) → ca.extensions.basic ≡ Some basic → (o : Option ℕ) → basic.path_len ≡ o
+        → within o below ≡ true
+    long basic is None _ = refl
+    long basic is (Some n) has = at_most_yes below n (h n (basic, is, has))
+    go : (o : Option BasicConstraints) → ca.extensions.basic ≡ o → path_fits o below ≡ true
+    go None _ = refl
+    go (Some basic) is = long basic is basic.path_len refl
+
+-- Whether it counts.
+self_or_not : (ca : Certificate) → (IsSelfIssued ca × (counted ca ≡ 0)) ⊎ ((IsSelfIssued ca → ⊥) × (counted ca ≡ 1))
+self_or_not ca = go (same_bytes ca.body.issuer.now ca.body.subject.now) refl
+  where
+    go : (t : Bool) → same_bytes ca.body.issuer.now ca.body.subject.now ≡ t
+        → (IsSelfIssued ca × (◌≡◌ {A = ℕ} (cond t 0 1) 0)) ⊎ ((IsSelfIssued ca → ⊥) × (◌≡◌ {A = ℕ} (cond t 0 1) 1))
+    go true is = inl (same_bytes_is ca.body.issuer.now ca.body.subject.now is, refl)
+    go false is =
+        inr (λ same. absurd (cc only (sym is ∙ same_bytes_yes ca.body.issuer.now ca.body.subject.now same)), refl)
+
+-- ---- The path
+
+-- `below` certificates that count come before the first of these.
+abbrev pub Fits : (path : List Certificate) → (below : ℕ) → Type 0
+Fits [] below = ⊤
+Fits (ca ∷ above) below = FitsOne ca below × Fits above (below + counted ca)
+
+lowest : (ca : Certificate) (after below : ℕ) → FitsOne ca below → below ≤ after
+    → (left : ℕ) × (below ≤ left) × Limits ca after left
+lowest ca after below fits some = go ca.extensions.basic refl
+  where
+    Goal : Type 0
+    Goal = (left : ℕ) × (below ≤ left) × Limits ca after left
+    long : (basic : BasicConstraints) → ca.extensions.basic ≡ Some basic → (o : Option ℕ) → basic.path_len ≡ o → Goal
+    long basic is None none =
+        (after, some, (omega,
+          (λ n (other, same, has). let one : other ≡ basic = cc only (sym same ∙ is) in
+            absurd (cc only (sym has ∙ ap (λ (b : BasicConstraints). b.path_len) one ∙ none))), inl refl))
+    long basic is (Some m) has = choose (leb after m) refl
+      where
+        only : (n : ℕ) → HasPathLen ca n → m ≡ n
+        only n (other, same, more) =
+            let one : other ≡ basic = cc only (sym same ∙ is) in
+            cc only (sym has ∙ ap (λ (b : BasicConstraints). b.path_len) (sym one) ∙ more)
+        choose : (t : Bool) → leb after m ≡ t → Goal
+        choose true h =
+            let small = at_most_is after m h in
+            (after, some, (omega, (λ n more. let same = only n more in omega only (same, small)), inl refl))
+        choose false h =
+            let large : m < after = grind only h in
+            (m, fits m (basic, is, has),
+              (omega only large, (λ n more. let same = only n more in omega only same), inr (basic, is, has)))
+    go : (o : Option BasicConstraints) → ca.extensions.basic ≡ o → Goal
+    go None is = (after, some, (omega, (λ n (other, same, _). absurd (cc only (sym same ∙ is))), inl refl))
+    go (Some basic) is = long basic is basic.path_len refl
+
+-- If each pathLenConstraint has room for what is below, then max_path_length never runs out.
+pub fits-down : (path : List Certificate) (below first : ℕ) → Fits path below → below + length path ≤ first
+    → (last : ℕ) × (below ≤ last) × MaxPathLength path first last
+fits-down [] below first _ room = (first, omega only room, refl)
+fits-down (ca ∷ above) below first (one, more) room =
+    go (self_or_not ca) (fits-down above (below + counted ca) first more)
+  where
+    Goal : Type 0
+    Goal = (last : ℕ) × (below ≤ last) × MaxPathLength (ca ∷ above) first last
+    go : (IsSelfIssued ca × (counted ca ≡ 0)) ⊎ ((IsSelfIssued ca → ⊥) × (counted ca ≡ 1))
+        → ((below + counted ca) + length above ≤ first
+          → (last : ℕ) × (below + counted ca ≤ last) × MaxPathLength above first last)
+        → Goal
+    go (inl (self, count)) next =
+        let it = next (omega only (room, count)) in
+        let some = it.1 in
+        let end = lowest ca it.0 below one (omega only (some, count)) in
+        (end.0, end.1, (it.0, it.0, it.2, inl (self, refl), end.2))
+    go (inr (other, count)) next =
+        let it = next (omega only (room, count)) in
+        let some = it.1 in
+        let end = lowest ca (it.0 - 1) below one (omega only (some, count)) in
+        (end.0, end.1, (it.0, it.0 - 1, it.2, inr (other, omega only (some, count)), end.2))
+
+-- And the other way: what is left of max_path_length was allowed by each of them.
+pub fits-up : (path : List Certificate) (below first last : ℕ) → MaxPathLength path first last → below ≤ last
+    → Fits path below
+fits-up [] below first last _ _ = tt
+fits-up (ca ∷ above) below first last (most, after, more, less, (few, each, _)) some =
+    (λ n has. let limit = each n has in omega only (limit, some),
+      fits-up above (below + counted ca) first most more (go less (self_or_not ca)))
+  where
+    go : Decreases ca most after → (IsSelfIssued ca × (counted ca ≡ 0)) ⊎ ((IsSelfIssued ca → ⊥) × (counted ca ≡ 1))
+        → below + counted ca ≤ most
+    go (inl (_, same)) (inl (_, count)) = omega only (same, count, few, some)
+    go (inl (self, _)) (inr (other, _)) = absurd (other self)
+    go (inr (other, _)) (inl (self, _)) = absurd (other self)
+    go (inr (_, one)) (inr (_, count)) = omega only (one, count, few, some)

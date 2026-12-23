@@ -89,14 +89,16 @@ Files under `vectors/` that are not named above are not run: those under `http1/
 certificates, into run or one of these skips: client authentication, no server name, CRL,
 unsupported key or signature algorithm, name constraints below the anchor, or path building (the
 given order is not a chain by names and another order is). Name constraints, dates or other fields
-that only a trust anchor carries do not skip a case, because the crate takes just the name and key
-of an anchor.
+that only a trust anchor carries do not skip a case. Of an anchor the crate reads only the name, the
+key and whether there are name constraints, and it refuses a chain to an anchor that has them, also
+where they allow the name.
 
 The suite says only accept or refuse, so any refusal agrees with a refusal, and the run counts the
 crate's reasons. A case on which the crate and the suite differ is listed in
-[x509_known.py](x509_known.py) with the crate's answer and the number of a finding. It is run, must
-get that answer, and is counted as a known disagreement, not as passed. The run exits 0 with such
-cases, so read that count.
+[x509_known.py](x509_known.py) with the crate's answer and the number of a finding, which says why.
+It is run, must get that answer, and is counted as a known disagreement, not as passed. A
+disagreement that is not listed fails the run. The run exits 0 with listed cases, so read that
+count.
 
 The suite's `extended_key_usage`, `key_usage` and `signature_algorithms` options are not carried.
 Six cases that run set one of the first two, to `serverAuth` or `digitalSignature`, which the crate

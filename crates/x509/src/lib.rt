@@ -6,12 +6,15 @@ mod algorithm;
 mod body;
 mod certificate;
 mod chain;
+mod directory;
 mod extension;
 mod extensions;
 mod key;
+mod key_policy;
 mod lists;
 mod meaning;
 mod names;
+mod pss;
 mod read;
 mod signature;
 
@@ -21,14 +24,17 @@ pub use chain::{USUAL_LENGTH, anchor_of, validate_chain};
 pub use names::{is_host_name, matches_dns_name, matches_ip_address};
 pub use signature::verify_signed_by;
 
-/// The public key of a certificate, in the three forms that are known here.
+/// The public key of a certificate, in the four forms that are known here.
 #[derive(Copy, Clone)]
 pub enum PublicKey<'a> {
-    /// The modulus and the exponent, as big-endian bytes without leading zeros.
+    /// The modulus and the exponent, as big-endian bytes without leading zeros. Their size isn't checked by the
+    /// parser.
     Rsa { n: &'a [u8], e: &'a [u8] },
-    /// A point of P-256 in uncompressed form: 0x04, X and Y, 65 bytes. Nothing here checks that it is on the
-    /// curve. A signature under a point that isn't is refused.
+    /// A point of P-256 in uncompressed form: 0x04, X and Y, 65 bytes. The parser doesn't check that it is on the
+    /// curve. `validate_chain` does for the leaf, and a signature under a point that isn't is refused.
     P256 { point: &'a [u8] },
+    /// The same for P-384: 97 bytes.
+    P384 { point: &'a [u8] },
     /// 32 bytes.
     Ed25519 { key: &'a [u8] },
 }
@@ -42,13 +48,14 @@ pub struct Body<'a> {
     pub serial: &'a [u8],
     /// The AlgorithmIdentifier of the signature with its tag and its length.
     pub algorithm: &'a [u8],
-    /// The Name with its tag and its length.
+    /// The Name with its tag and its length. It isn't empty.
     pub issuer: &'a [u8],
     /// In seconds since the start of the year 0, as the der crate counts. Take away `der::UNIX_EPOCH` to
     /// count from 1970.
     pub not_before: u64,
     pub not_after: u64,
-    /// The Name with its tag and its length.
+    /// The Name with its tag and its length. It is only empty (`30 00`) if the certificate isn't one of an authority
+    /// and has a critical subjectAltName.
     pub subject: &'a [u8],
     pub key: PublicKey<'a>,
     /// The elements of the SEQUENCE of extensions.
@@ -95,8 +102,10 @@ pub struct Extensions<'a> {
     /// The contents of the OBJECT IDENTIFIERs of extendedKeyUsage.
     pub purposes: Option<Vec<&'a [u8]>>,
     pub names: Option<Vec<GeneralName<'a>>>,
-    /// nameConstraints, authorityKeyIdentifier and subjectKeyIdentifier: the bytes inside the OCTET STRING, unread.
+    /// nameConstraints: the bytes inside the OCTET STRING, unread. `validate_chain` refuses each certificate on the way
+    /// to the anchor that has them, critical or not.
     pub name_constraints: Option<&'a [u8]>,
+    /// authorityKeyIdentifier and subjectKeyIdentifier: the same, unread. They aren't critical.
     pub authority_key: Option<&'a [u8]>,
     pub subject_key: Option<&'a [u8]>,
 }
@@ -128,8 +137,10 @@ pub enum Algorithm {
     PssSha256,
     PssSha384,
     PssSha512,
-    /// ECDSA on P-256 with SHA-256.
+    /// ECDSA with SHA-256, on P-256 or P-384. The key says which.
     EcdsaSha256,
+    /// ECDSA with SHA-384, on P-256 or P-384.
+    EcdsaSha384,
     /// Ed25519.
     EdDsa,
 }
@@ -151,8 +162,13 @@ pub enum Error {
     DuplicateExtension,
     /// A critical extension isn't one that is read here.
     UnknownCriticalExtension,
+    /// The issuer is empty, or the subject is although the certificate is one of an authority or has no critical
+    /// subjectAltName.
+    EmptyName,
     /// The certificate is signed with an algorithm that isn't known here. `parse_certificate` doesn't say this.
     UnsupportedAlgorithm,
+    /// The algorithm is known, but not with these parameters. `parse_certificate` doesn't say this either.
+    UnsupportedParameters,
 }
 
 /// A name and a key that are trusted for signing certificates (RFC 5280, section 6.1.1 (d)).
@@ -161,6 +177,9 @@ pub struct Anchor<'a> {
     /// The Name with its tag and its length.
     pub name: &'a [u8],
     pub key: PublicKey<'a>,
+    /// Whether the authority is only trusted for some names, because its certificate has nameConstraints. They aren't
+    /// read here, so no chain that ends at this anchor is accepted.
+    pub constrained: bool,
 }
 
 /// Why a chain was refused.
@@ -174,12 +193,17 @@ pub enum ChainError {
     Expired,
     /// A certificate has nameConstraints, which aren't read here.
     NameConstraints,
-    /// keyUsage doesn't allow what the key is used for.
+    /// The certificate of the server is one of a certification authority.
+    LeafIsAuthority,
+    /// keyUsage doesn't allow what the key is used for, or the certificate of the server has keyCertSign.
     WrongUsage,
     /// extKeyUsage doesn't allow the certificate for a server.
     WrongPurpose,
     /// The certificate is for other servers.
     WrongName,
+    /// No signature should be accepted under the key of the server: an RSA key of another size than 2048 to 4096 bits
+    /// or with an exponent that isn't allowed, a point that isn't on its curve, or an Ed25519 key of small order.
+    BadKey,
     /// The next certificate isn't the one of the issuer.
     IssuerMismatch,
     /// A certificate that signs another isn't one of a certification authority.
@@ -188,9 +212,13 @@ pub enum ChainError {
     PathTooLong,
     /// A certificate is signed with an algorithm that isn't known here.
     UnknownAlgorithm,
+    /// The algorithm is known, but not with these parameters.
+    UnsupportedParameters,
     /// The key of the next certificate didn't sign this one.
     BadSignature,
-    /// No trust anchor signed the last certificate.
+    /// The trust anchor that signed the last certificate has nameConstraints, which aren't read here.
+    ConstrainedAnchor,
+    /// No trust anchor signed the last certificate or one below it.
     UntrustedRoot,
 }
 

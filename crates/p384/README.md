@@ -82,7 +82,7 @@ limb beside that of its type.
 ## Checked
 
 - `bazel build //crates/p384:all` passes and lists no axiom, so each contract above is proved.
-- `bazel test //crates/p384:p384_test` passes 131 tests. **None of them is from a published file of vectors:** this
+- `bazel test //crates/p384:p384_test` passes 141 tests. **None of them is from a published file of vectors:** this
   repository has none for P-384 yet. The cases were worked out with integer arithmetic in Python, apart from this
   crate, and the `openssl` program gives the same answer for the signatures and shared secrets that it takes.
   They include:
@@ -94,6 +94,8 @@ limb beside that of its type.
   - A sum whose x is above n, one that is a doubling, and one that is the point at infinity.
   - Keys and peers with coordinates at the edges, coordinates that only the range check refuses (p for x = 0, x + p
     and y + p), points off the curve and on its twist, and other forms and lengths.
+  - One changed bit in r, in s, in x or in the message of a good case, r or s alone at p and at 2^384 - 1, and a first
+    byte of 2 or 3 before 96 bytes.
   - The multiples of G by 0 and by n are refused.
 - The constants of the curve are those of SP 800-186, section 3.2.1.4. They were compared with what `openssl ecparam`
   prints. A separate calculation in Python read all constants back from the sources, worked out those of Montgomery's
@@ -120,6 +122,9 @@ limb beside that of its type.
 
 ## Not proved
 
+- **The cofactor.** That every point of the curve but the one at infinity has the order n, so that the cofactor is 1, is a fact from SP 800-186,
+  section 3.2.1.4, that is not proved here. No contract needs it: `decode_point` and `verify` say only that the key is on the
+  curve, and don't check n * Q.
 - **Published vectors.** Wycheproof's files for `secp384r1` and NIST's CAVP files are still to be added to `vectors/`
   and run.
 - **Timing.** In `ecdh`, the scalar multiplication does 384 times a doubling, an addition and a choice by a mask,

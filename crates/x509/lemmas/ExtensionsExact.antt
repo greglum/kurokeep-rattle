@@ -3,23 +3,28 @@
 from Rattle.der.specs.Elements use encode_tlv
 from Rattle.x509.specs.Extensions use
     all_distinct, all_understood, alternative_names, basic_constraints, basic_of, certificate, extension, extension_list,
-    extensions, found, is_standard, key_usage, names_of, optional, purposes, purposes_of, usable, usage_of
+    extensions, found, has_critical, has_names, is_authority, is_empty_name, is_standard, key_usage, names_of, optional, purposes, purposes_of, usable, usage_of
 from Rattle.x509.specs.Lists use Listed, all
 from Rattle.x509.specs.Reading use Slice, and_then, or_error, then
 from Rattle.x509.specs.Structure use body
 from Rattle.x509.specs.Written use IsCertificate
 from Rattle.x509.specs.WrittenExtensions use
-    IsBasic, IsExtension, IsExtensions, IsNames, IsPurposes, IsUsage, IsWhole, Says
+    HasNames, IsAuthorityBy, IsBasic, IsExtension, IsExtensions, IsNames, IsPurposes, IsUnread, IsUsage, IsWhole, Says,
+    no_name
 from Rattle.x509.specs.Lemmas.BodySound use body-sound, step_ok
 from Rattle.x509.specs.Lemmas.BodyWritten use body-written, extensions_small
 from Rattle.x509.specs.Lemmas.Extension use cond_no, extension-long, extension-sound, extension-written
 from Rattle.x509.specs.Lemmas.Fields use fits, fits_after, fits_before, resized
+from Rattle.x509.specs.Lemmas.Found use
+    critical-sound, critical-written, distinct-sound, distinct-written, found-absent, found-none, found-sound, found-written,
+    understood-sound, understood-written, unread-sound, unread-written
 from Rattle.x509.specs.Lemmas.Lists use all-written, many-sound
 from Rattle.x509.specs.Lemmas.Meaning use basic-sound, basic-written, usage-sound, usage-written
 from Rattle.x509.specs.Lemmas.Names use names-sound, names-written, purposes-sound, purposes-written
-from Rattle.x509.specs.Lemmas.Steps use and_then_is, and_then_ok, cond_ok, cond_yes, or_error_ok, then_some
+from Rattle.x509.specs.Lemmas.Steps use and_then_is, and_then_ok, cond_ok, cond_yes, or_error_ok, same_bytes_is, same_bytes_yes,
+    then_some
 from Rattle.x509.types use
-    BadExtension, BasicConstraints, Body, Certificate, DuplicateExtension, Error, Extension, Extensions, GeneralName,
+    BadExtension, BasicConstraints, Body, Certificate, DuplicateExtension, EmptyName, Error, Extension, Extensions, GeneralName,
     UnknownCriticalExtension
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
@@ -111,23 +116,30 @@ found_small input (x ∷ xs) number value (bytes, rest, is, (mark, _, _, written
 
 optional-sound : {A : Type 0} (IsIt : List ℕ → A → Type 0) (read_it : List ℕ → Option A)
     → ((value : List ℕ) (a : A) → read_it value ≡ Some a → IsIt value a)
-    → (o : Option Slice) (r : Option A) → optional read_it o ≡ Some r → Says IsIt o r
-optional-sound IsIt read_it sound None None h = tt
-optional-sound IsIt read_it sound None (Some _) h = absurd (cc only h)
-optional-sound IsIt read_it sound (Some value) r h =
-    let a = then_some (read_it value.now) _ r h in
-    let same : Some a.0 ≡ r = cc only a.2 in
-    subst (Says IsIt (Some value)) same (sound value.now a.0 a.1)
+    → (list : List Extension) (number : ℕ) (r : Option A) → optional read_it (found list number) ≡ Some r
+    → Says IsIt list number r
+optional-sound {A} IsIt read_it sound list number r h = go (found list number) refl r h
+  where
+    go : (o : Option Slice) → found list number ≡ o → (r : Option A) → optional read_it o ≡ Some r → Says IsIt list number r
+    go None is None h = found-none list number is
+    go None is (Some _) h = absurd (cc only h)
+    go (Some value) is r h =
+        let a = then_some (read_it value.now) _ r h in
+        let same : Some a.0 ≡ r = cc only a.2 in
+        let it = found-sound list number value is in
+        subst (Says IsIt list number) same
+          (it.0, it.1, it.2, sound it.0.value.now a.0 (ap (λ (v : Slice). read_it v.now) it.3 ∙ a.1))
 
 optional-written : {A : Type 0} (IsIt : List ℕ → A → Type 0) (read_it : List ℕ → Option A)
     → ((value : List ℕ) (a : A) → IsIt value a → length value < 16777216 → read_it value ≡ Some a)
-    → (o : Option Slice) (r : Option A) → Says IsIt o r → ((value : Slice) → o ≡ Some value → length value.now < 16777216)
-    → optional read_it o ≡ Some r
-optional-written IsIt read_it written None None _ _ = refl
-optional-written IsIt read_it written None (Some _) says _ = absurd says
-optional-written IsIt read_it written (Some _) None says _ = absurd says
-optional-written IsIt read_it written (Some value) (Some a) says small =
-    ap (λ o. then o (λ it. Some (Some it))) (written value.now a says (small value refl))
+    → (list : List Extension) (number : ℕ) (r : Option A) → all_distinct list ≡ true → Says IsIt list number r
+    → ((value : Slice) → found list number ≡ Some value → length value.now < 16777216)
+    → optional read_it (found list number) ≡ Some r
+optional-written IsIt read_it written list number None distinct none _ =
+    ap (optional read_it) (found-absent list number none)
+optional-written IsIt read_it written list number (Some a) distinct (x, there, same, right) small =
+    let is = found-written list number x distinct there same in
+    ap (optional read_it) is ∙ ap (λ o. then o (λ it. Some (Some it))) (written x.value.now a right (small x.value is))
 
 -- ---- All of them
 
@@ -145,11 +157,12 @@ extensions-sound input x h =
       authority_key = found a.0 35; subject_key = found a.0 14; } in
     let same : made ≡ x = cc only e.2 in
     subst (IsExtensions input) same
-      (good.0, good.1, good.2, good.3, good.4,
-        optional-sound IsBasic basic_constraints basic-sound (found a.0 19) b.0 b.1,
-        optional-sound IsUsage key_usage usage-sound (found a.0 15) c.0 c.1,
-        optional-sound IsPurposes purposes purposes-sound (found a.0 37) d.0 d.1,
-        optional-sound IsNames alternative_names names-sound (found a.0 17) e.0 e.1, refl, refl, refl)
+      (good.0, good.1, good.2, distinct-sound a.0 good.3, understood-sound a.0 good.4,
+        optional-sound IsBasic basic_constraints basic-sound a.0 19 b.0 b.1,
+        optional-sound IsUsage key_usage usage-sound a.0 15 c.0 c.1,
+        optional-sound IsPurposes purposes purposes-sound a.0 37 d.0 d.1,
+        optional-sound IsNames alternative_names names-sound a.0 17 e.0 e.1,
+        unread-sound a.0 30, unread-sound a.0 35, unread-sound a.0 14)
 
 pub extensions-written : (input : List ℕ) (x : Extensions) → IsExtensions input x → length input < 16777216
     → extensions input ≡ Ok x
@@ -158,22 +171,79 @@ extensions-written input x
     (listed, some, most, distinct, understood, basic, usage, purpose, name, constraints, authority, subject) small =
     let there = λ (number : ℕ) (value : Slice) (h : found x.list number ≡ Some value).
           found_small input x.list number value listed small h in
-    and_then_is (usable input) _ x.list (usable-written input x.list (listed, some, most, distinct, understood) small)
+    let one = distinct-written x.list distinct in
+    let unread = λ (number : ℕ) (o : Option Slice) (h : Says IsUnread x.list number o).
+          sym (unread-written x.list number o one h) in
+    and_then_is (usable input) _ x.list
+        (usable-written input x.list (listed, some, most, one, understood-written x.list understood) small)
       ∙ and_then_is (or_error BadExtension (basic_of x.list)) _ x.basic
           (ap (or_error BadExtension)
-            (optional-written IsBasic basic_constraints basic-written (found x.list 19) x.basic basic (there 19)))
+            (optional-written IsBasic basic_constraints basic-written x.list 19 x.basic one basic (there 19)))
       ∙ and_then_is (or_error BadExtension (usage_of x.list)) _ x.key_usage
           (ap (or_error BadExtension)
-            (optional-written IsUsage key_usage usage-written (found x.list 15) x.key_usage usage (there 15)))
+            (optional-written IsUsage key_usage usage-written x.list 15 x.key_usage one usage (there 15)))
       ∙ and_then_is (or_error BadExtension (purposes_of x.list)) _ x.purposes
           (ap (or_error BadExtension)
-            (optional-written IsPurposes purposes purposes-written (found x.list 37) x.purposes purpose (there 37)))
+            (optional-written IsPurposes purposes purposes-written x.list 37 x.purposes one purpose (there 37)))
       ∙ and_then_is (or_error BadExtension (names_of x.list)) _ x.names
           (ap (or_error BadExtension)
-            (optional-written IsNames alternative_names names-written (found x.list 17) x.names name (there 17)))
+            (optional-written IsNames alternative_names names-written x.list 17 x.names one name (there 17)))
       ∙ (λ i. Ok (record {
           list = x.list; basic = x.basic; key_usage = x.key_usage; purposes = x.purposes; names = x.names;
-          name_constraints = sym constraints i; authority_key = sym authority i; subject_key = sym subject i; }))
+          name_constraints = sym (unread 30 x.name_constraints constraints) i;
+          authority_key = sym (unread 35 x.authority_key authority) i;
+          subject_key = sym (unread 14 x.subject_key subject) i; }))
+
+-- ---- The names
+
+pub authority-by : (o : Option BasicConstraints) → is_authority o ≡ true → IsAuthorityBy o
+authority-by None h = absurd (cc only h)
+authority-by (Some basic) h = (basic, refl, h)
+
+pub authority-yes : (o : Option BasicConstraints) → IsAuthorityBy o → is_authority o ≡ true
+authority-yes o (basic, is, ca) = ap is_authority is ∙ ca
+
+names_there-sound : (c : Certificate) → has_names c ≡ true → HasNames c
+unfolding has_names
+names_there-sound c h =
+    go (is_empty_name c.body.issuer.now) refl (is_empty_name c.body.subject.now) refl (is_authority c.extensions.basic) refl h
+  where
+    go : (none : Bool) → is_empty_name c.body.issuer.now ≡ none
+        → (nobody : Bool) → is_empty_name c.body.subject.now ≡ nobody
+        → (ca : Bool) → is_authority c.extensions.basic ≡ ca
+        → cond none false (cond nobody (cond ca false (has_critical c.extensions.list 17)) true) ≡ true
+        → HasNames c
+    go true _ _ _ _ _ h = absurd (cc only h)
+    go false issuer false subject _ _ _ =
+        (λ is. absurd (cc only (sym issuer ∙ same_bytes_yes c.body.issuer.now no_name is)),
+          λ is. absurd (cc only (sym subject ∙ same_bytes_yes c.body.subject.now no_name is)))
+    go false issuer true _ true _ h = absurd (cc only h)
+    go false issuer true _ false ca h =
+        (λ is. absurd (cc only (sym issuer ∙ same_bytes_yes c.body.issuer.now no_name is)),
+          λ _. (λ authority. absurd (cc only (sym ca ∙ authority-yes c.extensions.basic authority)),
+            critical-sound c.extensions.list 17 h))
+
+names_there-written : (c : Certificate) → HasNames c → has_names c ≡ true
+unfolding has_names
+names_there-written c (issuer, subject) =
+    go (is_empty_name c.body.issuer.now) refl (is_empty_name c.body.subject.now) refl (is_authority c.extensions.basic) refl
+  where
+    go : (none : Bool) → is_empty_name c.body.issuer.now ≡ none
+        → (nobody : Bool) → is_empty_name c.body.subject.now ≡ nobody
+        → (ca : Bool) → is_authority c.extensions.basic ≡ ca
+        → cond none false (cond nobody (cond ca false (has_critical c.extensions.list 17)) true) ≡ true
+    go true is _ _ _ _ = absurd (issuer (same_bytes_is c.body.issuer.now no_name is))
+    go false _ false _ _ _ = refl
+    go false _ true is ca basic =
+        let (leaf, (x, there, same, critical)) = subject (same_bytes_is c.body.subject.now no_name is) in
+        rest ca basic leaf (critical-written c.extensions.list 17 x there same critical)
+      where
+        rest : (ca : Bool) → is_authority c.extensions.basic ≡ ca → (IsAuthorityBy c.extensions.basic → ⊥)
+            → has_critical c.extensions.list 17 ≡ true → cond ca false (has_critical c.extensions.list 17) ≡ true
+        rest true is leaf _ = absurd (leaf (authority-by c.extensions.basic is))
+        rest false _ _ h = h
+
+-- ---- The whole certificate
 
 pub certificate-exact : (input : List ℕ) (c : Certificate) → (certificate input ≡ Ok c) ↔ IsWhole input c
 unfolding certificate
@@ -184,10 +254,13 @@ certificate-exact input c = (sound, written)
         let a = and_then_ok (body input) _ c h in
         let b = and_then_ok (extensions a.0.raw_extensions.now) _ c a.2 in
         let made : Certificate = record { body = a.0; extensions = b.0; } in
-        let same : made ≡ c = cc only b.2 in
-        subst (IsWhole input) same (body-sound input a.0 a.1, extensions-sound a.0.raw_extensions.now b.0 b.1)
+        let named = cond_ok (has_names made) (Ok made) EmptyName c b.2 in
+        let same : made ≡ c = cc only named.1 in
+        subst (IsWhole input) same
+          (body-sound input a.0 a.1, extensions-sound a.0.raw_extensions.now b.0 b.1, names_there-sound made named.0)
     written : IsWhole input c → certificate input ≡ Ok c
-    written (one, two) =
+    written (one, two, three) =
         and_then_is (body input) _ c.body (body-written input c.body one)
           ∙ and_then_is (extensions c.body.raw_extensions.now) _ c.extensions
               (extensions-written c.body.raw_extensions.now c.extensions two (extensions_small input c.body one))
+          ∙ cond_yes (has_names c) (Ok c) (Err EmptyName) (names_there-written c three)

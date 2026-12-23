@@ -1,0 +1,74 @@
+-- The parity of a number is that of its last byte, and a key is good enough exactly if `IsGoodKey` holds.
+
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.ed25519.specs.Encoding use is_point
+from Rattle.ed25519.specs.Strict use is_small_order
+from Rattle.rsa.specs.Rfc8017 use key_accepted
+from Rattle.x509.specs.Keys use is_ed25519_key, is_found, is_good_key, is_odd, is_p256_key, is_p384_key
+from Rattle.x509.specs.WrittenChain use IsGoodKey
+from Rattle.x509.specs.Lemmas.Host use not_true, not_yes
+from Rattle.x509.specs.Lemmas.Steps use and_true, both_true, equal_number, equal_yes
+from Rattle.x509.types use Ed25519, P256, P384, PublicKey, Rsa
+use Rattle.p256.specs.Schemes as p256
+use Rattle.p384.specs.Schemes as p384
+from native.Nat use pow-suc
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    drop_left, elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append,
+    length-take_of_le, lengths, replicate, set, take-append-drop, take-length, take_left
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Parity
+
+-- A byte that isn't the last counts for an even number.
+even : (x m n : ℕ) → (x * (m * 256) + n) % 2 ≡ n % 2
+even x m n =
+    let twice : x * (m * 256) ≡ 2 * (128 * (x * m)) = grind in
+    omega only twice
+
+pub odd-number : (digits : List ℕ) → is_odd digits ≡ eqb (of_big_endian digits % 2) 1
+odd-number [] = refl
+odd-number (x ∷ []) = let same : x ≡ x * 1 + 0 = omega in ap (λ n. eqb (n % 2) 1) same
+odd-number (x ∷ (y ∷ rest)) =
+    let up : of_big_endian (x ∷ (y ∷ rest)) ≡ x * (256 ^ length rest * 256) + of_big_endian (y ∷ rest) =
+      ap (λ p. x * p + of_big_endian (y ∷ rest)) (pow-suc 256 (length rest)) in
+    let next : is_odd (x ∷ (y ∷ rest)) ≡ eqb (of_big_endian (y ∷ rest) % 2) 1 = odd-number (y ∷ rest) in
+    next ∙ ap (λ n. eqb n 1) (sym (ap (λ n. n % 2) up ∙ even x (256 ^ length rest) (of_big_endian (y ∷ rest))))
+
+pub odd-last : (digits : List ℕ) (last : ℕ) → get_elem? digits (length digits - 1) ≡ Some last → 1 ≤ length digits
+    → is_odd digits ≡ eqb (last % 2) 1
+odd-last [] last _ some = absurd (omega only some)
+odd-last (x ∷ []) last h _ = let same : x ≡ last = cc only h in ap (λ n. eqb (n % 2) 1) same
+odd-last (x ∷ (y ∷ rest)) last h _ =
+    let one : length (y ∷ rest) - 1 ≡ length rest = omega in
+    let two : length (x ∷ (y ∷ rest)) - 1 ≡ suc (length rest) = omega in
+    let shifted : get_elem? (y ∷ rest) (length rest) ≡ Some last = sym (ap (get_elem? (x ∷ (y ∷ rest))) two) ∙ h in
+    let there : get_elem? (y ∷ rest) (length (y ∷ rest) - 1) ≡ Some last = ap (get_elem? (y ∷ rest)) one ∙ shifted in
+    odd-last (y ∷ rest) last there (omega)
+
+-- ---- Points
+
+found-is : (o : Option (ℕ × ℕ)) → is_found o ≡ true → (it : ℕ × ℕ) × (o ≡ Some it)
+found-is None h = absurd (cc only h)
+found-is (Some it) h = (it, refl)
+
+pub good_key-exact : (key : PublicKey) → (is_good_key key ≡ true) ↔ IsGoodKey key
+good_key-exact (Rsa n e) = (λ h. h, λ h. h)
+good_key-exact (P256 point) = (found-is (p256.decode_point point.now), λ (it, is). ap is_found is)
+good_key-exact (P384 point) = (found-is (p384.decode_point point.now), λ (it, is). ap is_found is)
+good_key-exact (Ed25519 key) =
+    (λ h.
+        let a = and_true (eqb (length key.now) 32) (is_point key.now && not (is_small_order key.now)) h in
+        let b = and_true (is_point key.now) (not (is_small_order key.now)) a.1 in
+        (equal_number (length key.now) 32 a.0, b.0, not_true (is_small_order key.now) b.1),
+      λ (size, point, large).
+        both_true _ _ (equal_yes (length key.now) 32 size)
+          (both_true _ _ point (not_yes (is_small_order key.now) large)))

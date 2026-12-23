@@ -1,0 +1,203 @@
+//! Signatures under a wrong key or with a wrong algorithm, and forms of ECDSA-Sig-Value (RFC 3279, section 2.2.3) that
+//! aren't taken. The certificates are the stored ones, with one field changed.
+
+use super::made_certificates_0::*;
+use super::made_certificates_1::*;
+use super::strict_certificates_3::*;
+use super::*;
+
+/// Whether the certificate is signed with the key of the other one. `validate_chain` has to agree: without any anchor it
+/// says `BadSignature` if not, and otherwise goes on to `UntrustedRoot`. For it, the certificate gets the right issuer.
+fn judge<'a>(certificate: Certificate<'a>, issuer: Certificate<'a>) -> bool {
+    let good = verify_signed_by(&certificate, issuer.body.key);
+    let mut child = certificate;
+    child.body.issuer = issuer.body.subject;
+    let mut above = Vec::new();
+    above.push(issuer);
+    let found = validate_chain(&child, &above, &[], 1798000000, host(b"server.example.com"), 8);
+    if good {
+        assert!(found == Err(ChainError::UntrustedRoot));
+    } else {
+        assert!(found == Err(ChainError::BadSignature));
+    }
+    good
+}
+
+/// `judge` for two certificates as they are.
+fn signs(child: &[u8], issuer: &[u8]) -> bool {
+    let child = hex::decode(child).unwrap();
+    let issuer = hex::decode(issuer).unwrap();
+    judge(parsed(&child), parsed(&issuer))
+}
+
+/// The same with another AlgorithmIdentifier.
+fn signs_as(child: &[u8], issuer: &[u8], identifier: &[u8]) -> bool {
+    let child = hex::decode(child).unwrap();
+    let issuer = hex::decode(issuer).unwrap();
+    let identifier = hex::decode(identifier).unwrap();
+    let mut certificate = parsed(&child);
+    certificate.body.algorithm = &identifier;
+    judge(certificate, parsed(&issuer))
+}
+
+/// The same with another signature.
+fn signs_with(child: &[u8], issuer: &[u8], signature: &[u8]) -> bool {
+    let child = hex::decode(child).unwrap();
+    let issuer = hex::decode(issuer).unwrap();
+    let mut certificate = parsed(&child);
+    certificate.body.signature = signature;
+    judge(certificate, parsed(&issuer))
+}
+
+fn append(out: &mut Vec<u8>, bytes: &[u8]) {
+    for &byte in bytes {
+        out.push(byte);
+    }
+}
+
+/// An element of up to 255 bytes.
+fn element(tag: u8, contents: &[u8]) -> Vec<u8> {
+    assert!(contents.len() < 256);
+    let mut out = Vec::new();
+    out.push(tag);
+    if contents.len() >= 128 {
+        out.push(0x81);
+    }
+    out.push(contents.len() as u8);
+    append(&mut out, contents);
+    out
+}
+
+/// The INTEGER for a number.
+fn number(digits: &[u8]) -> Vec<u8> {
+    assert!(digits.len() > 0);
+    let mut contents = Vec::new();
+    if digits[0] >= 128 {
+        contents.push(0);
+    }
+    append(&mut contents, digits);
+    element(2, &contents)
+}
+
+fn pair(r: &[u8], s: &[u8]) -> Vec<u8> {
+    let mut contents = Vec::new();
+    append(&mut contents, r);
+    append(&mut contents, s);
+    element(0x30, &contents)
+}
+
+// Each certificate, under the keys of all five authorities.
+#[test]
+fn keys_and_algorithms() {
+    let leaves = [RSA_LEAF, PSS_LEAF, EC_LEAF, P384_LEAF, ED_LEAF];
+    let issuers = [RSA_INT, PSS_INT, EC_INT, P384_INT, ED_INT];
+    for i in 0..5 {
+        for k in 0..5 {
+            assert!(signs(leaves[i], issuers[k]) == (i == k));
+        }
+    }
+}
+
+// Under the right key, but the certificate names another algorithm.
+#[test]
+fn other_algorithm_named() {
+    let pkcs_1 = b"300d06092a864886f70d01010b0500";
+    let pkcs_1_sha384 = b"300d06092a864886f70d01010c0500";
+    let pss = b"304106092a864886f70d01010a3034a00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a203020120";
+    let ecdsa_sha256 = b"300a06082a8648ce3d040302";
+    let ecdsa_sha384 = b"300a06082a8648ce3d040303";
+    let ed25519 = b"300506032b6570";
+    assert!(signs_as(RSA_LEAF, RSA_INT, pkcs_1));
+    assert!(!signs_as(RSA_LEAF, RSA_INT, pkcs_1_sha384));
+    assert!(!signs_as(RSA_LEAF, RSA_INT, pss));
+    assert!(!signs_as(RSA_LEAF, RSA_INT, ecdsa_sha256));
+    assert!(!signs_as(RSA_LEAF, RSA_INT, ed25519));
+    assert!(signs_as(PSS_LEAF, PSS_INT, pss));
+    assert!(!signs_as(PSS_LEAF, PSS_INT, pkcs_1));
+    assert!(signs_as(EC_LEAF, EC_INT, ecdsa_sha256));
+    assert!(!signs_as(EC_LEAF, EC_INT, ecdsa_sha384));
+    assert!(!signs_as(EC_LEAF, EC_INT, pkcs_1));
+    assert!(!signs_as(EC_LEAF, EC_INT, ed25519));
+    assert!(signs_as(P384_LEAF, P384_INT, ecdsa_sha384));
+    assert!(!signs_as(P384_LEAF, P384_INT, ecdsa_sha256));
+    assert!(!signs_as(P384_LEAF, P384_INT, ed25519));
+    assert!(signs_as(ED_LEAF, ED_INT, ed25519));
+    assert!(!signs_as(ED_LEAF, ED_INT, ecdsa_sha256));
+    assert!(!signs_as(ED_LEAF, ED_INT, pkcs_1));
+}
+
+/// The forms of a good signature that aren't taken, for a curve whose order is `order`.
+fn check_forms(child: &[u8], issuer: &[u8], order: &[u8]) {
+    let der = hex::decode(child).unwrap();
+    let good = parsed(&der).body.signature;
+    let Some((r, s)) = read::two_integers(good) else { panic!() };
+    let order = hex::decode(order).unwrap();
+    assert!(signs_with(child, issuer, good));
+    assert!(signs_with(child, issuer, &pair(&number(r), &number(s))));
+    // 0, the order, and one more byte than the order has.
+    let zero = element(2, &[0]);
+    assert!(!signs_with(child, issuer, &pair(&zero, &number(s))));
+    assert!(!signs_with(child, issuer, &pair(&number(r), &zero)));
+    assert!(!signs_with(child, issuer, &pair(&number(&order), &number(s))));
+    assert!(!signs_with(child, issuer, &pair(&number(r), &number(&order))));
+    let mut long = Vec::new();
+    long.push(1);
+    append(&mut long, r);
+    assert!(!signs_with(child, issuer, &pair(&number(&long), &number(s))));
+    let mut long = Vec::new();
+    long.push(1);
+    append(&mut long, s);
+    assert!(!signs_with(child, issuer, &pair(&number(r), &number(&long))));
+    // Negative: the same bytes with the highest bit set, and no zero byte before them.
+    let mut negative = Vec::new();
+    append(&mut negative, r);
+    assert!(negative.len() > 0);
+    negative[0] = negative[0] | 0x80;
+    assert!(!signs_with(child, issuer, &pair(&element(2, &negative), &number(s))));
+    // One zero byte too many, and no bytes.
+    let mut padded = Vec::new();
+    padded.push(0);
+    padded.push(0);
+    append(&mut padded, r);
+    assert!(!signs_with(child, issuer, &pair(&element(2, &padded), &number(s))));
+    assert!(!signs_with(child, issuer, &pair(&element(2, &[]), &number(s))));
+    // Swapped, only one number, three numbers, and none.
+    assert!(!signs_with(child, issuer, &pair(&number(s), &number(r))));
+    assert!(!signs_with(child, issuer, &element(0x30, &number(r))));
+    let mut three = Vec::new();
+    append(&mut three, &number(s));
+    append(&mut three, &number(s));
+    assert!(!signs_with(child, issuer, &pair(&number(r), &three)));
+    assert!(!signs_with(child, issuer, &[]));
+    // A byte after the SEQUENCE, and one less.
+    let mut after = Vec::new();
+    append(&mut after, good);
+    after.push(0);
+    assert!(!signs_with(child, issuer, &after));
+    assert!(good.len() > 0);
+    assert!(!signs_with(child, issuer, &good[..good.len() - 1]));
+}
+
+#[test]
+fn forms_on_p256() {
+    check_forms(EC_LEAF, EC_INT, b"ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551");
+}
+
+#[test]
+fn forms_on_p384() {
+    check_forms(P384_LEAF, P384_INT, b"ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973");
+}
+
+// 64 bytes, not one less or more.
+#[test]
+fn length_of_ed25519() {
+    let der = hex::decode(ED_LEAF).unwrap();
+    let good = parsed(&der).body.signature;
+    assert!(good.len() == 64);
+    assert!(signs_with(ED_LEAF, ED_INT, good));
+    assert!(!signs_with(ED_LEAF, ED_INT, &good[..63]));
+    let mut after = Vec::new();
+    append(&mut after, good);
+    after.push(0);
+    assert!(!signs_with(ED_LEAF, ED_INT, &after));
+}

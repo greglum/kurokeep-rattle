@@ -1,0 +1,124 @@
+//! The parameters of RSASSA-PSS (RFC 4055, section 3.1), read field by field.
+
+use crate::Algorithm;
+use crate::read::{algorithm_parts, read, same, whole};
+
+/// RFC 4055, section 2.1: id-sha256, {2 16 840 1 101 3 4 2 1}.
+const SHA256: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+
+/// id-sha384.
+const SHA384: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02];
+
+/// id-sha512.
+const SHA512: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03];
+
+/// Section 2.2: id-mgf1, {1 2 840 113549 1 1 8}.
+const MGF1: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08];
+
+/// Section 2.1: these are two forms of the same.
+#[total]
+pub fn is_null_or_absent(parameters: &[u8]) -> bool
+    ensures { result ≡ specs.is_null_or_absent parameters.now }
+{
+    parameters.len() == 0 || same(parameters, &[5, 0])
+}
+
+/// The RSASSA-PSS algorithm for the AlgorithmIdentifier of a hash. SHA-1 and SHA-224 aren't known here.
+#[total]
+fn hash(identifier: &[u8]) -> Option<Algorithm>
+    ensures { result ≡ specs.pss_hash identifier.now }
+{
+    let Some((oid, parameters)) = algorithm_parts(identifier) else { return None };
+    if !is_null_or_absent(parameters) {
+        return None;
+    }
+    if same(oid, &SHA256) {
+        return Some(Algorithm::PssSha256);
+    }
+    if same(oid, &SHA384) {
+        return Some(Algorithm::PssSha384);
+    }
+    if same(oid, &SHA512) {
+        return Some(Algorithm::PssSha512);
+    }
+    None
+}
+
+/// The same for the hash of MGF1, which is the only mask generation function.
+#[total]
+fn mask_hash(identifier: &[u8]) -> Option<Algorithm>
+    ensures { result ≡ specs.mask_hash identifier.now }
+{
+    let Some((oid, parameters)) = algorithm_parts(identifier) else { return None };
+    if !same(oid, &MGF1) {
+        return None;
+    }
+    hash(parameters)
+}
+
+/// Whether both are the same of the three RSASSA-PSS algorithms.
+#[total]
+fn same_hash(one: Algorithm, other: Algorithm) -> bool
+    ensures { result ≡ specs.same_hash one other }
+{
+    match (one, other) {
+        (Algorithm::PssSha256, Algorithm::PssSha256) => return true,
+        (Algorithm::PssSha384, Algorithm::PssSha384) => return true,
+        (Algorithm::PssSha512, Algorithm::PssSha512) => return true,
+        _ => return false,
+    }
+}
+
+/// The INTEGER for a salt as long as the output of the hash.
+#[total]
+fn is_salt(algorithm: Algorithm, salt: &[u8]) -> bool
+    ensures { result ≡ specs.is_salt algorithm salt.now }
+{
+    match algorithm {
+        Algorithm::PssSha256 => return same(salt, &[2, 1, 32]),
+        Algorithm::PssSha384 => return same(salt, &[2, 1, 48]),
+        Algorithm::PssSha512 => return same(salt, &[2, 1, 64]),
+        _ => return false,
+    }
+}
+
+/// The trailerField is absent, or it is 1. DER would leave out the default, but the RFC says that both have to be read.
+#[total]
+fn is_trailer(field: &[u8]) -> bool
+    ensures { result ≡ specs.is_trailer field.now }
+{
+    field.len() == 0 || same(field, &[0xA3, 3, 2, 1, 1])
+}
+
+/// hashAlgorithm [0], maskGenAlgorithm [1], saltLength [2], and trailerField [3]. The first three are needed, because
+/// what an absent one stands for goes with SHA-1.
+#[total]
+fn fields(content: &[u8]) -> Option<(&[u8], &[u8], &[u8], &[u8])>
+    ensures { result ≡ specs.pss_fields content.now }
+{
+    let Some((hashed, after)) = read(content, 0xA0) else { return None };
+    let Some((mask, more)) = read(after, 0xA1) else { return None };
+    let Some((salt, trailer)) = read(more, 0xA2) else { return None };
+    Some((hashed, mask, salt, trailer))
+}
+
+/// The algorithm for these RSASSA-PSS-params.
+#[total]
+pub fn pss_algorithm(parameters: &[u8]) -> Option<Algorithm>
+    ensures { result ≡ specs.pss_algorithm parameters.now }
+{
+    let Some(content) = whole(parameters, 0x30) else { return None };
+    let Some((hashed, mask, salt, trailer)) = fields(content) else { return None };
+    let Some(algorithm) = hash(hashed) else { return None };
+    let Some(other) = mask_hash(mask) else { return None };
+    if !same_hash(algorithm, other) {
+        return None;
+    }
+    if !is_salt(algorithm, salt) {
+        return None;
+    }
+    if !is_trailer(trailer) {
+        return None;
+    }
+    Some(algorithm)
+}

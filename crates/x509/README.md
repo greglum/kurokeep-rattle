@@ -13,7 +13,7 @@ proved to say the same.
 | Function | Specification | Exactly if |
 | --- | --- | --- |
 | `parse_certificate(der)` | `specs.certificate` | `Ok(c)`: `IsWhole` in [specs/WrittenExtensions.antt](specs/WrittenExtensions.antt), the input is the encoding of `c` |
-| `signature_algorithm(certificate)` | `specs.signature_algorithm` | |
+| `signature_algorithm(certificate)` | `specs.signature_algorithm` | `Ok(a)`: `Identifies` in [specs/WrittenAlgorithms.antt](specs/WrittenAlgorithms.antt) |
 | `verify_signed_by(child, issuer_key)` | `specs.is_signed_by` | |
 | `is_host_name(name)` | `specs.is_host_name` | true: `HostName` in [specs/WrittenNames.antt](specs/WrittenNames.antt) |
 | `matches_dns_name(certificate, name)` | `specs.matches_dns_name` | true: `IsNamed`, in the same file |
@@ -21,8 +21,8 @@ proved to say the same.
 | `anchor_of(certificate)` | `specs.anchor_of` | |
 | `validate_chain(leaf, intermediates, anchors, now, server, most)` | `specs.validate_chain` | `Ok(())`: `IsTrusted` in [specs/WrittenChain.antt](specs/WrittenChain.antt) |
 
-There is no axiom, and no goal is open. What a signature is comes from the specifications of the `rsa`, `p256` and
-`ed25519` crates, and what DER is from the `der` crate.
+There is no axiom, and no goal is open. What a signature is comes from the specifications of the `rsa`, `p256`,
+`p384` and `ed25519` crates, and what DER is from the `der` crate.
 
 ## How it is used
 
@@ -34,43 +34,56 @@ let server = ServerName::Host { name: b"server.example.com" };
 validate_chain(&leaf, &middle, &[anchor], seconds_since_1970, server, USUAL_LENGTH)
 ```
 
-An **anchor** is a name and a key, no certificate. `anchor_of` takes both from a certificate and checks nothing: to
-call it is to trust the certificate. The dates, the extensions and the signature of a root count for nothing later, as in RFC 5280,
-section 6.1.1 (d).
+An **anchor** is a name and a key, no certificate (RFC 5280, section 6.1.1 (d)). `anchor_of` takes both from a
+certificate and checks nothing: to call it is to trust the certificate. It also notes whether the certificate has
+nameConstraints (`constrained`). An anchor that is made by hand sets this to `false` if its authority is trusted for
+every name.
 
-**The chain has to arrive in order.** Each certificate is signed by the next, and the last by an anchor. TLS 1.3 only
-says that a server SHOULD send them so (RFC 8446, section 4.4.2). There is no search for another path: a chain with
-a certificate too many or in another order is refused, and so is one whose upper end is unknown although an anchor
-signed a certificate in its middle. A root that the server sends along is allowed.
+**The chain has to arrive in order.** Each certificate is signed by the next, up to the first one that an anchor signed.
+TLS 1.3 only says that a server SHOULD send them so (RFC 8446, section 4.4.2). There is no search for another path.
+
+**Where the path ends.** As soon as an anchor has the issuer's name of a certificate and signed it, the path is complete.
+Nothing that comes after that certificate is looked at: not the root itself, which section 4.4.2 lets a server send or
+leave out, and not a certificate for the same root from another authority. Only their number counts for `most`. The
+certificate of the server is always checked, also if it is an anchor itself.
+
+A certificate that the parser refuses has no place in `intermediates`. A caller that gets one from a server can cut the
+list there and validate what comes before it: this can only make a chain fail, never pass wrongly.
 
 ## The order of the checks
 
 `parse_certificate` gives the first error of this list.
 
-1. `Malformed`: the outer SEQUENCE and its three parts.
+1. `Malformed`: the outer SEQUENCE and its three parts, with an AlgorithmIdentifier that is a SEQUENCE of an OBJECT
+   IDENTIFIER and at most one element.
 2. `UnsupportedVersion`, and `Malformed` for the serial number and the inner AlgorithmIdentifier.
-3. `AlgorithmMismatch`: the two AlgorithmIdentifiers differ.
-4. `Malformed`: the names and the dates. `UnsupportedKey`: the key. `Malformed`: the field of extensions.
+3. `AlgorithmMismatch`: the two AlgorithmIdentifiers aren't the same bytes.
+4. `Malformed`: the names and the dates. `Malformed` or `UnsupportedKey`: the key. `Malformed`: the field of extensions.
 5. `BadExtension`: the list, which has 1 to 64 extensions. `DuplicateExtension`. `UnknownCriticalExtension`.
 6. `BadExtension`: what is inside basicConstraints, keyUsage, extKeyUsage and subjectAltName.
+7. `EmptyName`: the issuer is empty, or the subject is although this is an authority or subjectAltName isn't critical.
 
 `validate_chain` goes from the leaf upwards.
 
-1. `TooLong`: there are more than `most` certificates, with the leaf and without the anchor.
-2. The leaf: `NotYetValid`, `Expired`, `NameConstraints`, `WrongUsage` (digitalSignature), `WrongPurpose` (serverAuth), `WrongName`.
-3. Each certificate above: `IssuerMismatch`, `NotYetValid`, `Expired`, `NameConstraints`, `NotAuthority` (cA),
+1. `TooLong`: there are more than `most` certificates, with the leaf, and with those that aren't looked at.
+2. The leaf: `NotYetValid`, `Expired`, `NameConstraints`, `LeafIsAuthority` (cA), `WrongUsage` (digitalSignature is
+   missing, or keyCertSign is there), `WrongPurpose` (serverAuth), `WrongName`, `BadKey`.
+3. If an anchor without nameConstraints signed the certificate, the answer is `Ok`.
+4. The next certificate: `IssuerMismatch`, `NotYetValid`, `Expired`, `NameConstraints`, `NotAuthority` (cA),
    `WrongUsage` (keyCertSign), `WrongPurpose`, `PathTooLong`. Then the signature that its key should have made on the
-   certificate below: `UnknownAlgorithm`, `BadSignature`.
-4. The last one: `UnknownAlgorithm`, or `UntrustedRoot` if no anchor has its issuer's name and signed it.
+   certificate below: `UnknownAlgorithm`, `UnsupportedParameters`, `BadSignature`. Then step 3 for this one.
+5. After the last one: `ConstrainedAnchor` if an anchor with nameConstraints signed it. Otherwise `UnknownAlgorithm`,
+   `UnsupportedParameters`, or `UntrustedRoot`.
 
 An error says why this chain was refused first. It doesn't say that everything else was in order.
 
 ## Names
 
 - Only subjectAltName counts. The common name is never looked at (RFC 9525, section 2).
-- A host name is ASCII labels of letters, digits and hyphens with single dots. An internationalized name has to be in its
-  A-label form (`xn--`). The length of a label and the place of its hyphens aren't checked, because such a name is only
-  for a certificate that has it too.
+- A host name has at most 253 bytes. It is ASCII labels with single dots between them. Each label has 1 to 63 letters,
+  digits and hyphens, and no hyphen at either end (RFC 1034, section 3.5, and RFC 1123, section 2.1). The name that is
+  asked for has to be one, or a wildcard would stand for a label that no host has (RFC 9525, section 6.3). An
+  internationalized name has to be in its A-label form (`xn--`).
 - **A dot at the end is refused,** in the name that is asked for and in the entry of the certificate. A caller that has
   `example.com.` takes the dot away first.
 - A name whose last label has only digits is no host name. So `192.0.2.7` never meets a dNSName. For an address use
@@ -80,66 +93,121 @@ An error says why this chain was refused first. It doesn't say that everything e
   `*.example.com` is for `a.example.com`, and not for `example.com` or `a.b.example.com`. `*.com`, `a*.example.com`
   and `*.*.example.com` are for no host. There is no list of public suffixes: `*.co.uk` is for `a.co.uk`.
 
-## Stricter than RFC 5280
+## Decisions
 
-| What is refused or different | Why |
+Where the RFCs leave a choice, or this crate differs from them.
+
+### Refused here
+
+| What | Why |
 | --- | --- |
-| Names are compared byte for byte. Section 7.1 also ignores case and spaces | One rule without tables. An authority copies its own name into what it issues |
+| Names that differ in case or spaces. They are compared byte for byte | Section 7.1 asks for more. Section 4.1.2.6 has an authority encode its name in the same way in its own certificate and in what it issues, so the bytes are enough, and there are no tables |
 | Versions 1 and 2, v3 without extensions, issuerUniqueID and subjectUniqueID | A certificate for a server needs a subjectAltName, and section 4.1.2.8 tells authorities to leave the identifiers out |
-| A certificate with nameConstraints, critical or not | They aren't implemented, and ignoring them would trust too much |
-| Critical certificatePolicies, policyMappings, policyConstraints and inhibitAnyPolicy | The same: they are unknown critical extensions here. When they aren't critical, they are skipped |
-| extKeyUsage of an authority, if it is there, has to hold serverAuth or anyExtendedKeyUsage | What browsers do. The RFC leaves it open |
-| anyExtendedKeyUsage alone doesn't make a leaf one for servers | Section 4.2.1.12 allows a client to ask for the one it needs |
+| A certificate with nameConstraints on the path, critical or not | They aren't implemented, and ignoring them would trust too much |
+| **An anchor with nameConstraints** (`ConstrainedAnchor`) | The same. Section 6.1.1 (d) makes an anchor a name and a key, so the RFC would allow to forget them. Another anchor with the same name and key and without them still counts. This refuses 8 chains of the public suite x509-limbo on purpose, whose names the constraints allow (`rfc5280::nc::permitted-dns-match` and the like) |
+| Every critical extension apart from basicConstraints, keyUsage, extKeyUsage, subjectAltName and nameConstraints | Section 4.2. This includes a critical authorityKeyIdentifier, subjectKeyIdentifier, certificatePolicies, policyMappings, policyConstraints, inhibitAnyPolicy or TLS Feature, because nothing here acts on them |
+| extKeyUsage without serverAuth, in a leaf and in an authority. anyExtendedKeyUsage alone isn't enough | Section 4.2.1.12 allows a client to ask for the purpose that it needs. For an authority it is a rule of this crate, as in browsers and OpenSSL: the RFC doesn't say what the extension means there |
 | A leaf with keyUsage and without digitalSignature | RFC 8446, section 4.4.2.2 |
+| A leaf with cA, or with keyCertSign and without cA | The first is a rule of this crate: such a key should not run a server. For the second, section 4.2.1.9 says that keyCertSign MUST NOT be there |
+| A leaf whose key no signature would be accepted under (`BadKey`) | It couldn't finish a handshake. The rules are below |
 | pathLenConstraint above 127, or without cA; more than 64 extensions | No real chain needs the first. The second bounds the work of looking for duplicates |
 | `BOOLEAN DEFAULT FALSE` with the FALSE written, an INTEGER that isn't in its shortest form, and all other BER | DER (X.690) |
 
-A **serial number** is kept as the bytes of its INTEGER. It is refused if it isn't in its shortest form. A negative
-one, or one of more than 20 bytes, is not refused: section 4.1.2.2 asks clients to handle them.
+### Accepted here
 
-A key is an RSA key with `rsaEncryption` and NULL, an uncompressed point of P-256, or an Ed25519 key. The parser
-doesn't check the size of an RSA key or that a point is on the curve. The signature check does, in the `rsa` and `p256` crates.
-The signature algorithms are RSASSA-PKCS1-v1_5 and RSASSA-PSS with SHA-256, SHA-384 and SHA-512 (for PSS with MGF1 over the same hash and a
-salt as long as it), ECDSA on P-256 with SHA-256, and Ed25519. For Ed25519 it is the strict check, which also refuses keys of small order.
+| What | Why |
+| --- | --- |
+| An anchor that ended, that has no cA, or whose key identifiers differ | An anchor is a name and a key (section 6.1.1 (d)). Its other fields are no input of the validation |
+| An authority without authorityKeyIdentifier or subjectKeyIdentifier, or with ones that don't match | Sections 4.2.1.1 and 4.2.1.2 ask authorities to write them, to help with finding a path. The signature decides |
+| An authority whose basicConstraints isn't critical | Section 4.2.1.9 tells authorities to mark it. It is read and obeyed in both cases |
+| A serial number of more than 20 bytes, 0, or a negative one | Section 4.1.2.2 asks clients to handle up to 20 bytes, and to be ready for 0 and negative ones. It doesn't ask them to take longer ones. The crate takes them because it uses the number for nothing, and gives its bytes to the caller. It has to be in its shortest form |
+| certificatePolicies, policyConstraints and the like that aren't critical | Section 4.2: a client may skip what it doesn't know. It does no processing of policies |
+| A leaf without extKeyUsage | Section 4.2.1.12: then it isn't restricted. The CA/Browser Forum asks authorities for one |
+| A common name that isn't in subjectAltName | RFC 9525, section 2: the common name isn't used |
+| A wildcard for a public suffix, such as `*.co.uk` | There is no list of them here |
+| An authorityInfoAccess that isn't critical and is malformed | It isn't read |
+| GeneralizedTime for a year before 2050 | Section 4.1.2.5: a client has to read both forms |
+| RSASSA-PSS parameters with trailerField 1 written out | RFC 4055, section 3.1, asks for it, although DER leaves a default out |
+
+## Keys and algorithms
+
+| Key | In the certificate | As the key of the leaf |
+| --- | --- | --- |
+| RSA | `rsaEncryption` with NULL | 2048 to 4096 bits, a multiple of 8; both numbers odd; the exponent from 3 to 2^32 + 1. The `rsa` crate has this rule and doesn't export it. It is written again in [src/key_policy.rt](src/key_policy.rt) and proved to be that crate's `key_accepted` |
+| P-256, P-384 | `id-ecPublicKey` with the named curve, uncompressed | a point of the curve |
+| Ed25519 | without parameters | a point, and not one of small order |
+
+A key with the identifier id-RSASSA-PSS is refused (`UnsupportedKey`). A client that uses this crate must not offer the
+`rsa_pss_pss_*` algorithms of TLS 1.3. The parser itself doesn't check sizes or curves. For an authority the signature
+check does: nothing is accepted under a key that breaks these rules.
+
+| Signature | Parameters |
+| --- | --- |
+| RSASSA-PKCS1-v1_5 with SHA-256, SHA-384 or SHA-512 | NULL, or none (RFC 4055, section 5) |
+| RSASSA-PSS with the same hashes | read field by field (RFC 4055, section 3.1): the hash and the hash of MGF1 are the same, each with NULL or without; the salt is as long as the hash; trailerField is absent or 1 |
+| ECDSA with SHA-256 or SHA-384, each on P-256 or P-384 | none (RFC 5758, section 3.2) |
+| Ed25519, checked strictly | none (RFC 8410, section 3) |
+
+Any mixture of the two hashes and the two curves is accepted, because RFC 5758 names no curve for a hash. Of SHA-384 on P-256
+the first 32 bytes count, and SHA-256 on P-384 counts whole (FIPS 186-5, section 6.4.2, step 3). **SHA-256 on P-384 is a
+choice of this crate:** section 6.1.1 of FIPS 186-5 says that a hash weaker than the curve shall not be used. Such a signature
+is as strong as one on P-256 with SHA-256, which is accepted too.
+
+A known algorithm with other parameters is `UnsupportedParameters`. ECDSA with SHA-512 and everything with SHA-1
+or MD5 is unknown here.
 
 ## What it doesn't do
 
 - **Revocation.** No CRL, no OCSP and no short list of blocked certificates. A revoked certificate is trusted until it ends.
-- **ECDSA with SHA-384, and P-384.** This is the open item that matters most. Public authorities have roots and
-  intermediates with P-384 keys, such as ISRG Root X2 with Let's Encrypt's E-series, and the ECC chains of DigiCert, Google Trust
-  Services (GTS Root R4) and Sectigo. A chain is refused (`UnsupportedKey`, `UnknownAlgorithm`) if one key in it, that of
-  the anchor included, is on P-384. The `p384` crate has what is missing. It isn't used here yet.
-- Name constraints, policies, and certificate transparency.
-- Building a path, cross-signed roots included, and fetching a certificate that is missing.
-- authorityKeyIdentifier and subjectKeyIdentifier are given to the caller, and not compared. The signature decides.
+- **Name constraints.** An authority or an anchor that has them is refused.
+- Policies, and certificate transparency.
+- Building a path: a chain in another order is refused, and so is one with an expired certificate for which there is
+  another way. A missing certificate isn't fetched.
+- authorityKeyIdentifier and subjectKeyIdentifier are given to the caller, and not compared.
 
 ## What isn't proved
 
 - **That the definitions are what the RFCs mean.** They were written by reading the text. The definitions to review are
   [specs/Written.antt](specs/Written.antt), [specs/WrittenExtensions.antt](specs/WrittenExtensions.antt),
-  [specs/WrittenNames.antt](specs/WrittenNames.antt), [specs/WrittenChain.antt](specs/WrittenChain.antt), and for
-  signatures [specs/Algorithms.antt](specs/Algorithms.antt) and [specs/Signatures.antt](specs/Signatures.antt).
+  [specs/WrittenNames.antt](specs/WrittenNames.antt), [specs/WrittenChain.antt](specs/WrittenChain.antt),
+  [specs/WrittenAlgorithms.antt](specs/WrittenAlgorithms.antt), and for keys and signatures
+  [specs/Keys.antt](specs/Keys.antt) and [specs/Signatures.antt](specs/Signatures.antt).
 - That a signature cannot be forged.
 - How long it takes. Certificates are public, so nothing here hides them from someone who measures time.
 
 ## The proof
 
-[specs/](specs) has each rule twice: as a function that says which error comes first (`Structure`, `Extensions`,
-`Names`, `Chain`), and in the `Written` files as what a certificate or a chain is. [proofs/](proofs) shows that the code computes the
-functions. [lemmas/](lemmas) shows that the functions and the written definitions agree: `BodySound`, `BodyWritten` and
-`ExtensionsExact` for certificates, `Host` and `Matching` for names, `ChainExact` for chains. The identifiers in
-[specs/Algorithms.antt](specs/Algorithms.antt) are proved to be the encodings of the structures in the RFCs (`Identifiers`).
+[specs/](specs) has each rule twice: as a function that says which error comes first (`Structure`, `Directory`, `Extensions`,
+`Keys`, `Algorithms`, `Names`, `Chain`), and in the `Written` files as what a certificate, an identifier, a name or a chain is.
+[proofs/](proofs) shows that the code computes the functions. [lemmas/](lemmas) shows that the functions and the written
+definitions agree:
+
+- `BodySound`, `BodyWritten`, `Directory` and `ExtensionsExact` for certificates. `Found` and `Conditions` are for the rules
+  about the list of extensions: that no two are the same is said with two places in the list, and that an extension says something
+  with membership.
+- `Identifiers` for the AlgorithmIdentifiers, those of RSASSA-PSS included.
+- `Host` and `Matching` for names. `HostName` says that there are labels, and that the last one has something else than digits.
+- `ChainExact` for chains. `PathLength` proves that the count from the leaf upwards, which the code does, and
+  max_path_length from the anchor downwards, which section 6.1.4 (l) and (m) describes and `IsTrusted` says, refuse the same
+  chains.
 
 ## Tests
 
-[vectors/x509/certificates.json](../../vectors/x509/certificates.json) has 62 chains and 36 single certificates, made
-by [testdata/make.py](testdata/make.py) with throwaway keys. No private key is stored. The four ordinary chains are issued by the
-`openssl` command, and the other certificates are written byte by byte. `src/tests/made_*.rt` is generated from the same data, and
-`vectors/verify.py` recomputes each answer with a reader of its own. There are also the certificates of RFC 8448, and the
-identifiers that OpenSSL writes.
+There are 306 tests. The certificates are made by [testdata/make.py](testdata/make.py) with throwaway keys. No private
+key is stored.
+
+- [vectors/x509/certificates.json](../../vectors/x509/certificates.json): 62 chains and 36 single certificates, from
+  [cases.py](testdata/cases.py). Its four ordinary chains are issued by the `openssl` command, and the other certificates
+  are written byte by byte. `vectors/verify.py` recomputes each answer with a reader of its own. `src/tests/made_*.rt` are the
+  same cases.
+- [testdata/strict.json](testdata/strict.json): 61 chains and 95 single certificates more, from [strict.py](testdata/strict.py),
+  for the ends of a path, anchors, times, names, keys, critical extensions and forms that aren't DER. `src/tests/strict_*.rt`
+  are the same cases.
+- The certificates of RFC 8448, a chain of P-384 keys from a public server at a fixed time, and tests by hand for
+  identifiers, host names, wildcards, keys and forms of signatures.
 
 Each chain was shown to `openssl verify -x509_strict -purpose sslserver` (OpenSSL 4.1.0). It gives the same verdict,
-apart from these:
+apart from these. In the first set:
 
 | Test | Here | OpenSSL |
 | --- | --- | --- |
@@ -147,7 +215,18 @@ apart from these:
 | `part_of_a_label` | refused | trusted: it lets `a*.example.com` stand for `abc.example.com` |
 | `encipherment_only` | refused | trusted: keyEncipherment was enough before TLS 1.3 |
 | `constrained_leaf`, `constrained`, `constrained_not_critical` | refused | trusted: it reads nameConstraints |
-| `ecdsa_with_sha384` | refused | trusted |
-| `authority_for_any` | **trusted** | refused: it wants serverAuth itself in an authority |
 
-`python3 crates/x509/testdata/make.py --check` asks the `openssl` command again.
+In the second:
+
+| Test | Here | OpenSSL |
+| --- | --- | --- |
+| `anchor_expired`, `anchor_is_intermediate`, `anchor_is_intermediate_expired`, `constrained_above_the_anchor` | **trusted** | refused: it validates the anchor as a certificate too, and wants a self-signed one unless it is told `-partial_chain` |
+| `constrained_anchor`, `constrained_anchor_not_critical`, `constrained_anchor_of_leaf`, `constrained_anchor_sent` | refused | trusted: it reads nameConstraints |
+| `wrong_order` | refused | trusted: it looks for a path |
+| `root_counts_for_the_length`, `none_allowed`, `nine_certificates` | refused | trusted: it wasn't told the limit |
+| `leaf_is_authority`, `leaf_is_authority_with_usage` | refused | trusted |
+| `rsa_of_1024_bits`, `rsa_modulus_zero`, `leaf_of_small_order` | refused | trusted: it doesn't judge these keys at its default security level |
+| `p384_with_sha512`, `rsa_with_sha1` | refused | trusted: it knows these algorithms |
+| `ecdsa_with_null` | refused | trusted: it ignores the NULL |
+
+`python3 crates/x509/testdata/make.py made --check`, and the same with `strict`, ask the `openssl` command again.

@@ -102,8 +102,13 @@ def convert(name: str, cases: list[dict]) -> dict:
     return doc
 
 
+# Read by the crate, but `cryptography` cannot load the key: its point is not on the curve.
+NO_FIELDS = {"m-p384-key"}
+
+
 def fields() -> dict:
-    """The fields of each certificate of certificates.json that is expected to be read."""
+    """The fields of each certificate of certificates.json that is expected to be read, but those of
+    NO_FIELDS."""
     source = json.loads((ROOT / "vectors/x509/certificates.json").read_text(encoding="utf-8"))
     wanted: set[str] = set()
     for case in source["cases"]:
@@ -113,14 +118,14 @@ def fields() -> dict:
             wanted.update([case["leaf"], *case["intermediates"], *case["anchors"]])
     cases = []
     for label in source["certificates"]:
-        if label in wanted:
+        if label in wanted - NO_FIELDS:
             cases.append({"id": label, "expect": field_report(bytes.fromhex(source["certificates"][label]))})
     return {
         "source": "The fields of the certificates of x509/certificates.json, as `cryptography` reads them",
         "url": "tools/vectors/limbo_convert.py",
         "retrieved": RETRIEVED,
         "license": "The license of this repository",
-        "note": "Only certificates that an accepting case uses.",
+        "note": "Only certificates that an accepting case uses, without those whose key `cryptography` cannot load.",
         "cases": cases,
     }
 

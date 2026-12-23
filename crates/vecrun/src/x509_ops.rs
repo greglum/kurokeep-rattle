@@ -15,6 +15,8 @@ fn error_name(error: Error) -> &'static str {
         Error::DuplicateExtension => "DuplicateExtension",
         Error::UnknownCriticalExtension => "UnknownCriticalExtension",
         Error::UnsupportedAlgorithm => "UnsupportedAlgorithm",
+        Error::UnsupportedParameters => "UnsupportedParameters",
+        Error::EmptyName => "EmptyName",
     }
 }
 
@@ -24,15 +26,19 @@ fn chain_name(error: ChainError) -> &'static str {
         ChainError::NotYetValid => "NotYetValid",
         ChainError::Expired => "Expired",
         ChainError::NameConstraints => "NameConstraints",
+        ChainError::LeafIsAuthority => "LeafIsAuthority",
         ChainError::WrongUsage => "WrongUsage",
         ChainError::WrongPurpose => "WrongPurpose",
         ChainError::WrongName => "WrongName",
+        ChainError::BadKey => "BadKey",
         ChainError::IssuerMismatch => "IssuerMismatch",
         ChainError::NotAuthority => "NotAuthority",
         ChainError::PathTooLong => "PathTooLong",
         ChainError::UnknownAlgorithm => "UnknownAlgorithm",
+        ChainError::UnsupportedParameters => "UnsupportedParameters",
         ChainError::BadSignature => "BadSignature",
         ChainError::UntrustedRoot => "UntrustedRoot",
+        ChainError::ConstrainedAnchor => "ConstrainedAnchor",
     }
 }
 
@@ -101,6 +107,7 @@ fn report(certificate: &Certificate) -> Vec<u8> {
     out.extend_from_slice(match body.key {
         PublicKey::Rsa { .. } => b" key=rsa",
         PublicKey::P256 { .. } => b" key=p256",
+        PublicKey::P384 { .. } => b" key=p384",
         PublicKey::Ed25519 { .. } => b" key=ed25519",
     });
     let mut dns: Vec<&[u8]> = Vec::new();

@@ -21,9 +21,13 @@ from .common import VECTORS_DIR, from_hex
 # Some cases are about serial numbers that are zero or negative. `cryptography` warns about each.
 warnings.filterwarnings("ignore", message="Parsed a serial number")
 
-SERVER, ANY = bytes.fromhex("2b06010505070301"), bytes.fromhex("551d2500")
-RSA_KEY, NIST_KEY = bytes.fromhex("300d06092a864886f70d0101010500"), bytes.fromhex("301306072a8648ce3d020106082a8648ce3d030107")
-ED25519 = bytes.fromhex("300506032b6570")
+SERVER = bytes.fromhex("2b06010505070301")
+RSA_KEY, ED25519 = bytes.fromhex("300d06092a864886f70d0101010500"), bytes.fromhex("300506032b6570")
+# id-ecPublicKey with the named curve (RFC 5480, section 2.1.1): the kind, and the length of an uncompressed point.
+EC_KEYS = {
+    bytes.fromhex("301306072a8648ce3d020106082a8648ce3d030107"): ("p256", 65),
+    bytes.fromhex("301006072a8648ce3d020106052b81040022"): ("p384", 97),
+}
 PSS_SHA256 = bytes.fromhex(
     "304106092a864886f70d01010a3034a00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d0609608648016503"
     "0402010500a203020120"
@@ -31,7 +35,9 @@ PSS_SHA256 = bytes.fromhex(
 ALGORITHMS = {
     bytes.fromhex("300d06092a864886f70d01010b0500"): "rsa",
     PSS_SHA256: "pss",
-    bytes.fromhex("300a06082a8648ce3d040302"): "ecdsa",
+    # The hash is in the signature algorithm, and the curve is that of the issuer's key (RFC 5758, section 3.2).
+    bytes.fromhex("300a06082a8648ce3d040302"): "ecdsa-sha256",
+    bytes.fromhex("300a06082a8648ce3d040303"): "ecdsa-sha384",
     ED25519: "eddsa",
 }
 
@@ -74,14 +80,13 @@ def shortest(number: bytes) -> bool:
 
 
 def moment(tag: int, text: bytes) -> int:
-    """Seconds since 1970. UTCTime until 2049, and GeneralizedTime after it (section 4.1.2.5)."""
+    """Seconds since 1970. UTCTime is for 1950 to 2049. GeneralizedTime is read for every year: an authority writes it only
+    from 2050, but a client has to read both forms (section 4.1.2.5)."""
     digits = {23: 12, 24: 14}.get(tag, 0)
     need(digits > 0 and len(text) == digits + 1 and text[:-1].isdigit() and text[-1:] == b"Z")
     whole = text[:-1].decode()
     if tag == 23:
         whole = ("19" if whole >= "50" else "20") + whole
-    else:
-        need(whole >= "2050")
     parts = [int(whole[:4])] + [int(whole[i : i + 2]) for i in range(4, 14, 2)]
     year, month, day, hour, minute, second = parts
     days = [31, 29 if year % 4 == 0 and (year % 100 != 0 or year % 400 == 0) else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
@@ -113,9 +118,11 @@ def read_key(info: bytes) -> tuple[str, bytes]:
         need([n[0] for n in numbers] == [2, 2], "UnsupportedKey")
         need(all(shortest(n[1]) and n[1][0] < 128 for n in numbers), "UnsupportedKey")
         return "rsa", info
-    if algorithm == NIST_KEY:
-        need(len(key) == 65 and key[0] == 4, "UnsupportedKey")
-        return "p256", key
+    if algorithm in EC_KEYS:
+        # Only the form is checked here. Whether the point is on the curve is a question for whoever uses the key.
+        kind, length = EC_KEYS[algorithm]
+        need(len(key) == length and key[0] == 4, "UnsupportedKey")
+        return kind, key
     need(algorithm == ED25519 and len(key) == 32, "UnsupportedKey")
     return "ed25519", key
 
@@ -189,14 +196,18 @@ def signed_by(child: Certificate, key: tuple[str, bytes]) -> bool:
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding
 
-    kind, algorithm, sha = key[0], ALGORITHMS[child.algorithm], hashes.SHA256()
-    if {"rsa": "rsa", "pss": "rsa", "ecdsa": "p256", "eddsa": "ed25519"}[algorithm] != kind:
+    kind, algorithm = key[0], ALGORITHMS[child.algorithm]
+    takes = {"rsa": ("rsa",), "pss": ("rsa",), "ecdsa-sha256": ("p256", "p384"), "ecdsa-sha384": ("p256", "p384"),
+             "eddsa": ("ed25519",)}
+    if kind not in takes[algorithm]:
         return False
+    sha = hashes.SHA384() if algorithm == "ecdsa-sha384" else hashes.SHA256()
     if kind == "rsa":
         pad = padding.PKCS1v15() if algorithm == "rsa" else padding.PSS(mgf=padding.MGF1(sha), salt_length=32)
         public, more = serialization.load_der_public_key(key[1]), (pad, sha)
-    elif kind == "p256":
-        public, more = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), key[1]), (ec.ECDSA(sha),)
+    elif kind in ("p256", "p384"):
+        curve = ec.SECP256R1() if kind == "p256" else ec.SECP384R1()
+        public, more = ec.EllipticCurvePublicKey.from_encoded_point(curve, key[1]), (ec.ECDSA(sha),)
     else:
         public, more = ed25519.Ed25519PublicKey.from_public_bytes(key[1]), ()
     try:
@@ -246,7 +257,9 @@ def walk(leaf: Certificate, middle: list[Certificate], anchors: list[Certificate
         current(issuer)
         basic = values(issuer, 19)
         need(bool(basic), "NotAuthority")
-        allows(issuer, 0x04, {SERVER, ANY})
+        # anyExtendedKeyUsage is not serverAuth. The RFC does not say what the extension means on an authority; asking
+        # for serverAuth there is the crate's rule.
+        allows(issuer, 0x04, {SERVER})
         need(len(basic) < 2 or below <= basic[1][1][0], "PathTooLong")
         need(child.algorithm in ALGORITHMS, "UnknownAlgorithm")
         need(signed_by(child, issuer.key), "BadSignature")
@@ -366,8 +379,11 @@ def field_report(der: bytes) -> str:
 
     cert = x509.load_der_x509_certificate(der)
     key = cert.public_key()
-    kinds = {rsa.RSAPublicKey: "rsa", ec.EllipticCurvePublicKey: "p256", ed25519.Ed25519PublicKey: "ed25519"}
-    kind = next(name for base, name in kinds.items() if isinstance(key, base))
+    if isinstance(key, ec.EllipticCurvePublicKey):
+        kind = {"secp256r1": "p256", "secp384r1": "p384"}[key.curve.name]
+    else:
+        kinds = {rsa.RSAPublicKey: "rsa", ed25519.Ed25519PublicKey: "ed25519"}
+        kind = next(name for base, name in kinds.items() if isinstance(key, base))
     serial = cert.serial_number
     size = (serial + (serial < 0)).bit_length() // 8 + 1
 

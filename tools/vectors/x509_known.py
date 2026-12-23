@@ -1,40 +1,25 @@
 """Known disagreements between crates/x509 and x509-limbo. Each case here is still run: it must get
 exactly the answer below, which the suite does not accept, and the run counts it apart from the cases
-that pass. A case whose answer changes fails the run, so that its line is looked at again.
+that pass. A case whose answer changes fails the run, so that its line is looked at again. So does a
+disagreement that is not listed here.
 
-Measured on the tree b2dd2854543c89a7f54bd628d41f1d165f1a4215 of crates/x509, with the suite at
-commit 815c1fbd. `ok` means that the crate accepts what the suite refuses.
+Measured on 2026-12-22 against crates/x509 as of this change, with the suite at commit 815c1fbd. `ok`
+means that the crate accepts what the suite refuses, and `refused` that it refuses what the suite
+accepts. Each finding is a choice of the crate, see the decisions in its README. A number is not used
+again for another finding, so some are missing.
 """
 
 from __future__ import annotations
 
-# finding -> (what it is, the crate's answer, the cases)
+# finding -> (why the two differ, the crate's answer, the cases)
 FINDINGS: dict[str, tuple[str, str, list[str]]] = {
-    "F1": ("name constraints of a trust anchor are not applied", "ok", [
-        "rfc5280::nc::excluded-dns-match-second",
-        "rfc5280::nc::excluded-ipv4-match",
-        "rfc5280::nc::excluded-ipv6-match",
-        "rfc5280::nc::excluded-match-permitted-and-excluded",
-        "rfc5280::nc::excluded-self-issued-leaf",
-        "rfc5280::nc::invalid-dnsname-leading-period",
-        "rfc5280::nc::invalid-dnsname-wildcard",
-        "rfc5280::nc::invalid-ipv4-address",
-        "rfc5280::nc::invalid-ipv6-address",
-        "rfc5280::nc::permitted-dns-match-noncritical",
-        "rfc5280::nc::permitted-ip-mismatch",
-        "pathological::nc-dos-1",
-        "pathological::nc-dos-2",
-    ]),
-    "F2": ("the dates of a trust anchor are not checked", "ok", [
+    "F2": ("a trust anchor is a name and a key, so its dates are not checked", "ok", [
         "rfc5280::validity::expired-root",
     ]),
-    "F3": ("other rules for certificates of authorities are not checked on a trust anchor", "ok", [
-        "rfc5280::aki::critical-aki",
+    "F3": ("a trust anchor is a name and a key, so the rules for authorities are not applied to it", "ok", [
         "rfc5280::aki::cross-signed-root-missing-aki",
-        "rfc5280::ca-empty-subject",
         "rfc5280::root-missing-basic-constraints",
         "rfc5280::root-non-critical-basic-constraints",
-        "rfc5280::ski::critical-ski",
         "rfc5280::ski::root-missing-ski",
         "webpki::aki::root-with-aki-all-fields",
         "webpki::aki::root-with-aki-authoritycertissuer",
@@ -48,9 +33,7 @@ FINDINGS: dict[str, tuple[str, str, list[str]]] = {
         "rfc5280::aki::intermediate-missing-aki",
         "rfc5280::ski::intermediate-missing-ski",
     ]),
-    "F5": ("rules of RFC 5280 for what an authority issues are not checked on the leaf", "ok", [
-        "rfc5280::leaf-ku-keycertsign",
-        "rfc5280::san::noncritical-with-empty-subject",
+    "F5": ("the serial number is not held to 1 to 20 bytes of a positive number; nothing uses it", "ok", [
         "rfc5280::serial::too-long",
         "rfc5280::serial::zero",
     ]),
@@ -69,22 +52,26 @@ FINDINGS: dict[str, tuple[str, str, list[str]]] = {
         "webpki::cn::utf8-vs-punycode-mismatch",
     ]),
     "F8": ("other rules of the CA/B Forum, stricter than RFC 5280, are not applied", "ok", [
-        "webpki::ee-basicconstraints-ca",
         "webpki::eku::ee-anyeku",
         "webpki::eku::ee-critical-eku",
         "webpki::eku::ee-without-eku",
-        "webpki::forbidden-rsa-key-not-divisible-by-8-in-leaf",
-        "webpki::forbidden-weak-rsa-in-leaf",
         "webpki::malformed-aia",
         "webpki::san::public-suffix-multi-label-wildcard-san",
         "webpki::san::san-critical-with-nonempty-subject",
     ]),
-    "F9": ("a certificate of an authority as leaf has no digitalSignature", "refused WrongUsage", [
+    "F9": ("a leaf that is marked as an authority is refused, a rule of this crate", "refused LeafIsAuthority", [
         "rfc5280::ca-as-leaf",
         "pathlen::validation-ignores-pathlen-in-leaf",
     ]),
-    "F10": ("no other path is looked for when the given one fails", "refused Expired", [
-        "pathological::multiple-chains-expired-intermediate",
+    "F11": ("an anchor with name constraints is refused, also where they allow the name", "refused ConstrainedAnchor", [
+        "rfc5280::nc::excluded-different-constraint-type",
+        "rfc5280::nc::permitted-different-constraint-type",
+        "rfc5280::nc::permitted-dns-match",
+        "rfc5280::nc::permitted-dns-match-more",
+        "rfc5280::nc::permitted-ipv4-match",
+        "rfc5280::nc::permitted-ipv6-match",
+        "rfc5280::nc::permitted-self-issued",
+        "webpki::nc::permitted-dns-match-noncritical",
     ]),
 }
 
