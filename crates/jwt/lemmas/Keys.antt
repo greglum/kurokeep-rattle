@@ -1,22 +1,21 @@
 -- The key policy of the rsa crate, step by step, and what every key from a JSON Web Key satisfies.
 
-from Rattle.ed25519.specs.Strict use is_small_order
 from Rattle.json.specs.Keys use same_bytes
-from Rattle.json.specs.Rfc8259 use JsonArray, JsonValue, jcons, jnil
+from Rattle.json.specs.Rfc8259 use JsonArray, JsonValue, has_duplicate_keys, jcons, jnil
 from Rattle.p256.specs.Schemes use decode_point, is_point, x_part, y_part
 from Rattle.rsa.specs.Rfc8017 use key_accepted, key_numbers, key_sizes, key_starts
 from Rattle.jwt.specs.Algorithms use algorithm_of, type_allows
 from Rattle.jwt.specs.Jwk use
-    bytes_member, ec_key, entries, guarded, is_curve, is_secret_key, key_of, material_of, named_key, okp_key,
-    restricted, rsa_key, uncompressed, unusable, valid_public, with_entry
+    bytes_member, ec_key, entries, guarded, has_secret, is_curve, is_ed25519_key, is_secret_key, key_of, material_of,
+    named_key, okp_key, public_key_of, restricted, rsa_key, uncompressed, unusable, valid_public, with_entry
 from Rattle.jwt.specs.Lemmas.Compact use some_same
-from Rattle.jwt.specs.Lemmas.Theorems use and_then_ok, cond_ok, ok_same
+from Rattle.jwt.specs.Lemmas.Theorems use and_then_ok, cond_else, cond_ok, ok_same
 from Rattle.jwt.specs.Members use and_then, needed_text, or_error, text_member
 from Rattle.jwt.specs.Names use
     EC-text, Ed25519-text, OKP-text, P-256-text, RSA-text, alg-text, crv-text, e-text, kid-text, kty-text, n-text,
     oct-text, x-text, y-text
 from Rattle.jwt.types use
-    Alg, BadKey, Ed25519, Error, Hmac, Key, Material, NamedKey, P256, Rsa, SecretKey, UnsupportedKey
+    Alg, BadKey, DuplicateMember, Ed25519, Error, Hmac, Key, Material, NamedKey, P256, Rsa, SecretKey, UnsupportedKey
 from native.Nat use add-mul-mod_self_right, le-mul_of_pos_right, mul-le-mul, one-le-pow, pow-le-pow_right, pow-suc
 from Rattle.core.specs.Numbers.Bits use of_big_endian
 from Prim.Native.Nat use suc, zero
@@ -158,13 +157,13 @@ valid_ec true (Some x) (Some y) m h =
 valid_okp : (named : Bool) (x : Option (List ℕ)) (m : Material)
     → cond named
         (and_then (or_error BadKey x) (λ x.
-          cond (eqb (length x) 32 && not (is_small_order x)) (Ok (Ed25519 x)) (Err BadKey)))
+          cond (is_ed25519_key x) (Ok (Ed25519 x)) (Err BadKey)))
         (Err UnsupportedKey) ≡ Ok m
     → valid_public m ≡ true
 valid_okp false x m h = absurd (cc only h)
 valid_okp true None m h = absurd (cc only h)
 valid_okp true (Some x) m h =
-    let last = cond_ok (eqb (length x) 32 && not (is_small_order x)) (Ok (Ed25519 x)) BadKey m h in
+    let last = cond_ok (is_ed25519_key x) (Ok (Ed25519 x)) BadKey m h in
     subst (λ (k : Material). valid_public k ≡ true) (ok_same (Ed25519 x) m last.1) last.0
 
 guarded_ok : (o : Option Error) (r : Result Material Error) (m : Material) → guarded o r ≡ Ok m → (o ≡ None) × (r ≡ Ok m)
@@ -209,20 +208,28 @@ restricted_material m (Some name) key h = go (algorithm_of name) h
         let last = cond_ok (type_allows m alg) (Ok (record { material = m; alg = Some alg })) BadKey key h in
         ap (λ (k : Key). k.material) (ok_same (record { material = m; alg = Some alg }) key last.1)
 
--- An accepted key is public, passes the checks of the crate that uses it, holds no private member and is not
--- for something else than signatures.
+-- An accepted key is public and passes the checks of the crate that uses it. "use" and "key_ops" allow signatures,
+-- no private member was there, and no name was repeated.
 pub key_is_valid : (object : JsonValue) (key : Key) → key_of object ≡ Ok key
     → (valid_public key.material ≡ true) × (unusable object ≡ None)
+      × (has_secret object ≡ false) × (has_duplicate_keys object ≡ false)
 key_is_valid object key h =
+    let open_key = cond_else (has_secret object) SecretKey
+          (cond (has_duplicate_keys object) (Err DuplicateMember) (public_key_of object)) key h in
+    let unique = cond_else (has_duplicate_keys object) DuplicateMember (public_key_of object) key open_key.1 in
     let one = and_then_ok (or_error UnsupportedKey (needed_text object kty-text))
           (λ kty. and_then (material_of object kty) (λ material.
-            and_then (or_error BadKey (text_member object alg-text)) (restricted material))) key h in
+            and_then (or_error BadKey (text_member object alg-text)) (λ name.
+              and_then (or_error BadKey (text_member object kid-text)) (λ _. restricted material name)))) key unique.1 in
     let two = and_then_ok (material_of object one.0)
-          (λ material. and_then (or_error BadKey (text_member object alg-text)) (restricted material)) key one.2 in
-    let three = and_then_ok (or_error BadKey (text_member object alg-text)) (restricted two.0) key two.2 in
+          (λ material. and_then (or_error BadKey (text_member object alg-text)) (λ name.
+            and_then (or_error BadKey (text_member object kid-text)) (λ _. restricted material name))) key one.2 in
+    let three = and_then_ok (or_error BadKey (text_member object alg-text)) (λ name.
+          and_then (or_error BadKey (text_member object kid-text)) (λ _. restricted two.0 name)) key two.2 in
+    let four = and_then_ok (or_error BadKey (text_member object kid-text)) (λ _. restricted two.0 three.0) key three.2 in
     let valid = valid_material object one.0 two.0 two.1 in
-    let same = restricted_material two.0 three.0 key three.2 in
-    (subst (λ (m : Material). valid_public m ≡ true) same valid.0, valid.1)
+    let same = restricted_material two.0 three.0 key four.2 in
+    (subst (λ (m : Material). valid_public m ≡ true) same valid.0, valid.1, open_key.0, unique.0)
 
 named_is_valid : (value : JsonValue) (n : NamedKey) → named_key value ≡ Ok n → valid_public n.key.material ≡ true
 named_is_valid value n is =
@@ -232,7 +239,7 @@ named_is_valid value n is =
     subst (λ (x : NamedKey). valid_public x.key.material ≡ true) (ok_same (record { kid = b.0; key = a.0 }) n b.2)
       (key_is_valid value a.0 a.1).0
 
-skipped : (t : Bool) (r : Result (List NamedKey) Error) (keys : List NamedKey)
+pub skipped : (t : Bool) (r : Result (List NamedKey) Error) (keys : List NamedKey)
     → cond t (Err SecretKey) r ≡ Ok keys → r ≡ Ok keys
 skipped true r keys h = absurd (cc only h)
 skipped false r keys h = h

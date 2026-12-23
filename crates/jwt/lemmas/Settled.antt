@@ -4,15 +4,15 @@ from Rattle.json.specs.Rfc8259 use JsonArray, JsonValue, TooDeep, get, jarr, jco
 from Rattle.base64.specs.Base64 use decode_url_nopad
 from Rattle.jwt.specs.Algorithms use key_allows
 from Rattle.jwt.specs.Claims use
-    claims_of, contains, expiry_failure, first_failure, is_text, lifetime_fits, not_after, or_time,
-    unless, validate_claims
+    claims_of, expiry_failure, first_failure, is_text, lifetime_fits, not_after, or_time, starts_before,
+    time_failure, unless, validate_claims
 from Rattle.jwt.specs.Compact use signing_input
 from Rattle.jwt.specs.Jwk use before, entries, is_secret_key, key_set, keys_member, named_key, with_entry
-from Rattle.jwt.specs.Members use and_then, is_object, merged, or_error, plain, read_object, strict_object
+from Rattle.jwt.specs.Members use and_then, contains, is_object, merged, or_error, plain, read_object, strict_object
 from Rattle.jwt.specs.Names use keys-text
 from Rattle.jwt.specs.Verify use checked, signature_fits, verify_segments
 from Rattle.jwt.types use
-    BadEncoding, BadSignature, Claims, DuplicateMember, Error, Expectations, Expired, Header, IssuedInFuture,
+    BadEncoding, BadSignature, Claims, DuplicateMember, EmptyWindow, Error, Expectations, Expired, Header, IssuedInFuture,
     JsonTooDeep, JsonTooLarge, Key, KeyNotAllowed, LifetimeTooLong, Limits, MissingExpiry, NamedKey, NotJson,
     NotObject, NotYetValid, SecretKey, Verified, WrongAudience, WrongIssuer
 from Prim.Native.Nat use suc, zero
@@ -114,6 +114,10 @@ times_not_deep true true false d = fails IssuedInFuture refl
 times_not_deep true false c d = fails NotYetValid refl
 times_not_deep false b c d = fails Expired refl
 
+window_not_deep : (t : Bool) (rest : Option Error) → NotDeep rest → NotDeep (cond t rest (Some EmptyWindow))
+window_not_deep true rest settled = settled
+window_not_deep false rest settled = fails EmptyWindow refl
+
 first_not_deep : (claims : Claims) (expected : Expectations) (now : ℕ) → NotDeep (first_failure claims expected now)
 first_not_deep claims expected now =
     pick (is_text claims.iss expected.issuer) (contains claims.aud expected.audience) (expiry claims.exp)
@@ -121,14 +125,21 @@ first_not_deep claims expected now =
     expiry : (o : Option ℕ) → NotDeep (expiry_failure claims expected now o)
     expiry None = fails MissingExpiry refl
     expiry (Some exp) =
-        times_not_deep (ltb now (exp + expected.leeway_seconds))
-          (not_after claims.nbf (now + expected.leeway_seconds)) (not_after claims.iat (now + expected.leeway_seconds))
-          (lifetime_fits expected.max_lifetime_seconds (or_time claims.iat (now + expected.leeway_seconds)) exp)
+        window_not_deep (starts_before claims.nbf exp) (time_failure claims expected now exp)
+          (times_not_deep (ltb now (exp + expected.leeway_seconds))
+            (not_after claims.nbf (now + expected.leeway_seconds)) (not_after claims.iat (now + expected.leeway_seconds))
+            (lifetime_fits expected.max_lifetime_seconds (or_time claims.iat (now + expected.leeway_seconds)) exp))
     pick : (a b : Bool) → NotDeep (expiry_failure claims expected now claims.exp)
         → NotDeep (cond a (cond b (expiry_failure claims expected now claims.exp) (Some WrongAudience)) (Some WrongIssuer))
     pick true true rest = rest
     pick true false rest = fails WrongAudience refl
     pick false b rest = fails WrongIssuer refl
+
+-- No check of the claims answers JsonTooDeep.
+pub claims_not_deep : {B : Type 0} (claims : Claims) (expected : Expectations) (now : ℕ) (e : Error)
+    → first_failure claims expected now ≡ Some e → ◌≡◌ {A = Result Claims Error} (Err e) (Err JsonTooDeep) → B
+claims_not_deep claims expected now e found deep =
+    settled_not_deep {A = Claims} (Err e) (settled_err e (first_not_deep claims expected now e found)) deep
 
 pub claims_refused : (limits : Limits) (payload : List ℕ) (expected : Expectations) (now : ℕ)
     (body : JsonValue) (claims : Claims) (e : Error)

@@ -4,12 +4,12 @@ from Rattle.json.specs.Keys use same_bytes
 from Rattle.json.specs.Lemmas.Keys use same_bytes_iff
 from Rattle.json.specs.Rfc8259 use JsonValue
 from Rattle.jwt.specs.Claims use
-    Accepted, claims_of, contains, expiry_failure, first_failure, is_text, lifetime_fits, not_after, or_time,
-    unless, validate_claims
+    Accepted, claims_of, expiry_failure, first_failure, is_text, lifetime_fits, not_after, or_time, starts_before,
+    time_failure, unless, validate_claims
 from Rattle.jwt.specs.Lemmas.Theorems use and_then_ok, ok_same
-from Rattle.jwt.specs.Members use and_then, read_object
+from Rattle.jwt.specs.Members use and_then, contains, read_object
 from Rattle.jwt.types use
-    Claims, Error, Expectations, Expired, IssuedInFuture, LifetimeTooLong, Limits, MissingExpiry, NotYetValid,
+    Claims, EmptyWindow, Error, Expectations, Expired, IssuedInFuture, LifetimeTooLong, Limits, MissingExpiry, NotYetValid,
     WrongAudience, WrongIssuer
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
@@ -64,6 +64,13 @@ time_iff (Some time) latest =
     ( λ h t is. let same : time ≡ t = grind only is in subst (λ (x : ℕ). x ≤ latest) same (grind only h)
     , λ h. let below : time ≤ latest = h time refl in grind only below )
 
+starts_iff : (nbf : Option ℕ) (exp : ℕ)
+    → (starts_before nbf exp ≡ true) ↔ ((t : ℕ) → nbf ≡ Some t → t < exp)
+starts_iff None exp = (λ _ t h. absurd (cc only h), λ _. refl)
+starts_iff (Some nbf) exp =
+    ( λ h t is. let same : nbf ≡ t = grind only is in subst (λ (x : ℕ). x < exp) same (grind only h)
+    , λ h. let below : nbf < exp = h nbf refl in grind only below )
+
 lifetime_iff : (limit : Option ℕ) (start exp : ℕ)
     → (lifetime_fits limit start exp ≡ true) ↔ ((longest : ℕ) → limit ≡ Some longest → exp ≤ start + longest)
 lifetime_iff None start exp = (λ _ t h. absurd (cc only h), λ _. refl)
@@ -86,6 +93,10 @@ both_first true true rest x y h = (refl, refl, h)
 both_first true false rest x y h = absurd (cc only h)
 both_first false b rest x y h = absurd (cc only h)
 
+first_of_two : (a : Bool) (rest : Option Error) (x : Error) → cond a rest (Some x) ≡ None → (a ≡ true) × (rest ≡ None)
+first_of_two true rest x h = (refl, h)
+first_of_two false rest x h = absurd (cc only h)
+
 -- ---- All of them
 
 pub accepted_iff : (claims : Claims) (expected : Expectations) (now : ℕ)
@@ -94,6 +105,7 @@ accepted_iff claims expected now = (forth, back)
   where
     dated : (o : Option ℕ) → claims.exp ≡ o → expiry_failure claims expected now o ≡ None
         → ((exp : ℕ) × (claims.exp ≡ Some exp) × (now < exp + expected.leeway_seconds)
+            × ((nbf : ℕ) → claims.nbf ≡ Some nbf → nbf < exp)
             × ((longest : ℕ) → expected.max_lifetime_seconds ≡ Some longest
               → exp ≤ or_time claims.iat (now + expected.leeway_seconds) + longest))
           × ((nbf : ℕ) → claims.nbf ≡ Some nbf → nbf ≤ now + expected.leeway_seconds)
@@ -102,11 +114,12 @@ accepted_iff claims expected now = (forth, back)
     dated (Some exp) is h =
         let latest = now + expected.leeway_seconds in
         let start = or_time claims.iat latest in
+        let window = first_of_two (starts_before claims.nbf exp) (time_failure claims expected now exp) EmptyWindow h in
         let yes = all_four (ltb now (exp + expected.leeway_seconds)) (not_after claims.nbf latest)
               (not_after claims.iat latest) (lifetime_fits expected.max_lifetime_seconds start exp)
-              Expired NotYetValid IssuedInFuture LifetimeTooLong h in
+              Expired NotYetValid IssuedInFuture LifetimeTooLong window.1 in
         let early : now < exp + expected.leeway_seconds = grind only yes.0 in
-        ( (exp, is, early, (lifetime_iff expected.max_lifetime_seconds start exp).0 yes.3)
+        ( (exp, is, early, (starts_iff claims.nbf exp).0 window.0, (lifetime_iff expected.max_lifetime_seconds start exp).0 yes.3)
         , (time_iff claims.nbf latest).0 yes.1
         , (time_iff claims.iat latest).0 yes.2 )
     forth : first_failure claims expected now ≡ None → Accepted claims expected now
@@ -125,10 +138,11 @@ accepted_iff claims expected now = (forth, back)
         (λ i. cond ((text_iff claims.iss expected.issuer).1 all.0 i)
             (cond (contains_back claims.aud expected.audience all.1.0 all.1.1 i)
               (expiry_failure claims expected now (all.2.1 i)) (Some WrongAudience)) (Some WrongIssuer))
+          ∙ (λ i. cond ((starts_iff claims.nbf exp).1 all.2.3 i) (time_failure claims expected now exp) (Some EmptyWindow))
           ∙ (λ i. cond (early i)
               (cond ((time_iff claims.nbf latest).1 all.3 i)
                 (cond ((time_iff claims.iat latest).1 all.4 i)
-                  (cond ((lifetime_iff expected.max_lifetime_seconds (or_time claims.iat latest) exp).1 all.2.3 i)
+                  (cond ((lifetime_iff expected.max_lifetime_seconds (or_time claims.iat latest) exp).1 all.2.4 i)
                     None (Some LifetimeTooLong)) (Some IssuedInFuture)) (Some NotYetValid)) (Some Expired))
 
 -- A payload is accepted exactly when it is an object, its claims have their types, and every check holds.

@@ -1,24 +1,26 @@
 -- Public keys from JSON Web Keys (RFC 7517, RFC 7518, section 6, and RFC 8037, section 2).
 
+from Rattle.ed25519.specs.Encoding use is_point as is_ed25519_point
 from Rattle.ed25519.specs.Strict use is_small_order
 from Rattle.p256.specs.Schemes use is_point
 from Rattle.rsa.specs.Rfc8017 use key_accepted
 from Rattle.base64.specs.Base64 use decode_url_nopad
 from Rattle.json.specs.Rfc8259 use
-    JsonArray, JsonValue, get, jarr, jbool, jcons, jnil, jnull, jnum, jobj, jstr
+    JsonArray, JsonValue, get, has_duplicate_keys, jarr, jbool, jcons, jnil, jnull, jnum, jobj, jstr
 from Rattle.json.specs.Keys use same_bytes
-from Rattle.jwt.specs.Members use and_then, has_member, needed_text, or_error, read_object, text_member
+from Rattle.jwt.specs.Members use
+    and_then, as_text_array, contains, has_member, has_repeat, needed_text, or_error, read_object, text_member
 from Rattle.jwt.specs.Algorithms use algorithm_of, type_allows
 from Rattle.jwt.types use
-    BadKey, Ed25519, Error, Hmac, Key, Limits, Material, NamedKey, NotForSignatures, NotKeySet, NotObject, P256,
+    BadKey, DuplicateMember, Ed25519, Error, Hmac, Key, Limits, Material, NamedKey, NotForSignatures, NotKeySet, NotObject, P256,
     Rsa, SecretKey, UnsupportedKey
 from Rattle.jwt.specs.Names use
     EC-text, Ed25519-text, OKP-text, P-256-text, RSA-text, alg-text, crv-text, d-text, dp-text, dq-text,
-    e-text, k-text, keys-text, kid-text, kty-text, n-text, oct-text, oth-text, p-text, q-text, qi-text,
-    sig-text, use-text, x-text, y-text
+    e-text, k-text, key_ops-text, keys-text, kid-text, kty-text, n-text, oct-text, oth-text, p-text, q-text,
+    qi-text, sig-text, use-text, verify-text, x-text, y-text
 from RattleGenerated.Prelude use
-    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, length, not, true, ℕ, ◌&&◌, ◌++◌, ◌||◌,
-    ◌∷◌
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, length, not, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌||◌,
+    ◌∷◌, ◌≡◌
 
 -- A member that is base64url without padding, decoded.
 abbrev pub decoded_text : Option (List ℕ) → Option (List ℕ)
@@ -57,12 +59,17 @@ ec_key object =
           (Ok (P256 (uncompressed x y))) (Err BadKey))))
     (Err UnsupportedKey)
 
--- RFC 8037, section 2. A key of small order fits signatures to many messages, so it is refused here too.
+-- 32 bytes that decode to a point (RFC 8032, section 5.1.3), and not to one of small order: such a key fits
+-- signatures to many messages.
+abbrev pub is_ed25519_key : List ℕ → Bool
+is_ed25519_key key = eqb (length key) 32 && (is_ed25519_point key && not (is_small_order key))
+
+-- RFC 8037, section 2.
 abbrev pub okp_key : JsonValue → Result Material Error
 okp_key object =
   cond (is_curve (needed_text object crv-text) Ed25519-text)
     (and_then (or_error BadKey (bytes_member object x-text)) (λ x.
-      cond (eqb (length x) 32 && not (is_small_order x)) (Ok (Ed25519 x)) (Err BadKey)))
+      cond (is_ed25519_key x) (Ok (Ed25519 x)) (Err BadKey)))
     (Err UnsupportedKey)
 
 -- ---- One key
@@ -80,11 +87,23 @@ is_for_signatures None = false
 is_for_signatures (Some None) = true
 is_for_signatures (Some (Some purpose)) = same_bytes purpose sig-text
 
--- Why no member of a key should be read, before its own members are.
+-- RFC 7517, section 4.3: "key_ops" may be absent. If it is there, it is an array of strings and none is there
+-- twice. Anything else is malformed. "verify" has to be one of them.
+abbrev pub operations_refused : Option (List (List ℕ)) → Option Error
+operations_refused None = Some BadKey
+operations_refused (Some operations) =
+  cond (has_repeat operations) (Some BadKey)
+    (cond (contains operations verify-text) None (Some NotForSignatures))
+
+abbrev pub key_ops_refused : Option JsonValue → Option Error
+key_ops_refused None = None
+key_ops_refused (Some value) = operations_refused (as_text_array value)
+
+-- Why the key is not for checking signatures. "use" and "key_ops" each have to allow it, if they are there.
 abbrev pub unusable : JsonValue → Option Error
 unusable object =
-  cond (has_secret object) (Some SecretKey)
-    (cond (is_for_signatures (text_member object use-text)) None (Some NotForSignatures))
+  cond (is_for_signatures (text_member object use-text)) (key_ops_refused (get object key_ops-text))
+    (Some NotForSignatures)
 
 abbrev pub guarded : Option Error → Result Material Error → Result Material Error
 guarded None material = material
@@ -106,11 +125,20 @@ restricted material (Some name) =
   and_then (or_error BadKey (algorithm_of name)) (λ alg.
     cond (type_allows material alg) (Ok (record { material = material; alg = Some alg })) (Err BadKey))
 
-abbrev pub key_of : JsonValue → Result Key Error
-key_of object =
+-- "kid" may be absent, and is a string if it is there (RFC 7517, section 4.5).
+abbrev pub public_key_of : JsonValue → Result Key Error
+public_key_of object =
   and_then (or_error UnsupportedKey (needed_text object kty-text)) (λ kty.
     and_then (material_of object kty) (λ material.
-      and_then (or_error BadKey (text_member object alg-text)) (restricted material)))
+      and_then (or_error BadKey (text_member object alg-text)) (λ name.
+        and_then (or_error BadKey (text_member object kid-text)) (λ _. restricted material name))))
+
+-- A secret member refuses the key before anything else is read, so also if "kty" is missing or unknown here. The
+-- names of an object are unique (RFC 7517, section 4).
+abbrev pub key_of : JsonValue → Result Key Error
+key_of object =
+  cond (has_secret object) (Err SecretKey)
+    (cond (has_duplicate_keys object) (Err DuplicateMember) (public_key_of object))
 
 -- ---- A set of keys (RFC 7517, section 5)
 
@@ -152,5 +180,16 @@ key_set limits text = and_then (read_object limits text) (λ set. keys_member (g
 abbrev pub valid_public : Material → Bool
 valid_public (Rsa n e) = key_accepted n e
 valid_public (P256 point) = is_point point
-valid_public (Ed25519 key) = eqb (length key) 32 && not (is_small_order key)
+valid_public (Ed25519 key) = is_ed25519_key key
 valid_public (Hmac _) = false
+
+-- No entry has a member of a private or a symmetric key.
+abbrev pub NoSecrets : JsonArray → Type 0
+NoSecrets jnil = ⊤
+NoSecrets (jcons value rest) = (has_secret value ≡ false) × NoSecrets rest
+
+-- The text is a key set, and no entry of its "keys" has such a member.
+abbrev pub PublicSet : Limits → List ℕ → Type 0
+PublicSet limits text =
+  (set : JsonValue) × (items : JsonArray)
+    × (read_object limits text ≡ Ok set) × (get set keys-text ≡ Some (jarr items)) × NoSecrets items

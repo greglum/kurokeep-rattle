@@ -4,7 +4,7 @@ use json::Value;
 
 use crate::algorithms::{algorithm_of, type_allows};
 use crate::bytes::same;
-use crate::members::{has_member, needed_text, text_member};
+use crate::members::{contains, has_member, has_repeat, needed_text, text_array, text_member};
 use crate::{Error, Key, Material};
 
 #[total]
@@ -132,6 +132,9 @@ fn okp_key(object: &Value) -> Result<Material, Error>
         return Err(Error::BadKey);
     }
     let key = *x.as_array().unwrap();
+    if !ed25519::is_point(&key) {
+        return Err(Error::BadKey);
+    }
     if ed25519::is_small_order(&key) {
         return Err(Error::BadKey);
     }
@@ -164,18 +167,31 @@ fn is_for_signatures(object: &Value) -> bool
     }
 }
 
-/// Why no member of the key should be read, if there is a reason.
+/// What is wrong with "key_ops" (RFC 7517, section 4.3), if something is.
+#[total]
+fn key_ops_refused(object: &Value) -> Option<Error>
+    ensures { result ≡ specs.key_ops_refused (specs.get object.now specs.key_ops-text) }
+{
+    let Some(value) = json::get(object, b"key_ops") else { return None };
+    let Some(operations) = text_array(value) else { return Some(Error::BadKey) };
+    if has_repeat(&operations) {
+        return Some(Error::BadKey);
+    }
+    if !contains(&operations, b"verify") {
+        return Some(Error::NotForSignatures);
+    }
+    None
+}
+
+/// Why the key is not for checking signatures, if there is a reason.
 #[total]
 fn unusable(object: &Value) -> Option<Error>
     ensures { result ≡ specs.unusable object.now }
 {
-    if has_secret(object) {
-        return Some(Error::SecretKey);
-    }
     if !is_for_signatures(object) {
         return Some(Error::NotForSignatures);
     }
-    None
+    key_ops_refused(object)
 }
 
 #[total]
@@ -218,13 +234,10 @@ fn restricted(material: Material, name: Option<Vec<u8>>) -> Result<Key, Error>
     Ok(Key { material, alg: Some(alg) })
 }
 
-/// The public key that a JSON Web Key holds. A private or symmetric key is refused, and so is one that isn't for
-/// signatures.
-///
-/// Read the JSON text with `json::parse_strict`: this looks at the first member of each name.
+/// The rest of `parse_jwk`, for an object without a secret member and without a repeated name.
 #[total]
-pub fn parse_jwk(object: &Value) -> Result<Key, Error>
-    ensures { result ≡ specs.key_of object.now }
+fn public_key_of(object: &Value) -> Result<Key, Error>
+    ensures { result ≡ specs.public_key_of object.now }
 {
     let Some(kty) = needed_text(object, b"kty") else { return Err(Error::UnsupportedKey) };
     let material = match material_of(object, &kty) {
@@ -232,5 +245,24 @@ pub fn parse_jwk(object: &Value) -> Result<Key, Error>
         Err(e) => return Err(e),
     };
     let Some(name) = text_member(object, b"alg") else { return Err(Error::BadKey) };
+    let Some(_) = text_member(object, b"kid") else { return Err(Error::BadKey) };
     restricted(material, name)
+}
+
+/// The public key that a JSON Web Key holds. A private or symmetric key is refused, and so is one that isn't for
+/// signatures.
+///
+/// A member of a private or symmetric key is looked for first, so it answers `SecretKey` whatever "kty" says. An
+/// object that repeats a name, at any depth, is refused too, so any `json::Value` can be given.
+#[total]
+pub fn parse_jwk(object: &Value) -> Result<Key, Error>
+    ensures { result ≡ specs.key_of object.now }
+{
+    if has_secret(object) {
+        return Err(Error::SecretKey);
+    }
+    if json::has_duplicate_keys(object) {
+        return Err(Error::DuplicateMember);
+    }
+    public_key_of(object)
 }

@@ -10,6 +10,7 @@ EdDSA tokens. Pure Ed25519: no context and no prehash. It cannot sign, and it ma
 | `verify_strict(public, message, signature)` | `verify` holds, and neither the key nor R has a small order |
 | `verify(public, message, signature)` | the signature fits by RFC 8032 |
 | `is_small_order(public)` | the 32 bytes decode to a point A with [8]A = 0, the neutral element |
+| `is_point(bytes)` | the 32 bytes decode to a point, of any order |
 
 **Protocol code calls `verify_strict`**: certificates, handshakes, tokens. RFC 8032 allows keys of small
 order, and with such a key one signature can fit many messages. The key `0100..00` with R = `0100..00` and
@@ -19,6 +20,9 @@ forged tokens.
 Plain `verify` is for code that needs the function of the RFC itself: to run published vectors, to agree
 with another verifier that has this equation, or where the keys were made by a party that you trust, or were
 checked with `is_small_order` when they were stored.
+
+Code that stores a public key asks `is_point` as well: if it is false, no signature will ever fit the key. It does not
+replace `is_small_order`, which is false for bytes that are no point.
 
 ## What it promises
 
@@ -35,6 +39,7 @@ take lists, are false for other lengths.
 - **[S]B = R + [k]A**, where k is SHA-512(R ++ key ++ message) modulo L.
 
 `specs.is_small_order` is true if the bytes decode to a point A and [8]A is the neutral element.
+`specs.is_point` is true exactly if there is a point that the bytes decode to (`IsPoint.antt`).
 `specs.verify_strict` is true if `specs.verify` is, and `specs.is_small_order` is false for the key and for R.
 
 ## Compatibility
@@ -94,6 +99,7 @@ are no axioms.
 | Numbers modulo L | `src/scalar.rt` | remainder by L, and "below L" | proved |
 | Multiples | `src/point.rt`: `multiply` | `specs.multiply`: P added n times | proved |
 | Verification | `src/verify.rt` | `specs.verify` | proved |
+| Is it a point | `src/encoding.rt` | `specs.is_point` | proved |
 | Small orders, strict verification | `src/strict.rt` | `specs.is_small_order`, `specs.verify_strict` | proved |
 
 What makes this possible is in `lemmas/`, and holds for the specification alone:
@@ -118,6 +124,7 @@ associativity, are in `Identities.antt`; their factors were found by a program a
 - [specs/Field.antt](specs/Field.antt): the prime and its field.
 - [specs/Curve.antt](specs/Curve.antt): the curve, addition, multiples, the base point and L.
 - [specs/Rfc8032.antt](specs/Rfc8032.antt): encoding (5.1.2), decoding (5.1.3) and verification (5.1.7).
+- [specs/Encoding.antt](specs/Encoding.antt): whether bytes are a point.
 - [specs/Strict.antt](specs/Strict.antt): small orders and strict verification.
 - [specs/Held.antt](specs/Held.antt): what the code's words stand for. Only contracts of private
   functions use it.
@@ -125,17 +132,19 @@ associativity, are in `Identities.antt`; their factors were found by a program a
 ## Checked
 
 - `bazel build //crates/ed25519:all` exits 0 with no axioms.
-- `bazel test //crates/ed25519:ed25519_test` passes 69 tests:
+- `bazel test //crates/ed25519:ed25519_test` passes 81 tests:
   - RFC 8032, section 7.1: all five cases, one of them with another message and with another key, and
     that two of the keys are not of small order.
   - 44 tests on Wycheproof cases: valid signatures, S of L or more, R of small order, R that does not decode, R that
     was changed, and keys of small and mixed order. All 8 keys of small order (152 to 159) are of small
     order by `is_small_order`, accepted by `verify` and refused by `verify_strict`.
   - 17 tests on computed cases, for what no published vector covers.
+  - 12 tests on `is_point`: the key of RFC 8032, section 7.1, the base point, and computed encodings at the edge.
 - Not tested: Wycheproof cases 30 to 41, whose signatures have a wrong length. The type of `verify`
   leaves them out.
 - `bazel build` refuses each of these changes, one at a time:
   - `is_small_order` computes [4]A for [8]A, or is true for bytes that do not decode;
+  - `is_point` is true for bytes that do not decode;
   - `verify_strict` checks the key twice and never R, or ignores what the check on R says, or checks R twice
     and never the key;
   - `verify` adds the key where it should add R;

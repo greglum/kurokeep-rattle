@@ -1,0 +1,79 @@
+-- What a text is that `parse_jwk_set` accepts: no entry of it published a secret, and no key of it is one.
+
+from Rattle.json.specs.Rfc8259 use
+    JsonArray, JsonValue, get, has_duplicate_keys, jarr, jbool, jcons, jnil, jnull, jnum, jobj, jstr
+from Rattle.jwt.specs.Jwk use
+    NoSecrets, PublicSet, entries, has_secret, is_secret_key, key_set, keys_member, named_key, public_key_of,
+    valid_public, with_entry
+from Rattle.jwt.specs.Lemmas.Keys use set_is_valid, skipped
+from Rattle.jwt.specs.Lemmas.Theorems use and_then_ok
+from Rattle.jwt.specs.Members use and_then, or_error, read_object, text_member
+from Rattle.jwt.specs.Names use keys-text, kid-text
+from Rattle.jwt.types use BadKey, DuplicateMember, Error, Key, Limits, NamedKey, SecretKey
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append, length-take_of_le,
+    lengths, replicate, set, take-length
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- An entry with a secret member answers SecretKey, whatever else it says.
+pub secret_entry : (value : JsonValue) → has_secret value ≡ true → named_key value ≡ Err SecretKey
+secret_entry value secret =
+    ap (λ (t : Bool). and_then
+          (cond t (Err SecretKey) (cond (has_duplicate_keys value) (Err DuplicateMember) (public_key_of value)))
+          (λ (key : Key). and_then (or_error BadKey (text_member value kid-text)) (λ kid.
+            Ok (record { kid = kid; key = key })))) secret
+
+rest_ok : (one : Result NamedKey Error) (rest : Result (List NamedKey) Error) (keys : List NamedKey)
+    → with_entry one rest ≡ Ok keys → (others : List NamedKey) × (rest ≡ Ok others)
+rest_ok (Ok n) (Err e) keys h = absurd (cc only h)
+rest_ok (Ok n) (Ok others) keys h = (others, refl)
+rest_ok (Err e) rest keys h = (keys, skipped (is_secret_key e) rest keys h)
+
+pub entries_have_no_secrets : (items : JsonArray) (keys : List NamedKey) → entries items ≡ Ok keys → NoSecrets items
+entries_have_no_secrets jnil keys h = tt
+entries_have_no_secrets (jcons value rest) keys h =
+    let below = rest_ok (named_key value) (entries rest) keys h in
+    (go (has_secret value) refl, entries_have_no_secrets rest below.0 below.1)
+  where
+    go : (t : Bool) → has_secret value ≡ t → has_secret value ≡ false
+    go false is = is
+    go true is =
+        let refused : ◌≡◌ {A = Result (List NamedKey) Error} (Err SecretKey) (Ok keys) =
+            sym (ap (λ (r : Result NamedKey Error). with_entry r (entries rest)) (secret_entry value is)) ∙ h in
+        absurd (cc only refused)
+
+array_is : (member : Option JsonValue) (keys : List NamedKey) → keys_member member ≡ Ok keys
+    → (items : JsonArray) × (member ≡ Some (jarr items)) × (entries items ≡ Ok keys)
+array_is (Some (jarr items)) keys h = (items, refl, h)
+array_is None keys h = absurd (cc only h)
+array_is (Some jnull) keys h = absurd (cc only h)
+array_is (Some (jbool _)) keys h = absurd (cc only h)
+array_is (Some (jnum _)) keys h = absurd (cc only h)
+array_is (Some (jstr _)) keys h = absurd (cc only h)
+array_is (Some (jobj _)) keys h = absurd (cc only h)
+
+-- If the text is accepted as a key set, no entry of its "keys" has a member of a private or a symmetric key.
+-- `parse_jwk_set` promises this in its contract.
+pub set_has_no_secrets : (limits : Limits) (text : List ℕ) (keys : List NamedKey) → key_set limits text ≡ Ok keys
+    → PublicSet limits text
+set_has_no_secrets limits text keys h =
+    let one = and_then_ok (read_object limits text) (λ set. keys_member (get set keys-text)) keys h in
+    let two = array_is (get one.0 keys-text) keys one.2 in
+    (one.0, two.0, one.1, two.1, entries_have_no_secrets two.0 keys two.2)
+
+-- Each key that comes out of it is public, and passes the checks of the crate that uses it.
+pub set_keys_are_valid : (limits : Limits) (text : List ℕ) (keys : List NamedKey) (k : ℕ) (named : NamedKey)
+    → key_set limits text ≡ Ok keys → get_elem? keys k ≡ Some named → valid_public named.key.material ≡ true
+set_keys_are_valid limits text keys k named h at =
+    let one = and_then_ok (read_object limits text) (λ set. keys_member (get set keys-text)) keys h in
+    let two = array_is (get one.0 keys-text) keys one.2 in
+    set_is_valid two.0 keys k named two.2 at

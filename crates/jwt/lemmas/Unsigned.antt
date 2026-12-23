@@ -1,0 +1,114 @@
+-- `verify` refuses a token whose header says "alg": "none", in any mix of capitals and small letters.
+
+from Rattle.json.specs.Keys use same_bytes
+from Rattle.json.specs.Lemmas.Keys use same_bytes_iff
+from Rattle.json.specs.Rfc8259 use JsonValue
+from Rattle.jwt.specs.Algorithms use algorithm_name, algorithm_of
+from Rattle.jwt.specs.Compact use compact
+from Rattle.jwt.specs.Lemmas.Compact use some_same
+from Rattle.jwt.specs.Members use and_then, has_member, or_error, read_segment, text_member
+from Rattle.jwt.specs.Names use alg-text, crit-text, kid-text, none-text, typ-text
+from Rattle.jwt.specs.Verify use algorithm_in, header_of, segment_header, verify, verify_segments
+from Rattle.jwt.types use
+    Alg, BadHeaderField, CriticalExtension, EdDsa, Error, Es256, Header, Hs256, Hs384, Hs512, Key, Limits, NotCompact,
+    Ps256, Ps384, Ps512, Rs256, Rs384, Rs512, TokenTooLarge, UnsupportedAlgorithm, Verified
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append, length-take_of_le,
+    lengths, replicate, set, take-length
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- "A" to "Z" as "a" to "z", and every other byte as it is.
+abbrev pub in_small_letters : List ℕ → List ℕ
+in_small_letters [] = []
+in_small_letters (byte ∷ rest) = cond (leb 0x41 byte && leb byte 0x5a) (byte + 32) byte ∷ in_small_letters rest
+
+-- An algorithm is found by its own name only.
+pub named : (name : List ℕ) (alg : Alg) → algorithm_of name ≡ Some alg → name ≡ algorithm_name alg
+named name alg =
+    step Rs256 (step Rs384 (step Rs512 (step Ps256 (step Ps384 (step Ps512 (step Es256 (step EdDsa (step Hs256
+      (step Hs384 (step Hs512 {rest = None} (λ h. absurd (cc only h))))))))))))
+  where
+    step : (x : Alg) {rest : Option Alg} → (rest ≡ Some alg → name ≡ algorithm_name alg)
+        → cond (same_bytes name (algorithm_name x)) (Some x) rest ≡ Some alg → name ≡ algorithm_name alg
+    step x {rest} later h = go (same_bytes name (algorithm_name x)) refl h
+      where
+        go : (t : Bool) → same_bytes name (algorithm_name x) ≡ t → cond t (Some x) rest ≡ Some alg
+            → name ≡ algorithm_name alg
+        go true is found = (same_bytes_iff name (algorithm_name x)).0 is ∙ ap algorithm_name (some_same x alg found)
+        go false is found = later found
+
+-- Every name has five letters, and "none" has four.
+five_letters : (alg : Alg) → length (in_small_letters (algorithm_name alg)) ≡ 5
+five_letters Rs256 = refl
+five_letters Rs384 = refl
+five_letters Rs512 = refl
+five_letters Ps256 = refl
+five_letters Ps384 = refl
+five_letters Ps512 = refl
+five_letters Es256 = refl
+five_letters EdDsa = refl
+five_letters Hs256 = refl
+five_letters Hs384 = refl
+five_letters Hs512 = refl
+
+pub none_in_any_case : (name : List ℕ) → in_small_letters name ≡ none-text → algorithm_of name ≡ None
+none_in_any_case name says = go (algorithm_of name) refl
+  where
+    go : (o : Option Alg) → algorithm_of name ≡ o → algorithm_of name ≡ None
+    go None is = is
+    go (Some alg) is =
+        let four : length (in_small_letters (algorithm_name alg)) ≡ 4 =
+            ap (λ (l : List ℕ). length (in_small_letters l)) (sym (named name alg is)) ∙ ap length says in
+        absurd (omega only (five_letters alg, four))
+
+unsigned_header : (object : JsonValue) (name : List ℕ)
+    → text_member object alg-text ≡ Some (Some name) → in_small_letters name ≡ none-text
+    → header_of object ≡ Err (cond (has_member object crit-text) CriticalExtension UnsupportedAlgorithm)
+unsigned_header object name member says =
+    (λ i. cond (has_member object crit-text) (Err CriticalExtension)
+        (and_then (or_error UnsupportedAlgorithm (algorithm_in (member i))) others))
+      ∙ (λ i. cond (has_member object crit-text) (Err CriticalExtension)
+        (and_then (or_error UnsupportedAlgorithm (none_in_any_case name says i)) others))
+      ∙ pick (has_member object crit-text)
+  where
+    others : Alg → Result Header Error
+    others alg = and_then (or_error BadHeaderField (text_member object kid-text)) (λ kid.
+          and_then (or_error BadHeaderField (text_member object typ-text)) (λ typ.
+            Ok (record { alg = alg; kid = kid; typ = typ })))
+    pick : (t : Bool) → ◌≡◌ {A = Result Header Error} (cond t (Err CriticalExtension) (Err UnsupportedAlgorithm))
+          (Err (cond t CriticalExtension UnsupportedAlgorithm))
+    pick true = refl
+    pick false = refl
+
+-- Whatever the key is, and whatever the signature says. The header is the one that `verify` itself reads.
+pub unsigned_token_is_refused : (limits : Limits) (token : List ℕ) (key : Key) (parts : List ℕ × List ℕ × List ℕ)
+    (object : JsonValue) (name : List ℕ)
+    → compact token ≡ Some parts → read_segment limits parts.0 ≡ Ok object
+    → text_member object alg-text ≡ Some (Some name) → in_small_letters name ≡ none-text
+    → verify limits token key
+      ≡ Err (cond (ltb limits.max_token (length token)) TokenTooLarge
+          (cond (has_member object crit-text) CriticalExtension UnsupportedAlgorithm))
+unsigned_token_is_refused limits token key parts object name three read member says =
+    ap (λ (o : Option (List ℕ × List ℕ × List ℕ)).
+        and_then (cond (ltb limits.max_token (length token)) (Err TokenTooLarge) (or_error NotCompact o)) next) three
+      ∙ pick (ltb limits.max_token (length token))
+  where
+    next : List ℕ × List ℕ × List ℕ → Result Verified Error
+    next parts = and_then (segment_header limits parts.0) (λ header. verify_segments key header parts)
+    why : Error
+    why = cond (has_member object crit-text) CriticalExtension UnsupportedAlgorithm
+    header : segment_header limits parts.0 ≡ Err why
+    header = ap (λ (r : Result JsonValue Error). and_then r header_of) read ∙ unsigned_header object name member says
+    pick : (t : Bool) → and_then (cond t (Err TokenTooLarge) (or_error NotCompact (Some parts))) next
+          ≡ Err (cond t TokenTooLarge why)
+    pick true = refl
+    pick false = ap (λ (r : Result Header Error). and_then r (λ header. verify_segments key header parts)) header
