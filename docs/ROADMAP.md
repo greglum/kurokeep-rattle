@@ -23,25 +23,31 @@ are ordered. Work on L5 and L6 cores can start after M1 because they are pure.
 
 [CRATES.md](CRATES.md) has the detail for each crate.
 
-**M1, text.**
+**M1, text.** Done: `hex`, `utf8`, `base64` and `json` are proved, reviewed and committed. The
+vector runner passes every `y_` and `n_` case of JSONTestSuite.
 
-- Done: `hex`, `utf8`, `base64` and `json` are proved and committed. The vector runner passes every
-  `y_` and `n_` case of JSONTestSuite.
-- Remaining: fixes from the independent review of `json`.
+**M2, cryptography.** Done: `ct`, `sha256`, `sha512`, `kdf` (HMAC, HKDF and PBKDF2 over SHA-256,
+HMAC and HKDF over SHA-384 and SHA-512), `chacha20poly1305`, `aes_gcm`, `x25519`, `ed25519`, `p256`,
+`p384`, `rsa` (verification) and `random`. Each agrees with every published vector the runner takes.
+Remaining: a signing primitive for the server side of TLS, and HKDF vectors over SHA-512.
 
-**M2, cryptography.**
+**M3, PKI.** `der` and `x509` are proved and committed. Remaining: the independent review of
+`x509`, P-384 certificates, a public path-validation suite (today's chains are self-made), and a
+trust store.
 
-- Done and committed: `ct`, `sha256`, `sha512` (SHA-512 and SHA-384), `kdf` (HMAC, HKDF and PBKDF2
-  over SHA-256), `chacha20poly1305` and `x25519`.
-- Done since: `ed25519`. In progress: `aes_gcm`, `p256` and `rsa`.
-- No committed crate yet: RSA signature verification, random bytes, and HMAC or HKDF over SHA-384
-  or SHA-512.
-- Remaining: fixes from the independent review of `ct`, `kdf` and `x25519`, and a first review of
-  `sha512`.
+**M4, TLS 1.3.** The key schedule, record layer, handshake messages and transcript hash are proved
+and committed in `tls13`, and reproduce the RFC 8448 values. Remaining: the handshake state
+machines, certificate checks, and interoperation tests.
 
-**Later milestones.**
+**M5, HTTP.** The `http1` parsers are proved, reviewed twice and committed. Remaining: server and
+client shells and SSE.
 
-- M5: the `http1` parsers are proved and committed. Fixes from the independent review are in
-  progress, and server, client and SSE are not there yet.
-- Not started: DER and X.509 (M3), TLS 1.3 (M4), the PostgreSQL wire protocol (M6), OIDC with JWT,
-  and MCP framing.
+**M6, PostgreSQL.** `pgwire` and `scram` are proved and committed. Remaining: a run against real
+PostgreSQL 16 to 18 servers (in progress), and storage on top.
+
+**Wire, other.** `jwt` is proved, reviewed and committed. MCP framing is not started.
+
+**M7.** The pure cores of `ledger` and `authorize` are in progress. Nothing above them is started.
+
+One receipt covers the whole tree: at commit `b52c1c4` every crate builds with its proofs checked
+and no axioms, every unit-test target passes, and the vector runner reports no failure.
