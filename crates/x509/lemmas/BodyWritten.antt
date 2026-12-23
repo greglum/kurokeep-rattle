@@ -4,14 +4,16 @@
 from Rattle.der.specs.Contents use is_integer, unsigned_content
 from Rattle.der.specs.Elements use encode_tlv, starts_with
 from Rattle.x509.specs.Reading use
-    Slice, algorithm_parts, integer, octets, or_error, raw, read, ref, same_bytes, time, two_integers, whole
+    Slice, algorithm_parts, integer, is_empty, octets, or_error, raw, read, ref, same_bytes, time, two_integers, whole
 from Rattle.x509.specs.Structure use
     body, ec_p256, ec_p384, ed25519_only, extensions_field, head, key_parts, known_key, names, parts, public_key,
-    rsa_encryption, validity, version
-from Rattle.x509.specs.Written use IsAlgorithm, IsCertificate, IsKey, IsKeyInfo, IsName, IsSequence, IsSigned, IsTime, IsValidity
+    root_extensions, rsa_encryption, tail, validity, version
+from Rattle.x509.specs.Written use
+    IsAlgorithm, IsCertificate, IsKey, IsKeyInfo, IsName, IsSequence, IsSigned, IsTail, IsTime, IsValidity, IsVersion
 from Rattle.x509.specs.Directory use name
-from Rattle.x509.specs.Lemmas.Directory use algorithm_parts-written, name-written
+from Rattle.x509.specs.Lemmas.Directory use algorithm_parts-written, is_not_empty, name-written
 from Rattle.x509.specs.Lemmas.Elements use read-written
+from Rattle.x509.specs.Lemmas.Extension use cond_no
 from Rattle.x509.specs.Lemmas.Fields use
     fits, fits_after, fits_alone, fits_before, integer-written, octets-written, raw-written, resized, time-written, whole-written
 from Rattle.x509.specs.Lemmas.Integers use two_integers-complete
@@ -116,28 +118,36 @@ names-written issuer content subject rest not_before not_after one valid two sma
           (validity-written content (subject ++ rest) not_before not_after valid small_1)
       ∙ then_is (name (subject ++ rest)) _ (ref subject, ref rest) (name-written subject rest two small_2)
 
-version-written : (rest : List ℕ) → length (encode_tlv 0xA0 (encode_tlv 2 [ 2 ]) ++ rest) < 16777216
-    → version (encode_tlv 0xA0 (encode_tlv 2 [ 2 ]) ++ rest) ≡ Some (ref rest)
+version-written : (root third : Bool) (mark rest : List ℕ) → IsVersion root third mark → starts_with rest 0xA0 ≡ false
+    → length (mark ++ rest) < 16777216 → version root (mark ++ rest) ≡ Some (ref rest, third)
 unfolding version
-version-written rest small =
-    then_is (read 0xA0 (encode_tlv 0xA0 (encode_tlv 2 [ 2 ]) ++ rest)) _ (ref (encode_tlv 2 [ 2 ]), ref rest)
-      (read-written 0xA0 (encode_tlv 2 [ 2 ]) rest refl (fits 0xA0 (encode_tlv 2 [ 2 ]) rest small).0)
+version-written root true mark rest is _ small =
+    let front : mark ++ rest ≡ encode_tlv 0xA0 (encode_tlv 2 [ 2 ]) ++ rest = ap (λ l. l ++ rest) is in
+    let size = resized (mark ++ rest) (encode_tlv 0xA0 (encode_tlv 2 [ 2 ]) ++ rest) front small in
+    ap (version root) front
+      ∙ then_is (read 0xA0 (encode_tlv 0xA0 (encode_tlv 2 [ 2 ]) ++ rest)) _ (ref (encode_tlv 2 [ 2 ]), ref rest)
+          (read-written 0xA0 (encode_tlv 2 [ 2 ]) rest refl (fits 0xA0 (encode_tlv 2 [ 2 ]) rest size).0)
+version-written root false mark rest (asked, none) other small =
+    ap (λ l. version root (l ++ rest)) none
+      ∙ cond_no (starts_with rest 0xA0) _ (cond root (Some (ref rest, false)) None) other
+      ∙ cond_yes root (Some (ref rest, false)) None asked
 
-pub head-written : (serial algorithm rest : List ℕ) → is_integer serial ≡ true → IsSequence algorithm
-    → length (encode_tlv 0xA0 (encode_tlv 2 [ 2 ]) ++ (encode_tlv 2 serial ++ (algorithm ++ rest))) < 16777216
-    → head (encode_tlv 0x30 (encode_tlv 0xA0 (encode_tlv 2 [ 2 ]) ++ (encode_tlv 2 serial ++ (algorithm ++ rest))))
-      ≡ Ok (ref serial, ref algorithm, ref rest)
+pub head-written : (root third : Bool) (mark serial algorithm rest : List ℕ) → IsVersion root third mark
+    → is_integer serial ≡ true → IsSequence algorithm
+    → length (mark ++ (encode_tlv 2 serial ++ (algorithm ++ rest))) < 16777216
+    → head root (encode_tlv 0x30 (mark ++ (encode_tlv 2 serial ++ (algorithm ++ rest))))
+      ≡ Ok (ref serial, ref algorithm, ref rest, third)
 unfolding head
-head-written serial algorithm rest good (content, one) small =
+head-written root third mark serial algorithm rest numbered_ good (content, one) small =
     let last = algorithm ++ rest in
     let numbered = encode_tlv 2 serial ++ last in
-    let whole_content = encode_tlv 0xA0 (encode_tlv 2 [ 2 ]) ++ numbered in
-    let small_1 = (fits 0xA0 (encode_tlv 2 [ 2 ]) numbered small).1 in
+    let whole_content = mark ++ numbered in
+    let small_1 = fits_after mark numbered small in
     let small_2 = (fits 2 serial last small_1).1 in
     and_then_is (or_error Malformed (whole 0x30 (encode_tlv 0x30 whole_content))) _ (ref whole_content)
         (ap (or_error Malformed) (whole-written 0x30 whole_content refl small))
-      ∙ and_then_is (or_error UnsupportedVersion (version whole_content)) _ (ref numbered)
-          (ap (or_error UnsupportedVersion) (version-written numbered small))
+      ∙ and_then_is (or_error UnsupportedVersion (version root whole_content)) _ (ref numbered, third)
+          (ap (or_error UnsupportedVersion) (version-written root third mark numbered numbered_ refl small))
       ∙ and_then_is (or_error Malformed (integer numbered)) _ (ref serial, ref last)
           (ap (or_error Malformed) (integer-written serial last good small_1))
       ∙ and_then_is (or_error Malformed (raw 0x30 last)) _ (ref algorithm, ref rest)
@@ -152,6 +162,23 @@ extensions_field-written extensions small =
     then_is (whole 0xA3 (encode_tlv 0xA3 (encode_tlv 0x30 extensions))) _ (ref (encode_tlv 0x30 extensions))
         (whole-written 0xA3 (encode_tlv 0x30 extensions) refl inner)
       ∙ whole-written 0x30 extensions refl (fits_alone 0x30 extensions inner)
+
+pub tail-written : (root third : Bool) (bytes : List ℕ) (extensions : Slice) → IsTail root third bytes extensions.now
+    → length bytes < 16777216 → tail root third bytes ≡ Some extensions
+unfolding root_extensions
+tail-written false third bytes extensions is small =
+    let whole_ = encode_tlv 0xA3 (encode_tlv 0x30 extensions.now) in
+    ap extensions_field is ∙ extensions_field-written extensions.now (resized bytes whole_ is small)
+tail-written true third bytes extensions (inl (none, empty)) small =
+    cond_yes (is_empty bytes) (Some (ref bytes)) _ (ap is_empty none)
+      ∙ (λ i. Some (record { now = (none ∙ sym empty) i }))
+tail-written true third bytes extensions (inr (three, some, is)) small =
+    let whole_ = encode_tlv 0xA3 (encode_tlv 0x30 extensions.now) in
+    cond_no (is_empty bytes) (Some (ref bytes)) _ (ap is_empty is)
+      ∙ cond_yes third _ None three
+      ∙ then_is (extensions_field bytes) _ extensions
+          (ap extensions_field is ∙ extensions_field-written extensions.now (resized bytes whole_ is small))
+      ∙ cond_no (is_empty extensions.now) None (Some extensions) (is_not_empty extensions.now some)
 
 pub parts-written : (signed algorithm signature : List ℕ) → IsSequence signed → IsAlgorithm algorithm
     → length (signed ++ (algorithm ++ encode_tlv 3 (0 ∷ signature))) < 16777216
@@ -174,66 +201,82 @@ parts-written signed algorithm signature (a, one) (oid, parameters, good, form, 
 
 -- ---- All of it
 
-pub body-written : (input : List ℕ) (b : Body) → IsCertificate input b → body input ≡ Ok b
-unfolding body
-body-written input b
-    (content, small, is, content_is, algorithm,
-      (inside, valid_part, info, signed_is, inside_is, good, issuer, valid, subject, key_info)) =
-    let extensions = encode_tlv 0xA3 (encode_tlv 0x30 b.raw_extensions.now) in
-    let keyed = encode_tlv 0x30 info ++ extensions in
-    let named = b.issuer.now ++ (encode_tlv 0x30 valid_part ++ (b.subject.now ++ keyed)) in
-    let numbered = encode_tlv 2 b.serial.now ++ (b.algorithm.now ++ named) in
-    let outer = b.algorithm.now ++ encode_tlv 3 (0 ∷ b.signature.now) in
-    let small_0 = resized content (b.signed.now ++ outer) content_is small in
-    let small_1 = fits_alone 0x30 inside
-          (resized b.signed.now (encode_tlv 0x30 inside) signed_is (fits_before b.signed.now outer small_0)) in
-    let small_2 = resized inside (encode_tlv 0xA0 (encode_tlv 2 [ 2 ]) ++ numbered) inside_is small_1 in
-    let small_3 = (fits 2 b.serial.now (b.algorithm.now ++ named)
-          (fits 0xA0 (encode_tlv 2 [ 2 ]) numbered small_2).1).1 in
-    let small_4 = fits_after b.algorithm.now named small_3 in
-    let small_5 = (fits 0x30 valid_part (b.subject.now ++ keyed)
-          (fits_after b.issuer.now (encode_tlv 0x30 valid_part ++ (b.subject.now ++ keyed)) small_4)).1 in
-    let small_6 = fits_after b.subject.now keyed small_5 in
-    let small_7 = (fits 0x30 info extensions small_6).1 in
-    let one : parts input ≡ Some (b.signed, b.algorithm, b.signature) =
-      ap parts (is ∙ ap (encode_tlv 0x30) content_is)
-        ∙ parts-written b.signed.now b.algorithm.now b.signature.now (inside, signed_is) algorithm small_0 in
-    let two : head b.signed.now ≡ Ok (b.serial, b.algorithm, ref named) =
-      ap head (signed_is ∙ ap (encode_tlv 0x30) inside_is)
-        ∙ head-written b.serial.now b.algorithm.now named good (encode_tlv 6 algorithm.0 ++ algorithm.1, algorithm.4) small_2 in
-    let three = names-written b.issuer.now valid_part b.subject.now keyed b.not_before b.not_after issuer valid subject small_4 in
-    let four = public_key-written info extensions b.key key_info small_6 in
-    let five = extensions_field-written b.raw_extensions.now small_7 in
-    and_then_is (or_error Malformed (parts input)) _ (b.signed, b.algorithm, b.signature) (ap (or_error Malformed) one)
-      ∙ and_then_is (head b.signed.now) _ (b.serial, b.algorithm, ref named) two
-      ∙ cond_yes (same_bytes b.algorithm.now b.algorithm.now) _ (Err AlgorithmMismatch) (same_bytes_itself b.algorithm.now)
-      ∙ and_then_is (or_error Malformed (names named)) _
-          (b.issuer, b.not_before, b.not_after, b.subject, ref keyed) (ap (or_error Malformed) three)
-      ∙ and_then_is (public_key keyed) _ (b.key, ref extensions) four
-      ∙ and_then_is (or_error Malformed (extensions_field extensions)) _ b.raw_extensions (ap (or_error Malformed) five)
-
--- `body` accepts a certificate if there is a reading of it, and then gives that reading.
-pub body-exact : (input : List ℕ) (b : Body) → (body input ≡ Ok b) ↔ IsCertificate input b
-body-exact input b = (body-sound input b, body-written input b)
-
--- The extensions of a certificate are smaller than the certificate.
-pub extensions_small : (input : List ℕ) (b : Body) → IsCertificate input b → length b.raw_extensions.now < 16777216
-extensions_small input b (content, small, _, content_is, _, (inside, valid_part, info, signed_is, inside_is, _, _, _, _, _)) =
-    let extensions = encode_tlv 0xA3 (encode_tlv 0x30 b.raw_extensions.now) in
-    let from_info = encode_tlv 0x30 info ++ extensions in
+-- How small the last part of the tbsCertificate is.
+rest_small : (root : Bool) (input : List ℕ) (b : Body) → (it : IsCertificate root input b) → length it.5.2 < 16777216
+rest_small root input b
+    (content, small, _, content_is, _, (_, mark, last, inside, valid_part, info, _, _, signed_is, inside_is, _, _, _, _, _)) =
+    let from_info = encode_tlv 0x30 info ++ last in
     let from_subject = b.subject.now ++ from_info in
     let from_validity = encode_tlv 0x30 valid_part ++ from_subject in
     let from_issuer = b.issuer.now ++ from_validity in
     let from_algorithm = b.algorithm.now ++ from_issuer in
     let from_serial = encode_tlv 2 b.serial.now ++ from_algorithm in
     let signed = fits_before b.signed.now _ (resized content _ content_is small) in
-    let size = resized inside (encode_tlv 0xA0 (encode_tlv 2 [ 2 ]) ++ from_serial) inside_is
+    let size = resized inside (mark ++ from_serial) inside_is
           (fits_alone 0x30 inside (resized b.signed.now (encode_tlv 0x30 inside) signed_is signed)) in
-    fits_alone 0x30 b.raw_extensions.now (fits_alone 0xA3 (encode_tlv 0x30 b.raw_extensions.now)
-      (fits_after (encode_tlv 0x30 info) extensions
-        (fits_after b.subject.now from_info
-          (fits_after (encode_tlv 0x30 valid_part) from_subject
-            (fits_after b.issuer.now from_validity
-              (fits_after b.algorithm.now from_issuer
-                (fits_after (encode_tlv 2 b.serial.now) from_algorithm
-                  (fits_after (encode_tlv 0xA0 (encode_tlv 2 [ 2 ])) from_serial size))))))))
+    fits_after (encode_tlv 0x30 info) last
+      (fits_after b.subject.now from_info
+        (fits_after (encode_tlv 0x30 valid_part) from_subject
+          (fits_after b.issuer.now from_validity
+            (fits_after b.algorithm.now from_issuer
+              (fits_after (encode_tlv 2 b.serial.now) from_algorithm (fits_after mark from_serial size))))))
+
+pub body-written : (root : Bool) (input : List ℕ) (b : Body) → IsCertificate root input b → body root input ≡ Ok b
+unfolding body
+body-written root input b
+    (content, small, is, content_is, algorithm,
+      (third, mark, last, inside, valid_part, info, numbered_, tailed, signed_is, inside_is, good, issuer, valid, subject,
+        key_info)) =
+    let keyed = encode_tlv 0x30 info ++ last in
+    let named = b.issuer.now ++ (encode_tlv 0x30 valid_part ++ (b.subject.now ++ keyed)) in
+    let numbered = encode_tlv 2 b.serial.now ++ (b.algorithm.now ++ named) in
+    let outer = b.algorithm.now ++ encode_tlv 3 (0 ∷ b.signature.now) in
+    let small_0 = resized content (b.signed.now ++ outer) content_is small in
+    let small_1 = fits_alone 0x30 inside
+          (resized b.signed.now (encode_tlv 0x30 inside) signed_is (fits_before b.signed.now outer small_0)) in
+    let small_2 = resized inside (mark ++ numbered) inside_is small_1 in
+    let small_3 = (fits 2 b.serial.now (b.algorithm.now ++ named) (fits_after mark numbered small_2)).1 in
+    let small_4 = fits_after b.algorithm.now named small_3 in
+    let small_5 = (fits 0x30 valid_part (b.subject.now ++ keyed)
+          (fits_after b.issuer.now (encode_tlv 0x30 valid_part ++ (b.subject.now ++ keyed)) small_4)).1 in
+    let small_6 = fits_after b.subject.now keyed small_5 in
+    let small_7 = (fits 0x30 info last small_6).1 in
+    let one : parts input ≡ Some (b.signed, b.algorithm, b.signature) =
+      ap parts (is ∙ ap (encode_tlv 0x30) content_is)
+        ∙ parts-written b.signed.now b.algorithm.now b.signature.now (inside, signed_is) algorithm small_0 in
+    let two : head root b.signed.now ≡ Ok (b.serial, b.algorithm, ref named, third) =
+      ap (head root) (signed_is ∙ ap (encode_tlv 0x30) inside_is)
+        ∙ head-written root third mark b.serial.now b.algorithm.now named numbered_ good
+            (encode_tlv 6 algorithm.0 ++ algorithm.1, algorithm.4) small_2 in
+    let three = names-written b.issuer.now valid_part b.subject.now keyed b.not_before b.not_after issuer valid subject small_4 in
+    let four = public_key-written info last b.key key_info small_6 in
+    let five = tail-written root third last b.raw_extensions tailed small_7 in
+    and_then_is (or_error Malformed (parts input)) _ (b.signed, b.algorithm, b.signature) (ap (or_error Malformed) one)
+      ∙ and_then_is (head root b.signed.now) _ (b.serial, b.algorithm, ref named, third) two
+      ∙ cond_yes (same_bytes b.algorithm.now b.algorithm.now) _ (Err AlgorithmMismatch) (same_bytes_itself b.algorithm.now)
+      ∙ and_then_is (or_error Malformed (names named)) _
+          (b.issuer, b.not_before, b.not_after, b.subject, ref keyed) (ap (or_error Malformed) three)
+      ∙ and_then_is (public_key keyed) _ (b.key, ref last) four
+      ∙ and_then_is (or_error Malformed (tail root third last)) _ b.raw_extensions (ap (or_error Malformed) five)
+
+-- `body` accepts a certificate if there is a reading of it, and then gives that reading.
+pub body-exact : (root : Bool) (input : List ℕ) (b : Body) → (body root input ≡ Ok b) ↔ IsCertificate root input b
+body-exact root input b = (body-sound root input b, body-written root input b)
+
+-- The extensions of a certificate are smaller than the certificate.
+pub extensions_small : (root : Bool) (input : List ℕ) (b : Body) → IsCertificate root input b
+    → length b.raw_extensions.now < 16777216
+extensions_small root input b it =
+    let (_, _, _, _, _, (third, _, last, _, _, _, _, tailed, _, _, _, _, _, _, _)) = it in
+    go root third last (rest_small root input b it) tailed
+  where
+    inside : (last : List ℕ) → length last < 16777216 → last ≡ encode_tlv 0xA3 (encode_tlv 0x30 b.raw_extensions.now)
+        → length b.raw_extensions.now < 16777216
+    inside last small is =
+        fits_alone 0x30 b.raw_extensions.now
+          (fits_alone 0xA3 (encode_tlv 0x30 b.raw_extensions.now) (resized last _ is small))
+    go : (root third : Bool) (last : List ℕ) → length last < 16777216 → IsTail root third last b.raw_extensions.now
+        → length b.raw_extensions.now < 16777216
+    go false third last small is = inside last small is
+    go true third last small (inl (_, empty)) = let none = ap length empty in omega only none
+    go true third last small (inr (_, _, is)) = inside last small is

@@ -31,9 +31,9 @@ HMAC and HKDF over SHA-384 and SHA-512), `chacha20poly1305`, `aes_gcm`, `x25519`
 `p384`, `rsa` (verification) and `random`. Each agrees with every published vector the runner takes.
 Remaining: a signing primitive for the server side of TLS, and HKDF vectors over SHA-512.
 
-**M3, PKI.** `der` and `x509` are proved and committed. Remaining: the independent review of
-`x509`, P-384 certificates, a public path-validation suite (today's chains are self-made), and a
-trust store.
+**M3, PKI.** `der` and `x509` are proved and committed. P-384 certificates, a public
+path-validation suite, validation policies and limited trust anchors are done. Remaining: name
+constraints, revocation, path building and a loader for a system trust store.
 
 **M4, TLS 1.3.** The key schedule, record layer, handshake messages and transcript hash are proved
 and committed in `tls13`, and reproduce the RFC 8448 values. Remaining: the handshake state

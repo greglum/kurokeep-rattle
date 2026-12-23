@@ -39,7 +39,8 @@ from .rsa import verify_rsa_pkcs1v15, verify_rsa_pss
 from .shapes import NOT_MACHINE_VERIFIED, verify_shape_list
 from .tls13 import verify_tls13_rfc8448
 from .wycheproof import verify_wycheproof
-from .x509 import verify_limbo, verify_x509, verify_x509_fields
+from .x509 import verify_x509
+from .x509_suite import verify_limbo, verify_x509_fields
 
 DISPATCH = {
     "hash/sha256.json": lambda d: verify_hash(d, "sha256"),

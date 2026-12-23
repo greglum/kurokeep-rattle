@@ -2,15 +2,25 @@
 //! up to the first one that a trust anchor signed.
 
 use crate::algorithm::refusal;
+use crate::anchor::{any_anchor, check_top};
 use crate::certificate::is_authority;
 use crate::key_policy::is_good_key;
 use crate::names::matches;
 use crate::read::same;
 use crate::signature::verify_signed_by;
-use crate::{Anchor, BasicConstraints, Certificate, ChainError, PublicKey, ServerName};
+use crate::{Anchor, BasicConstraints, Certificate, ChainError, LeafPurpose, Policy, PublicKey, ServerName};
 
-/// A length for `validate_chain`, if there is no reason for another one.
+/// A length for `Policy`, if there is no reason for another one.
 pub const USUAL_LENGTH: usize = 8;
+
+/// What a client asks of a server on the public web: the certificate is meant for servers, and no wildcard stands right below
+/// one of these suffixes. The caller has to bring the list. With an empty one, `*.co.uk` is for each name below `co.uk`.
+#[total]
+pub fn public_policy<'a>(suffixes: &'a [&'a [u8]]) -> Policy<'a>
+    ensures { result ≡ specs.public_policy suffixes }
+{
+    Policy { purpose: LeafPurpose::Required, wildcards: true, suffixes, most: 8 }
+}
 
 /// id-kp-serverAuth, {1 3 6 1 5 5 7 3 1}.
 const SERVER_AUTH: [u8; 8] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
@@ -71,20 +81,34 @@ fn lists(purposes: &[&[u8]], oid: &[u8]) -> bool
     false
 }
 
-/// Whether the certificate is for servers, or for everything because it has no extKeyUsage. In one of an authority it
-/// says what the certificates below may be for. anyExtendedKeyUsage alone isn't enough for either.
+/// Whether a certificate with these purposes is for servers, or for everything because it has no extKeyUsage. In one of an
+/// authority it says what the certificates below may be for. anyExtendedKeyUsage alone isn't enough for either.
 #[total]
-fn is_for_servers(certificate: &Certificate) -> bool
-    ensures { result ≡ specs.is_for_servers certificate.now.extensions.purposes }
+pub fn is_for_servers(purposes: &Option<Vec<&[u8]>>) -> bool
+    ensures { result ≡ specs.is_for_servers purposes.now }
 {
-    let Some(purposes) = &certificate.extensions.purposes else { return true };
+    let Some(purposes) = purposes else { return true };
     lists(purposes, &SERVER_AUTH)
+}
+
+/// The same for the certificate of the server, which may have to say it.
+#[total]
+fn has_purpose(purposes: &Option<Vec<&[u8]>>, asked: LeafPurpose) -> bool
+    ensures { result ≡ specs.has_purpose asked purposes.now }
+{
+    if purposes.is_none() {
+        match asked {
+            LeafPurpose::Required => return false,
+            LeafPurpose::IfPresent => return true,
+        }
+    }
+    is_for_servers(purposes)
 }
 
 /// What is asked of the certificate of the server itself.
 #[total]
-fn check_leaf(leaf: &Certificate, now: u64, server: ServerName) -> Result<(), ChainError>
-    ensures { result ≡ specs.check_leaf leaf.now now server }
+fn check_leaf(leaf: &Certificate, now: u64, server: ServerName, policy: Policy) -> Result<(), ChainError>
+    ensures { result ≡ specs.check_leaf leaf.now now server policy }
 {
     match check_dates(leaf, now) {
         Ok(_) => {}
@@ -102,10 +126,10 @@ fn check_leaf(leaf: &Certificate, now: u64, server: ServerName) -> Result<(), Ch
     if claims_to_certify(leaf.extensions.key_usage) {
         return Err(ChainError::WrongUsage);
     }
-    if !is_for_servers(leaf) {
+    if !has_purpose(&leaf.extensions.purposes, policy.purpose) {
         return Err(ChainError::WrongPurpose);
     }
-    if !matches(leaf, server) {
+    if !matches(leaf, server, policy) {
         return Err(ChainError::WrongName);
     }
     if !is_good_key(leaf.body.key) {
@@ -143,7 +167,7 @@ fn check_authority(ca: &Certificate, now: u64, below: usize) -> Result<(), Chain
     if !may_certify(ca.extensions.key_usage) {
         return Err(ChainError::WrongUsage);
     }
-    if !is_for_servers(ca) {
+    if !is_for_servers(&ca.extensions.purposes) {
         return Err(ChainError::WrongPurpose);
     }
     if !path_fits(ca.extensions.basic, below) {
@@ -177,64 +201,6 @@ fn check_step(child: &Certificate, ca: &Certificate, now: u64, below: usize) -> 
     check_signature(child, ca.body.key)
 }
 
-/// Whether the certificate has the name of the anchor as its issuer, and is signed with its key.
-#[total]
-fn is_from(anchor: Anchor, top: &Certificate) -> bool
-    ensures { result ≡ specs.is_from anchor top.now }
-{
-    if !same(anchor.name, top.body.issuer) {
-        return false;
-    }
-    verify_signed_by(top, anchor.key)
-}
-
-/// Whether a trust anchor signed the certificate. One with nameConstraints doesn't count.
-#[total]
-fn any_anchor(anchors: &[Anchor], top: &Certificate) -> bool
-    ensures { result ≡ specs.any_anchor anchors.now top.now }
-{
-    let mut i: usize = 0;
-    while i < anchors.len() {
-        if !anchors[i].constrained {
-            if is_from(anchors[i], top) {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-/// Whether one with nameConstraints did.
-#[total]
-fn any_constrained(anchors: &[Anchor], top: &Certificate) -> bool
-    ensures { result ≡ specs.any_constrained anchors.now top.now }
-{
-    let mut i: usize = 0;
-    while i < anchors.len() {
-        if anchors[i].constrained {
-            if is_from(anchors[i], top) {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-#[total]
-fn check_top(top: &Certificate, anchors: &[Anchor]) -> Result<(), ChainError>
-    ensures { result ≡ specs.check_top top.now anchors.now }
-{
-    if any_anchor(anchors, top) {
-        return Ok(());
-    }
-    if any_constrained(anchors, top) {
-        return Err(ChainError::ConstrainedAnchor);
-    }
-    Err(refusal(top, ChainError::UntrustedRoot))
-}
-
 /// Section 6.1.4 (l): a self-issued certificate doesn't count for the length of the path.
 #[total]
 fn counted(ca: &Certificate) -> usize
@@ -255,7 +221,7 @@ fn climb(leaf: &Certificate, intermediates: &[Certificate], anchors: &[Anchor], 
     let mut below: usize = 0;
     let mut i: usize = 0;
     while i < intermediates.len() {
-        if any_anchor(anchors, child) {
+        if any_anchor(anchors, child, now, below) {
             return Ok(());
         }
         let ca = &intermediates[i];
@@ -267,28 +233,17 @@ fn climb(leaf: &Certificate, intermediates: &[Certificate], anchors: &[Anchor], 
         child = ca;
         i += 1;
     }
-    check_top(child, anchors)
-}
-
-/// A trust anchor with the name and the key of this certificate (RFC 5280, section 6.1.1 (d)), and whether it has
-/// nameConstraints. Nothing is checked, and nothing else of the certificate counts later. To call this is to trust it.
-#[total]
-pub fn anchor_of<'a>(certificate: &Certificate<'a>) -> Anchor<'a>
-    ensures { result ≡ specs.anchor_of certificate.now }
-{
-    Anchor {
-        name: certificate.body.subject,
-        key: certificate.body.key,
-        constrained: certificate.extensions.name_constraints.is_some(),
-    }
+    check_top(child, anchors, now, below)
 }
 
 /// Whether the certificate of a server is to be trusted now, for this server.
 ///
 /// `intermediates` come in the order of the chain: the first signed `leaf`, and each one the certificate before it. A
 /// trust anchor has to have signed one of them or `leaf`. What comes above that one isn't looked at, so the server may
-/// send the root too. `now` is in seconds since 1970. There may be at most `most` certificates, with the leaf, also if
-/// some aren't looked at. `USUAL_LENGTH` is 8.
+/// send the root too. An anchor that was a certificate has to be valid now, for servers, without nameConstraints, and its
+/// pathLenConstraint has to allow the path. `now` is in seconds since 1970. `policy` says what else is asked:
+/// `public_policy` is for servers of the public web. Of its `most` certificates each one counts, also if it isn't looked
+/// at.
 ///
 /// The answer is `Ok(())` exactly if `IsTrusted` in `specs/WrittenChain.antt` holds. Otherwise it is the first error of
 /// `specs.validate_chain`. Whether a certificate was revoked is not looked at.
@@ -299,15 +254,15 @@ pub fn validate_chain(
     anchors: &[Anchor],
     now: u64,
     server: ServerName,
-    most: usize,
+    policy: Policy,
 ) -> Result<(), ChainError>
-    ensures { result ≡ specs.validate_chain leaf.now intermediates.now anchors.now now server most }
-    ensures exact { (result ≡ Ok tt) ↔ specs.IsTrusted leaf.now intermediates.now anchors.now now server most }
+    ensures { result ≡ specs.validate_chain leaf.now intermediates.now anchors.now now server policy }
+    ensures exact { (result ≡ Ok tt) ↔ specs.IsTrusted leaf.now intermediates.now anchors.now now server policy }
 {
-    if intermediates.len() >= most {
+    if intermediates.len() >= policy.most {
         return Err(ChainError::TooLong);
     }
-    match check_leaf(leaf, now, server) {
+    match check_leaf(leaf, now, server, policy) {
         Ok(_) => {}
         Err(e) => return Err(e),
     }

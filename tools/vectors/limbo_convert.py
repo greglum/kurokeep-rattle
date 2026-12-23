@@ -2,6 +2,7 @@
 certificates.json. It needs the `cryptography` version that vectors/verify.py pins, for the verifier's verdicts.
 
     python3 tools/vectors/limbo_convert.py <limbo.json> <output folder>
+    python3 tools/vectors/limbo_convert.py --fields <output folder>       only fields.json, without the download
 
 The download is https://raw.githubusercontent.com/C2SP/x509-limbo/<COMMIT>/limbo.json. A case keeps the suite's
 field names; a certificate or a CRL is written as the hex of its DER, and `expect` repeats `expected_result`.
@@ -23,11 +24,12 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT / "vectors"))
 
-from verifiers.x509 import field_report, suite_verdict  # noqa: E402
+from verifiers.x509_suite import anchor_report, field_report, suite_verdict  # noqa: E402
 
 COMMIT = "815c1fbd1e84768bfb7d4b830f358a3e234a0901"
 SHA256 = "5251fb2c621b3d3e46fb2ed618ee4a93097751479eb2d234306d487d99fac540"
 RETRIEVED = "2026-12-22"
+FIELDS_READ = "2026-12-23"
 # The suite's "now", for the cases without a validation_time.
 NULL_TIME = "2026-12-22T00:00:00+00:00"
 FILES = {
@@ -102,30 +104,47 @@ def convert(name: str, cases: list[dict]) -> dict:
     return doc
 
 
-# Read by the crate, but `cryptography` cannot load the key: its point is not on the curve.
-NO_FIELDS = {"m-p384-key"}
+# Read by the crate, but not by `cryptography`: the point of the first is not on the curve, and the second has a
+# TeletexString with a byte that isn't ASCII.
+NO_FIELDS = {"m-p384-key", "f-teletex-text"}
+
+
+def version(der: str) -> int:
+    from cryptography import x509
+
+    return {x509.Version.v1: 1, x509.Version.v3: 3}[x509.load_der_x509_certificate(bytes.fromhex(der)).version]
 
 
 def fields() -> dict:
     """The fields of each certificate of certificates.json that is expected to be read, but those of
-    NO_FIELDS."""
+    NO_FIELDS. One that is an anchor, or is read as one, is also reported as an anchor."""
     source = json.loads((ROOT / "vectors/x509/certificates.json").read_text(encoding="utf-8"))
+    pool = source["certificates"]
     wanted: set[str] = set()
+    roots: set[str] = set()
     for case in source["cases"]:
-        if case["kind"] == "reading" and case["expect"] == "OK":
-            wanted.add(case["certificate"])
-        if case["kind"] == "chain" and case["expect"] == "OK":
-            wanted.update([case["leaf"], *case["intermediates"], *case["anchors"]])
+        if case["expect"] != "OK":
+            continue
+        if case["kind"] == "chain":
+            wanted.update([case["leaf"], *case["intermediates"]])
+            roots.update(case["anchors"])
+            wanted.update(label for label in case["anchors"] if version(pool[label]) == 3)
+        else:
+            (roots if case["kind"] == "root" else wanted).add(case["certificate"])
     cases = []
-    for label in source["certificates"]:
+    for label in pool:
+        der = bytes.fromhex(pool[label])
         if label in wanted - NO_FIELDS:
-            cases.append({"id": label, "expect": field_report(bytes.fromhex(source["certificates"][label]))})
+            cases.append({"id": label, "as": "certificate", "certificate": label, "expect": field_report(der)})
+        if label in roots - NO_FIELDS:
+            cases.append({"id": f"{label} as an anchor", "as": "anchor", "certificate": label, "expect": anchor_report(der)})
     return {
         "source": "The fields of the certificates of x509/certificates.json, as `cryptography` reads them",
         "url": "tools/vectors/limbo_convert.py",
-        "retrieved": RETRIEVED,
+        "retrieved": FIELDS_READ,
         "license": "The license of this repository",
-        "note": "Only certificates that an accepting case uses, without those whose key `cryptography` cannot load.",
+        "note": "Only certificates that an accepting case uses, without the two that `cryptography` cannot load. "
+        "`as` says which function reads it: `parse_certificate` or `parse_anchor`.",
         "cases": cases,
     }
 
@@ -136,6 +155,9 @@ def write(path: Path, doc: dict) -> None:
 
 
 def main() -> None:
+    if sys.argv[1] == "--fields":
+        write(Path(sys.argv[2]) / "fields.json", fields())
+        return
     download, out = Path(sys.argv[1]).read_bytes(), Path(sys.argv[2])
     found = hashlib.sha256(download).hexdigest()
     if found != SHA256:

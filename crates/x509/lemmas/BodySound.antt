@@ -7,8 +7,9 @@ from Rattle.x509.specs.Reading use
     Slice, algorithm_parts, and_then, integer, is_empty, octets, or_error, raw, read, ref, same_bytes, then, time, two_integers, whole
 from Rattle.x509.specs.Structure use
     body, ec_p256, ec_p384, ed25519_only, extensions_field, head, key_parts, known_key, names, parts, public_key,
-    rsa_encryption, validity, version
-from Rattle.x509.specs.Written use IsAlgorithm, IsCertificate, IsKey, IsKeyInfo, IsName, IsSequence, IsSigned, IsTime, IsValidity
+    root_extensions, rsa_encryption, tail, validity, version
+from Rattle.x509.specs.Written use
+    IsAlgorithm, IsCertificate, IsKey, IsKeyInfo, IsName, IsSequence, IsSigned, IsTail, IsTime, IsValidity, IsVersion
 from Rattle.x509.specs.Directory use name
 from Rattle.x509.specs.Lemmas.Directory use algorithm-sound, name-sound
 from Rattle.x509.specs.Lemmas.Elements use read-sound
@@ -150,31 +151,50 @@ names-sound input it h =
       (valid.0, issuer.0, valid.1, subject.0,
         issuer.1 ∙ ap (λ l. a.0.0.now ++ l) (valid.2 ∙ ap (λ l. encode_tlv 0x30 valid.0 ++ l) subject.1))
 
--- The version, the serial number, the AlgorithmIdentifier, and the rest.
-abbrev pub Head : List ℕ → (Slice × Slice × Slice) → Type 0
-Head signed it =
-  (content : List ℕ) × (signed ≡ encode_tlv 0x30 content) × (is_integer it.0.now ≡ true) × IsSequence it.1.now
-    × (content ≡ encode_tlv 0xA0 (encode_tlv 2 [ 2 ]) ++ (encode_tlv 2 it.0.now ++ (it.1.now ++ it.2.now)))
+pub version-sound : (root : Bool) (input : List ℕ) (it : Slice × Bool) → version root input ≡ Some it
+    → (mark : List ℕ) × IsVersion root it.1 mark × (input ≡ mark ++ it.0.now)
+unfolding version
+version-sound root input it h = go (starts_with input 0xA0) root refl h
+  where
+    go : (t asked : Bool) → root ≡ asked
+        → cond t (then (read 0xA0 input) (λ it. cond (same_bytes it.0.now [ 2, 1, 2 ]) (Some (it.1, true)) None))
+            (cond asked (Some (ref input, false)) None) ≡ Some it
+        → (mark : List ℕ) × IsVersion root it.1 mark × (input ≡ mark ++ it.0.now)
+    go true _ _ h =
+        let e = then_some (read 0xA0 input) _ it h in
+        let f = cond_some (same_bytes e.0.0.now [ 2, 1, 2 ]) (e.0.1, true) it e.2 in
+        let three : e.0.0.now ≡ encode_tlv 2 [ 2 ] = same_bytes_is e.0.0.now [ 2, 1, 2 ] f.0 in
+        subst (λ (it : Slice × Bool). (mark : List ℕ) × IsVersion root it.1 mark × (input ≡ mark ++ it.0.now)) f.1
+          (encode_tlv 0xA0 (encode_tlv 2 [ 2 ]), refl,
+            (read-sound 0xA0 input e.0 e.1).2 ∙ (λ i. encode_tlv 0xA0 (three i) ++ e.0.1.now))
+    go false true is h =
+        let same : ◌≡◌ {A = Slice × Bool} (ref input, false) it = cc only h in
+        subst (λ (it : Slice × Bool). (mark : List ℕ) × IsVersion root it.1 mark × (input ≡ mark ++ it.0.now)) same
+          ([], (is, refl), refl)
+    go false false _ h = absurd (cc only h)
 
-pub head-sound : (signed : List ℕ) (it : Slice × Slice × Slice) → head signed ≡ Ok it → Head signed it
-unfolding head version
-head-sound signed it h =
+-- The version, the serial number, the AlgorithmIdentifier, the rest, and whether the version is v3.
+abbrev pub Head : (root : Bool) → List ℕ → (Slice × Slice × Slice × Bool) → Type 0
+Head root signed it =
+  (content : List ℕ) × (mark : List ℕ) × (signed ≡ encode_tlv 0x30 content) × (is_integer it.0.now ≡ true)
+    × IsSequence it.1.now × IsVersion root it.3 mark
+    × (content ≡ mark ++ (encode_tlv 2 it.0.now ++ (it.1.now ++ it.2.now)))
+
+pub head-sound : (root : Bool) (signed : List ℕ) (it : Slice × Slice × Slice × Bool) → head root signed ≡ Ok it
+    → Head root signed it
+unfolding head
+head-sound root signed it h =
     let a = step_ok Malformed (whole 0x30 signed) _ it h in
-    let b = step_ok UnsupportedVersion (version a.0.now) _ it a.2 in
-    let c = step_ok Malformed (integer b.0.now) _ it b.2 in
+    let b = step_ok UnsupportedVersion (version root a.0.now) _ it a.2 in
+    let c = step_ok Malformed (integer b.0.0.now) _ it b.2 in
     let d = step_ok Malformed (raw 0x30 c.0.1.now) _ it c.2 in
-    let same : ◌≡◌ {A = Slice × Slice × Slice} (c.0.0, d.0.0, d.0.1) it = cc only d.2 in
-    let e = then_some (read 0xA0 a.0.now) _ b.0 b.1 in
-    let f = cond_some (same_bytes e.0.0.now [ 2, 1, 2 ]) e.0.1 b.0 e.2 in
-    let three : e.0.0.now ≡ encode_tlv 2 [ 2 ] = same_bytes_is e.0.0.now [ 2, 1, 2 ] f.0 in
-    let version3 : a.0.now ≡ encode_tlv 0xA0 (encode_tlv 2 [ 2 ]) ++ b.0.now =
-      (read-sound 0xA0 a.0.now e.0 e.1).2 ∙ (λ i. encode_tlv 0xA0 (three i) ++ (f.1 i).now) in
-    let serial = integer-sound b.0.now c.0 c.1 in
+    let same : ◌≡◌ {A = Slice × Slice × Slice × Bool} (c.0.0, d.0.0, d.0.1, b.0.1) it = cc only d.2 in
+    let mark = version-sound root a.0.now b.0 b.1 in
+    let serial = integer-sound b.0.0.now c.0 c.1 in
     let algorithm = raw-sound 0x30 c.0.1.now d.0 d.1 in
-    subst (Head signed) same
-      (a.0.now, whole-is 0x30 signed a.0 a.1, serial.0, (algorithm.0, algorithm.1),
-        version3 ∙ ap (λ l. encode_tlv 0xA0 (encode_tlv 2 [ 2 ]) ++ l)
-          (serial.1 ∙ ap (λ l. encode_tlv 2 c.0.0.now ++ l) algorithm.2))
+    subst (Head root signed) same
+      (a.0.now, mark.0, whole-is 0x30 signed a.0 a.1, serial.0, (algorithm.0, algorithm.1), mark.1,
+        mark.2 ∙ ap (λ l. mark.0 ++ l) (serial.1 ∙ ap (λ l. encode_tlv 2 c.0.0.now ++ l) algorithm.2))
 
 pub extensions_field-sound : (input : List ℕ) (it : Slice) → extensions_field input ≡ Some it
     → input ≡ encode_tlv 0xA3 (encode_tlv 0x30 it.now)
@@ -182,6 +202,34 @@ unfolding extensions_field
 extensions_field-sound input it h =
     let a = then_some (whole 0xA3 input) _ it h in
     whole-is 0xA3 input a.0 a.1 ∙ ap (encode_tlv 0xA3) (whole-is 0x30 a.0.now it a.2)
+
+pub tail-sound : (root third : Bool) (input : List ℕ) (it : Slice) → tail root third input ≡ Some it
+    → IsTail root third input it.now
+unfolding root_extensions
+tail-sound false third input it h = extensions_field-sound input it h
+tail-sound true third input it h = go (is_empty input) refl third refl h
+  where
+    go : (none : Bool) → is_empty input ≡ none → (asked : Bool) → third ≡ asked
+        → cond none (Some (ref input))
+            (cond asked (then (extensions_field input) (λ it. cond (is_empty it.now) None (Some it))) None) ≡ Some it
+        → IsTail true third input it.now
+    go true empty _ _ h =
+        let same : ref input ≡ it = cc only h in
+        let none = empty_is input empty in
+        inl (none, ap (λ (s : Slice). s.now) (sym same) ∙ none)
+    go false _ true is h =
+        let a = then_some (extensions_field input) _ it h in
+        last_one a.0 (is_empty a.0.now) refl (extensions_field-sound input a.0 a.1) a.2
+      where
+        last_one : (one : Slice) (none : Bool) → is_empty one.now ≡ none
+            → input ≡ encode_tlv 0xA3 (encode_tlv 0x30 one.now) → cond none None (Some one) ≡ Some it
+            → IsTail true third input it.now
+        last_one one true _ _ h = absurd (cc only h)
+        last_one one false some right h =
+            let same : one ≡ it = cc only h in
+            subst (λ (it : Slice). IsTail true third input it.now) same
+              (inr (is, (λ none. absurd (cc only (sym some ∙ ap is_empty none))), right))
+    go false _ false _ h = absurd (cc only h)
 
 -- The tbsCertificate, the AlgorithmIdentifier and the signature.
 abbrev pub Parts : List ℕ → (Slice × Slice × Slice) → Type 0
@@ -209,33 +257,31 @@ parts-sound input it h =
 
 -- ---- All of it
 
-pub body-sound : (input : List ℕ) (b : Body) → body input ≡ Ok b → IsCertificate input b
+pub body-sound : (root : Bool) (input : List ℕ) (b : Body) → body root input ≡ Ok b → IsCertificate root input b
 unfolding body
-body-sound input b h =
+body-sound root input b h =
     let one = step_ok Malformed (parts input) _ b h in
-    let two = and_then_ok (head one.0.0.now) _ b one.2 in
+    let two = and_then_ok (head root one.0.0.now) _ b one.2 in
     let three = cond_ok (same_bytes two.0.1.now one.0.1.now) _ AlgorithmMismatch b two.2 in
     let four = step_ok Malformed (names two.0.2.now) _ b three.1 in
     let five = and_then_ok (public_key four.0.4.now) _ b four.2 in
-    let six = step_ok Malformed (extensions_field five.0.1.now) _ b five.2 in
+    let six = step_ok Malformed (tail root two.0.3 five.0.1.now) _ b five.2 in
     let made : Body = record {
       signed = one.0.0; serial = two.0.0; algorithm = one.0.1; issuer = four.0.0; not_before = four.0.1;
       not_after = four.0.2; subject = four.0.3; key = five.0.0; raw_extensions = six.0; signature = one.0.2;
     } in
     let same : made ≡ b = cc only six.2 in
     let outer = parts-sound input one.0 one.1 in
-    let first = head-sound one.0.0.now two.0 two.1 in
+    let first = head-sound root one.0.0.now two.0 two.1 in
     let named = names-sound two.0.2.now four.0 four.1 in
     let key = public_key-sound four.0.4.now five.0 five.1 in
-    let extensions = extensions_field-sound five.0.1.now six.0 six.1 in
+    let extensions = tail-sound root two.0.3 five.0.1.now six.0 six.1 in
     let algorithm : two.0.1.now ≡ one.0.1.now = same_bytes_is two.0.1.now one.0.1.now three.0 in
     let rest : two.0.2.now
-          ≡ four.0.0.now ++ (encode_tlv 0x30 named.0 ++ (four.0.3.now ++ (encode_tlv 0x30 key.0
-            ++ encode_tlv 0xA3 (encode_tlv 0x30 six.0.now)))) =
-      named.4 ∙ ap (λ l. four.0.0.now ++ (encode_tlv 0x30 named.0 ++ (four.0.3.now ++ l)))
-        (key.2 ∙ ap (λ l. encode_tlv 0x30 key.0 ++ l) extensions) in
-    subst (IsCertificate input) same
+          ≡ four.0.0.now ++ (encode_tlv 0x30 named.0 ++ (four.0.3.now ++ (encode_tlv 0x30 key.0 ++ five.0.1.now))) =
+      named.4 ∙ ap (λ l. four.0.0.now ++ (encode_tlv 0x30 named.0 ++ (four.0.3.now ++ l))) key.2 in
+    subst (IsCertificate root input) same
       (outer.0, outer.1, outer.2, outer.3, outer.5,
-        (first.0, named.0, key.0, first.1,
-          first.4 ∙ (λ i. encode_tlv 0xA0 (encode_tlv 2 [ 2 ]) ++ (encode_tlv 2 two.0.0.now ++ (algorithm i ++ rest i))),
-          first.2, named.1, named.2, named.3, key.1))
+        (two.0.3, first.1, five.0.1.now, first.0, named.0, key.0, first.5, extensions, first.2,
+          first.6 ∙ (λ i. first.1 ++ (encode_tlv 2 two.0.0.now ++ (algorithm i ++ rest i))),
+          first.3, named.1, named.2, named.3, key.1))

@@ -1,15 +1,19 @@
 -- Extensions (RFC 5280, section 4.2), read one after the other. `WrittenExtensions.antt` says the same by
 -- writing.
 
-from Rattle.der.specs.Contents use all_ascii, is_named_bits
+from Rattle.der.specs.Contents use all_ascii, is_named_bits, is_object_identifier
 from Rattle.der.specs.Elements use starts_with
+from Rattle.x509.specs.Constraints use constraints
+from Rattle.x509.specs.Directory use is_name
 from Rattle.x509.specs.Lists use all
 from Rattle.x509.specs.Reading use
     Slice, and_then, element, identifier, is_empty, or_error, read, ref, same_bytes, then, whole
+from Rattle.x509.specs.Strings use all_visible
 from Rattle.x509.specs.Structure use body
 from Rattle.x509.types use
     BadExtension, BasicConstraints, Body, Certificate, Dns, DuplicateExtension, EmptyName, Error, Extension, Extensions, GeneralName,
     Ip, Other, UnknownCriticalExtension
+from RattleOwnership.References use RefValue
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, length, ltb, not, true, ℕ, ◌&&◌, ◌*◌, ◌+◌,
     ◌||◌, ◌∷◌
@@ -44,9 +48,13 @@ is_standard oid number = same_bytes oid [ 0x55, 0x1d, number ]
 
 -- The extensions that may be critical: basicConstraints, keyUsage, extKeyUsage and subjectAltName, which are read below,
 -- and nameConstraints, for which `validate_chain` refuses the certificate.
-abbrev pub is_recognized : List ℕ → Bool
-is_recognized oid =
+abbrev pub is_known : List ℕ → Bool
+is_known oid =
   is_standard oid 19 || (is_standard oid 15 || (is_standard oid 37 || (is_standard oid 17 || is_standard oid 30)))
+
+-- In a root, subjectKeyIdentifier and authorityKeyIdentifier may be too.
+abbrev pub is_recognized : (root : Bool) → List ℕ → Bool
+is_recognized root oid = is_known oid || (root && (is_standard oid 14 || is_standard oid 35))
 
 abbrev pub mentions : List Extension → List ℕ → Bool
 mentions [] oid = false
@@ -56,9 +64,9 @@ abbrev pub all_distinct : List Extension → Bool
 all_distinct [] = true
 all_distinct (x ∷ xs) = not (mentions xs x.oid.now) && all_distinct xs
 
-abbrev pub all_understood : List Extension → Bool
-all_understood [] = true
-all_understood (x ∷ xs) = (not x.critical || is_recognized x.oid.now) && all_understood xs
+abbrev pub all_understood : (root : Bool) → List Extension → Bool
+all_understood root [] = true
+all_understood root (x ∷ xs) = (not x.critical || is_recognized root x.oid.now) && all_understood root xs
 
 abbrev pub found : List Extension → ℕ → Option Slice
 found [] number = None
@@ -69,12 +77,12 @@ abbrev pub has_critical : List Extension → ℕ → Bool
 has_critical [] number = false
 has_critical (x ∷ xs) number = (is_standard x.oid.now number && x.critical) || has_critical xs number
 
-unfoldable pub usable : List ℕ → Result (List Extension) Error
-usable input =
+unfoldable pub usable : (root : Bool) → List ℕ → Result (List Extension) Error
+usable root input =
   and_then (or_error BadExtension (extension_list input)) (λ list.
     cond (eqb (length list) 0) (Err BadExtension)
       (cond (ltb 64 (length list)) (Err BadExtension)
-        (cond (all_distinct list) (cond (all_understood list) (Ok list) (Err UnknownCriticalExtension))
+        (cond (all_distinct list) (cond (all_understood root list) (Ok list) (Err UnknownCriticalExtension))
           (Err DuplicateExtension))))
 
 -- ---- What they say
@@ -118,19 +126,21 @@ unfoldable pub purposes : List ℕ → Option (List Slice)
 purposes value =
   then (whole 0x30 value) (λ content. cond (is_empty content.now) None (identifier_list content.now))
 
--- 4.2.1.6: otherName [0], rfc822Name [1], x400Address [3], directoryName [4], ediPartyName [5],
--- uniformResourceIdentifier [6] and registeredID [8].
-abbrev pub is_other_form : ℕ → Bool
-is_other_form tag =
-  eqb tag 0xA0 || (eqb tag 0x81 || (eqb tag 0xA3 || (eqb tag 0xA4 || (eqb tag 0xA5 || (eqb tag 0x86 || eqb tag 0x88)))))
+-- 4.2.1.6: rfc822Name [1] and uniformResourceIdentifier [6] are IA5String, directoryName [4] is a Name with its own tag, and
+-- registeredID [8] is an OBJECT IDENTIFIER. otherName [0], x400Address [3] and ediPartyName [5] aren't read.
+unfoldable pub is_other_form : (tag : ℕ) (value : List ℕ) → Bool
+is_other_form tag value =
+  cond (eqb tag 0x81 || eqb tag 0x86) (all_ascii value)
+    (cond (eqb tag 0xA4) (is_name value)
+      (cond (eqb tag 0x88) (is_object_identifier value) (eqb tag 0xA0 || (eqb tag 0xA3 || eqb tag 0xA5))))
 
 unfoldable pub general_name : List ℕ → Option (GeneralName × Slice)
 general_name input =
   then (element input) (λ it.
-    cond (eqb it.0 0x82) (cond (all_ascii it.1.now) (Some (Dns it.1, it.2)) None)
+    cond (eqb it.0 0x82) (cond (all_visible it.1.now) (Some (Dns it.1, it.2)) None)
       (cond (eqb it.0 0x87)
         (cond (eqb (length it.1.now) 4 || eqb (length it.1.now) 16) (Some (Ip it.1, it.2)) None)
-        (cond (is_other_form it.0) (Some (Other it.0 it.1, it.2)) None)))
+        (cond (is_other_form it.0 it.1.now) (Some (Other it.0 it.1, it.2)) None)))
 
 unfoldable pub name_list : List ℕ → Option (List GeneralName)
 name_list input = all general_name input
@@ -158,23 +168,36 @@ purposes_of list = optional purposes (found list 37)
 unfoldable pub names_of : List Extension → Option (Option (List GeneralName))
 names_of list = optional alternative_names (found list 17)
 
-unfoldable pub extensions : List ℕ → Result Extensions Error
-extensions input =
-  and_then (usable input) (λ list.
+unfoldable pub constraints_of : List Extension → Option (Option Slice)
+constraints_of list = optional constraints (found list 30)
+
+unfoldable pub extensions : (root : Bool) → List ℕ → Result Extensions Error
+extensions root input =
+  and_then (usable root input) (λ list.
     and_then (or_error BadExtension (basic_of list)) (λ basic.
       and_then (or_error BadExtension (usage_of list)) (λ key_usage.
         and_then (or_error BadExtension (purposes_of list)) (λ purposes.
           and_then (or_error BadExtension (names_of list)) (λ names.
-            Ok (record {
-              list = list;
-              basic = basic;
-              key_usage = key_usage;
-              purposes = purposes;
-              names = names;
-              name_constraints = found list 30;
-              authority_key = found list 35;
-              subject_key = found list 14;
-            }))))))
+            and_then (or_error BadExtension (constraints_of list)) (λ name_constraints.
+              Ok (record {
+                list = list;
+                basic = basic;
+                key_usage = key_usage;
+                purposes = purposes;
+                names = names;
+                name_constraints = name_constraints;
+                authority_key = found list 35;
+                subject_key = found list 14;
+              })))))))
+
+abbrev pub no_extensions : Extensions
+no_extensions = record {
+  list = []; basic = None; key_usage = None; purposes = None; names = None; name_constraints = None;
+  authority_key = None; subject_key = None; }
+
+-- Only a root may have none.
+unfoldable pub said : (root : Bool) → List ℕ → Result Extensions Error
+said root input = cond (root && is_empty input) (Ok no_extensions) (extensions root input)
 
 -- ---- The whole certificate
 
@@ -188,16 +211,24 @@ is_empty_name name = same_bytes name [ 0x30, 0 ]
 
 -- The issuer isn't empty (4.1.2.4). The subject may be if this isn't an authority, and if there is a critical
 -- subjectAltName (4.1.2.6 and 4.2.1.6).
-unfoldable pub has_names : Certificate → Bool
-has_names c =
-  cond (is_empty_name c.body.issuer.now) false
-    (cond (is_empty_name c.body.subject.now)
-      (cond (is_authority c.extensions.basic) false (has_critical c.extensions.list 17)) true)
+unfoldable pub has_names : Body → Extensions → Bool
+has_names b x =
+  cond (is_empty_name b.issuer.now) false
+    (cond (is_empty_name b.subject.now) (cond (is_authority x.basic) false (has_critical x.list 17)) true)
 
-abbrev pub if_named : Certificate → Result Certificate Error
-if_named c = cond (has_names c) (Ok c) (Err EmptyName)
+abbrev pub if_named : Body → Extensions → Result (Body × Extensions) Error
+if_named b x = cond (has_names b x) (Ok (b, x)) (Err EmptyName)
+
+-- The two parts of a certificate. `root` says that it is the one of a trust anchor.
+unfoldable pub read_parts : (root : Bool) → List ℕ → Result (Body × Extensions) Error
+read_parts root input =
+  and_then (body root input) (λ b. and_then (said root b.raw_extensions.now) (λ x. if_named b x))
 
 unfoldable pub certificate : List ℕ → Result Certificate Error
-certificate input =
-  and_then (body input) (λ b.
-    and_then (extensions b.raw_extensions.now) (λ x. if_named (record { body = b; extensions = x; })))
+certificate input = and_then (read_parts false input) (λ it. Ok (record { body = it.0; extensions = it.1; }))
+
+-- ---- What is lent
+
+abbrev pub lent : {A : Type 0} → Option (List A) → Option (RefValue (List A))
+lent None = None
+lent (Some list) = Some (record { now = list })

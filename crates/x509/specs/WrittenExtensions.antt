@@ -4,14 +4,17 @@
 
 from Rattle.der.specs.Contents use all_ascii, is_named_bits, is_object_identifier
 from Rattle.der.specs.Elements use encode_tlv
-from Rattle.x509.specs.Extensions use is_other_form
+from Rattle.x509.specs.Anchors use limited
+from Rattle.x509.specs.Constraints use IsConstraints
+from Rattle.x509.specs.Extensions use no_extensions
 from Rattle.x509.specs.Lists use Listed
 from Rattle.x509.specs.Reading use Slice
-from Rattle.x509.specs.Written use IsCertificate
+from Rattle.x509.specs.Strings use all_visible
+from Rattle.x509.specs.Written use IsCertificate, IsName
 from Rattle.x509.specs.WrittenNames use In
 from native.List use get_elem?
 from Rattle.x509.types use
-    BasicConstraints, Certificate, Dns, Extension, Extensions, GeneralName, Ip, Other
+    Anchor, BasicConstraints, Body, Certificate, Dns, Extension, Extensions, GeneralName, Ip, Other
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], false, length, true, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 
@@ -57,12 +60,22 @@ abbrev pub IsPurposes : List ℕ → List Slice → Type 0
 IsPurposes value list =
   (content : List ℕ) × (content ≢ []) × Listed IsPurpose content list × (value ≡ encode_tlv 0x30 content)
 
+-- The forms of a GeneralName that no server is looked for in, by their tags: rfc822Name and URI are IA5String, directoryName is
+-- a Name with its own tag, and registeredID is an OBJECT IDENTIFIER. otherName, x400Address and ediPartyName aren't read.
+abbrev pub IsOther : (tag : ℕ) (value : List ℕ) → Type 0
+IsOther tag value =
+  (((tag ≡ 0x81) ⊎ (tag ≡ 0x86)) × (all_ascii value ≡ true))
+    ⊎ ((tag ≡ 0xA4) × IsName value)
+    ⊎ ((tag ≡ 0x88) × (is_object_identifier value ≡ true))
+    ⊎ ((tag ≡ 0xA0) ⊎ (tag ≡ 0xA3) ⊎ (tag ≡ 0xA5))
+
 -- GeneralNames ::= SEQUENCE SIZE (1..MAX) OF GeneralName
+-- A dNSName has no control characters, and no 0 byte.
 abbrev pub IsGeneralName : List ℕ → GeneralName → Type 0
-IsGeneralName bytes (Dns name) = (all_ascii name.now ≡ true) × (bytes ≡ encode_tlv 0x82 name.now)
+IsGeneralName bytes (Dns name) = (all_visible name.now ≡ true) × (bytes ≡ encode_tlv 0x82 name.now)
 IsGeneralName bytes (Ip address) =
   ((length address.now ≡ 4) ⊎ (length address.now ≡ 16)) × (bytes ≡ encode_tlv 0x87 address.now)
-IsGeneralName bytes (Other tag value) = (is_other_form tag ≡ true) × (bytes ≡ encode_tlv tag value.now)
+IsGeneralName bytes (Other tag value) = IsOther tag value.now × (bytes ≡ encode_tlv tag value.now)
 
 abbrev pub IsNames : List ℕ → List GeneralName → Type 0
 IsNames value list =
@@ -82,9 +95,14 @@ AreDistinct list =
 abbrev pub IsKnown : List ℕ → Type 0
 IsKnown oid = (oid ≡ id_ce 19) ⊎ (oid ≡ id_ce 15) ⊎ (oid ≡ id_ce 37) ⊎ (oid ≡ id_ce 17) ⊎ (oid ≡ id_ce 30)
 
+-- The key identifiers. They may be critical in a root, and in no other certificate.
+abbrev pub IsKeyId : List ℕ → Type 0
+IsKeyId oid = (oid ≡ id_ce 14) ⊎ (oid ≡ id_ce 35)
+
 -- 4.2: each critical one is known.
-abbrev pub AreUnderstood : List Extension → Type 0
-AreUnderstood list = (x : Extension) → In x list → x.critical ≡ true → IsKnown x.oid.now
+abbrev pub AreUnderstood : (root : Bool) → List Extension → Type 0
+AreUnderstood root list =
+  (x : Extension) → In x list → x.critical ≡ true → IsKnown x.oid.now ⊎ ((root ≡ true) × IsKeyId x.oid.now)
 
 -- What is said about the extension with this number, which may be absent.
 abbrev pub Says : {A : Type 0} → (List ℕ → A → Type 0) → List Extension → (number : ℕ) → Option A → Type 0
@@ -96,18 +114,18 @@ abbrev pub IsUnread : List ℕ → Slice → Type 0
 IsUnread value it = it.now ≡ value
 
 -- Extensions ::= SEQUENCE SIZE (1..MAX) OF Extension, here with at most 64.
-abbrev pub IsExtensions : List ℕ → Extensions → Type 0
-IsExtensions input x =
+abbrev pub IsExtensions : (root : Bool) → List ℕ → Extensions → Type 0
+IsExtensions root input x =
   Listed IsExtension input x.list
     × (1 ≤ length x.list)
     × (length x.list ≤ 64)
     × AreDistinct x.list
-    × AreUnderstood x.list
+    × AreUnderstood root x.list
     × Says IsBasic x.list 19 x.basic
     × Says IsUsage x.list 15 x.key_usage
     × Says IsPurposes x.list 37 x.purposes
     × Says IsNames x.list 17 x.names
-    × Says IsUnread x.list 30 x.name_constraints
+    × Says IsConstraints x.list 30 x.name_constraints
     × Says IsUnread x.list 35 x.authority_key
     × Says IsUnread x.list 14 x.subject_key
 
@@ -120,12 +138,28 @@ IsAuthorityBy o = (basic : BasicConstraints) × (o ≡ Some basic) × (basic.ca 
 abbrev pub no_name : List ℕ
 no_name = encode_tlv 0x30 []
 
-abbrev pub HasNames : Certificate → Type 0
-HasNames c =
-  (c.body.issuer.now ≢ no_name)
-    × (c.body.subject.now ≡ no_name
-        → (IsAuthorityBy c.extensions.basic → ⊥)
-          × ((x : Extension) × In x c.extensions.list × (x.oid.now ≡ id_ce 17) × (x.critical ≡ true)))
+abbrev pub HasNames : Body → Extensions → Type 0
+HasNames b x =
+  (b.issuer.now ≢ no_name)
+    × (b.subject.now ≡ no_name
+        → (IsAuthorityBy x.basic → ⊥)
+          × ((it : Extension) × In it x.list × (it.oid.now ≡ id_ce 17) × (it.critical ≡ true)))
 
+abbrev pub IsWholeOf : List ℕ → Body → Extensions → Type 0
+IsWholeOf input b x = IsCertificate false input b × IsExtensions false b.raw_extensions.now x × HasNames b x
+
+-- What `parse_certificate` reads. Each `Certificate` is one for some input.
 abbrev pub IsWhole : List ℕ → Certificate → Type 0
-IsWhole input c = IsCertificate input c.body × IsExtensions c.body.raw_extensions.now c.extensions × HasNames c
+IsWhole input c = IsWholeOf input c.body c.extensions
+
+-- What `parse_anchor` reads: the certificate of an authority that is trusted. It may be of version 1, it may have no extensions,
+-- and its key identifiers may be critical. All other rules are those of `IsWhole`.
+abbrev pub IsRootOf : List ℕ → Body → Extensions → Type 0
+IsRootOf input b x =
+  IsCertificate true input b
+    × (((b.raw_extensions.now ≡ []) × (x ≡ no_extensions))
+      ⊎ ((b.raw_extensions.now ≢ []) × IsExtensions true b.raw_extensions.now x))
+    × HasNames b x
+
+abbrev pub IsRoot : List ℕ → Anchor → Type 0
+IsRoot input a = (b : Body) × (x : Extensions) × IsRootOf input b x × (a ≡ limited b x)

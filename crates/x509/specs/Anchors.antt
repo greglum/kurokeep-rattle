@@ -1,0 +1,82 @@
+-- Trust anchors (RFC 5280, section 6.1.1 (d)), as functions: they say which error comes first. `WrittenChain.antt` says when
+-- an anchor may be used, and `IsRoot` in `WrittenExtensions.antt` what `parse_anchor` reads.
+
+from Rattle.x509.specs.Algorithms use algorithm_of
+from Rattle.x509.specs.Extensions use read_parts
+from Rattle.x509.specs.Purposes use epoch, is_absent, is_for_servers, refusal, within
+from Rattle.x509.specs.Reading use Slice, and_then, same_bytes
+from Rattle.x509.specs.Signatures use is_signed_by
+from Rattle.x509.types use
+    Anchor, AnchorExpired, AnchorNotYetValid, AnchorPathTooLong, AnchorPurpose, BasicConstraints, Body, Certificate,
+    ChainError, ConstrainedAnchor, Error, Extensions, Limits, PublicKey, UntrustedRoot
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, false, leb, not, true, ℕ, ⊤, ◌&&◌, ◌+◌, ◌||◌, ◌∷◌
+
+abbrev pub bare_anchor : (name : Slice) → PublicKey → Anchor
+bare_anchor name key = record { name = name; key = key; limits = None; }
+
+abbrev pub path_len_of : Option BasicConstraints → Option ℕ
+path_len_of None = None
+path_len_of (Some basic) = basic.path_len
+
+-- The name, the key, and what the certificate says about their use.
+abbrev pub limited : Body → Extensions → Anchor
+limited b x = record {
+  name = b.subject;
+  key = b.key;
+  limits = Some (record {
+    not_before = b.not_before;
+    not_after = b.not_after;
+    for_servers = is_for_servers x.purposes;
+    path_len = path_len_of x.basic;
+    constrained = not (is_absent x.name_constraints);
+  });
+}
+
+abbrev pub anchor_of : Certificate → Anchor
+anchor_of c = limited c.body c.extensions
+
+unfoldable pub root_anchor : List ℕ → Result Anchor Error
+root_anchor input = and_then (read_parts true input) (λ it. Ok (limited it.0 it.1))
+
+-- Whether an anchor may be used at this time, with `below` certificates between it and the leaf.
+abbrev pub check_limits : Option Limits → (now below : ℕ) → Result ⊤ ChainError
+check_limits None now below = Ok tt
+check_limits (Some limits) now below =
+  cond (leb limits.not_before (now + epoch))
+    (cond (leb (now + epoch) limits.not_after)
+      (cond limits.constrained (Err ConstrainedAnchor)
+        (cond limits.for_servers (cond (within limits.path_len below) (Ok tt) (Err AnchorPathTooLong)) (Err AnchorPurpose)))
+      (Err AnchorExpired))
+    (Err AnchorNotYetValid)
+
+abbrev pub is_ok : Result ⊤ ChainError → Bool
+is_ok (Ok _) = true
+is_ok (Err _) = false
+
+unfoldable pub is_from : Anchor → Certificate → Bool
+is_from anchor top = same_bytes anchor.name.now top.body.issuer.now && is_signed_by top anchor.key
+
+-- An anchor that may not be used doesn't count.
+abbrev pub any_anchor : List Anchor → Certificate → (now below : ℕ) → Bool
+any_anchor [] top now below = false
+any_anchor (anchor ∷ rest) top now below =
+  (is_ok (check_limits anchor.limits now below) && is_from anchor top) || any_anchor rest top now below
+
+abbrev pub error_in : Result ⊤ ChainError → Option ChainError
+error_in (Ok _) = None
+error_in (Err e) = Some e
+
+-- What is wrong with the first anchor that signed the certificate.
+abbrev pub first_limit : List Anchor → Certificate → (now below : ℕ) → Option ChainError
+first_limit [] top now below = None
+first_limit (anchor ∷ rest) top now below =
+  cond (is_from anchor top) (error_in (check_limits anchor.limits now below)) (first_limit rest top now below)
+
+abbrev pub or_untrusted : Option ChainError → Certificate → Result ⊤ ChainError
+or_untrusted (Some e) top = Err e
+or_untrusted None top = Err (refusal (algorithm_of top.body.algorithm.now) UntrustedRoot)
+
+unfoldable pub check_top : Certificate → List Anchor → (now below : ℕ) → Result ⊤ ChainError
+check_top top anchors now below =
+  cond (any_anchor anchors top now below) (Ok tt) (or_untrusted (first_limit anchors top now below) top)

@@ -4,16 +4,19 @@
 -- definition here reads like the ASN.1 of the RFC. `lemmas/BodyWritten.antt` proves that `body` in
 -- `Structure.antt` gives `Ok b` exactly if `IsCertificate input b`.
 
-from Rattle.der.specs.Contents use is_integer, is_magnitude, is_object_identifier, unsigned_content
-from Rattle.der.specs.Elements use Element, encode_tlv, starts_with
+from Rattle.der.specs.Contents use
+    IsUtf8, all_ascii, all_printable, is_integer, is_magnitude, is_object_identifier, unsigned_content
+from Rattle.der.specs.Elements use Element, Tlv, encode_tlv, starts_with
 from Rattle.der.specs.Time use GeneralizedTime, UtcTime
-from Rattle.der.specs.Ordering use SetOf
+from Rattle.der.specs.Ordering use AllElements, SetOf, joined
 from Rattle.x509.specs.Lists use Listed
 from Rattle.x509.specs.Reading use Slice
 from Rattle.x509.specs.Structure use ec_p256, ec_p384, ed25519_only, rsa_encryption
+from Rattle.x509.specs.Strings use all_numeric, is_bmp
 from Rattle.x509.types use Body, Ed25519, P256, P384, PublicKey, Rsa
 from RattleGenerated.Prelude use
-    Bool, List, [], length, true, ℕ, ◌++◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+    Bool, List, Option, Some, [], false, length, true, ℕ, ◌%◌, ◌++◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.List use get_elem?
 
 -- An element with the tag of SEQUENCE.
 abbrev pub IsSequence : List ℕ → Type 0
@@ -26,23 +29,44 @@ IsAlgorithm bytes =
     × (is_object_identifier oid ≡ true) × ((parameters ≡ []) ⊎ Element parameters)
     × (bytes ≡ encode_tlv 0x30 (encode_tlv 6 oid ++ parameters))
 
+-- The value of an attribute isn't empty, and a string has only the characters of its type: UTF8String (0x0C), PrintableString
+-- (0x13), IA5String (0x16), NumericString (0x12), BMPString (0x1E) and UniversalString (0x1C). Nothing is asked of a
+-- TeletexString (0x14), whose alphabet nobody agrees on, or of a value of another type.
+abbrev pub IsValue : (tag : ℕ) (text : List ℕ) → Type 0
+IsValue tag text =
+  (text ≢ [])
+    × (tag ≡ 0x0C → IsUtf8 text)
+    × (tag ≡ 0x13 → all_printable text ≡ true)
+    × (tag ≡ 0x16 → all_ascii text ≡ true)
+    × (tag ≡ 0x12 → all_numeric text ≡ true)
+    × (tag ≡ 0x1E → is_bmp text ≡ true)
+    × (tag ≡ 0x1C → length text % 4 ≡ 0)
+
 -- AttributeTypeAndValue ::= SEQUENCE { type OBJECT IDENTIFIER, value ANY DEFINED BY type }
 abbrev pub IsAttribute : (bytes : List ℕ) (kind : Slice) → Type 0
 IsAttribute bytes kind =
-  (value : List ℕ)
-    × (is_object_identifier kind.now ≡ true) × Element value
-    × (bytes ≡ encode_tlv 0x30 (encode_tlv 6 kind.now ++ value))
+  (tag : ℕ) × (text : List ℕ)
+    × (is_object_identifier kind.now ≡ true) × Tlv (encode_tlv tag text) tag text [] × IsValue tag text
+    × (bytes ≡ encode_tlv 0x30 (encode_tlv 6 kind.now ++ encode_tlv tag text))
 
--- RelativeDistinguishedName ::= SET SIZE (1..MAX) OF AttributeTypeAndValue
+-- The elements of a SET OF, no two of which are the same.
+abbrev pub AreApart : List ℕ → Type 0
+AreApart content =
+  (elements : List (List ℕ))
+    × AllElements elements × (content ≡ joined elements)
+    × ((i j : ℕ) (one : List ℕ) → get_elem? elements i ≡ Some one → get_elem? elements j ≡ Some one → i ≡ j)
+
+-- RelativeDistinguishedName ::= SET SIZE (1..MAX) OF AttributeTypeAndValue. A set has nothing twice.
 abbrev pub IsRelative : (bytes : List ℕ) (content : Slice) → Type 0
 IsRelative bytes content =
   SetOf content.now
+    × AreApart content.now
     × (content.now ≢ [])
     × ((kinds : List Slice) × Listed IsAttribute content.now kinds)
     × (bytes ≡ encode_tlv 0x31 content.now)
 
 -- Name ::= CHOICE { rdnSequence SEQUENCE OF RelativeDistinguishedName }. It may be empty here. What the attributes say
--- isn't looked at: names are only compared byte for byte.
+-- isn't looked at apart from their characters: names are only compared byte for byte.
 abbrev pub IsName : List ℕ → Type 0
 IsName bytes =
   (content : List ℕ) × ((parts : List Slice) × Listed IsRelative content parts) × (bytes ≡ encode_tlv 0x30 content)
@@ -81,22 +105,39 @@ IsKeyInfo content key =
   (algorithm : List ℕ) × (bits : List ℕ)
     × (content ≡ algorithm ++ encode_tlv 3 (0 ∷ bits)) × IsSequence algorithm × IsKey algorithm bits key
 
+-- The version, which is v3 (4.1.2.1). Only a root may be of version 1. That is the default, so nothing is written.
+abbrev pub IsVersion : (root third : Bool) (bytes : List ℕ) → Type 0
+IsVersion root true bytes = bytes ≡ encode_tlv 0xA0 (encode_tlv 2 [ 2 ])
+IsVersion root false bytes = (root ≡ true) × (bytes ≡ [])
+
+-- The field of extensions (4.1.2.9), around the elements of its SEQUENCE. Only a root may be without, and of version 1 it has
+-- to be. Then the elements are the empty string.
+abbrev pub IsTail : (root third : Bool) (bytes extensions : List ℕ) → Type 0
+IsTail false third bytes extensions = bytes ≡ encode_tlv 0xA3 (encode_tlv 0x30 extensions)
+IsTail true third bytes extensions =
+  ((bytes ≡ []) × (extensions ≡ []))
+    ⊎ ((third ≡ true) × (extensions ≢ []) × (bytes ≡ encode_tlv 0xA3 (encode_tlv 0x30 extensions)))
+
 -- TBSCertificate ::= SEQUENCE {
 --   version [0] v3, serialNumber INTEGER, signature AlgorithmIdentifier, issuer Name, validity Validity,
 --   subject Name, subjectPublicKeyInfo SubjectPublicKeyInfo, extensions [3] SEQUENCE OF Extension }
-abbrev pub IsSigned : List ℕ → Body → Type 0
-IsSigned bytes b =
-  (content : List ℕ) × (validity : List ℕ) × (info : List ℕ)
+-- `root` says that it is the one of a trust anchor. For all others it is `false`.
+abbrev pub IsSigned : (root : Bool) → List ℕ → Body → Type 0
+IsSigned root bytes b =
+  (third : Bool) × (version : List ℕ) × (tail : List ℕ)
+    × (content : List ℕ) × (validity : List ℕ) × (info : List ℕ)
+    × IsVersion root third version
+    × IsTail root third tail b.raw_extensions.now
     × (bytes ≡ encode_tlv 0x30 content)
     × (content
-        ≡ encode_tlv 0xA0 (encode_tlv 2 [ 2 ])
+        ≡ version
           ++ (encode_tlv 2 b.serial.now
           ++ (b.algorithm.now
           ++ (b.issuer.now
           ++ (encode_tlv 0x30 validity
           ++ (b.subject.now
           ++ (encode_tlv 0x30 info
-          ++ encode_tlv 0xA3 (encode_tlv 0x30 b.raw_extensions.now))))))))
+          ++ tail)))))))
     × (is_integer b.serial.now ≡ true)
     × IsName b.issuer.now
     × IsValidity validity b.not_before b.not_after
@@ -108,11 +149,11 @@ IsSigned bytes b =
 --
 -- `b.algorithm` stands here and in the TBSCertificate, so both are the same (4.1.1.2). The contents have
 -- less than 2^24 bytes, which is a limit of the der crate.
-abbrev pub IsCertificate : List ℕ → Body → Type 0
-IsCertificate input b =
+abbrev pub IsCertificate : (root : Bool) → List ℕ → Body → Type 0
+IsCertificate root input b =
   (content : List ℕ)
     × (length content < 16777216)
     × (input ≡ encode_tlv 0x30 content)
     × (content ≡ b.signed.now ++ (b.algorithm.now ++ encode_tlv 3 (0 ∷ b.signature.now)))
     × IsAlgorithm b.algorithm.now
-    × IsSigned b.signed.now b
+    × IsSigned root b.signed.now b

@@ -2,10 +2,13 @@
 
 #![targets("x86_64-linux")]
 
+mod access;
 mod algorithm;
+mod anchor;
 mod body;
 mod certificate;
 mod chain;
+mod constraints;
 mod directory;
 mod extension;
 mod extensions;
@@ -17,10 +20,12 @@ mod names;
 mod pss;
 mod read;
 mod signature;
+mod strings;
 
 pub use algorithm::signature_algorithm;
+pub use anchor::{anchor_of, bare_anchor, parse_anchor};
 pub use certificate::parse_certificate;
-pub use chain::{USUAL_LENGTH, anchor_of, validate_chain};
+pub use chain::{USUAL_LENGTH, public_policy, validate_chain};
 pub use names::{is_host_name, matches_dns_name, matches_ip_address};
 pub use signature::verify_signed_by;
 
@@ -39,28 +44,20 @@ pub enum PublicKey<'a> {
     Ed25519 { key: &'a [u8] },
 }
 
-/// What a certificate says apart from its extensions. The slices are parts of the input.
+/// What a certificate says apart from its extensions. The slices are parts of the input. The fields are read with the
+/// functions of the same names, in src/access.rt.
 #[derive(Copy, Clone)]
 pub struct Body<'a> {
-    /// The tbsCertificate with its tag and its length, as received: the bytes that are signed.
-    pub signed: &'a [u8],
-    /// The bytes of the INTEGER in two's complement.
-    pub serial: &'a [u8],
-    /// The AlgorithmIdentifier of the signature with its tag and its length.
-    pub algorithm: &'a [u8],
-    /// The Name with its tag and its length. It isn't empty.
-    pub issuer: &'a [u8],
-    /// In seconds since the start of the year 0, as the der crate counts. Take away `der::UNIX_EPOCH` to
-    /// count from 1970.
-    pub not_before: u64,
-    pub not_after: u64,
-    /// The Name with its tag and its length. It is only empty (`30 00`) if the certificate isn't one of an authority
-    /// and has a critical subjectAltName.
-    pub subject: &'a [u8],
-    pub key: PublicKey<'a>,
-    /// The elements of the SEQUENCE of extensions.
-    pub raw_extensions: &'a [u8],
-    pub signature: &'a [u8],
+    signed: &'a [u8],
+    serial: &'a [u8],
+    algorithm: &'a [u8],
+    issuer: &'a [u8],
+    not_before: u64,
+    not_after: u64,
+    subject: &'a [u8],
+    key: PublicKey<'a>,
+    raw_extensions: &'a [u8],
+    signature: &'a [u8],
 }
 
 /// One extension. The slices are parts of the input.
@@ -83,38 +80,37 @@ pub struct BasicConstraints {
 /// RFC 5280, section 4.2.1.6.
 #[derive(Copy, Clone)]
 pub enum GeneralName<'a> {
-    /// dNSName: ASCII bytes, as they are written. Nothing here checks that they are a host name.
+    /// dNSName: ASCII without control characters, as it is written. Nothing here checks that it is a host name.
     Dns { name: &'a [u8] },
     /// iPAddress: 4 or 16 bytes.
     Ip { address: &'a [u8] },
-    /// Another form, with its tag. It is never matched.
+    /// Another form, with its tag. It is never matched. rfc822Name (0x81) and URI (0x86) are ASCII, directoryName (0xA4)
+    /// holds a Name, and registeredID (0x88) an OBJECT IDENTIFIER. What otherName, x400Address and ediPartyName hold
+    /// isn't looked at.
     Other { tag: u8, value: &'a [u8] },
 }
 
-/// What the extensions of a certificate say. `None` means that the extension is absent.
+/// What the extensions of a certificate say. The fields are read with the functions of the same names, in
+/// src/access.rt. `None` means that the extension is absent.
 #[derive(Drop)]
 pub struct Extensions<'a> {
-    /// All of them, in their order. No two have the same OBJECT IDENTIFIER, and each critical one is read here.
-    pub list: Vec<Extension<'a>>,
-    pub basic: Option<BasicConstraints>,
-    /// Bit 0 of the RFC, digitalSignature, is 0x8000, and keyCertSign is 0x0400.
-    pub key_usage: Option<u16>,
-    /// The contents of the OBJECT IDENTIFIERs of extendedKeyUsage.
-    pub purposes: Option<Vec<&'a [u8]>>,
-    pub names: Option<Vec<GeneralName<'a>>>,
-    /// nameConstraints: the bytes inside the OCTET STRING, unread. `validate_chain` refuses each certificate on the way
-    /// to the anchor that has them, critical or not.
-    pub name_constraints: Option<&'a [u8]>,
-    /// authorityKeyIdentifier and subjectKeyIdentifier: the same, unread. They aren't critical.
-    pub authority_key: Option<&'a [u8]>,
-    pub subject_key: Option<&'a [u8]>,
+    list: Vec<Extension<'a>>,
+    basic: Option<BasicConstraints>,
+    key_usage: Option<u16>,
+    purposes: Option<Vec<&'a [u8]>>,
+    names: Option<Vec<GeneralName<'a>>>,
+    name_constraints: Option<&'a [u8]>,
+    authority_key: Option<&'a [u8]>,
+    subject_key: Option<&'a [u8]>,
 }
 
-/// A certificate of version 3.
+/// A certificate of version 3. Only `parse_certificate` makes one, and `whole` says so: there is an input that is the
+/// encoding of this certificate. It is proved where the value is made, and nothing can change it later.
 #[derive(Drop)]
 pub struct Certificate<'a> {
-    pub body: Body<'a>,
-    pub extensions: Extensions<'a>,
+    body: Body<'a>,
+    extensions: Extensions<'a>,
+    pub ghost whole: { (input : List ℕ) × specs.IsWholeOf input body extensions },
 }
 
 /// The server that a certificate should be for.
@@ -171,15 +167,56 @@ pub enum Error {
     UnsupportedParameters,
 }
 
-/// A name and a key that are trusted for signing certificates (RFC 5280, section 6.1.1 (d)).
+/// A name and a key that are trusted for signing certificates (RFC 5280, section 6.1.1 (d)), and for how long and for
+/// what. `anchor_of` and `parse_anchor` make one from a certificate, and `bare_anchor` from a name and a key.
 #[derive(Copy, Clone)]
 pub struct Anchor<'a> {
     /// The Name with its tag and its length.
     pub name: &'a [u8],
     pub key: PublicKey<'a>,
+    /// What the certificate of the authority said. `None` means that the anchor was no certificate, only a name and a
+    /// key: then it is trusted at any time and for everything.
+    pub limits: Option<Limits>,
+}
+
+/// What the certificate of a trust anchor says about its use.
+#[derive(Copy, Clone)]
+pub struct Limits {
+    /// In seconds since the start of the year 0, as in `Body`.
+    pub not_before: u64,
+    pub not_after: u64,
+    /// Whether it may be used for servers: extKeyUsage has serverAuth, or is absent.
+    pub for_servers: bool,
+    /// pathLenConstraint: how many certificates may be between the anchor and the leaf, without the self-issued ones.
+    pub path_len: Option<u8>,
     /// Whether the authority is only trusted for some names, because its certificate has nameConstraints. They aren't
-    /// read here, so no chain that ends at this anchor is accepted.
+    /// processed here, so no chain that ends at this anchor is accepted.
     pub constrained: bool,
+}
+
+/// What the certificate of a server has to say about its purpose.
+#[derive(Copy, Clone)]
+pub enum LeafPurpose {
+    /// It has an extKeyUsage with serverAuth. The authorities of the public web have to write one, and a public TLS client
+    /// asks for it.
+    Required,
+    /// If it has an extKeyUsage, serverAuth is in it. This is for private authorities that leave the extension out.
+    IfPresent,
+}
+
+/// What the caller asks of a chain apart from the time and the server. `public_policy` makes the one for the public web.
+#[derive(Copy, Clone)]
+pub struct Policy<'a> {
+    pub purpose: LeafPurpose,
+    /// Whether a dNSName with a wildcard counts at all.
+    pub wildcards: bool,
+    /// Host names under which anybody can get a name, such as `co.uk`. A wildcard right below one of them doesn't count:
+    /// `*.co.uk` is for no server if `co.uk` is here. The case of ASCII letters doesn't matter. This crate has no such list,
+    /// so an empty one means that nothing is checked. The rules of the Public Suffix List with a `*` or a `!` in them have
+    /// no meaning here.
+    pub suffixes: &'a [&'a [u8]],
+    /// How many certificates there may be, with the leaf.
+    pub most: usize,
 }
 
 /// Why a chain was refused.
@@ -191,7 +228,7 @@ pub enum ChainError {
     NotYetValid,
     /// The time is after notAfter of a certificate.
     Expired,
-    /// A certificate has nameConstraints, which aren't read here.
+    /// A certificate has nameConstraints, which aren't processed here.
     NameConstraints,
     /// The certificate of the server is one of a certification authority.
     LeafIsAuthority,
@@ -216,10 +253,18 @@ pub enum ChainError {
     UnsupportedParameters,
     /// The key of the next certificate didn't sign this one.
     BadSignature,
-    /// The trust anchor that signed the last certificate has nameConstraints, which aren't read here.
+    /// The trust anchor that signed the last certificate has nameConstraints, which aren't processed here.
     ConstrainedAnchor,
     /// No trust anchor signed the last certificate or one below it.
     UntrustedRoot,
+    /// The time is before notBefore of the trust anchor that signed the last certificate.
+    AnchorNotYetValid,
+    /// The time is after notAfter of that trust anchor.
+    AnchorExpired,
+    /// extKeyUsage of that trust anchor doesn't allow servers.
+    AnchorPurpose,
+    /// There are more certificates below that trust anchor than its pathLenConstraint allows.
+    AnchorPathTooLong,
 }
 
 #[cfg(test)]

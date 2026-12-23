@@ -31,9 +31,9 @@ def strict_chains(folder: Path, pool: dict[str, bytes]) -> list[dict]:
     ca = [basic(), CERTIFIES]
     constraint = seq(tlv(0xA0, seq(tlv(0x82, b"example.com"))))
 
-    def case(ident, leaf, middle, expect, why, anchors=("s-root",), now=NOW, most=8):
+    def case(ident, leaf, middle, expect, why, anchors=("s-root",), now=NOW, most=8, **asked):
         out.append(dict(id=ident, kind="chain", why=why, leaf=leaf, intermediates=list(middle), anchors=list(anchors),
-                        now=now, most=most, expect=expect, host=HOST))
+                        now=now, most=most, policy=policy(**asked), expect=expect, host=HOST))
 
     def add(label, issuer, signer, subject, info, extensions, **change) -> str:
         change.setdefault("serial", integer(bytes([1 + len(pool)])))
@@ -73,7 +73,7 @@ def strict_chains(folder: Path, pool: dict[str, bytes]) -> list[dict]:
     case("no_intermediate_needed", "direct", [], "OK", "The anchor signed the certificate of the server.")
     case("more_than_needed", "direct", ["s-int"], "OK", "What the server sends above that isn't looked at.")
     old = add("s-root-old", "s root", root, "s root", root.info, [SIGNS], start=utc("200101000000Z"), end=utc("210101000000Z"))
-    case("anchor_expired", "s-leaf", ["s-int"], "OK", "An anchor is a name and a key.", [old])
+    case("anchor_expired", "s-leaf", ["s-int"], "AnchorExpired", "The only anchor ended.", [old])
     case("expired_root_sent", "s-leaf", ["s-int", old], "OK", "The root of the server ended, and the anchor is the same.")
     cross = add("s-root-cross", "s other", other, "s root", root.info, ca, **AS_LONG)
     far = add("s-far", "s other", other, "s other", other.info, ca, **AS_LONG)
@@ -81,7 +81,8 @@ def strict_chains(folder: Path, pool: dict[str, bytes]) -> list[dict]:
     case("cross_signed_used", "s-leaf", ["s-int", cross], "OK", "Only that other root is trusted.", [far])
     case("anchor_is_intermediate", "s-leaf", ["s-int"], "OK", "The intermediate certificate is trusted itself.", ["s-int"])
     ended = add("s-int-old", "s root", root, "s int", middle.info, ca, start=utc("200101000000Z"), end=utc("210101000000Z"))
-    case("anchor_is_intermediate_expired", "s-leaf", [ended], "OK", "The same, with one that ended.", [ended])
+    case("anchor_is_intermediate_expired", "s-leaf", [ended], "Expired", "The same, with one that ended. The server sent it too.", [ended])
+    case("anchor_is_intermediate_expired_alone", "s-leaf", [], "AnchorExpired", "The server didn't send it.", [ended])
     case("anchor_is_leaf", "s-leaf", [], "UntrustedRoot", "Its own key didn't sign it.", ["s-leaf"])
     own = add("own", "s leaf", leaf, "s leaf", leaf.info, good)
     case("anchor_is_self_signed_leaf", own, [], "OK", "Its own key signed it.", [own])
@@ -302,8 +303,9 @@ def readings(folder: Path, pool: dict[str, bytes]) -> list[dict]:
     case("leap_day", "OK", "2028 has one.", start=utc("280229000000Z"))
 
     # GeneralName (section 4.2.1.6).
-    for tag in (0xA0, 0xA3, 0xA4, 0xA5, 0x88):
-        case(f"name_tag_{tag:x}", "OK", "A form that is never matched.", [ext(17, seq(tlv(tag, NULL)))])
+    for tag, expect in [(0xA0, "OK"), (0xA3, "OK"), (0xA4, "BadExtension"), (0xA5, "OK"), (0x88, "OK")]:
+        why = "A form that is never matched." if expect == "OK" else "A directoryName without a Name."
+        case(f"name_tag_{tag:x}", expect, why, [ext(17, seq(tlv(tag, NULL)))])
     for tag in (0x80, 0xA1, 0xA2, 0x83, 0x84, 0xA7, 0x89, 0x02):
         case(f"name_tag_{tag:x}", "BadExtension", "GeneralName has no such tag.", [ext(17, seq(tlv(tag, b"\x01\x00")))])
     for size in (0, 3, 8, 15, 17, 32):

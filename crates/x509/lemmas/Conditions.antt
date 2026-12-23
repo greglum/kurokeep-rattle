@@ -1,25 +1,27 @@
 -- What is asked of one certificate of a chain: the functions of `Chain.antt` accept just what `WrittenChain.antt` says.
 
 from Rattle.x509.specs.Chain use
-    check_authority, check_dates, check_leaf, epoch, is_absent, is_for_servers, lists, path_fits, server_auth,
-    usage_allows, usage_sets
+    check_authority, check_dates, check_leaf, path_fits, usage_allows, usage_sets
 from Rattle.x509.specs.Extensions use is_authority
 from Rattle.x509.specs.Keys use is_good_key
 from Rattle.x509.specs.Names use matches
+from Rattle.x509.specs.Purposes use epoch, has_purpose, is_absent, is_for_servers, lists, server_auth
 from Rattle.x509.specs.Reading use Slice, and_then, same_bytes
-from Rattle.x509.specs.WrittenChain use Allows, IsAuthority, IsCurrent, IsFor, IsLeaf, IsMeantFor, Omits
+from Rattle.x509.specs.WrittenChain use
+    Allows, IsAuthority, IsCurrent, IsFor, IsLeaf, IsMeantBy, IsMeantFor, Omits
 from Rattle.x509.specs.WrittenNames use In
 from Rattle.x509.specs.Lemmas.ExtensionsExact use authority-by, authority-yes
 from Rattle.x509.specs.Lemmas.Extension use cond_no
 from Rattle.x509.specs.Lemmas.Keys use good_key-exact
-from Rattle.x509.specs.Lemmas.Matching use dns-exact, ip-exact
-from Rattle.x509.specs.Lemmas.Names use or_left, or_right, or_true
+from Rattle.x509.specs.Lemmas.Matching use ip-exact, named-exact
 from Rattle.x509.specs.Lemmas.PathLength use FitsOne, fits_one-sound, fits_one-written
 from Rattle.x509.specs.Lemmas.Steps use
-    and_then_is, and_then_ok, at_most_is, at_most_yes, cond_ok, cond_yes, equal_number, equal_yes, same_bytes_is, same_bytes_yes
+    and_then_is, and_then_ok, at_most_is, at_most_yes, cond_ok, cond_yes, equal_number, equal_yes, or_left, or_right,
+    or_true, same_bytes_is, same_bytes_yes
 from Rattle.x509.types use
-    Address, BadKey, BasicConstraints, Certificate, ChainError, Expired, Host, LeafIsAuthority, NameConstraints,
-    NotAuthority, NotYetValid, PathTooLong, ServerName, WrongName, WrongPurpose, WrongUsage
+    Address, BadKey, BasicConstraints, Certificate, ChainError, Expired, Host, IfPresent, LeafIsAuthority, LeafPurpose,
+    NameConstraints,
+    NotAuthority, NotYetValid, PathTooLong, Policy, Required, ServerName, WrongName, WrongPurpose, WrongUsage
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -99,13 +101,24 @@ servers-written : (o : Option (List Slice)) → IsMeantFor o server_auth → is_
 servers-written None h = refl
 servers-written (Some list) h = lists-written list server_auth (h list refl)
 
+purpose-sound : (asked : LeafPurpose) (o : Option (List Slice)) → has_purpose asked o ≡ true → IsMeantBy asked o server_auth
+purpose-sound Required None h = absurd (cc only h)
+purpose-sound Required (Some list) h = (list, refl, lists-sound list server_auth h)
+purpose-sound IfPresent None h = servers-sound None refl
+purpose-sound IfPresent (Some list) h = servers-sound (Some list) h
+
+purpose-written : (asked : LeafPurpose) (o : Option (List Slice)) → IsMeantBy asked o server_auth → has_purpose asked o ≡ true
+purpose-written Required o (list, is, right) = ap (has_purpose Required) is ∙ lists-written list server_auth right
+purpose-written IfPresent None h = refl
+purpose-written IfPresent (Some list) h = servers-written (Some list) h
+
 absent-is : (o : Option Slice) → is_absent o ≡ true → o ≡ None
 absent-is None h = refl
 absent-is (Some _) h = absurd (cc only h)
 
-for-exact : (c : Certificate) (server : ServerName) → (matches c server ≡ true) ↔ IsFor c server
-for-exact c (Host name) = dns-exact c name.now
-for-exact c (Address bytes) = ip-exact c bytes.now
+for-exact : (policy : Policy) (c : Certificate) (server : ServerName) → (matches policy c server ≡ true) ↔ IsFor policy c server
+for-exact policy c (Host name) = named-exact policy c name.now
+for-exact policy c (Address bytes) = ip-exact c bytes.now
 
 false_or_true : (b : Bool) → (b ≡ true → ⊥) → b ≡ false
 false_or_true true h = absurd (h refl)
@@ -122,35 +135,37 @@ cond_past false e r a h = (refl, h)
 
 -- ---- The certificate of the server
 
-pub leaf-sound : (leaf : Certificate) (now : ℕ) (server : ServerName) → check_leaf leaf now server ≡ Ok tt
-    → IsLeaf leaf now server
+pub leaf-sound : (leaf : Certificate) (now : ℕ) (server : ServerName) (policy : Policy)
+    → check_leaf leaf now server policy ≡ Ok tt → IsLeaf leaf now server policy
 unfolding check_leaf
-leaf-sound leaf now server h =
+leaf-sound leaf now server policy h =
     let a = and_then_ok (check_dates leaf now) _ tt h in
     let b = cond_ok (is_absent leaf.extensions.name_constraints) _ NameConstraints tt a.2 in
     let c = cond_past (is_authority leaf.extensions.basic) LeafIsAuthority _ tt b.1 in
     let d = cond_ok (usage_allows leaf.extensions.key_usage 0x8000) _ WrongUsage tt c.1 in
     let e = cond_past (usage_sets leaf.extensions.key_usage 0x0400) WrongUsage _ tt d.1 in
-    let f = cond_ok (is_for_servers leaf.extensions.purposes) _ WrongPurpose tt e.1 in
-    let g = cond_ok (matches leaf server) _ WrongName tt f.1 in
+    let f = cond_ok (has_purpose policy.purpose leaf.extensions.purposes) _ WrongPurpose tt e.1 in
+    let g = cond_ok (matches policy leaf server) _ WrongName tt f.1 in
     let k = cond_ok (is_good_key leaf.body.key) (Ok tt) BadKey tt g.1 in
     (dates-sound leaf now a.1, absent-is _ b.0,
       λ basic. not_both _ c.0 (authority-yes leaf.extensions.basic basic),
-      usage-sound _ 0x8000 d.0, omits-sound _ 0x0400 e.0, servers-sound _ f.0, (for-exact leaf server).0 g.0,
+      usage-sound _ 0x8000 d.0, omits-sound _ 0x0400 e.0, purpose-sound policy.purpose _ f.0,
+      (for-exact policy leaf server).0 g.0,
       (good_key-exact leaf.body.key).0 k.0)
 
-pub leaf-written : (leaf : Certificate) (now : ℕ) (server : ServerName) → IsLeaf leaf now server
-    → check_leaf leaf now server ≡ Ok tt
+pub leaf-written : (leaf : Certificate) (now : ℕ) (server : ServerName) (policy : Policy)
+    → IsLeaf leaf now server policy → check_leaf leaf now server policy ≡ Ok tt
 unfolding check_leaf
-leaf-written leaf now server (current, absent, other, usage, signs, purposes, right, key) =
+leaf-written leaf now server policy (current, absent, other, usage, signs, purposes, right, key) =
     and_then_is (check_dates leaf now) _ tt (dates-written leaf now current)
       ∙ cond_yes (is_absent leaf.extensions.name_constraints) _ (Err NameConstraints) (ap is_absent absent)
       ∙ cond_no (is_authority leaf.extensions.basic) (Err LeafIsAuthority) _
           (false_or_true _ (λ h. other (authority-by leaf.extensions.basic h)))
       ∙ cond_yes (usage_allows leaf.extensions.key_usage 0x8000) _ (Err WrongUsage) (usage-written _ 0x8000 usage)
       ∙ cond_no (usage_sets leaf.extensions.key_usage 0x0400) (Err WrongUsage) _ (omits-written _ 0x0400 signs)
-      ∙ cond_yes (is_for_servers leaf.extensions.purposes) _ (Err WrongPurpose) (servers-written _ purposes)
-      ∙ cond_yes (matches leaf server) _ (Err WrongName) ((for-exact leaf server).1 right)
+      ∙ cond_yes (has_purpose policy.purpose leaf.extensions.purposes) _ (Err WrongPurpose)
+          (purpose-written policy.purpose _ purposes)
+      ∙ cond_yes (matches policy leaf server) _ (Err WrongName) ((for-exact policy leaf server).1 right)
       ∙ cond_yes (is_good_key leaf.body.key) (Ok tt) (Err BadKey) ((good_key-exact leaf.body.key).1 key)
 
 -- ---- One that signs others

@@ -1,0 +1,71 @@
+//! What an anchor is made from, and anchors that are no certificates.
+
+use super::made_certificates_1::*;
+use super::*;
+
+const NOW: u64 = 1798000000;
+
+// The root and the intermediate certificate of a chain from the openssl command: notBefore, notAfter and pathLenConstraint
+// are as `openssl x509 -text` says.
+#[test]
+fn limits_of_a_root() {
+    let der = hex::decode(ED_ROOT).unwrap();
+    let anchor = root(&der);
+    let certificate = parsed(&der);
+    assert!(anchor.name == certificate.body().subject());
+    let Some(limits) = anchor.limits else { panic!() };
+    assert!(limits.not_before == der::UNIX_EPOCH + 1767225600);
+    assert!(limits.not_after == der::UNIX_EPOCH + 2713910399);
+    assert!(limits.for_servers);
+    assert!(limits.path_len == None);
+    assert!(!limits.constrained);
+}
+
+#[test]
+fn limits_of_an_intermediate() {
+    let der = hex::decode(ED_INT).unwrap();
+    let Some(limits) = root(&der).limits else { panic!() };
+    assert!(limits.for_servers);
+    assert!(limits.path_len == Some(0));
+}
+
+/// Only the name and the key of the root are trusted.
+fn with_bare_anchor(now: u64) -> Option<ChainError> {
+    let leaf = hex::decode(ED_LEAF).unwrap();
+    let middle = hex::decode(ED_INT).unwrap();
+    let top = hex::decode(ED_ROOT).unwrap();
+    let body = parsed(&top).body();
+    let anchor = bare_anchor(body.subject(), body.key());
+    assert!(anchor.limits.is_none());
+    let mut intermediates = Vec::new();
+    intermediates.push(parsed(&middle));
+    let server = host(b"server.example.com");
+    validate_chain(&parsed(&leaf), &intermediates, &[anchor], now, server, public_policy(&[])).err()
+}
+
+#[test]
+fn a_name_and_a_key() {
+    assert!(with_bare_anchor(NOW) == None);
+    assert!(with_bare_anchor(0) == Some(ChainError::NotYetValid));
+}
+
+/// The intermediate certificate as the anchor, with other limits: there is nothing between it and the leaf.
+fn limited(limits: Limits) -> Option<ChainError> {
+    let leaf = hex::decode(ED_LEAF).unwrap();
+    let middle = hex::decode(ED_INT).unwrap();
+    let anchor = Anchor { limits: Some(limits), ..root(&middle) };
+    let server = host(b"server.example.com");
+    validate_chain(&parsed(&leaf), &[], &[anchor], NOW, server, public_policy(&[])).err()
+}
+
+// The first and the last second both belong to it, and each limit has its own reason.
+#[test]
+fn each_limit() {
+    let now = NOW + der::UNIX_EPOCH;
+    let good = Limits { not_before: now, not_after: now, for_servers: true, path_len: Some(0), constrained: false };
+    assert!(limited(good) == None);
+    assert!(limited(Limits { not_before: now + 1, ..good }) == Some(ChainError::AnchorNotYetValid));
+    assert!(limited(Limits { not_after: now - 1, ..good }) == Some(ChainError::AnchorExpired));
+    assert!(limited(Limits { for_servers: false, ..good }) == Some(ChainError::AnchorPurpose));
+    assert!(limited(Limits { constrained: true, ..good }) == Some(ChainError::ConstrainedAnchor));
+}

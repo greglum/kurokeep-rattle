@@ -1,11 +1,13 @@
 -- `climb` counts the certificates below each one, from the leaf up. RFC 5280 has max_path_length instead, which goes down
 -- from the trust anchor (section 6.1.4 (l) and (m)). Both allow the same paths.
 
-from Rattle.x509.specs.Chain use counted, path_fits, within
+from Rattle.x509.specs.Chain use counted, path_fits
+from Rattle.x509.specs.Purposes use within
 from Rattle.x509.specs.Reading use same_bytes
-from Rattle.x509.specs.WrittenChain use Decreases, HasPathLen, IsSelfIssued, Limits, MaxPathLength
+from Rattle.x509.specs.WrittenChain use
+    Decreases, HasLimit, HasPathLen, IsSelfIssued, Lowers, MaxPathLength, StartsAt
 from Rattle.x509.specs.Lemmas.Steps use at_most_is, at_most_yes, same_bytes_is, same_bytes_yes
-from Rattle.x509.types use BasicConstraints, Certificate
+from Rattle.x509.types use Anchor, BasicConstraints, Certificate, Limits
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -61,12 +63,27 @@ abbrev pub Fits : (path : List Certificate) → (below : ℕ) → Type 0
 Fits [] below = ⊤
 Fits (ca ∷ above) below = FitsOne ca below × Fits above (below + counted ca)
 
+-- All that count, with the ones before.
+abbrev pub total : (path : List Certificate) → (below : ℕ) → ℕ
+total [] below = below
+total (ca ∷ above) below = total above (below + counted ca)
+
+pub total_most : (path : List Certificate) (below : ℕ) → total path below ≤ below + length path
+total_most [] below = omega
+total_most (ca ∷ above) below = go (self_or_not ca) (total_most above (below + counted ca))
+  where
+    go : (IsSelfIssued ca × (counted ca ≡ 0)) ⊎ ((IsSelfIssued ca → ⊥) × (counted ca ≡ 1))
+        → total above (below + counted ca) ≤ (below + counted ca) + length above
+        → total above (below + counted ca) ≤ below + suc (length above)
+    go (inl (_, count)) most = omega only (count, most)
+    go (inr (_, count)) most = omega only (count, most)
+
 lowest : (ca : Certificate) (after below : ℕ) → FitsOne ca below → below ≤ after
-    → (left : ℕ) × (below ≤ left) × Limits ca after left
+    → (left : ℕ) × (below ≤ left) × Lowers ca after left
 lowest ca after below fits some = go ca.extensions.basic refl
   where
     Goal : Type 0
-    Goal = (left : ℕ) × (below ≤ left) × Limits ca after left
+    Goal = (left : ℕ) × (below ≤ left) × Lowers ca after left
     long : (basic : BasicConstraints) → ca.extensions.basic ≡ Some basic → (o : Option ℕ) → basic.path_len ≡ o → Goal
     long basic is None none =
         (after, some, (omega,
@@ -91,36 +108,36 @@ lowest ca after below fits some = go ca.extensions.basic refl
     go (Some basic) is = long basic is basic.path_len refl
 
 -- If each pathLenConstraint has room for what is below, then max_path_length never runs out.
-pub fits-down : (path : List Certificate) (below first : ℕ) → Fits path below → below + length path ≤ first
+pub fits-down : (path : List Certificate) (below first : ℕ) → Fits path below → total path below ≤ first
     → (last : ℕ) × (below ≤ last) × MaxPathLength path first last
-fits-down [] below first _ room = (first, omega only room, refl)
+fits-down [] below first _ room = (first, room, refl)
 fits-down (ca ∷ above) below first (one, more) room =
     go (self_or_not ca) (fits-down above (below + counted ca) first more)
   where
     Goal : Type 0
     Goal = (last : ℕ) × (below ≤ last) × MaxPathLength (ca ∷ above) first last
     go : (IsSelfIssued ca × (counted ca ≡ 0)) ⊎ ((IsSelfIssued ca → ⊥) × (counted ca ≡ 1))
-        → ((below + counted ca) + length above ≤ first
+        → (total above (below + counted ca) ≤ first
           → (last : ℕ) × (below + counted ca ≤ last) × MaxPathLength above first last)
         → Goal
     go (inl (self, count)) next =
-        let it = next (omega only (room, count)) in
+        let it = next room in
         let some = it.1 in
         let end = lowest ca it.0 below one (omega only (some, count)) in
         (end.0, end.1, (it.0, it.0, it.2, inl (self, refl), end.2))
     go (inr (other, count)) next =
-        let it = next (omega only (room, count)) in
+        let it = next room in
         let some = it.1 in
         let end = lowest ca (it.0 - 1) below one (omega only (some, count)) in
         (end.0, end.1, (it.0, it.0 - 1, it.2, inr (other, omega only (some, count)), end.2))
 
--- And the other way: what is left of max_path_length was allowed by each of them.
+-- And the other way: what is left of max_path_length was allowed by each of them, and all of them had room at the start.
 pub fits-up : (path : List Certificate) (below first last : ℕ) → MaxPathLength path first last → below ≤ last
-    → Fits path below
-fits-up [] below first last _ _ = tt
+    → Fits path below × (total path below ≤ first)
+fits-up [] below first last is some = (tt, subst (λ n. below ≤ n) is some)
 fits-up (ca ∷ above) below first last (most, after, more, less, (few, each, _)) some =
-    (λ n has. let limit = each n has in omega only (limit, some),
-      fits-up above (below + counted ca) first most more (go less (self_or_not ca)))
+    let next = fits-up above (below + counted ca) first most more (go less (self_or_not ca)) in
+    ((λ n has. let limit = each n has in omega only (limit, some), next.0), next.1)
   where
     go : Decreases ca most after → (IsSelfIssued ca × (counted ca ≡ 0)) ⊎ ((IsSelfIssued ca → ⊥) × (counted ca ≡ 1))
         → below + counted ca ≤ most
@@ -128,3 +145,35 @@ fits-up (ca ∷ above) below first last (most, after, more, less, (few, each, _)
     go (inl (self, _)) (inr (other, _)) = absurd (other self)
     go (inr (other, _)) (inl (self, _)) = absurd (other self)
     go (inr (_, one)) (inr (_, count)) = omega only (one, count, few, some)
+
+-- ---- The anchor
+
+-- max_path_length can start where the anchor allows it, if there is room for all that count.
+pub start-down : (anchor : Anchor) (size all_ : ℕ) → ((n : ℕ) → HasLimit anchor n → all_ ≤ n) → all_ ≤ size
+    → (first : ℕ) × (all_ ≤ first) × StartsAt anchor size first
+start-down anchor size all_ room small = go anchor.limits refl
+  where
+    Goal : Type 0
+    Goal = (first : ℕ) × (all_ ≤ first) × StartsAt anchor size first
+    long : (limits : Limits) → anchor.limits ≡ Some limits → (o : Option ℕ) → limits.path_len ≡ o → Goal
+    long limits is None none =
+        (size, small, (omega,
+          (λ n (other, same, has). let one : other ≡ limits = cc only (sym same ∙ is) in
+            absurd (cc only (sym has ∙ ap (λ (l : Limits). l.path_len) one ∙ none))), inl refl))
+    long limits is (Some m) has = choose (leb size m) refl
+      where
+        only : (n : ℕ) → HasLimit anchor n → m ≡ n
+        only n (other, same, more) =
+            let one : other ≡ limits = cc only (sym same ∙ is) in
+            cc only (sym has ∙ ap (λ (l : Limits). l.path_len) (sym one) ∙ more)
+        choose : (t : Bool) → leb size m ≡ t → Goal
+        choose true h =
+            let few = at_most_is size m h in
+            (size, small, (omega, (λ n more. let same = only n more in omega only (same, few)), inl refl))
+        choose false h =
+            let large : m < size = grind only h in
+            (m, room m (limits, is, has),
+              (omega only large, (λ n more. let same = only n more in omega only same), inr (limits, is, has)))
+    go : (o : Option Limits) → anchor.limits ≡ o → Goal
+    go None is = (size, small, (omega, (λ n (other, same, _). absurd (cc only (sym same ∙ is))), inl refl))
+    go (Some limits) is = long limits is limits.path_len refl

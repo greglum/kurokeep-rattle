@@ -46,7 +46,7 @@ This table states what each crate's contracts are meant to say, planned crates i
 | `sha2`, `hmac`, `hkdf` | Output equals the specification function written from the standard |
 | `x25519`, `p256` | Field and group operations equal the mathematical definition |
 | `aesgcm`, `chacha20poly1305` | Open after seal returns the plaintext. A changed byte makes open fail |
-| `x509` | A chain is accepted only if every signature verifies, every certificate is in date, and the leaf matches the host name |
+| `x509` | A chain is accepted only if every signature verifies, every certificate and limited anchor is in date, the leaf is for servers under the policy, and the leaf matches the host name |
 | `tls13` | The handshake state machine accepts only transcripts allowed by RFC 8446. Keys are derived exactly as the key schedule says. No application data is sent before the peer is authenticated |
 | `http1` | A request that parses has one meaning. Smuggling shapes (duplicate lengths, mixed length and chunked) are rejected |
 | `pgwire` | Message framing round-trips. Parameters are sent out of band, never spliced into SQL text |

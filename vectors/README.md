@@ -57,7 +57,9 @@ python3 vectors/verify.py --manifest  # check SHA-256 of every vector file
 - `curves.py`: X25519, P-256 and P-384 ECDH and ECDSA, and Ed25519
 - `rsa.py`: RSA PKCS#1 v1.5 and RSASSA-PSS
 - `tls13.py`: RFC 8448 TLS 1.3 key schedule and record decryption traces
-- `x509.py`: certificates and chains, with its own DER reader and rules; the fields that `cryptography` reads; and the verdicts of its path verifier on x509-limbo
+- `x509.py`: certificates and chains, with its own rules: names, wildcards and suffixes, dates, usages, path lengths, keys that no signature is accepted under, and the limits of a trust anchor
+- `x509_read.py`: its own DER reader, and what the fields of a certificate may hold
+- `x509_suite.py`: the fields that `cryptography` reads, and the verdicts of its path verifier on x509-limbo
 - `shapes.py`: schema and hex-input validation for protocol shape lists
 - `wycheproof.py`: Project Wycheproof test vector suites
 
@@ -69,7 +71,7 @@ Protocol shape lists (every file under `http1/`, `json/rfc8259.json`, `json/json
 
 ## Corpus Table
 
-Total: 70 JSON files, 10,098 cases (9,485 machine-verified, 539 not machine-verified, and 74 on which only the suite gives the expected result).
+Total: 70 JSON files, 10,263 cases (9,650 machine-verified, 539 not machine-verified, and 74 on which only the suite gives the expected result).
 
 The `x509/limbo-*.json` files come from [C2SP/x509-limbo](https://github.com/C2SP/x509-limbo) (Apache-2.0), commit `815c1fbd1e84768bfb7d4b830f358a3e234a0901`, `limbo.json` with SHA-256 `5251fb2c621b3d3e46fb2ed618ee4a93097751479eb2d234306d487d99fac540`, retrieved 2026-12-22, written by `tools/vectors/limbo_convert.py`. The suite has 9,810 cases. The files hold 420 of them; the other 9,390 are cases of its `bettertls` part with name constraints below the anchor, which the crate refuses, and only their numbers are kept (`left_out`). `expect` is the suite's result and `cryptography` that of the path verifier of the pinned version, which `verify.py` recomputes. The count shown for such a file is of the cases where the two agree.
 
@@ -119,8 +121,8 @@ The P-384 files were retrieved on 2026-12-22, the Wycheproof ones at the upstrea
 | `rsa/rsa-pss-verify.json` | FIPS 186-3 / NIST CAVP RSASSA-PSS (`SigVerPSS_186-3.rsp`, 2048/3072-bit, SHA-256/384/512) | Public Domain (17 U.S.C. 105) | 108 | machine-verified |
 | `sig/ed25519.json` | RFC 8032 Section 7.1 (Test Vectors for Ed25519) | BSD-2-Clause (IETF TLP / BCP 78) | 5 | machine-verified |
 | `tls13/rfc8448.json` | RFC 8448 Sections 3-7 (all 5 TLS 1.3 traces with every intermediate secret as its own field) | BSD-2-Clause (IETF TLP / BCP 78) | 5 | machine-verified |
-| `x509/certificates.json` | Generated, throwaway keys: four chains issued by the `openssl` command, and certificates written by `crates/x509/testdata/make.py` (RFC 5280 and RFC 9525). The private keys were deleted. The file is not published by anyone | The license of this repository | 98 | machine-verified |
-| `x509/fields.json` | The fields of certificates of `certificates.json`, as `cryptography` reads them | The license of this repository | 32 | machine-verified |
+| `x509/certificates.json` | Generated, throwaway keys: four chains issued by the `openssl` command, and certificates written by `crates/x509/testdata/make.py` (RFC 5280 and RFC 9525). The private keys were deleted. The file is not published by anyone | The license of this repository | 219 | machine-verified |
+| `x509/fields.json` | The fields of certificates of `certificates.json`, as `cryptography` reads them, and what they say as trust anchors. Written by `tools/vectors/limbo_convert.py --fields vectors/x509` | The license of this repository | 76 | machine-verified |
 | `x509/limbo-bettertls.json` | C2SP/x509-limbo, `bettertls` cases (commit `815c1fbd`) | Apache-2.0 | 182 | 182 machine-verified |
 | `x509/limbo-other.json` | C2SP/x509-limbo, `webpki`, `pathlen`, `pathological`, `cve`, `online` cases (commit `815c1fbd`) | Apache-2.0 | 98 | 71 machine-verified |
 | `x509/limbo-rfc5280.json` | C2SP/x509-limbo, `rfc5280`, `rfc9881`, `invalid` cases (commit `815c1fbd`) | Apache-2.0 | 140 | 93 machine-verified |

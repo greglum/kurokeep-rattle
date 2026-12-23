@@ -1,7 +1,7 @@
 //! Which server a certificate is for (RFC 6125, section 6.4, and RFC 9525, section 6).
 
 use crate::read::same;
-use crate::{Certificate, GeneralName, ServerName};
+use crate::{Certificate, GeneralName, Policy, ServerName};
 
 #[total]
 fn is_digit(c: u8) -> bool
@@ -162,24 +162,52 @@ fn wildcard_covers(entry: &[u8], name: &[u8]) -> bool
     same_text(tail, parent)
 }
 
+/// Whether one of these is the text. The case of ASCII letters doesn't count.
 #[total]
-fn covers(entry: &GeneralName, name: &[u8]) -> bool
-    ensures { result ≡ specs.covers entry.now name.now }
+fn lists_text(suffixes: &[&[u8]], text: &[u8]) -> bool
+    ensures { result ≡ specs.lists_text suffixes.now text.now }
+{
+    let mut i: usize = 0;
+    while i < suffixes.len() {
+        if same_text(suffixes[i], text) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether a wildcard may stand for the first label of this name.
+#[total]
+pub fn allows_wildcard(policy: Policy, name: &[u8]) -> bool
+    ensures { result ≡ specs.allows_wildcard policy name.now }
+{
+    if !policy.wildcards {
+        return false;
+    }
+    let Some(parent) = after_dot(name) else { return true };
+    !lists_text(policy.suffixes, parent)
+}
+
+/// `wild` says whether a wildcard counts.
+#[total]
+fn covers(entry: &GeneralName, name: &[u8], wild: bool) -> bool
+    ensures { result ≡ specs.covers wild entry.now name.now }
 {
     match *entry {
-        GeneralName::Dns { name: pattern } => return same_text(pattern, name) || wildcard_covers(pattern, name),
+        GeneralName::Dns { name: pattern } => return same_text(pattern, name) || (wild && wildcard_covers(pattern, name)),
         GeneralName::Ip { address: _ } => return false,
         GeneralName::Other { tag: _, value: _ } => return false,
     }
 }
 
 #[total]
-fn any_covers(list: &[GeneralName], name: &[u8]) -> bool
-    ensures { result ≡ specs.any_covers list.now name.now }
+fn any_covers(list: &[GeneralName], name: &[u8], wild: bool) -> bool
+    ensures { result ≡ specs.any_covers wild list.now name.now }
 {
     let mut i: usize = 0;
     while i < list.len() {
-        if covers(&list[i], name) {
+        if covers(&list[i], name, wild) {
             return true;
         }
         i += 1;
@@ -190,21 +218,30 @@ fn any_covers(list: &[GeneralName], name: &[u8]) -> bool
 /// Whether a dNSName of subjectAltName stands for this host name. The common name is never looked at.
 ///
 /// `name` has to be a host name, as `is_host_name` says it. The case of ASCII letters doesn't count. A `*` is a
-/// wildcard only as the whole first label, stands for exactly one label, and needs at least two labels after it.
+/// wildcard only as the whole first label, stands for exactly one label, and needs at least two labels after it. There is
+/// no `Policy` here, so `*.co.uk` stands for `a.co.uk`.
 #[total]
 pub fn matches_dns_name(certificate: &Certificate, name: &[u8]) -> bool
     ensures { result ≡ specs.matches_dns_name certificate.now name.now }
     ensures exact { (result ≡ true) ↔ specs.IsNamed certificate.now name.now }
 {
-    is_host_name(name) && names_cover(certificate, name)
+    is_host_name(name) && names_cover(&certificate.extensions.names, name, true)
 }
 
 #[total]
-fn names_cover(certificate: &Certificate, name: &[u8]) -> bool
-    ensures { result ≡ specs.names_cover certificate.now.extensions.names name.now }
+pub fn names_cover(names: &Option<Vec<GeneralName>>, name: &[u8], wild: bool) -> bool
+    ensures { result ≡ specs.names_cover wild names.now name.now }
 {
-    let Some(list) = &certificate.extensions.names else { return false };
-    any_covers(list, name)
+    let Some(list) = names else { return false };
+    any_covers(list, name, wild)
+}
+
+/// The same with the rules of the caller for wildcards.
+#[total]
+fn is_named(certificate: &Certificate, name: &[u8], policy: Policy) -> bool
+    ensures { result ≡ specs.is_named policy certificate.now name.now }
+{
+    is_host_name(name) && names_cover(&certificate.extensions.names, name, allows_wildcard(policy, name))
 }
 
 #[total]
@@ -219,7 +256,7 @@ fn is_address(entry: &GeneralName, address: &[u8]) -> bool
 }
 
 #[total]
-fn any_address(list: &[GeneralName], address: &[u8]) -> bool
+pub fn any_address(list: &[GeneralName], address: &[u8]) -> bool
     ensures { result ≡ specs.any_address list.now address.now }
 {
     let mut i: usize = 0;
@@ -244,11 +281,11 @@ pub fn matches_ip_address(certificate: &Certificate, address: &[u8]) -> bool
 }
 
 #[total]
-pub fn matches(certificate: &Certificate, server: ServerName) -> bool
-    ensures { result ≡ specs.matches certificate.now server }
+pub fn matches(certificate: &Certificate, server: ServerName, policy: Policy) -> bool
+    ensures { result ≡ specs.matches policy certificate.now server }
 {
     match server {
-        ServerName::Host { name } => return matches_dns_name(certificate, name),
+        ServerName::Host { name } => return is_named(certificate, name, policy),
         ServerName::Address { bytes } => return matches_ip_address(certificate, bytes),
     }
 }

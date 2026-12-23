@@ -3,7 +3,8 @@ exactly the answer below, which the suite does not accept, and the run counts it
 that pass. A case whose answer changes fails the run, so that its line is looked at again. So does a
 disagreement that is not listed here.
 
-Measured on 2026-12-22 against crates/x509 as of this change, with the suite at commit 815c1fbd. `ok`
+Measured on 2026-12-23 against crates/x509 as of this change, with the suite at commit 815c1fbd, and
+with what a client of the public web asks: `public_policy`, without a list of suffixes. `ok`
 means that the crate accepts what the suite refuses, and `refused` that it refuses what the suite
 accepts. Each finding is a choice of the crate, see the decisions in its README. A number is not used
 again for another finding, so some are missing.
@@ -13,10 +14,8 @@ from __future__ import annotations
 
 # finding -> (why the two differ, the crate's answer, the cases)
 FINDINGS: dict[str, tuple[str, str, list[str]]] = {
-    "F2": ("a trust anchor is a name and a key, so its dates are not checked", "ok", [
-        "rfc5280::validity::expired-root",
-    ]),
-    "F3": ("a trust anchor is a name and a key, so the rules for authorities are not applied to it", "ok", [
+    "F3": ("of a trust anchor only the dates, the purposes, the path length and name constraints are checked, and an "
+           "extKeyUsage with serverAuth is taken; the other rules for authorities are not applied to it", "ok", [
         "rfc5280::aki::cross-signed-root-missing-aki",
         "rfc5280::root-missing-basic-constraints",
         "rfc5280::root-non-critical-basic-constraints",
@@ -54,9 +53,7 @@ FINDINGS: dict[str, tuple[str, str, list[str]]] = {
     "F8": ("other rules of the CA/B Forum, stricter than RFC 5280, are not applied", "ok", [
         "webpki::eku::ee-anyeku",
         "webpki::eku::ee-critical-eku",
-        "webpki::eku::ee-without-eku",
         "webpki::malformed-aia",
-        "webpki::san::public-suffix-multi-label-wildcard-san",
         "webpki::san::san-critical-with-nonempty-subject",
     ]),
     "F9": ("a leaf that is marked as an authority is refused, a rule of this crate", "refused LeafIsAuthority", [
@@ -72,6 +69,18 @@ FINDINGS: dict[str, tuple[str, str, list[str]]] = {
         "rfc5280::nc::permitted-ipv6-match",
         "rfc5280::nc::permitted-self-issued",
         "webpki::nc::permitted-dns-match-noncritical",
+    ]),
+    "F12": ("a leaf without extKeyUsage is refused, as the CA/B Forum rules want it and RFC 5280 does not. With "
+            "LeafPurpose::IfPresent it is accepted", "refused WrongPurpose", [
+        "rfc5280::eku::ee-without-eku",
+    ]),
+    "F13": ("a key identifier of a trust anchor may be critical: old roots have that, and nothing uses it", "ok", [
+        "rfc5280::aki::critical-aki",
+        "rfc5280::ski::critical-ski",
+    ]),
+    "F14": ("the suite names no public suffixes, and the crate checks only those that the caller lists. With co.uk in "
+            "the list it refuses this chain, which a probe checks", "ok", [
+        "webpki::san::public-suffix-multi-label-wildcard-san",
     ]),
 }
 

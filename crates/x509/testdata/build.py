@@ -101,6 +101,11 @@ def dns(*names: bytes) -> bytes:
     return ext(17, seq(*(tlv(0x82, n) for n in names)))
 
 
+def policy(purpose: str = "Required", wildcards: bool = True, suffixes: list[str] | None = None) -> dict:
+    """What the caller of `validate_chain` asks, apart from `most`. Without arguments it is `public_policy` with no list."""
+    return {"purpose": purpose, "wildcards": wildcards, "suffixes": suffixes or []}
+
+
 def key_id(info: bytes) -> bytes:
     return hashlib.sha256(info).digest()[:20]
 

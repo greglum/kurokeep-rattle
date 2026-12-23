@@ -76,8 +76,8 @@ adds failed cases, crashes and uncovered requests, so one crashing request can c
 | `encoding/base64.json`, `encoding/base16.json` | encode and decode. The RFC's hex is uppercase and the crate is lowercase, so the text is lowercased first |
 | `json/rfc8259.json`, `json/jsontestsuite.json` | `json-parse-print`: an accepted text must give the canonical print that [json_canon.py](json_canon.py) works out, and that print must give itself; a refused one `invalid-syntax`, and the two that nest 100,000 deep `depth-limit` |
 | `json/rfc8259.json#utf8`, `json/jsontestsuite.json#utf8` | `utf8-validate`: `ok` for every accepted text, `not-utf8` for the 12 cases listed in [cases_text.py](cases_text.py) |
-| `x509/certificates.json` | `x509-chain` or `x509-parse` with the exact error name; for an accepted chain also `x509-verify` for each signature and `x509-match-*` for the leaf |
-| `x509/fields.json` | `x509-parse`, compared with the fields that `cryptography` reads |
+| `x509/certificates.json` | `x509-chain` with the policy of the case, `x509-parse` or `x509-anchor`, with the exact error name; for an accepted chain also `x509-verify` for each signature and `x509-match-*` for the leaf |
+| `x509/fields.json` | `x509-parse` and `x509-anchor`, compared with the fields that `cryptography` reads |
 | `x509/limbo-*.json` | `x509-chain` for the cases of x509-limbo: see below |
 | `handwritten self-check` | not a file: see below |
 
@@ -89,9 +89,14 @@ Files under `vectors/` that are not named above are not run: those under `http1/
 certificates, into run or one of these skips: client authentication, no server name, CRL,
 unsupported key or signature algorithm, name constraints below the anchor, or path building (the
 given order is not a chain by names and another order is). Name constraints, dates or other fields
-that only a trust anchor carries do not skip a case. Of an anchor the crate reads only the name, the
-key and whether there are name constraints, and it refuses a chain to an anchor that has them, also
-where they allow the name.
+that only a trust anchor carries do not skip a case. The crate checks the dates, the purposes and the
+path length of an anchor, and it refuses a chain to one that has name constraints, also where they
+allow the name.
+
+The cases run as a client of the public web would ask: the leaf needs an extKeyUsage with serverAuth,
+and wildcards count. The suite names no public suffixes, so the list is empty. Two of its cases say
+the opposite about a leaf without extKeyUsage (`rfc5280::eku::ee-without-eku` and
+`webpki::eku::ee-without-eku`), so one of them is always a disagreement.
 
 The suite says only accept or refuse, so any refusal agrees with a refusal, and the run counts the
 crate's reasons. A case on which the crate and the suite differ is listed in

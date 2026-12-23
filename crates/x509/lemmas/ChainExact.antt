@@ -2,20 +2,20 @@
 
 from Rattle.x509.specs.Algorithms use algorithm_of
 from Rattle.x509.specs.Chain use
-    any_anchor, any_constrained, check_authority, check_leaf, check_signature, check_step, check_top, climb, counted,
-    is_from, refusal, validate_chain
+    check_authority, check_leaf, check_signature, check_step, climb, counted, validate_chain
+from Rattle.x509.specs.Anchors use any_anchor, check_top, first_limit, or_untrusted
+from Rattle.x509.specs.Purposes use refusal
 from Rattle.x509.specs.Reading use Slice, and_then, same_bytes
 from Rattle.x509.specs.Signatures use is_signed_by
-from Rattle.x509.specs.WrittenChain use Climbs, IsAnchored, IsTrusted, MaxPathLength
+from Rattle.x509.specs.WrittenChain use Climbs, IsTrusted, IsUsable, MaxPathLength
 from Rattle.x509.specs.WrittenNames use In
+from Rattle.x509.specs.Lemmas.Anchors use HasRoom, IsAnchored, anchor-sound, anchor-written
 from Rattle.x509.specs.Lemmas.Conditions use authority-sound, authority-written, leaf-sound, leaf-written
-from Rattle.x509.specs.Lemmas.Host use not_true, not_yes
-from Rattle.x509.specs.Lemmas.Names use or_left, or_right, or_true
-from Rattle.x509.specs.Lemmas.PathLength use Fits, fits-down, fits-up
+from Rattle.x509.specs.Lemmas.PathLength use Fits, fits-down, fits-up, start-down, total, total_most
 from Rattle.x509.specs.Lemmas.Steps use
-    and_then_is, and_then_ok, and_true, below_is, below_yes, both_true, cond_ok, cond_yes, same_bytes_is, same_bytes_yes
+    and_then_is, and_then_ok, below_is, below_yes, cond_ok, cond_yes, same_bytes_is, same_bytes_yes
 from Rattle.x509.types use
-    Anchor, BadSignature, Certificate, ChainError, ConstrainedAnchor, IssuerMismatch, ServerName, TooLong, UntrustedRoot
+    Anchor, BadSignature, Certificate, ChainError, IssuerMismatch, Policy, ServerName, TooLong, UntrustedRoot
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -30,65 +30,44 @@ from native.List use
 from std.List use append-nil, append_assoc
 from std.Path use ap, subst, sym, ◌∙◌
 
--- ---- The trust anchors
-
-anchor-sound : (anchors : List Anchor) (top : Certificate) → any_anchor anchors top ≡ true → IsAnchored top anchors
-unfolding is_from
-anchor-sound [] top h = absurd (cc only h)
-anchor-sound (x ∷ rest) top h = go (or_true _ _ h) (anchor-sound rest top)
-  where
-    go : ((not x.constrained && is_from x top) ≡ true) ⊎ (any_anchor rest top ≡ true)
-        → (any_anchor rest top ≡ true → IsAnchored top rest) → IsAnchored top (x ∷ rest)
-    go (inl h) _ =
-        let a = and_true (not x.constrained) (is_from x top) h in
-        let b = and_true (same_bytes x.name.now top.body.issuer.now) (is_signed_by top x.key) a.1 in
-        (x, inl refl, not_true x.constrained a.0, same_bytes_is x.name.now top.body.issuer.now b.0, b.1)
-    go (inr h) next = let it = next h in (it.0, inr it.1, it.2, it.3, it.4)
-
-anchor-written : (anchors : List Anchor) (top : Certificate) → IsAnchored top anchors → any_anchor anchors top ≡ true
-unfolding is_from
-anchor-written [] top (anchor, there, _, _, _) = absurd there
-anchor-written (x ∷ rest) top (anchor, inl is, free, name, signed) =
-    or_left _ _ (ap (λ (x : Anchor). not x.constrained && is_from x top) is
-      ∙ both_true _ _ (not_yes anchor.constrained free)
-          (both_true _ _ (same_bytes_yes anchor.name.now top.body.issuer.now name) signed))
-anchor-written (x ∷ rest) top (anchor, inr there, free, name, signed) =
-    or_right _ _ (anchor-written rest top (anchor, there, free, name, signed))
-
 -- ---- The path
 
 -- The part of what was sent that leads to a trust anchor.
 abbrev Leads : List Certificate → Certificate → List Anchor → (now below : ℕ) → Type 0
 Leads chain child anchors now below =
-  (path : List Certificate) × (others : List Certificate)
-    × (chain ≡ path ++ others) × Climbs path child anchors now × Fits path below
+  (path : List Certificate) × (others : List Certificate) × (anchor : Anchor)
+    × (chain ≡ path ++ others) × In anchor anchors × IsUsable anchor now × HasRoom anchor (total path below)
+    × Climbs path child anchor now × Fits path below
+
+-- An anchor right above `child`.
+ends_here : (chain : List Certificate) (child : Certificate) (anchors : List Anchor) (now below : ℕ)
+    → any_anchor anchors child now below ≡ true → Leads chain child anchors now below
+ends_here chain child anchors now below h =
+    let it = anchor-sound anchors child now below h in
+    ([], chain, it.0, refl, it.1, it.2, it.3, (it.4, it.5), tt)
 
 climb-sound : (chain : List Certificate) (child : Certificate) (anchors : List Anchor) (now below : ℕ)
     → climb chain child anchors now below ≡ Ok tt → Leads chain child anchors now below
 unfolding check_top check_step check_signature
-climb-sound [] top anchors now below h = go (any_anchor anchors top) refl h
+climb-sound [] top anchors now below h = go (any_anchor anchors top now below) refl h
   where
-    go : (t : Bool) → any_anchor anchors top ≡ t
-        → cond t (Ok tt) (cond (any_constrained anchors top) (Err ConstrainedAnchor)
-            (Err (refusal (algorithm_of top.body.algorithm.now) UntrustedRoot))) ≡ Ok tt
-        → Leads [] top anchors now below
-    go true is _ = ([], [], refl, anchor-sound anchors top is, tt)
-    go false _ h = no_way (any_constrained anchors top) h
+    go : (t : Bool) → any_anchor anchors top now below ≡ t
+        → cond t (Ok tt) (or_untrusted (first_limit anchors top now below) top) ≡ Ok tt → Leads [] top anchors now below
+    go true is _ = ends_here [] top anchors now below is
+    go false _ h = no_way (first_limit anchors top now below) h
       where
-        no_way : (t : Bool) → cond t (Err ConstrainedAnchor)
-              (Err (refusal (algorithm_of top.body.algorithm.now) UntrustedRoot)) ≡ Ok tt
-            → Leads [] top anchors now below
-        no_way true h = absurd (cc only h)
-        no_way false h = absurd (cc only h)
+        no_way : (o : Option ChainError) → or_untrusted o top ≡ Ok tt → Leads [] top anchors now below
+        no_way None h = absurd (cc only h)
+        no_way (Some _) h = absurd (cc only h)
 climb-sound (ca ∷ rest) child anchors now below h =
-    go (any_anchor anchors child) refl h (climb-sound rest ca anchors now (below + counted ca))
+    go (any_anchor anchors child now below) refl h (climb-sound rest ca anchors now (below + counted ca))
   where
-    go : (t : Bool) → any_anchor anchors child ≡ t
+    go : (t : Bool) → any_anchor anchors child now below ≡ t
         → cond t (Ok tt) (and_then (check_step child ca now below) (λ _. climb rest ca anchors now (below + counted ca)))
           ≡ Ok tt
         → (climb rest ca anchors now (below + counted ca) ≡ Ok tt → Leads rest ca anchors now (below + counted ca))
         → Leads (ca ∷ rest) child anchors now below
-    go true is _ _ = ([], ca ∷ rest, refl, anchor-sound anchors child is, tt)
+    go true is _ _ = ends_here (ca ∷ rest) child anchors now below is
     go false _ h next =
         let a = and_then_ok (check_step child ca now below) _ tt h in
         let b = cond_ok (same_bytes child.body.issuer.now ca.body.subject.now) _ IssuerMismatch tt a.1 in
@@ -97,50 +76,56 @@ climb-sound (ca ∷ rest) child anchors now below h =
               (refusal (algorithm_of child.body.algorithm.now) BadSignature) tt c.2 in
         let authority = authority-sound ca now below c.1 in
         let more = next a.2 in
-        (ca ∷ more.0, more.1, ap (λ l. ca ∷ l) more.2,
-          (same_bytes_is _ _ b.0, authority.0, d.0, more.3), (authority.1, more.4))
+        (ca ∷ more.0, more.1, more.2, ap (λ l. ca ∷ l) more.3, more.4, more.5, more.6,
+          (same_bytes_is _ _ b.0, authority.0, d.0, more.7), (authority.1, more.8))
 
-climb-written : (path others : List Certificate) (child : Certificate) (anchors : List Anchor) (now below : ℕ)
-    → Climbs path child anchors now → Fits path below → climb (path ++ others) child anchors now below ≡ Ok tt
+-- At a certificate that a trust anchor signed it is over.
+pub climb-stops : (chain : List Certificate) (child : Certificate) (anchors : List Anchor) (now below : ℕ)
+    → any_anchor anchors child now below ≡ true → climb chain child anchors now below ≡ Ok tt
+unfolding check_top
+climb-stops [] child anchors now below h = cond_yes (any_anchor anchors child now below) (Ok tt) _ h
+climb-stops (ca ∷ rest) child anchors now below h = cond_yes (any_anchor anchors child now below) (Ok tt) _ h
+
+climb-written : (path others : List Certificate) (child : Certificate) (anchors : List Anchor) (anchor : Anchor) (now below : ℕ)
+    → In anchor anchors → IsUsable anchor now → HasRoom anchor (total path below)
+    → Climbs path child anchor now → Fits path below → climb (path ++ others) child anchors now below ≡ Ok tt
 unfolding check_top check_step check_signature
-climb-written [] [] child anchors now below anchored _ =
-    cond_yes (any_anchor anchors child) (Ok tt) _ (anchor-written anchors child anchored)
-climb-written [] (ca ∷ rest) child anchors now below anchored _ =
-    cond_yes (any_anchor anchors child) (Ok tt) _ (anchor-written anchors child anchored)
-climb-written (ca ∷ above) others child anchors now below (name, authority, signed, more) (one, fits) =
-    ap (cond (any_anchor anchors child) (Ok tt))
+climb-written [] others child anchors anchor now below there usable room (name, signed) _ =
+    climb-stops others child anchors now below
+      (anchor-written anchors child now below (anchor, there, usable, room, name, signed))
+climb-written (ca ∷ above) others child anchors anchor now below there usable room (name, authority, signed, more) (one, fits) =
+    ap (cond (any_anchor anchors child now below) (Ok tt))
         (and_then_is (check_step child ca now below) _ tt
             (cond_yes (same_bytes child.body.issuer.now ca.body.subject.now) _ (Err IssuerMismatch) (same_bytes_yes _ _ name)
               ∙ and_then_is (check_authority ca now below) _ tt (authority-written ca now below authority one)
               ∙ cond_yes (is_signed_by child ca.body.key) (Ok tt)
                   (Err (refusal (algorithm_of child.body.algorithm.now) BadSignature)) signed)
-          ∙ climb-written above others ca anchors now (below + counted ca) more fits)
-      ∙ either (any_anchor anchors child)
+          ∙ climb-written above others ca anchors anchor now (below + counted ca) there usable room more fits)
+      ∙ either (any_anchor anchors child now below)
   where
     either : (t : Bool) → ◌≡◌ {A = Result ⊤ ChainError} (cond t (Ok tt) (Ok tt)) (Ok tt)
     either true = refl
     either false = refl
 
--- At a certificate that a trust anchor signed it is over.
-pub climb-stops : (chain : List Certificate) (child : Certificate) (anchors : List Anchor) (now below : ℕ)
-    → any_anchor anchors child ≡ true → climb chain child anchors now below ≡ Ok tt
-unfolding check_top
-climb-stops [] child anchors now below h = cond_yes (any_anchor anchors child) (Ok tt) _ h
-climb-stops (ca ∷ rest) child anchors now below h = cond_yes (any_anchor anchors child) (Ok tt) _ h
-
 pub chain-exact :
-    (leaf : Certificate) (chain : List Certificate) (anchors : List Anchor) (now : ℕ) (server : ServerName) (most : ℕ)
-    → (validate_chain leaf chain anchors now server most ≡ Ok tt) ↔ IsTrusted leaf chain anchors now server most
+    (leaf : Certificate) (chain : List Certificate) (anchors : List Anchor) (now : ℕ) (server : ServerName) (policy : Policy)
+    → (validate_chain leaf chain anchors now server policy ≡ Ok tt) ↔ IsTrusted leaf chain anchors now server policy
 unfolding validate_chain
-chain-exact leaf chain anchors now server most =
+chain-exact leaf chain anchors now server policy =
     (λ h.
-        let a = cond_ok (ltb (length chain) most) _ TooLong tt h in
-        let b = and_then_ok (check_leaf leaf now server) _ tt a.1 in
+        let a = cond_ok (ltb (length chain) policy.most) _ TooLong tt h in
+        let b = and_then_ok (check_leaf leaf now server policy) _ tt a.1 in
         let it = climb-sound chain leaf anchors now 0 b.2 in
-        let length_ = fits-down it.0 0 (length it.0 + 1) it.4 (omega) in
-        (below_is _ _ a.0, leaf-sound leaf now server b.1, (it.0, it.1, it.2, it.3, (length_.0, length_.2))),
-      λ (short, good, (path, others, is, up, (left, room))).
-        cond_yes (ltb (length chain) most) _ (Err TooLong) (below_yes _ _ short)
-          ∙ and_then_is (check_leaf leaf now server) _ tt (leaf-written leaf now server good)
+        let few = total_most it.0 0 in
+        let start = start-down it.2 (length it.0 + 1) (total it.0 0) it.6 (omega only few) in
+        let length_ = fits-down it.0 0 start.0 it.8 start.1 in
+        (below_is _ _ a.0, leaf-sound leaf now server policy b.1,
+          (it.0, it.1, it.2, it.3, it.4, it.5, it.7, (start.0, length_.0, start.2, length_.2))),
+      λ (short, good, (path, others, anchor, is, there, usable, up, (first, left, (_, limit, _), room))).
+        let fits = fits-up path 0 first left room (omega) in
+        let enough = fits.1 in
+        cond_yes (ltb (length chain) policy.most) _ (Err TooLong) (below_yes _ _ short)
+          ∙ and_then_is (check_leaf leaf now server policy) _ tt (leaf-written leaf now server policy good)
           ∙ ap (λ chain. climb chain leaf anchors now 0) is
-          ∙ climb-written path others leaf anchors now 0 up (fits-up path 0 (length path + 1) left room (omega)))
+          ∙ climb-written path others leaf anchors anchor now 0 there usable
+              (λ n has. let most = limit n has in omega only (most, enough)) up fits.0)

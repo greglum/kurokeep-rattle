@@ -2,9 +2,9 @@
 
 use crate::body::parse_body;
 use crate::extension::has_critical;
-use crate::extensions::parse_extensions;
+use crate::extensions::{no_extensions, parse_extensions};
 use crate::read::same;
-use crate::{BasicConstraints, Certificate, Error};
+use crate::{BasicConstraints, Body, Certificate, Error, Extensions};
 
 /// cA of basicConstraints.
 #[total]
@@ -26,38 +26,50 @@ fn is_empty_name(name: &[u8]) -> bool
 /// The issuer isn't empty (RFC 5280, section 4.1.2.4). The subject is only empty if the certificate isn't one of an
 /// authority, and has a critical subjectAltName (sections 4.1.2.6 and 4.2.1.6).
 #[total]
-fn has_names(certificate: &Certificate) -> bool
-    ensures { result ≡ specs.has_names certificate.now }
+fn has_names(body: Body, extensions: &Extensions) -> bool
+    ensures { result ≡ specs.has_names body extensions.now }
 {
-    if is_empty_name(certificate.body.issuer) {
+    if is_empty_name(body.issuer) {
         return false;
     }
-    if !is_empty_name(certificate.body.subject) {
+    if !is_empty_name(body.subject) {
         return true;
     }
-    if is_authority(certificate.extensions.basic) {
+    if is_authority(extensions.basic) {
         return false;
     }
-    has_critical(&certificate.extensions.list, 17)
+    has_critical(&extensions.list, 17)
 }
 
+/// What the extensions say. Only a root may have none.
 #[total]
-fn read_certificate<'a>(der: &'a [u8]) -> Result<Certificate<'a>, Error>
-    ensures { result ≡ specs.certificate der.now }
+fn said<'a>(raw_extensions: &'a [u8], root: bool) -> Result<Extensions<'a>, Error>
+    ensures { result ≡ specs.said root raw_extensions.now }
 {
-    let body = match parse_body(der) {
+    if root && raw_extensions.len() == 0 {
+        return Ok(no_extensions());
+    }
+    parse_extensions(raw_extensions, root)
+}
+
+/// The two parts of a certificate. `root` says that it is the one of a trust anchor, for which `parse_anchor` lists what else
+/// is taken.
+#[total]
+pub fn read_parts<'a>(der: &'a [u8], root: bool) -> Result<(Body<'a>, Extensions<'a>), Error>
+    ensures { result ≡ specs.read_parts root der.now }
+{
+    let body = match parse_body(der, root) {
         Ok(body) => body,
         Err(e) => return Err(e),
     };
-    let extensions = match parse_extensions(body.raw_extensions) {
+    let extensions = match said(body.raw_extensions, root) {
         Ok(extensions) => extensions,
         Err(e) => return Err(e),
     };
-    let certificate = Certificate { body, extensions };
-    if !has_names(&certificate) {
+    if !has_names(body, &extensions) {
         return Err(Error::EmptyName);
     }
-    Ok(certificate)
+    Ok((body, extensions))
 }
 
 /// Read a certificate of version 3 from its DER (RFC 5280, section 4.1), with nothing after it.
@@ -70,5 +82,8 @@ pub fn parse_certificate<'a>(der: &'a [u8]) -> Result<Certificate<'a>, Error>
     ensures { result ≡ specs.certificate der.now }
     ensures exact { (c : types.Certificate) → (result ≡ Ok c) ↔ specs.IsWhole der.now c }
 {
-    read_certificate(der)
+    match read_parts(der, false) {
+        Ok((body, extensions)) => return Ok(Certificate { body, extensions }),
+        Err(e) => return Err(e),
+    }
 }

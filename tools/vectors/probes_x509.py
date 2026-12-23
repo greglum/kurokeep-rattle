@@ -5,8 +5,9 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 
+from cases_x509 import asked
 from core import Case
 from probes_common import gives, refuses
 
@@ -26,6 +27,11 @@ def x509_probes() -> Iterator[Case]:
     yield refuses("x509-parse refuses a byte after the certificate", "certificate:Malformed",
                   "x509-parse", leaf + "00")
 
+    limits = "from=1767225600 to=2713910399 servers=true pathlen=- constrained=false"
+    subject = report["rsa-root"].split(" subject=")[1].split(" ")[0]
+    yield gives("x509-anchor reads a root", f"subject={subject} key=rsa {limits}", "x509-anchor", root)
+    yield refuses("x509-anchor refuses a byte after the certificate", "anchor:Malformed", "x509-anchor", root + "00")
+
     yield gives("x509-verify takes the issuer's key", "ok", "x509-verify", leaf, middle)
     yield refuses("x509-verify refuses another key", "signature", "x509-verify", leaf, root)
     yield refuses("x509-verify: a child that is none", "child:Malformed", "x509-verify", "00", root)
@@ -41,8 +47,8 @@ def x509_probes() -> Iterator[Case]:
     yield refuses("x509-match-ip refuses another address", "no-match", "x509-match-ip", leaf, another)
 
     def chain(label: str, expected: str, now: int, most: int, kind: str, server: str,
-              certificates: list[str], count: int) -> Case:
-        values = (now, most, kind, server, count, *certificates)
+              certificates: list[str], count: int, **policy: Any) -> Case:
+        values = (now, most, *asked(**policy), kind, server, count, *certificates)
         if expected == "ok":
             return gives(label, "ok", "x509-chain", *values)
         return refuses(label, expected, "x509-chain", *values)
@@ -66,3 +72,15 @@ def x509_probes() -> Iterator[Case]:
                 name, [leaf, "00", root], 1)
     yield chain("x509-chain passes over an anchor that is none", "ok", NOW, 8, "dns", name,
                 [leaf, middle, "00", root], 1)
+
+    # x509-limbo has a chain with the name *.co.uk and says that clients should refuse it, but it brings no
+    # list of suffixes. With one that has co.uk, the crate does.
+    limbo = json.loads((VECTORS / "x509/limbo-other.json").read_text(encoding="utf-8"))
+    [case] = [c for c in limbo["cases"] if c["id"] == "webpki::san::public-suffix-multi-label-wildcard-san"]
+    pair = [limbo["certificates"][case["peer_certificate"]], limbo["certificates"][case["trusted_certs"][0]]]
+    host = case["expected_peer_name"]["value"].encode().hex()
+    yield chain("x509-chain takes *.co.uk without a list", "ok", NOW, 8, "dns", host, pair, 0)
+    yield chain("x509-chain refuses *.co.uk with co.uk in the list", "WrongName", NOW, 8, "dns", host, pair, 0,
+                suffixes=["com", "co.uk"])
+    yield chain("x509-chain refuses *.co.uk without wildcards", "WrongName", NOW, 8, "dns", host, pair, 0,
+                wildcards=False)

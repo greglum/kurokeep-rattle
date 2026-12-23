@@ -15,7 +15,7 @@ An answer is one of three things:
 | --- | --- |
 | a value | the function's result, or `ok` or `true` for a yes |
 | `refused <reason>` | the request was understood, and the input is refused. The reasons are below |
-| `protocol-error <reason>` | the line is not a request: `unknown request`, `wrong number of fields`, `bad hex`, `empty field`, `bad number`, `number too large`, `unknown hash` or `line too long` |
+| `protocol-error <reason>` | the line is not a request: `unknown request`, `wrong number of fields`, `bad hex`, `empty field`, `bad number`, `number too large`, `unknown hash`, `unknown server kind`, `unknown purpose`, `unknown rule for wildcards` or `line too long` |
 
 The runner expects some refusals, each with its exact reason. It never expects a `protocol-error`.
 
@@ -56,10 +56,11 @@ input and `:-` if not, with spaces between. It comes from the same table that di
 | `rsa-pkcs1v15-verify <hash> <n> <e> <msg> <signature>`, `rsa-pss-verify ...` | `ok`. `<hash>` is the word `sha256`, `sha384` or `sha512` | `signature` |
 | `der-two-integers <bytes>` | the two numbers, with a space between | `der` |
 | `x509-parse <der>` | the fields of the certificate, as one line of `name=value` | `certificate:<Error>` |
+| `x509-anchor <der>` | the name, the key and the limits that `parse_anchor` reads, as one line of `name=value` | `anchor:<Error>` |
 | `x509-verify <child> <issuer>` | `ok` if the issuer's key signed the child | `child:<Error>`, `issuer:<Error>`, `signature` |
 | `x509-host-name <name>` | `true` | `not-a-host-name` |
 | `x509-match-dns <der> <name>`, `x509-match-ip <der> <address>` | `true` | `certificate:<Error>`, `no-match` |
-| `x509-chain <now> <most> <kind> <name> <count> <leaf> <intermediates> <anchors>` | `ok`. `<kind>` is the word `dns` or `ip`, and `<count>` the number of intermediates. The rest are certificates | a `ChainError`, `leaf:<Error>`, `intermediate:<Error>`, `anchor:<Error>` |
+| `x509-chain <now> <most> <purpose> <wildcards> <suffixes> <kind> <name> <count> <leaf> <intermediates> <anchors>` | `ok`. `<purpose>` is `required` or `if-present`, `<wildcards>` is `wildcards` or `no-wildcards`, `<kind>` is `dns` or `ip`. `<suffixes>` are host names as hex with commas between, or `-` for none. `<count>` is the number of intermediates. The rest are certificates | a `ChainError`, `leaf:<Error>`, `intermediate:<Error>`, `anchor:<Error>` |
 | `base64-encode <bytes>`, `base64url-encode <bytes>` | the text, as hex. The URL-safe one has no padding | |
 | `base64-decode <text>`, `base64url-decode <text>` | bytes | `not-base64`, `not-base64url` |
 | `hex-encode <bytes>` | the text, as hex | |
@@ -68,7 +69,7 @@ input and `:-` if not, with spaces between. It comes from the same table that di
 | `json-parse-print <text>` | the canonical print as hex | `invalid-syntax`, `depth-limit` (over 128), `size-limit` (over 1 MiB) |
 
 `<Error>` is the name of the crate's `Error` variant and a `ChainError` the name of that variant.
-An anchor that cannot be read is left out of `x509-chain`; the `anchor:` answer is given only if
+The anchors of `x509-chain` are read with `parse_anchor`. One that cannot be read is left out; the `anchor:` answer is given only if
 then no anchor signed the chain.
 
 Where a function takes a fixed number of bytes, a field of another length never reaches it.

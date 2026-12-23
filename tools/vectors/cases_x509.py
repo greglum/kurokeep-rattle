@@ -3,8 +3,8 @@ and the cases converted from x509-limbo.
 
 A limbo case is classified before it is run, from its own fields and certificates and never from an
 answer. It is skipped only where the crate has to refuse, or cannot be asked, for a reason apart from
-the point of the case. Constraints that only a trust anchor carries do not skip it: of those, the
-crate reads only the name, the key and whether there are name constraints, so those cases run.
+the point of the case. Name constraints that only a trust anchor carries do not skip it: the crate
+reads the certificate of an anchor too, and refuses one with name constraints by itself.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ import ipaddress
 import json
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 
 from core import Case, Check, accepted, check, line, refused
 from x509_known import KNOWN
@@ -144,6 +144,16 @@ def most_of(case: dict[str, Any], pool: dict[str, bytes]) -> int:
     return case["max_chain_depth"] + 1 + self_issued
 
 
+def asked(purpose: str = "Required", wildcards: bool = True, suffixes: Iterable[str] = ()) -> tuple[str, str, str]:
+    """The fields of a request that say the policy. Without arguments they are what a client of the public
+    web asks, and there is no list of suffixes."""
+    return (
+        {"Required": "required", "IfPresent": "if-present"}[purpose],
+        "wildcards" if wildcards else "no-wildcards",
+        ",".join(suffix.encode("ascii").hex() for suffix in suffixes),
+    )
+
+
 def limbo_request(case: dict[str, Any], doc: dict[str, Any]) -> str:
     pool = doc["certificates"]
     when = datetime.fromisoformat(case["validation_time"] or doc["null_time"])
@@ -159,6 +169,7 @@ def limbo_request(case: dict[str, Any], doc: dict[str, Any]) -> str:
         "x509-chain",
         int(when.timestamp() // 1),
         most_of(case, ders),
+        *asked(),
         kind,
         name.hex(),
         len(case["untrusted_intermediates"]),
@@ -199,24 +210,35 @@ def limbo(doc: dict[str, Any]) -> Iterator[Case]:
             yield Case(label, skip=CONSTRAINTS)
 
 
+def has_version(der: str) -> bool:
+    """Whether a version is written, as in every certificate but those of version 1."""
+    return parts(parts(parts(bytes.fromhex(der))[0][1])[0][1])[0][0] == 0xA0
+
+
 def own_chain(c: dict[str, Any], pool: dict[str, str]) -> Case:
     """A chain case of certificates.json. An accepted one also checks every signature on its own and
-    the name of the leaf; a WrongName one, that the name does not match."""
+    the name of the leaf; a WrongName one, that the name does not match. `x509-match-dns` knows no
+    policy, so a case where the policy refuses a wildcard asks for the opposite there."""
     if "ip" in c:
         kind, name, match = "ip", ipaddress.ip_address(c["ip"]).packed.hex(), "x509-match-ip"
     else:
         kind, name, match = "dns", c["host"].encode().hex(), "x509-match-dns"
     chain = [c["leaf"], *c["intermediates"]]
-    fields = (c["now"], c["most"], kind, name, len(c["intermediates"]),
+    fields = (c["now"], c["most"], *asked(**c["policy"]), kind, name, len(c["intermediates"]),
               *(pool[n] for n in chain), *(pool[n] for n in c["anchors"]))
     if c["expect"] != "OK":
         checks = [refused(c["expect"], "x509-chain", *fields)]
         if c["expect"] == "WrongName":
-            checks.append(refused("no-match", match, pool[c["leaf"]], name))
+            policy = c["policy"]
+            if policy["suffixes"] or not policy["wildcards"]:
+                checks.append(check("true", match, pool[c["leaf"]], name))
+            else:
+                checks.append(refused("no-match", match, pool[c["leaf"]], name))
         return Case(c["id"], checks)
     checks = [check("ok", "x509-chain", *fields), check("true", match, pool[c["leaf"]], name)]
     checks += [check("ok", "x509-verify", pool[low], pool[high]) for low, high in zip(chain, chain[1:])]
-    if len(c["anchors"]) == 1:
+    # `x509-verify` reads the issuer with `parse_certificate`, which takes no root of version 1.
+    if len(c["anchors"]) == 1 and has_version(pool[c["anchors"][0]]):
         checks.append(check("ok", "x509-verify", pool[chain[-1]], pool[c["anchors"][0]]))
     return Case(c["id"], checks)
 
@@ -226,12 +248,13 @@ def own(doc: dict[str, Any]) -> Iterator[Case]:
     for c in doc["cases"]:
         if c["kind"] == "chain":
             yield own_chain(c, pool)
-        elif c["kind"] == "reading":
+        elif c["kind"] in ("reading", "root"):
+            place, request = {"reading": ("certificate", "x509-parse"), "root": ("anchor", "x509-anchor")}[c["kind"]]
             der = pool[c["certificate"]]
             if c["expect"] == "OK":
-                yield Case(c["id"], [accepted("x509-parse", der)])
+                yield Case(c["id"], [accepted(request, der)])
             else:
-                yield Case(c["id"], [refused(f"certificate:{c['expect']}", "x509-parse", der)])
+                yield Case(c["id"], [refused(f"{place}:{c['expect']}", request, der)])
         else:
             raise ValueError(f"{c['id']}: unknown kind {c['kind']}")
 
@@ -239,4 +262,5 @@ def own(doc: dict[str, Any]) -> Iterator[Case]:
 def fields(doc: dict[str, Any]) -> Iterator[Case]:
     pool = json.loads((VECTORS / "x509/certificates.json").read_text(encoding="utf-8"))["certificates"]
     for c in doc["cases"]:
-        yield Case(c["id"], [check(c["expect"], "x509-parse", pool[c["id"]])])
+        request = {"certificate": "x509-parse", "anchor": "x509-anchor"}[c["as"]]
+        yield Case(c["id"], [check(c["expect"], request, pool[c["certificate"]])])

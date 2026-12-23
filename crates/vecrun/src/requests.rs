@@ -69,6 +69,7 @@ const OPS: &[(&str, bool, Handler)] = &[
     ("rsa-pss-verify", true, signatures::rsa_pss_verify),
     ("der-two-integers", true, signatures::der_two_integers),
     ("x509-parse", true, x509_ops::parse),
+    ("x509-anchor", true, x509_ops::anchor),
     ("x509-verify", true, x509_ops::verify),
     ("x509-host-name", true, x509_ops::host_name),
     ("x509-match-dns", true, x509_ops::match_dns),

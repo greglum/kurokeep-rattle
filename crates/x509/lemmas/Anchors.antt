@@ -1,0 +1,114 @@
+-- Trust anchors: `check_limits` accepts just what `IsUsable` allows, and which anchor signed a certificate.
+
+from Rattle.x509.specs.Anchors use any_anchor, check_limits, is_from, is_ok
+from Rattle.x509.specs.Purposes use epoch, within
+from Rattle.x509.specs.Reading use same_bytes
+from Rattle.x509.specs.Signatures use is_signed_by
+from Rattle.x509.specs.WrittenChain use HasLimit, IsUsable
+from Rattle.x509.specs.WrittenNames use In
+from Rattle.x509.specs.Lemmas.Conditions use cond_past
+from Rattle.x509.specs.Lemmas.Extension use cond_no
+from Rattle.x509.specs.Lemmas.Steps use
+    and_true, at_most_is, at_most_yes, both_true, cond_ok, cond_yes, or_left, or_right, or_true, same_bytes_is,
+    same_bytes_yes
+from Rattle.x509.types use
+    Anchor, AnchorExpired, AnchorNotYetValid, AnchorPathTooLong, AnchorPurpose, Certificate, ChainError, ConstrainedAnchor,
+    Limits
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    drop_left, elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append,
+    length-take_of_le, lengths, replicate, set, take-append-drop, take-length, take_left
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- What the anchor's pathLenConstraint has to allow.
+abbrev pub HasRoom : Anchor → (below : ℕ) → Type 0
+HasRoom anchor below = (n : ℕ) → HasLimit anchor n → below ≤ n
+
+pub limits-sound : (anchor : Anchor) (now below : ℕ) → check_limits anchor.limits now below ≡ Ok tt
+    → IsUsable anchor now × HasRoom anchor below
+limits-sound anchor now below h = go anchor.limits refl h
+  where
+    go : (o : Option Limits) → anchor.limits ≡ o → check_limits o now below ≡ Ok tt → IsUsable anchor now × HasRoom anchor below
+    go None is _ =
+        (λ limits same. absurd (cc only (sym is ∙ same)), λ n (limits, same, _). absurd (cc only (sym is ∙ same)))
+    go (Some l) is h =
+        let a = cond_ok (leb l.not_before (now + epoch)) _ AnchorNotYetValid tt h in
+        let b = cond_ok (leb (now + epoch) l.not_after) _ AnchorExpired tt a.1 in
+        let c = cond_past l.constrained ConstrainedAnchor _ tt b.1 in
+        let d = cond_ok l.for_servers _ AnchorPurpose tt c.1 in
+        let e = cond_ok (within l.path_len below) (Ok tt) AnchorPathTooLong tt d.1 in
+        let the : (limits : Limits) → anchor.limits ≡ Some limits → l ≡ limits = λ limits same. cc only (sym is ∙ same) in
+        (λ limits same.
+            subst (λ (limits : Limits). (limits.not_before ≤ now + epoch) × (now + epoch ≤ limits.not_after)
+                × (limits.for_servers ≡ true) × (limits.constrained ≡ false)) (the limits same)
+              (at_most_is _ _ a.0, at_most_is _ _ b.0, d.0, c.0),
+          λ n (limits, same, long).
+            room l.path_len n e.0 (ap (λ (limits : Limits). limits.path_len) (the limits same) ∙ long))
+      where
+        room : (o : Option ℕ) (n : ℕ) → within o below ≡ true → o ≡ Some n → below ≤ n
+        room None n _ long = absurd (cc only long)
+        room (Some m) n h long = let same : m ≡ n = cc only long in subst (λ n. below ≤ n) same (at_most_is below m h)
+
+pub limits-written : (anchor : Anchor) (now below : ℕ) → IsUsable anchor now → HasRoom anchor below
+    → check_limits anchor.limits now below ≡ Ok tt
+limits-written anchor now below usable room = go anchor.limits refl
+  where
+    go : (o : Option Limits) → anchor.limits ≡ o → check_limits o now below ≡ Ok tt
+    go None _ = refl
+    go (Some l) is =
+        let (from, until, servers, free) = usable l is in
+        cond_yes (leb l.not_before (now + epoch)) _ (Err AnchorNotYetValid) (at_most_yes _ _ from)
+          ∙ cond_yes (leb (now + epoch) l.not_after) _ (Err AnchorExpired) (at_most_yes _ _ until)
+          ∙ cond_no l.constrained (Err ConstrainedAnchor) _ free
+          ∙ cond_yes l.for_servers _ (Err AnchorPurpose) servers
+          ∙ cond_yes (within l.path_len below) (Ok tt) (Err AnchorPathTooLong) (fits l.path_len refl)
+      where
+        fits : (o : Option ℕ) → l.path_len ≡ o → within o below ≡ true
+        fits None _ = refl
+        fits (Some n) long = at_most_yes below n (room n (l, is, long))
+
+-- ---- Which one
+
+-- One of these anchors signed the certificate, and may be used with so many certificates below it.
+abbrev pub IsAnchored : Certificate → List Anchor → (now below : ℕ) → Type 0
+IsAnchored top anchors now below =
+  (anchor : Anchor) × In anchor anchors × IsUsable anchor now × HasRoom anchor below
+    × (anchor.name.now ≡ top.body.issuer.now) × (is_signed_by top anchor.key ≡ true)
+
+ok_is : (r : Result ⊤ ChainError) → is_ok r ≡ true → r ≡ Ok tt
+ok_is (Ok _) _ = refl
+ok_is (Err _) h = absurd (cc only h)
+
+pub anchor-sound : (anchors : List Anchor) (top : Certificate) (now below : ℕ) → any_anchor anchors top now below ≡ true
+    → IsAnchored top anchors now below
+unfolding is_from
+anchor-sound [] top now below h = absurd (cc only h)
+anchor-sound (x ∷ rest) top now below h = go (or_true _ _ h) (anchor-sound rest top now below)
+  where
+    go : ((is_ok (check_limits x.limits now below) && is_from x top) ≡ true) ⊎ (any_anchor rest top now below ≡ true)
+        → (any_anchor rest top now below ≡ true → IsAnchored top rest now below) → IsAnchored top (x ∷ rest) now below
+    go (inl h) _ =
+        let a = and_true (is_ok (check_limits x.limits now below)) (is_from x top) h in
+        let b = and_true (same_bytes x.name.now top.body.issuer.now) (is_signed_by top x.key) a.1 in
+        let c = limits-sound x now below (ok_is _ a.0) in
+        (x, inl refl, c.0, c.1, same_bytes_is x.name.now top.body.issuer.now b.0, b.1)
+    go (inr h) next = let it = next h in (it.0, inr it.1, it.2, it.3, it.4, it.5)
+
+pub anchor-written : (anchors : List Anchor) (top : Certificate) (now below : ℕ) → IsAnchored top anchors now below
+    → any_anchor anchors top now below ≡ true
+unfolding is_from
+anchor-written [] top now below (anchor, there, _, _, _, _) = absurd there
+anchor-written (x ∷ rest) top now below (anchor, inl is, usable, room, name, signed) =
+    or_left _ _ (ap (λ (x : Anchor). is_ok (check_limits x.limits now below) && is_from x top) is
+      ∙ both_true _ _ (ap is_ok (limits-written anchor now below usable room))
+          (both_true _ _ (same_bytes_yes anchor.name.now top.body.issuer.now name) signed))
+anchor-written (x ∷ rest) top now below (anchor, inr there, usable, room, name, signed) =
+    or_right _ _ (anchor-written rest top now below (anchor, there, usable, room, name, signed))

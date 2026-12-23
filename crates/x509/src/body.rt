@@ -22,28 +22,34 @@ fn parts(input: &[u8]) -> Option<(&[u8], &[u8], &[u8])>
     Some((signed, algorithm, signature))
 }
 
-/// What follows the version, if that is v3.
+/// What follows the version, and whether that is v3. Only a root may be of version 1 instead, which DER leaves out.
 #[total]
-fn version(input: &[u8]) -> Option<&[u8]>
-    ensures { result ≡ specs.version input.now }
+fn version(input: &[u8], root: bool) -> Option<(&[u8], bool)>
+    ensures { result ≡ specs.version root input.now }
 {
+    if !der::is_next(input, 0xA0) {
+        if !root {
+            return None;
+        }
+        return Some((input, false));
+    }
     let Some((value, rest)) = read(input, 0xA0) else { return None };
     if !same(value, &[2, 1, 2]) {
         return None;
     }
-    Some(rest)
+    Some((rest, true))
 }
 
-/// The serial number, the AlgorithmIdentifier and what follows them.
+/// The serial number, the AlgorithmIdentifier, what follows them, and whether the version is v3.
 #[total]
-fn head(signed: &[u8]) -> Result<(&[u8], &[u8], &[u8]), Error>
-    ensures { result ≡ specs.head signed.now }
+fn head(signed: &[u8], root: bool) -> Result<(&[u8], &[u8], &[u8], bool), Error>
+    ensures { result ≡ specs.head root signed.now }
 {
     let Some(content) = whole(signed, 0x30) else { return Err(Error::Malformed) };
-    let Some(numbered) = version(content) else { return Err(Error::UnsupportedVersion) };
+    let Some((numbered, third)) = version(content, root) else { return Err(Error::UnsupportedVersion) };
     let Some((serial, after)) = integer(numbered) else { return Err(Error::Malformed) };
     let Some((algorithm, rest)) = raw(after, 0x30) else { return Err(Error::Malformed) };
-    Ok((serial, algorithm, rest))
+    Ok((serial, algorithm, rest, third))
 }
 
 /// notBefore, notAfter and what follows the Validity.
@@ -80,13 +86,43 @@ fn extensions_field(input: &[u8]) -> Option<&[u8]>
     whole(inner, 0x30)
 }
 
-/// Everything but the meaning of the extensions.
+/// The same in a root, which may have none. Then this is empty, and otherwise it isn't.
 #[total]
-pub fn parse_body<'a>(input: &'a [u8]) -> Result<Body<'a>, Error>
-    ensures { result ≡ specs.body input.now }
+fn root_extensions(input: &[u8], third: bool) -> Option<&[u8]>
+    ensures { result ≡ specs.root_extensions third input.now }
+{
+    if input.len() == 0 {
+        return Some(input);
+    }
+    if !third {
+        return None;
+    }
+    let Some(extensions) = extensions_field(input) else { return None };
+    if extensions.len() == 0 {
+        return None;
+    }
+    Some(extensions)
+}
+
+/// What ends the TBSCertificate.
+#[total]
+fn tail(input: &[u8], root: bool, third: bool) -> Option<&[u8]>
+    ensures { result ≡ specs.tail root third input.now }
+{
+    if root {
+        return root_extensions(input, third);
+    }
+    extensions_field(input)
+}
+
+/// Everything but the meaning of the extensions. `root` says that this is the certificate of a trust anchor, which may be
+/// of version 1 or have no extensions.
+#[total]
+pub fn parse_body<'a>(input: &'a [u8], root: bool) -> Result<Body<'a>, Error>
+    ensures { result ≡ specs.body root input.now }
 {
     let Some((signed, algorithm, signature)) = parts(input) else { return Err(Error::Malformed) };
-    let (serial, inner_algorithm, after) = match head(signed) {
+    let (serial, inner_algorithm, after, third) = match head(signed, root) {
         Ok(it) => it,
         Err(e) => return Err(e),
     };
@@ -98,7 +134,7 @@ pub fn parse_body<'a>(input: &'a [u8]) -> Result<Body<'a>, Error>
         Ok(it) => it,
         Err(e) => return Err(e),
     };
-    let Some(raw_extensions) = extensions_field(rest) else { return Err(Error::Malformed) };
+    let Some(raw_extensions) = tail(rest, root, third) else { return Err(Error::Malformed) };
     Ok(Body {
         signed,
         serial,

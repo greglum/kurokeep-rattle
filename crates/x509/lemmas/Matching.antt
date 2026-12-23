@@ -2,16 +2,18 @@
 
 from Rattle.der.specs.Elements use starts_with
 from Rattle.x509.specs.Names use
-    after_dot, after_star, any_address, any_covers, covers, is_address, is_host_name, is_there, matches_dns_name,
-    matches_ip_address, names_address, names_cover, same_text, tails_match, wildcard_covers
+    after_dot, after_star, allows_wildcard, any_address, any_covers, covers, is_address, is_host_name, is_listed, is_named,
+    is_there, lists_text, matches_dns_name, matches_ip_address, names_address, names_cover, same_text, tails_match,
+    wildcard_covers
 from Rattle.x509.specs.Reading use Slice, ref, same_bytes
-from Rattle.x509.specs.WrittenNames use Covers, HostName, In, IsAddressed, IsNamed, Wildcard, has_no_dot, lowered
+from Rattle.x509.specs.WrittenNames use
+    AllowsWildcard, CoversBy, Covers, HostName, In, IsAddressed, IsNamed, IsNamedBy, Wildcard, has_no_dot, lowered
 from Rattle.x509.specs.Lemmas.Extension use cond_no
 from Rattle.x509.specs.Lemmas.Host use host_name-exact, text-sound, text-written
-from Rattle.x509.specs.Lemmas.Names use or_left, or_right, or_true
 from Rattle.x509.specs.Lemmas.Steps use
-    and_true, both_true, cond_some, cond_yes, equal_number, equal_yes, same_bytes_is, same_bytes_yes
-from Rattle.x509.types use Certificate, Dns, GeneralName, Ip, Other
+    and_true, both_true, cond_some, cond_yes, equal_number, equal_yes, not_true, not_yes, or_left, or_right, or_true,
+    same_bytes_is, same_bytes_yes
+from Rattle.x509.types use Certificate, Dns, GeneralName, Ip, Other, Policy
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -116,53 +118,138 @@ wildcard-written entry name (tail, label, parent, is_entry, is_name, one, more, 
       ∙ ap (tails_match (Some (ref tail))) (dot-written label parent one)
       ∙ both_true _ _ (there-written parent more) (text-written tail parent same)
 
-pub covers-sound : (entry name : List ℕ) → (same_text entry name || wildcard_covers entry name) ≡ true → Covers entry name
-covers-sound entry name h = go (or_true _ _ h)
-  where
-    go : (same_text entry name ≡ true) ⊎ (wildcard_covers entry name ≡ true) → Covers entry name
-    go (inl h) = inl (text-sound entry name h)
-    go (inr h) = inr (wildcard-sound entry name h)
+-- The same, if a wildcard counts only when `wild` is set.
+abbrev pub CoversIf : (wild : Bool) (entry name : List ℕ) → Type 0
+CoversIf wild entry name = (lowered entry ≡ lowered name) ⊎ ((wild ≡ true) × Wildcard entry name)
 
-pub covers-written : (entry name : List ℕ) → Covers entry name → (same_text entry name || wildcard_covers entry name) ≡ true
-covers-written entry name (inl h) = or_left _ _ (text-written entry name h)
-covers-written entry name (inr h) = or_right _ _ (wildcard-written entry name h)
+pub covers-sound : (wild : Bool) (entry name : List ℕ)
+    → (same_text entry name || (wild && wildcard_covers entry name)) ≡ true → CoversIf wild entry name
+covers-sound wild entry name h = go (or_true _ _ h)
+  where
+    go : (same_text entry name ≡ true) ⊎ ((wild && wildcard_covers entry name) ≡ true) → CoversIf wild entry name
+    go (inl h) = inl (text-sound entry name h)
+    go (inr h) = let both = and_true wild (wildcard_covers entry name) h in inr (both.0, wildcard-sound entry name both.1)
+
+pub covers-written : (wild : Bool) (entry name : List ℕ) → CoversIf wild entry name
+    → (same_text entry name || (wild && wildcard_covers entry name)) ≡ true
+covers-written wild entry name (inl h) = or_left _ _ (text-written entry name h)
+covers-written wild entry name (inr (set, h)) = or_right _ _ (both_true _ _ set (wildcard-written entry name h))
+
+-- ---- The policy for wildcards
+
+abbrev ListsText : List Slice → List ℕ → Type 0
+ListsText suffixes text = (suffix : Slice) × In suffix suffixes × (lowered suffix.now ≡ lowered text)
+
+lists_text-sound : (suffixes : List Slice) (text : List ℕ) → lists_text suffixes text ≡ true → ListsText suffixes text
+lists_text-sound [] text h = absurd (cc only h)
+lists_text-sound (x ∷ rest) text h = go (or_true _ _ h) (lists_text-sound rest text)
+  where
+    go : (same_text x.now text ≡ true) ⊎ (lists_text rest text ≡ true) → (lists_text rest text ≡ true → ListsText rest text)
+        → ListsText (x ∷ rest) text
+    go (inl h) _ = (x, inl refl, text-sound x.now text h)
+    go (inr h) next = let it = next h in (it.0, inr it.1, it.2)
+
+lists_text-written : (suffixes : List Slice) (text : List ℕ) → ListsText suffixes text → lists_text suffixes text ≡ true
+lists_text-written [] text (_, there, _) = absurd there
+lists_text-written (x ∷ rest) text (suffix, inl is, same) =
+    or_left _ _ (ap (λ (x : Slice). same_text x.now text) is ∙ text-written suffix.now text same)
+lists_text-written (x ∷ rest) text (suffix, inr there, same) =
+    or_right _ _ (lists_text-written rest text (suffix, there, same))
+
+-- The parent of the wildcard and that of the name are the same.
+allows-sound : (policy : Policy) (entry name : List ℕ) → Wildcard entry name → allows_wildcard policy name ≡ true
+    → AllowsWildcard policy entry
+unfolding allows_wildcard
+allows-sound policy entry name (tail, label, parent, is_entry, is_name, one, _, same) h =
+    let both = and_true policy.wildcards _ h in
+    let dot : after_dot name ≡ Some (ref parent) = ap after_dot is_name ∙ dot-written label parent one in
+    let free : lists_text policy.suffixes.now parent ≡ false =
+      ap (is_listed policy.suffixes.now) (sym dot) ∙ not_true _ both.1 in
+    (both.0, λ other suffix is there listed.
+      let tails : tail ≡ other = ap (drop 2) (sym is_entry ∙ is) in
+      cc only (sym free ∙ lists_text-written policy.suffixes.now parent
+        (suffix, there, listed ∙ ap lowered (sym tails) ∙ same)))
+
+allows-written : (policy : Policy) (entry name : List ℕ) → Wildcard entry name → AllowsWildcard policy entry
+    → allows_wildcard policy name ≡ true
+unfolding allows_wildcard
+allows-written policy entry name (tail, label, parent, is_entry, is_name, one, _, same) (set, free) =
+    let dot : after_dot name ≡ Some (ref parent) = ap after_dot is_name ∙ dot-written label parent one in
+    both_true _ _ set
+      (not_yes _ (ap (is_listed policy.suffixes.now) dot ∙ go (lists_text policy.suffixes.now parent) refl))
+  where
+    go : (t : Bool) → lists_text policy.suffixes.now parent ≡ t → lists_text policy.suffixes.now parent ≡ false
+    go false is = is
+    go true is =
+        let it = lists_text-sound policy.suffixes.now parent is in
+        absurd (free tail it.0 is_entry it.1 (it.2 ∙ sym same))
+
+pub by-sound : (policy : Policy) (entry name : List ℕ) → CoversIf (allows_wildcard policy name) entry name
+    → CoversBy policy entry name
+by-sound policy entry name (inl same) = inl same
+by-sound policy entry name (inr (allowed, wild)) = inr (wild, allows-sound policy entry name wild allowed)
+
+by-written : (policy : Policy) (entry name : List ℕ) → CoversBy policy entry name
+    → CoversIf (allows_wildcard policy name) entry name
+by-written policy entry name (inl same) = inl same
+by-written policy entry name (inr (wild, allowed)) = inr (allows-written policy entry name wild allowed, wild)
 
 -- ---- All entries
 
-any-sound : (list : List GeneralName) (name : List ℕ) → any_covers list name ≡ true
-    → (entry : Slice) × In (Dns entry) list × Covers entry.now name
-any-sound [] name h = absurd (cc only h)
-any-sound (x ∷ rest) name h = go x (or_true _ _ h) (any-sound rest name)
+any-sound : (wild : Bool) (list : List GeneralName) (name : List ℕ) → any_covers wild list name ≡ true
+    → (entry : Slice) × In (Dns entry) list × CoversIf wild entry.now name
+any-sound wild [] name h = absurd (cc only h)
+any-sound wild (x ∷ rest) name h = go x (or_true _ _ h) (any-sound wild rest name)
   where
-    go : (x : GeneralName) → (covers x name ≡ true) ⊎ (any_covers rest name ≡ true)
-        → (any_covers rest name ≡ true → (entry : Slice) × In (Dns entry) rest × Covers entry.now name)
-        → (entry : Slice) × In (Dns entry) (x ∷ rest) × Covers entry.now name
-    go (Dns entry) (inl h) _ = (entry, inl refl, covers-sound entry.now name h)
+    go : (x : GeneralName) → (covers wild x name ≡ true) ⊎ (any_covers wild rest name ≡ true)
+        → (any_covers wild rest name ≡ true → (entry : Slice) × In (Dns entry) rest × CoversIf wild entry.now name)
+        → (entry : Slice) × In (Dns entry) (x ∷ rest) × CoversIf wild entry.now name
+    go (Dns entry) (inl h) _ = (entry, inl refl, covers-sound wild entry.now name h)
     go (Ip _) (inl h) _ = absurd (cc only h)
     go (Other _ _) (inl h) _ = absurd (cc only h)
     go x (inr h) next = let found = next h in (found.0, inr found.1, found.2)
 
-any-written : (list : List GeneralName) (name : List ℕ) (entry : Slice) → In (Dns entry) list → Covers entry.now name
-    → any_covers list name ≡ true
-any-written [] name entry there right = absurd there
-any-written (x ∷ rest) name entry (inl is) right =
-    or_left _ _ (ap (λ x. covers x name) is ∙ covers-written entry.now name right)
-any-written (x ∷ rest) name entry (inr there) right = or_right _ _ (any-written rest name entry there right)
+any-written : (wild : Bool) (list : List GeneralName) (name : List ℕ) (entry : Slice) → In (Dns entry) list
+    → CoversIf wild entry.now name → any_covers wild list name ≡ true
+any-written wild [] name entry there right = absurd there
+any-written wild (x ∷ rest) name entry (inl is) right =
+    or_left _ _ (ap (λ x. covers wild x name) is ∙ covers-written wild entry.now name right)
+any-written wild (x ∷ rest) name entry (inr there) right = or_right _ _ (any-written wild rest name entry there right)
+
+names-sound : (wild : Bool) (o : Option (List GeneralName)) (name : List ℕ) → names_cover wild o name ≡ true
+    → (list : List GeneralName) × (entry : Slice) × (o ≡ Some list) × In (Dns entry) list × CoversIf wild entry.now name
+names-sound wild None name h = absurd (cc only h)
+names-sound wild (Some list) name h = let found = any-sound wild list name h in (list, found.0, refl, found.1, found.2)
 
 pub dns-exact : (c : Certificate) (name : List ℕ) → (matches_dns_name c name ≡ true) ↔ IsNamed c name
 unfolding matches_dns_name
 dns-exact c name =
-    (λ h. let both = and_true (is_host_name name) (names_cover c.extensions.names name) h in
-        ((host_name-exact name).0 both.0, sound c.extensions.names refl both.1),
+    (λ h.
+        let both = and_true (is_host_name name) (names_cover true c.extensions.names name) h in
+        let it = names-sound true c.extensions.names name both.1 in
+        ((host_name-exact name).0 both.0, (it.0, it.1, it.2, it.3, without it.1.now it.4)),
       λ (host, (list, entry, is, there, right)).
         both_true _ _ ((host_name-exact name).1 host)
-          (ap (λ o. names_cover o name) is ∙ any-written list name entry there right))
+          (ap (λ o. names_cover true o name) is ∙ any-written true list name entry there (with_ entry.now right)))
   where
-    sound : (o : Option (List GeneralName)) → c.extensions.names ≡ o → names_cover o name ≡ true
-        → (list : List GeneralName) × (entry : Slice)
-          × (c.extensions.names ≡ Some list) × In (Dns entry) list × Covers entry.now name
-    sound None _ h = absurd (cc only h)
-    sound (Some list) is h = let found = any-sound list name h in (list, found.0, is, found.1, found.2)
+    without : (entry : List ℕ) → CoversIf true entry name → Covers entry name
+    without entry (inl same) = inl same
+    without entry (inr (_, wild)) = inr wild
+    with_ : (entry : List ℕ) → Covers entry name → CoversIf true entry name
+    with_ entry (inl same) = inl same
+    with_ entry (inr wild) = inr (refl, wild)
+
+pub named-exact : (policy : Policy) (c : Certificate) (name : List ℕ) → (is_named policy c name ≡ true) ↔ IsNamedBy policy c name
+unfolding is_named
+named-exact policy c name =
+    (λ h.
+        let both = and_true (is_host_name name) (names_cover (allows_wildcard policy name) c.extensions.names name) h in
+        let it = names-sound (allows_wildcard policy name) c.extensions.names name both.1 in
+        ((host_name-exact name).0 both.0, (it.0, it.1, it.2, it.3, by-sound policy it.1.now name it.4)),
+      λ (host, (list, entry, is, there, right)).
+        both_true _ _ ((host_name-exact name).1 host)
+          (ap (λ o. names_cover (allows_wildcard policy name) o name) is
+            ∙ any-written (allows_wildcard policy name) list name entry there (by-written policy entry.now name right)))
 
 -- ---- Addresses
 

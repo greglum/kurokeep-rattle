@@ -6,11 +6,11 @@
 from Rattle.der.specs.Elements use starts_with
 from Rattle.x509.specs.Directory use name
 from Rattle.x509.specs.Reading use
-    Slice, algorithm_parts, and_then, integer, is_empty, octets, or_error, raw, read, same_bytes, then, time, two_integers, whole
+    Slice, algorithm_parts, and_then, integer, is_empty, octets, or_error, raw, read, ref, same_bytes, then, time, two_integers, whole
 from Rattle.x509.types use
     AlgorithmMismatch, Body, Ed25519, Error, Malformed, P256, P384, PublicKey, Rsa, UnsupportedKey, UnsupportedVersion
 from RattleGenerated.Prelude use
-    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, length, ℕ, ◌&&◌, ◌∷◌
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, length, true, ℕ, ◌&&◌, ◌∷◌
 
 -- ---- SubjectPublicKeyInfo (4.1.2.7)
 
@@ -70,18 +70,22 @@ parts input =
 
 -- ---- TBSCertificate (4.1.2)
 
--- The tag [0] around INTEGER 2, which is v3 (4.1.2.1).
-unfoldable pub version : List ℕ → Option Slice
-version input = then (read 0xA0 input) (λ it. cond (same_bytes it.0.now [ 2, 1, 2 ]) (Some it.1) None)
+-- The tag [0] around INTEGER 2, which is v3 (4.1.2.1). In a root it may be absent. This gives what follows it, and whether it
+-- is there.
+unfoldable pub version : (root : Bool) → List ℕ → Option (Slice × Bool)
+version root input =
+  cond (starts_with input 0xA0)
+    (then (read 0xA0 input) (λ it. cond (same_bytes it.0.now [ 2, 1, 2 ]) (Some (it.1, true)) None))
+    (cond root (Some (ref input, false)) None)
 
--- The serial number, the AlgorithmIdentifier and the rest.
-unfoldable pub head : List ℕ → Result (Slice × Slice × Slice) Error
-head signed =
+-- The serial number, the AlgorithmIdentifier, the rest, and whether the version is v3.
+unfoldable pub head : (root : Bool) → List ℕ → Result (Slice × Slice × Slice × Bool) Error
+head root signed =
   and_then (or_error Malformed (whole 0x30 signed)) (λ content.
-    and_then (or_error UnsupportedVersion (version content.now)) (λ numbered.
-      and_then (or_error Malformed (integer numbered.now)) (λ serial.
+    and_then (or_error UnsupportedVersion (version root content.now)) (λ numbered.
+      and_then (or_error Malformed (integer numbered.0.now)) (λ serial.
         and_then (or_error Malformed (raw 0x30 serial.1.now)) (λ algorithm.
-          Ok (serial.0, algorithm.0, algorithm.1)))))
+          Ok (serial.0, algorithm.0, algorithm.1, numbered.1)))))
 
 unfoldable pub validity : List ℕ → Option (ℕ × ℕ × Slice)
 validity input =
@@ -103,16 +107,25 @@ names input =
 unfoldable pub extensions_field : List ℕ → Option Slice
 extensions_field input = then (whole 0xA3 input) (λ inner. whole 0x30 inner.now)
 
+-- The same in a root, where nothing may stand for it.
+unfoldable pub root_extensions : (third : Bool) → List ℕ → Option Slice
+root_extensions third input =
+  cond (is_empty input) (Some (ref input))
+    (cond third (then (extensions_field input) (λ it. cond (is_empty it.now) None (Some it))) None)
+
+abbrev pub tail : (root third : Bool) → List ℕ → Option Slice
+tail root third input = cond root (root_extensions third input) (extensions_field input)
+
 -- ---- All of it
 
-unfoldable pub body : List ℕ → Result Body Error
-body input =
+unfoldable pub body : (root : Bool) → List ℕ → Result Body Error
+body root input =
   and_then (or_error Malformed (parts input)) (λ outer.
-    and_then (head outer.0.now) (λ first.
+    and_then (head root outer.0.now) (λ first.
       cond (same_bytes first.1.now outer.1.now)
         (and_then (or_error Malformed (names first.2.now)) (λ named.
           and_then (public_key named.4.now) (λ key.
-            and_then (or_error Malformed (extensions_field key.1.now)) (λ extensions.
+            and_then (or_error Malformed (tail root first.3 key.1.now)) (λ extensions.
               Ok (record {
                 signed = outer.0;
                 serial = first.0;

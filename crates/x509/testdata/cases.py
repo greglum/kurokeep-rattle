@@ -17,9 +17,10 @@ HOST = "server.example.com"
 def chains(folder: Path, pool: dict[str, bytes]) -> list[dict]:
     out: list[dict] = []
 
-    def case(ident, leaf, middle, expect, why, host=HOST, ip=None, now=NOW, most=8, anchors=None):
+    def case(ident, leaf, middle, expect, why, host=HOST, ip=None, now=NOW, most=8, anchors=None, **asked):
         roots = ["ed-root"] if anchors is None else anchors
-        c = dict(id=ident, kind="chain", why=why, leaf=leaf, intermediates=middle, anchors=roots, now=now, most=most, expect=expect)
+        c = dict(id=ident, kind="chain", why=why, leaf=leaf, intermediates=middle, anchors=roots, now=now, most=most,
+                 policy=policy(**asked), expect=expect)
         c.update({"ip": ip} if ip else {"host": host})
         out.append(c)
 
@@ -92,13 +93,17 @@ def chains(folder: Path, pool: dict[str, bytes]) -> list[dict]:
     server("part_of_a_label", "WrongName", "a*.example.com.", names(b"a*.example.com"), host="abc.example.com")
     server("two_stars", "WrongName", "*.*.example.com.", names(b"*.*.example.com"), host="a.b.example.com")
     server("star_inside", "WrongName", "The second label.", names(b"www.*.example.com"), host="www.a.example.com")
-    server("name_with_nul", "WrongName", "A zero byte in the entry.", names(b"server.example.com\x00.example.org"))
+    add("name-with-nul", "h int", middle, "h leaf", leaf.info, names(b"server.example.com\x00.example.org"))
+    out.append(dict(id="name_with_nul", kind="reading", why="A zero byte in a dNSName.", certificate="name-with-nul", expect="BadExtension"))
     server("entry_with_last_dot", "WrongName", "A dot at the end of the entry.", names(b"server.example.com."))
     add("common-name-only", "h int", middle, HOST, leaf.info, [SIGNS, purposes(SERVER)])
     case("common_name_only", "common-name-only", up, "WrongName", "The common name without subjectAltName.", anchors=trust)
     server("client_only", "WrongPurpose", "Only clientAuth.", [SIGNS, purposes(CLIENT), dns(HOST.encode())])
     server("any_purpose_leaf", "WrongPurpose", "Only anyExtendedKeyUsage.", [SIGNS, purposes(oid("551d2500")), dns(HOST.encode())])
-    server("no_purposes", "OK", "Without extKeyUsage.", [SIGNS, dns(HOST.encode())])
+    server("no_purposes", "WrongPurpose", "Without extKeyUsage.", [SIGNS, dns(HOST.encode())])
+    private = dict(anchors=trust, purpose="IfPresent")
+    case("no_purposes_private", "no-purposes", up, "OK", "The same, where the policy allows it.", **private)
+    case("client_only_private", "client-only", up, "WrongPurpose", "What extKeyUsage says still counts there.", **private)
     server("no_usage", "OK", "Without keyUsage.", [purposes(SERVER), dns(HOST.encode())])
     server("encipherment_only", "WrongUsage", "keyEncipherment: TLS 1.3 needs digitalSignature.", [usage(0x20, 5), dns(HOST.encode())])
     server("unknown_extension", "OK", "Not critical, so it is skipped.", good + [seq(oid("2a0304"), octets(b"\x05\x00"))])
