@@ -1,0 +1,92 @@
+-- The start of a session: the table of pgwire under RequireSasl, joined to the three steps of scram.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, refl, take, true, ℕ, ⊤, ◌&&◌, ◌++◌,
+    ◌+◌, ◌-◌, ◌<◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.hex.specs use encode
+from Rattle.pgclient.specs.Views use parts
+from Rattle.pgclient.types use
+    BadNonce, Challenged, Greeted, Login, LoginFault, LoginStep, NotVerified, NotWritten, Open, OutOfPlace, Proceed,
+    ScramFailed, Server, Stop, TurnedAway, Unknown, Verified, WrongMethod
+from Rattle.pgwire.specs.Decoding use part
+from Rattle.pgwire.specs.Frontend use sasl_initial_response, sasl_response
+from Rattle.pgwire.specs.Startup use kind_of, startup_step
+from Rattle.pgwire.types use
+    Asked, AuthenticationSasl, AuthenticationSaslContinue, AuthenticationSaslFinal, CheckServer, EncodeError, Message,
+    MethodRefused, ReadOn, RequireSasl, SendMd5Password, SendPassword, SendSaslInitialResponse, SendSaslResponse,
+    ServerRefused, StartupAction, StartupBroken, StartupDone, StartupState
+from Rattle.scram.specs.Exchange use choose_mechanism, finish, respond, start
+from Rattle.scram.specs.Syntax use is_nonce
+from Rattle.scram.types use Error, Limits
+
+abbrev pub nonce_text : List ℕ → Option (List ℕ)
+nonce_text random = cond (is_nonce (encode random)) (Some (encode random)) None
+
+abbrev pub fresh : Login
+fresh = record { wire = Asked; server = Unknown }
+
+-- The answer to send, and what is known of the server after it.
+abbrev pub sent : StartupState → Server → Result (List ℕ) EncodeError → LoginStep
+sent _ _ (Err why) = Stop (NotWritten why)
+sent wire server (Ok bytes) = Proceed (record { wire = wire; server = server }) bytes
+
+abbrev pub misplaced : Message → LoginStep
+misplaced message = Stop (OutOfPlace (kind_of message))
+
+-- ---- The client's first message
+
+abbrev pub first_message : StartupState → List ℕ → (List ℕ × List ℕ) × List ℕ → LoginStep
+first_message wire name (state, first) = sent wire (Greeted state) (sasl_initial_response name (Some first))
+
+abbrev pub chosen : StartupState → List ℕ → Result (List ℕ) Error → LoginStep
+chosen _ _ (Err why) = Stop (ScramFailed why)
+chosen wire nonce (Ok name) = cond (is_nonce nonce) (first_message wire name (start [] nonce)) (Stop BadNonce)
+
+abbrev pub greet : StartupState → (nonce input : List ℕ) → Message → LoginStep
+greet wire nonce input (AuthenticationSasl spans) = chosen wire nonce (choose_mechanism (parts input spans))
+greet _ _ _ message = misplaced message
+
+-- ---- The client's proof
+
+abbrev pub proved : StartupState → Result (List ℕ × List ℕ) Error → LoginStep
+proved _ (Err why) = Stop (ScramFailed why)
+proved wire (Ok (signature, last)) = sent wire (Challenged signature) (sasl_response last)
+
+abbrev pub prove : StartupState → Server → Limits → (password input : List ℕ) → Message → LoginStep
+prove wire (Greeted state) limits password input (AuthenticationSaslContinue span) =
+  proved wire (respond state password (part input span) limits)
+prove _ _ _ _ _ message = misplaced message
+
+-- ---- The server's signature
+
+abbrev pub checked : StartupState → Result ⊤ Error → LoginStep
+checked _ (Err why) = Stop (ScramFailed why)
+checked wire (Ok _) = Proceed (record { wire = wire; server = Verified }) []
+
+abbrev pub verify : StartupState → Server → List ℕ → Message → LoginStep
+verify wire (Challenged signature) input (AuthenticationSaslFinal span) = checked wire (finish signature (part input span))
+verify _ _ _ message = misplaced message
+
+-- ---- One message
+
+abbrev pub open_session : Server → LoginStep
+open_session Verified = Open
+open_session _ = Stop NotVerified
+
+abbrev pub act : Server → Limits → (nonce password input : List ℕ) → Message → StartupState × StartupAction → LoginStep
+act server _ _ _ _ _ (wire, ReadOn) = Proceed (record { wire = wire; server = server }) []
+act _ _ nonce _ input message (wire, SendSaslInitialResponse) = greet wire nonce input message
+act server limits _ password input message (wire, SendSaslResponse) = prove wire server limits password input message
+act server _ _ _ input message (wire, CheckServer) = verify wire server input message
+act server _ _ _ _ _ (_, StartupDone) = open_session server
+act _ _ _ _ _ _ (_, ServerRefused) = Stop TurnedAway
+act _ _ _ _ _ message (_, MethodRefused) = Stop (WrongMethod (kind_of message))
+act _ _ _ _ _ message (_, SendPassword) = Stop (WrongMethod (kind_of message))
+act _ _ _ _ _ message (_, SendMd5Password) = Stop (WrongMethod (kind_of message))
+act _ _ _ _ _ message (_, StartupBroken) = misplaced message
+
+abbrev pub login_step : Login → Limits → (nonce password input : List ℕ) → Message → LoginStep
+login_step now limits nonce password input message =
+  act now.server limits nonce password input message (startup_step RequireSasl now.wire (kind_of message))

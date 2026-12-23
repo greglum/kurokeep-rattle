@@ -1,0 +1,212 @@
+//! The unconfined shell: a socket, and the loops that pass what comes over it to the total functions.
+//!
+//! Nothing here is proved but that it has no undefined behavior and doesn't panic. What it has to get right is said
+//! in the README: it hands over the bytes as they came, and does what the outcome says.
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::time::Duration;
+
+use pgwire::{DEFAULT_LIMITS, Decoded, ExtendedState, IdleState, Limits, Request, SimpleState};
+
+use crate::endings::{finished, read_failure, settled};
+use crate::inbox::front;
+use crate::views::line;
+use crate::{
+    Answer, End, Event, Failure, Inbox, Line, Login, LoginStep, Machine, Outcome, Turn, event_of, login_step,
+    next, nonce_text,
+};
+
+/// A session with a server that was verified and is ready.
+#[derive(Drop)]
+pub struct Connection {
+    stream: TcpStream,
+    inbox: Inbox,
+    pub lines: Vec<Line>,
+}
+
+/// Reads once.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn refill(stream: &mut TcpStream, inbox: &mut Inbox) -> Option<Failure> {
+    let mut chunk = [0u8; 65536];
+    match stream.read(&mut chunk) {
+        Ok(0) => return Some(Failure::Ended),
+        Ok(count) => {
+            inbox.put(front(&chunk, count));
+            return None;
+        }
+        Err(error) => return Some(read_failure(error.kind())),
+    }
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn send(stream: &mut TcpStream, bytes: &[u8]) -> Option<Failure> {
+    match stream.write_all(bytes) {
+        Ok(()) => return None,
+        Err(_) => return Some(Failure::WriteFailed),
+    }
+}
+
+/// Opens a session. The answer has what came until it was open, or until it failed.
+///
+/// The server has to know the password: whatever asks for less than SCRAM-SHA-256 is refused. `timeout` is for each
+/// read, now and later.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn login(
+    address: &str,
+    user: &[u8],
+    database: &[u8],
+    application: &[u8],
+    password: &[u8],
+    timeout: Duration,
+) -> (Option<Connection>, Answer) {
+    let mut events = Vec::new();
+    let Ok(mut stream) = TcpStream::connect(address) else {
+        return (None, Answer { events, end: End::Broke(Failure::NotConnected) });
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_nodelay(true);
+    let Ok(random) = random::array::<24>() else {
+        return (None, Answer { events, end: End::Broke(Failure::NoRandomness) });
+    };
+    let Some(nonce) = nonce_text(&random) else {
+        return (None, Answer { events, end: End::Broke(Failure::NoRandomness) });
+    };
+    let hello = match pgwire::startup(user, database, application) {
+        Ok(bytes) => bytes,
+        Err(why) => return (None, Answer { events, end: End::Broke(Failure::Unwritable(why)) }),
+    };
+    if let Some(failure) = send(&mut stream, &hello) {
+        return (None, Answer { events, end: End::Broke(failure) });
+    }
+
+    let mut inbox = Inbox::new();
+    let mut lines = Vec::new();
+    let mut now = Login::new();
+    loop {
+        match pgwire::decode_backend(inbox.waiting(), DEFAULT_LIMITS) {
+            Decoded::Incomplete => {
+                if let Some(failure) = refill(&mut stream, &mut inbox) {
+                    return (None, Answer { events, end: End::Broke(failure) });
+                }
+            }
+            Decoded::Invalid(error) => {
+                return (None, Answer { events, end: End::Broke(Failure::Undecodable(error)) });
+            }
+            Decoded::Complete(message, size) => {
+                lines.push(line(true, inbox.waiting(), size));
+                events.push(event_of(inbox.waiting(), &message));
+                let step =
+                    login_step(now, scram::DEFAULT_LIMITS, &nonce, password, inbox.waiting(), &message);
+                inbox.take(size);
+                match step {
+                    LoginStep::Open => {
+                        return (Some(Connection { stream, inbox, lines }), Answer { events, end: End::ReadyAgain });
+                    }
+                    LoginStep::Stop(fault) => {
+                        return (None, Answer { events, end: End::Broke(Failure::LoginFailed(fault)) });
+                    }
+                    LoginStep::Proceed(after, bytes) => {
+                        now = after;
+                        if let Some(failure) = send(&mut stream, &bytes) {
+                            return (None, Answer { events, end: End::Broke(failure) });
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Connection {
+    /// Sends these bytes, and nothing else. For a batch, join its messages first.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn send(&mut self, bytes: &[u8]) -> Option<Failure> {
+        self.lines.push(line(false, bytes, bytes.len()));
+        send(&mut self.stream, bytes)
+    }
+
+    /// Reads and follows the machine until it says that this is over, or until something fails.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn follow(&mut self, limits: Limits, requests: &[Request], start: Machine) -> Answer {
+        let mut events = Vec::new();
+        let mut now = start;
+        loop {
+            match next(limits, requests, now, self.inbox.waiting()) {
+                Turn::More => {
+                    if let Some(failure) = refill(&mut self.stream, &mut self.inbox) {
+                        return Answer { events, end: End::Broke(failure) };
+                    }
+                }
+                Turn::Refused(error) => {
+                    self.lines.push(line(true, self.inbox.waiting(), 0));
+                    return Answer { events, end: End::Broke(Failure::Undecodable(error)) };
+                }
+                Turn::Took(message, size, after, outcome) => {
+                    self.lines.push(line(true, self.inbox.waiting(), size));
+                    events.push(event_of(self.inbox.waiting(), &message));
+                    self.inbox.take(size);
+                    now = after;
+                    match outcome {
+                        Outcome::GoOn => {}
+                        Outcome::Finished => {
+                            let end = finished(&events);
+                            return Answer { events, end };
+                        }
+                        Outcome::SessionOver => return Answer { events, end: End::Over },
+                        Outcome::Misplaced => return Answer { events, end: End::Broke(Failure::Unexpected) },
+                    }
+                }
+            }
+        }
+    }
+
+    /// A simple query.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn query(&mut self, text: &[u8]) -> Answer {
+        match pgwire::query(text) {
+            Err(why) => return Answer { events: Vec::new(), end: End::Broke(Failure::Unwritable(why)) },
+            Ok(bytes) => {
+                if let Some(failure) = self.send(&bytes) {
+                    return Answer { events: Vec::new(), end: End::Broke(failure) };
+                }
+            }
+        }
+        self.follow(DEFAULT_LIMITS, &[], Machine::Simple(SimpleState::Sent))
+    }
+
+    /// An extended query: `bytes` has the messages of `requests`, in the same order, with a Sync at the end.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn extended(&mut self, bytes: &[u8], requests: &[Request]) -> Answer {
+        if let Some(failure) = self.send(bytes) {
+            return Answer { events: Vec::new(), end: End::Broke(failure) };
+        }
+        self.follow(DEFAULT_LIMITS, requests, Machine::Extended(ExtendedState::Awaiting(0)))
+    }
+
+    /// Takes what comes while no query is running, until nothing came for the time `quiet`.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn idle(&mut self, quiet: Duration, timeout: Duration) -> Answer {
+        let _ = self.stream.set_read_timeout(Some(quiet));
+        let mut answer = self.follow(DEFAULT_LIMITS, &[], Machine::Idle(IdleState::IdleReady));
+        let _ = self.stream.set_read_timeout(Some(timeout));
+        answer.end = settled(answer.end, self.inbox.waiting().len() == 0);
+        answer
+    }
+}

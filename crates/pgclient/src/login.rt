@@ -1,0 +1,143 @@
+//! The start of a session: the state machine of `pgwire` under `Policy::RequireSasl`, joined to the three steps of
+//! `scram`. It checks what the two crates leave to their caller: that SCRAM-SHA-256 is offered, and that the server's
+//! signature is right before anything else is believed.
+
+use crate::views::part;
+use crate::{Login, LoginFault, LoginStep, Server};
+use pgwire::{Message, Policy, Span, StartupAction, StartupState, kind_of, startup_step};
+use scram::Limits;
+
+/// The names of the mechanisms that the server offers.
+#[total]
+fn names<'a>(input: &'a [u8], spans: &[Span]) -> Vec<&'a [u8]>
+    ensures { specs.names_of result ≡ specs.parts input.now spans.now }
+{
+    let mut out = Vec::new();
+    for &span in spans {
+        out.push(part(input, span));
+    }
+    out
+}
+
+/// On an AuthenticationSASL: the client's first message, if the server offers the mechanism.
+#[total]
+fn greet(wire: StartupState, nonce: &[u8], input: &[u8], message: &Message) -> LoginStep
+    ensures { result ≡ specs.greet wire nonce.now input.now message.now }
+{
+    let Message::AuthenticationSasl(spans) = message else {
+        return LoginStep::Stop(LoginFault::OutOfPlace(kind_of(message)));
+    };
+    match scram::choose_mechanism(&names(input, spans)) {
+        Err(why) => return LoginStep::Stop(LoginFault::ScramFailed(why)),
+        Ok(mechanism) => {
+            if !scram::is_nonce(nonce) {
+                return LoginStep::Stop(LoginFault::BadNonce);
+            }
+            let (started, first) = scram::start(b"", nonce);
+            match pgwire::sasl_initial_response(&mechanism, Some(&first)) {
+                Err(why) => return LoginStep::Stop(LoginFault::NotWritten(why)),
+                Ok(bytes) => {
+                    return LoginStep::Proceed(Login { wire, server: Server::Greeted(started) }, bytes);
+                }
+            }
+        }
+    }
+}
+
+/// On an AuthenticationSASLContinue: the client's proof.
+#[total]
+fn prove(
+    wire: StartupState,
+    server: Server,
+    limits: Limits,
+    password: &[u8],
+    input: &[u8],
+    message: &Message,
+) -> LoginStep
+    ensures { result ≡ specs.prove wire server limits password.now input.now message.now }
+{
+    let Message::AuthenticationSaslContinue(span) = message else {
+        return LoginStep::Stop(LoginFault::OutOfPlace(kind_of(message)));
+    };
+    let Server::Greeted(started) = server else {
+        return LoginStep::Stop(LoginFault::OutOfPlace(kind_of(message)));
+    };
+    match scram::respond(started, password, part(input, *span), limits) {
+        Err(why) => return LoginStep::Stop(LoginFault::ScramFailed(why)),
+        Ok((answered, last)) => match pgwire::sasl_response(&last) {
+            Err(why) => return LoginStep::Stop(LoginFault::NotWritten(why)),
+            Ok(bytes) => {
+                return LoginStep::Proceed(Login { wire, server: Server::Challenged(answered) }, bytes);
+            }
+        },
+    }
+}
+
+/// On an AuthenticationSASLFinal: whether the server knows the password's keys.
+#[total]
+fn verify(wire: StartupState, server: Server, input: &[u8], message: &Message) -> LoginStep
+    ensures { result ≡ specs.verify wire server input.now message.now }
+{
+    let Message::AuthenticationSaslFinal(span) = message else {
+        return LoginStep::Stop(LoginFault::OutOfPlace(kind_of(message)));
+    };
+    let Server::Challenged(answered) = server else {
+        return LoginStep::Stop(LoginFault::OutOfPlace(kind_of(message)));
+    };
+    match scram::finish(answered, part(input, *span)) {
+        Err(why) => return LoginStep::Stop(LoginFault::ScramFailed(why)),
+        Ok(()) => return LoginStep::Proceed(Login { wire, server: Server::Verified }, Vec::new()),
+    }
+}
+
+#[total]
+fn open(server: Server) -> LoginStep
+    ensures { result ≡ specs.open_session server }
+{
+    match server {
+        Server::Verified => return LoginStep::Open,
+        _ => return LoginStep::Stop(LoginFault::NotVerified),
+    }
+}
+
+/// What to do with `message`, which `pgwire` decoded from the start of `input`. Begin with `Login::new()`, after
+/// the StartupMessage was sent.
+///
+/// `nonce` has to be new and random for each login, and the same during one.
+#[total]
+pub fn login_step(
+    now: Login,
+    limits: Limits,
+    nonce: &[u8],
+    password: &[u8],
+    input: &[u8],
+    message: &Message,
+) -> LoginStep
+    ensures { result ≡ specs.login_step now limits nonce.now password.now input.now message.now }
+{
+    let Login { wire, server } = now;
+    let kind = kind_of(message);
+    let (after, action) = startup_step(Policy::RequireSasl, wire, kind);
+    match action {
+        StartupAction::ReadOn => return LoginStep::Proceed(Login { wire: after, server }, Vec::new()),
+        StartupAction::SendSaslInitialResponse => return greet(after, nonce, input, message),
+        StartupAction::SendSaslResponse => return prove(after, server, limits, password, input, message),
+        StartupAction::CheckServer => return verify(after, server, input, message),
+        StartupAction::StartupDone => return open(server),
+        StartupAction::ServerRefused => return LoginStep::Stop(LoginFault::TurnedAway),
+        StartupAction::MethodRefused => return LoginStep::Stop(LoginFault::WrongMethod(kind)),
+        StartupAction::SendPassword => return LoginStep::Stop(LoginFault::WrongMethod(kind)),
+        StartupAction::SendMd5Password => return LoginStep::Stop(LoginFault::WrongMethod(kind)),
+        StartupAction::StartupBroken => return LoginStep::Stop(LoginFault::OutOfPlace(kind)),
+    }
+}
+
+impl Login {
+    /// Nothing came yet, and nothing is known of the server.
+    #[total]
+    pub fn new() -> Login
+        ensures { result ≡ specs.fresh }
+    {
+        Login { wire: StartupState::Asked, server: Server::Unknown }
+    }
+}

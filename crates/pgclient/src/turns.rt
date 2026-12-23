@@ -1,0 +1,66 @@
+//! One message of a query, or of the time between two queries.
+
+use crate::{Machine, Outcome, Turn};
+use pgwire::{
+    Action, Decoded, IdleAction, Kind, Limits, Request, decode_backend, extended_step, idle_step, kind_of, simple_step,
+};
+
+/// After an ErrorResponse the server goes on up to its ReadyForQuery, so that is no end.
+#[total]
+fn of_action(action: Action) -> Outcome
+    ensures { result ≡ specs.of_action action }
+{
+    match action {
+        Action::Continue => return Outcome::GoOn,
+        Action::QueryFailed => return Outcome::GoOn,
+        Action::Done => return Outcome::Finished,
+        Action::Broken => return Outcome::Misplaced,
+    }
+}
+
+#[total]
+fn of_idle(action: IdleAction) -> Outcome
+    ensures { result ≡ specs.of_idle action }
+{
+    match action {
+        IdleAction::IdleReadOn => return Outcome::GoOn,
+        IdleAction::SessionEnded => return Outcome::SessionOver,
+        IdleAction::IdleBroken => return Outcome::Misplaced,
+    }
+}
+
+/// The step of whichever machine is running.
+#[total]
+fn step(requests: &[Request], now: Machine, kind: Kind) -> (Machine, Outcome)
+    ensures { result ≡ specs.step requests.now now kind }
+{
+    match now {
+        Machine::Simple(state) => {
+            let (after, action) = simple_step(state, kind);
+            return (Machine::Simple(after), of_action(action));
+        }
+        Machine::Extended(state) => {
+            let (after, action) = extended_step(requests, state, kind);
+            return (Machine::Extended(after), of_action(action));
+        }
+        Machine::Idle(state) => {
+            let (after, action) = idle_step(state, kind);
+            return (Machine::Idle(after), of_idle(action));
+        }
+    }
+}
+
+/// Looks at the message that `input` starts with. `requests` are those of the extended query, or empty.
+#[total]
+pub fn next(limits: Limits, requests: &[Request], now: Machine, input: &[u8]) -> Turn
+    ensures { specs.Next limits requests.now now input.now result }
+{
+    match decode_backend(input, limits) {
+        Decoded::Incomplete => return Turn::More,
+        Decoded::Invalid(error) => return Turn::Refused(error),
+        Decoded::Complete(message, size) => {
+            let (after, outcome) = step(requests, now, kind_of(&message));
+            return Turn::Took(message, size, after, outcome);
+        }
+    }
+}

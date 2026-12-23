@@ -1,0 +1,156 @@
+//! Decoded messages with their own copy of the bytes, so that they outlive the buffer that they came in.
+
+use crate::inbox::{copied, front};
+use crate::{ColumnInfo, Event, Line, Report};
+use pgwire::{Column, Field, Message, Span};
+
+/// The bytes that a range names. A range that `pgwire` gave for this input always lies in it.
+#[total]
+pub fn part(input: &[u8], span: Span) -> &[u8]
+    ensures { result.now ≡ specs.part input.now span }
+{
+    let end = if span.end < input.len() { span.end } else { input.len() };
+    if span.start >= end {
+        return &input[..0];
+    }
+    &input[span.start..end]
+}
+
+#[total]
+fn text_of(input: &[u8], span: Option<Span>) -> Option<Vec<u8>>
+    ensures { result ≡ specs.view_value input.now span }
+{
+    match span {
+        None => return None,
+        Some(it) => return Some(copied(part(input, it))),
+    }
+}
+
+#[total]
+fn row_of(input: &[u8], values: &[Option<Span>]) -> Vec<Option<Vec<u8>>>
+    ensures { result ≡ specs.texts input.now values.now }
+{
+    let mut out = Vec::new();
+    for &value in values {
+        out.push(text_of(input, value));
+    }
+    out
+}
+
+#[total]
+fn columns_of(input: &[u8], columns: &[Column]) -> Vec<ColumnInfo>
+    ensures { result ≡ specs.columns input.now columns.now }
+{
+    let mut out = Vec::new();
+    for &column in columns {
+        out.push(ColumnInfo {
+            name: copied(part(input, column.name)),
+            table: column.table,
+            attribute: column.attribute,
+            type_id: column.type_id,
+            type_size: column.type_size,
+            type_modifier: column.type_modifier,
+            format: column.format,
+        });
+    }
+    out
+}
+
+#[total]
+fn report_of(input: &[u8], fields: &[Field]) -> Report
+    ensures { result ≡ specs.report input.now fields.now }
+{
+    Report {
+        severity: text_of(input, pgwire::field(fields, b'V')),
+        code: text_of(input, pgwire::field(fields, b'C')),
+        text: text_of(input, pgwire::field(fields, b'M')),
+    }
+}
+
+#[total]
+fn types_of(types: &[u32]) -> Vec<u32>
+    ensures { result ≡ types.now }
+{
+    let mut out = Vec::new();
+    for &one in types {
+        out.push(one);
+    }
+    out
+}
+
+/// `message` with copies of its parts, which are ranges of `input`.
+#[total]
+pub fn event_of(input: &[u8], message: &Message) -> Event
+    ensures { result ≡ specs.event_of input.now message.now }
+{
+    match message {
+        Message::RowDescription(columns) => return Event::Columns(columns_of(input, columns)),
+        Message::DataRow(values) => return Event::Row(row_of(input, values)),
+        Message::CommandComplete(tag) => return Event::Completed(copied(part(input, *tag))),
+        Message::EmptyQueryResponse => return Event::EmptyQuery,
+        Message::ErrorResponse(fields) => return Event::Failed(report_of(input, fields)),
+        Message::NoticeResponse(fields) => return Event::Noticed(report_of(input, fields)),
+        Message::ParseComplete => return Event::Parsed,
+        Message::BindComplete => return Event::Bound,
+        Message::CloseComplete => return Event::Closed,
+        Message::NoData => return Event::NoColumns,
+        Message::ParameterDescription(types) => return Event::Takes(types_of(types)),
+        Message::PortalSuspended => return Event::Suspended,
+        Message::NotificationResponse(process, channel, payload) => {
+            return Event::Notified(*process, copied(part(input, *channel)), copied(part(input, *payload)));
+        }
+        Message::ParameterStatus(name, value) => {
+            return Event::Setting(copied(part(input, *name)), copied(part(input, *value)));
+        }
+        Message::ReadyForQuery(status) => return Event::Ready(*status),
+        Message::BackendKeyData(process, secret) => return Event::Key(*process, *secret),
+        Message::NegotiateProtocolVersion(_, _) => return Event::Negotiated,
+        Message::AuthenticationOk => return Event::Authentication,
+        Message::AuthenticationCleartextPassword => return Event::Authentication,
+        Message::AuthenticationMd5Password(_) => return Event::Authentication,
+        Message::AuthenticationSasl(_) => return Event::Authentication,
+        Message::AuthenticationSaslContinue(_) => return Event::Authentication,
+        Message::AuthenticationSaslFinal(_) => return Event::Authentication,
+        Message::UnsupportedAuthentication(_, _) => return Event::Authentication,
+    }
+}
+
+/// Whether each row has as many values as the RowDescription before it has columns. A row without one, as after a
+/// Bind that nothing described, is taken as it is.
+#[total]
+pub fn rows_fit(events: &[Event]) -> bool
+    ensures { result ≡ specs.rows_fit None events.now }
+{
+    let mut width = None;
+    for event in events {
+        match event {
+            Event::Columns(columns) => width = Some(columns.len()),
+            Event::Completed(_) => width = None,
+            Event::Row(values) => {
+                if !is_width(width, values.len()) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+#[total]
+fn is_width(width: Option<usize>, count: usize) -> bool
+    ensures { result ≡ specs.is_width width count }
+{
+    match width {
+        None => return true,
+        Some(it) => return it == count,
+    }
+}
+
+/// What a report keeps of bytes that went one way.
+#[total]
+pub fn line(from_server: bool, bytes: &[u8], size: usize) -> Line
+    ensures { result ≡ specs.line from_server bytes.now size }
+{
+    Line { from_server, start: copied(front(bytes, 48)), size }
+}

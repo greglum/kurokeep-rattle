@@ -1,0 +1,227 @@
+//! A small blocking client for PostgreSQL, which puts the proved crates `pgwire` and `scram` before a real server.
+//!
+//! What to do with a message is decided in total functions with contracts: `login_step` for the start of a session,
+//! and `next` for queries and the time between them. `connection` is the unconfined shell. It moves bytes between
+//! the socket and those functions, and does what they say.
+//!
+//! There is no TLS here, so use it only where nobody else can read or change what goes over the wire.
+
+#![targets("x86_64-linux")]
+
+mod connection;
+mod endings;
+mod inbox;
+mod login;
+mod nonce;
+mod turns;
+mod views;
+
+pub use connection::{Connection, login};
+pub use inbox::Inbox;
+pub use login::login_step;
+pub use nonce::nonce_text;
+pub use turns::next;
+pub use views::{event_of, rows_fit};
+
+use pgwire::{EncodeError, Error, ExtendedState, IdleState, Kind, Message, SimpleState, StartupState, Status};
+use scram::{Answered, Started};
+
+// ---- Logging in
+
+/// What is known of the server.
+#[derive(Drop)]
+pub enum Server {
+    Unknown,
+    /// The client's first message was sent.
+    Greeted(Started),
+    /// The client's proof was sent.
+    Challenged(Answered),
+    /// The server's signature is right, so it knows the password's keys.
+    Verified,
+}
+
+/// Where a login is.
+#[derive(Drop)]
+pub struct Login {
+    pub wire: StartupState,
+    pub server: Server,
+}
+
+/// Why a login fails. After any of these, close the connection.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum LoginFault {
+    /// The message is an ErrorResponse, and says why.
+    TurnedAway,
+    /// The server asks for a way to log in other than SASL, or for none. The kind says which.
+    WrongMethod(Kind),
+    /// The message doesn't belong here.
+    OutOfPlace(Kind),
+    /// SCRAM-SHA-256 isn't offered, or the exchange failed.
+    ScramFailed(scram::Error),
+    /// `nonce` is no nonce.
+    BadNonce,
+    /// An answer can't be written.
+    NotWritten(EncodeError),
+    /// The server is ready, and it never proved that it knows the password. `Promises.never_unverified` says that
+    /// this can't come up.
+    NotVerified,
+}
+
+/// What to do after a message.
+#[derive(Drop)]
+pub enum LoginStep {
+    /// Send these bytes if there are any, and read the next message.
+    Proceed(Login, Vec<u8>),
+    /// The server is verified and ready, and queries can be sent.
+    Open,
+    Stop(LoginFault),
+}
+
+// ---- Queries, and the time between them
+
+/// Which of the state machines of `pgwire` is running, and where it is.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Machine {
+    Simple(SimpleState),
+    Extended(ExtendedState),
+    Idle(IdleState),
+}
+
+/// What a message means for the one who waits.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// Read the next message.
+    GoOn,
+    /// The query is over, and the session is ready.
+    Finished,
+    /// The server ended the session.
+    SessionOver,
+    /// The message doesn't belong here. Close the connection.
+    Misplaced,
+}
+
+/// What the first bytes that wait are.
+#[derive(Drop)]
+pub enum Turn {
+    /// Not a whole message yet.
+    More,
+    /// Refused by the decoder. Close the connection.
+    Refused(Error),
+    /// A message, how many bytes it takes, where the machine is after it, and what it means.
+    Took(Message, usize, Machine, Outcome),
+}
+
+// ---- Messages with their own bytes
+
+/// One column of a result.
+#[derive(Drop)]
+pub struct ColumnInfo {
+    pub name: Vec<u8>,
+    /// The table that it comes from, and its number there, or 0 and 0.
+    pub table: u32,
+    pub attribute: u16,
+    pub type_id: u32,
+    /// The bits as sent, as in `pgwire::Column`: -1 is 65535.
+    pub type_size: u16,
+    /// The bits as sent: -1 is 4294967295.
+    pub type_modifier: u32,
+    /// 0 for text and 1 for binary.
+    pub format: u16,
+}
+
+/// The fields of an ErrorResponse or a NoticeResponse that a caller needs. `None` if the server left one out.
+#[derive(Drop)]
+pub struct Report {
+    /// Field `V`: never translated, such as `ERROR` or `FATAL`.
+    pub severity: Option<Vec<u8>>,
+    /// Field `C`: the SQLSTATE code.
+    pub code: Option<Vec<u8>>,
+    /// Field `M`.
+    pub text: Option<Vec<u8>>,
+}
+
+/// A message from the server.
+#[derive(Drop)]
+pub enum Event {
+    Columns(Vec<ColumnInfo>),
+    /// `None` is NULL.
+    Row(Vec<Option<Vec<u8>>>),
+    /// The command tag.
+    Completed(Vec<u8>),
+    EmptyQuery,
+    Failed(Report),
+    Noticed(Report),
+    Parsed,
+    Bound,
+    Closed,
+    NoColumns,
+    /// The type of each parameter.
+    Takes(Vec<u32>),
+    Suspended,
+    /// The process, the channel and the payload.
+    Notified(u32, Vec<u8>, Vec<u8>),
+    Setting(Vec<u8>, Vec<u8>),
+    Ready(Status),
+    /// The process and its secret key.
+    Key(u32, u32),
+    /// A message about logging in.
+    Authentication,
+    Negotiated,
+}
+
+// ---- Whole exchanges
+
+/// Why there is no answer, or none that can be used. After any of these, drop the connection.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Failure {
+    /// No socket: the address is wrong, or nobody listens there.
+    NotConnected,
+    /// The server closed the connection.
+    Ended,
+    /// Nothing came for as long as the timeout says.
+    TimedOut,
+    ReadFailed,
+    WriteFailed,
+    /// The system gave no random bytes.
+    NoRandomness,
+    /// A message can't be written.
+    Unwritable(EncodeError),
+    /// The decoder refuses what came.
+    Undecodable(Error),
+    /// A message came that doesn't belong here.
+    Unexpected,
+    /// A row has more or fewer values than there are columns.
+    WrongWidth,
+    LoginFailed(LoginFault),
+}
+
+/// How an exchange ended.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum End {
+    /// With a ReadyForQuery.
+    ReadyAgain,
+    /// Between queries: nothing more came for the time that was asked for.
+    Quiet,
+    /// Between queries: the server said that it ends the session.
+    Over,
+    Broke(Failure),
+}
+
+/// Everything that came, in order, and how it ended.
+#[derive(Drop)]
+pub struct Answer {
+    pub events: Vec<Event>,
+    pub end: End,
+}
+
+#[cfg(test)]
+mod tests;
+
+/// The start of what went one way, for a report.
+#[derive(Drop)]
+pub struct Line {
+    pub from_server: bool,
+    /// At most 48 bytes.
+    pub start: Vec<u8>,
+    pub size: usize,
+}
