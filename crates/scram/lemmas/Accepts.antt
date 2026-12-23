@@ -1,0 +1,130 @@
+-- A message in the right form is accepted, and a name can't add an attribute.
+
+from Rattle.base64.specs use AllBytes, decode, encode, std_char
+from Rattle.base64.specs.Lemmas.RoundTrip use decode-encode
+from Rattle.scram.specs.Lemmas.Pieces use count_digits
+from Rattle.scram.specs.Lemmas.Reading use
+    Parts, attributes, attributes_are, cut_after, extends_more, no_comma, nonce_is_whole, tail_of
+from Rattle.scram.specs.Messages use
+    after_none, after_one, after_two, checked, extensions_fault, gs2_header, read_count, read_salt,
+    read_server_first, required, three, values, with_salt
+from Rattle.scram.specs.Syntax use
+    all, cut, escape, extends, is_count, is_digit, is_empty, is_nonce, number, value_of
+from Rattle.scram.types use BadSalt, Error, Limits, NonceMismatch, TooFewIterations, TooManyIterations
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append, length-take_of_le,
+    lengths, replicate, set, take-length
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+from text.TextBytes use bytes
+
+-- The header "n,," in base64
+pub header_is : encode gs2_header ≡ bytes "biws"
+header_is = refl
+
+-- ---- No commas
+
+abbrev pub not_comma : ℕ → Bool
+not_comma byte = not (eqb byte 0x2c)
+
+std_char_is_not : (v : ℕ) → v < 64 → not_comma (std_char v) ≡ true
+std_char_is_not v h = grind
+
+pub encode_no_comma : (text : List ℕ) → AllBytes text → all not_comma (encode text) ≡ true
+encode_no_comma [] _ = refl
+encode_no_comma (a ∷ []) h =
+    let a1 = std_char_is_not (a / 4) (omega only h.0) in
+    let a2 = std_char_is_not ((a % 4) * 16) omega in
+    grind only (a1, a2)
+encode_no_comma (a ∷ b ∷ []) h =
+    let c1 = std_char_is_not (a / 4) (omega only h.0) in
+    let c2 = std_char_is_not ((a % 4) * 16 + b / 16) (omega only h.1.0) in
+    let c3 = std_char_is_not ((b % 16) * 4) omega in
+    grind only (c1, c2, c3)
+encode_no_comma (a ∷ b ∷ c ∷ rest) h =
+    let c1 = std_char_is_not (a / 4) (omega only h.0) in
+    let c2 = std_char_is_not ((a % 4) * 16 + b / 16) (omega only h.1.0) in
+    let c3 = std_char_is_not ((b % 16) * 4 + c / 64) (omega only h.1.1.0) in
+    let c4 = std_char_is_not (c % 64) omega in
+    let ih = encode_no_comma rest h.1.1.1 in
+    grind only (c1, c2, c3, c4, ih)
+
+-- A name that was escaped has no comma, so it can't end its attribute and start another one.
+pub escape_no_comma : (name : List ℕ) → all not_comma (escape name) ≡ true
+escape_no_comma [] = refl
+escape_no_comma (byte ∷ rest) = go (escape_no_comma rest) (eqb byte 0x3d) (eqb byte 0x2c) refl
+  where
+    go : all not_comma (escape rest) ≡ true → (p q : Bool) → eqb byte 0x2c ≡ q
+        → all not_comma (cond p [ 0x3d, 0x33, 0x44 ] (cond q [ 0x3d, 0x32, 0x43 ] [ byte ]) ++ escape rest) ≡ true
+    go ih true _ _ = ih
+    go ih false true _ = ih
+    go ih false false other = grind only (ih, other)
+
+-- ---- A message in the right form
+
+three_is : (a b c : List ℕ) (more : Option (List ℕ)) → (cut a).1 ≡ None → (cut b).1 ≡ None → (cut c).1 ≡ None
+    → three (a ++ 0x2c ∷ (b ++ 0x2c ∷ (c ++ tail_of more))) ≡ Some (a, b, c, more)
+three_is a b c more ha hb hc =
+    ap after_none (cut_after a (Some (b ++ 0x2c ∷ (c ++ tail_of more))) ha)
+      ∙ ap (after_one a) (cut_after b (Some (c ++ tail_of more)) hb)
+      ∙ ap (after_two a b) (cut_after c more hc)
+
+required_is : (nonce salt count : List ℕ) (more : Option (List ℕ)) → is_nonce nonce ≡ true
+    → (cut salt).1 ≡ None → is_count count ≡ true
+    → required (attributes nonce salt count more) ≡ Some (nonce, salt, count, more)
+required_is nonce salt count more hn hs hc =
+    let digits = no_comma is_digit refl count (count_digits count hc) in
+    ap required (attributes_are nonce salt count more)
+      ∙ ap (λ (t : Option Parts).
+            elim t [ None ↦ None | Some p ↦ values (value_of 0x72 p.0) (value_of 0x73 p.1) (value_of 0x69 p.2) p.3 ])
+          (three_is (0x72 ∷ 0x3d ∷ nonce) (0x73 ∷ 0x3d ∷ salt) (0x69 ∷ 0x3d ∷ count) more
+            (nonce_is_whole nonce hn) hs digits)
+      ∙ ap (λ (t : Bool). cond (t && is_count count) (Some (nonce, salt, count, more)) None) hn
+      ∙ ap (λ (t : Bool). cond t (Some (nonce, salt, count, more)) None) hc
+
+-- For every nonce that has the client's and more, every salt that isn't empty, every count within the limits, and
+-- extensions without a fault, the message is accepted, with exactly these.
+pub accepts : (limits : Limits) (client_nonce more_nonce salt count : List ℕ) (more : Option (List ℕ))
+    → is_nonce (client_nonce ++ more_nonce) ≡ true
+    → is_empty more_nonce ≡ false
+    → AllBytes salt
+    → is_empty salt ≡ false
+    → is_count count ≡ true
+    → limits.min_iterations ≤ number count
+    → number count ≤ limits.max_iterations
+    → extensions_fault more ≡ None
+    → read_server_first limits client_nonce (attributes (client_nonce ++ more_nonce) (encode salt) count more)
+      ≡ Ok (client_nonce ++ more_nonce, salt, number count)
+accepts limits client_nonce more_nonce salt count more hn longer hb hs hc low high quiet =
+    let nonce = client_nonce ++ more_nonce in
+    let whole = no_comma not_comma refl (encode salt) (encode_no_comma salt hb) in
+    let salted : read_salt (encode salt) ≡ Ok salt =
+        ap (λ (d : Option (List ℕ)). elim d [ None ↦ Err BadSalt | Some s ↦ cond (is_empty s) (Err BadSalt) (Ok s) ])
+            (decode-encode salt hb)
+          ∙ ap (λ (t : Bool). cond t (Err BadSalt) (Ok salt)) hs in
+    let counted : read_count limits count ≡ Ok (number count) =
+        let l : ltb (number count) limits.min_iterations ≡ false = grind only low in
+        let h : ltb limits.max_iterations (number count) ≡ false = grind only high in
+        ap (λ (t : Bool). cond t (Err TooFewIterations) (cond (ltb limits.max_iterations (number count)) (Err TooManyIterations) (Ok (number count)))) l
+          ∙ ap (λ (t : Bool). cond t (Err TooManyIterations) (Ok (number count))) h in
+    ap (checked limits client_nonce) (required_is nonce (encode salt) count more hn whole hc)
+      ∙ ap (λ (f : Option Error).
+            elim f [
+              Some fault ↦ Err fault
+            | None ↦
+              cond (extends client_nonce nonce) (with_salt nonce (read_salt (encode salt)) (read_count limits count))
+                (Err NonceMismatch)
+            ]) quiet
+      ∙ ap (λ (t : Bool).
+            cond t (with_salt nonce (read_salt (encode salt)) (read_count limits count)) (Err NonceMismatch))
+          (extends_more client_nonce more_nonce longer)
+      ∙ ap (λ s. with_salt nonce s (read_count limits count)) salted
+      ∙ ap (with_salt nonce (Ok salt)) counted

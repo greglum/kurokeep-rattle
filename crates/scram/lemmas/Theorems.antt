@@ -1,0 +1,190 @@
+-- What the definitions of the three steps say together.
+
+from Rattle.base64.specs use encode
+from Rattle.scram.specs.Exchange use answer, answered, finish, respond, start
+from Rattle.scram.specs.Keys use auth_message, client_proof, salted_password, server_signature
+from Rattle.scram.specs.Lemmas.Pieces use same_iff
+from Rattle.scram.specs.Lemmas.Reading use
+    Parts, attributes, count_back, cut_after, extends_is, nonce_is_whole, required_back, salt_back, tail_of
+from Rattle.scram.specs.Messages use
+    checked, client_final_without_proof, client_first_bare, extensions_fault, final_fault, read_count,
+    read_salt, read_server_first, required, server_final, with_salt
+from Rattle.scram.specs.Syntax use cut, extends, is_count, is_empty, is_nonce, number, same, value_of
+from Rattle.scram.types use Error, Limits, MandatoryExtension, NonceMismatch
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append, length-take_of_le,
+    lengths, replicate, set, take-length
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+from text.TextBytes use bytes
+
+abbrev pub Challenge : Type 0
+Challenge = List ℕ × List ℕ × ℕ
+
+-- ---- The server's last message
+
+-- `finish` accepts only "v=" and the base64 of the signature that the client computed.
+pub finish_only : (signature server_last : List ℕ) → finish signature server_last ≡ Ok tt
+    → server_last ≡ bytes "v=" ++ encode signature
+finish_only signature server_last h = go (same server_last (server_final signature)) refl h
+  where
+    go : (t : Bool) → same server_last (server_final signature) ≡ t
+        → cond t (Ok tt) (Err (final_fault server_last)) ≡ Ok tt → server_last ≡ bytes "v=" ++ encode signature
+    go true is _ = (same_iff server_last (server_final signature)).0 is
+    go false _ e = absurd (cc only e)
+
+-- And it does accept that.
+pub finish_right : (signature : List ℕ) → finish signature (bytes "v=" ++ encode signature) ≡ Ok tt
+finish_right signature =
+    rw ((same_iff (server_final signature) (server_final signature)).1 refl) refl
+
+-- ---- The server's first message
+
+-- What a message that is accepted says, and all that was checked.
+abbrev pub Accepted : Limits → (client_nonce text : List ℕ) → Challenge → Type 0
+Accepted limits client_nonce text got =
+  (count : List ℕ) × (more : Option (List ℕ))
+    × (text ≡ attributes got.0 (encode got.1) count more)
+    × (is_nonce got.0 ≡ true)
+    × (extends client_nonce got.0 ≡ true)
+    × (is_empty got.1 ≡ false)
+    × (is_count count ≡ true)
+    × (number count ≡ got.2)
+    × (limits.min_iterations ≤ got.2)
+    × (got.2 ≤ limits.max_iterations)
+    × (extensions_fault more ≡ None)
+
+pub read_is : (limits : Limits) (client_nonce text : List ℕ) (got : Challenge)
+    → read_server_first limits client_nonce text ≡ Ok got → Accepted limits client_nonce text got
+read_is limits client_nonce text got h = first (value_of 0x6d text) h
+  where
+    counted : (it : Parts) → required text ≡ Some it → extensions_fault it.3 ≡ None
+        → extends client_nonce it.0 ≡ true
+        → (salt : Result (List ℕ) Error) → read_salt it.1 ≡ salt
+        → (n : Result ℕ Error) → read_count limits it.2 ≡ n
+        → with_salt it.0 salt n ≡ Ok got → Accepted limits client_nonce text got
+    counted _ _ _ _ (Err _) _ _ _ e = absurd (cc only e)
+    counted _ _ _ _ (Ok _) _ (Err _) _ e = absurd (cc only e)
+    counted it is quiet longer (Ok salt) salted (Ok n) counted_is e =
+      let r = required_back text it is in
+      let s = salt_back it.1 salt salted in
+      let c = count_back limits (number it.2) n counted_is in
+      let all : (it.0, salt, n) ≡ got = cc only e in
+      subst (λ (g : Challenge). Accepted limits client_nonce text g) all
+        ( it.2, it.3, r.0 ∙ ap (λ (l : List ℕ). attributes it.0 l it.2 it.3) s.0, r.1, longer, s.1, r.2, c.0, c.1, c.2
+        , quiet )
+    third : (it : Parts) → required text ≡ Some it → extensions_fault it.3 ≡ None
+        → (t : Bool) → extends client_nonce it.0 ≡ t
+        → cond t (with_salt it.0 (read_salt it.1) (read_count limits it.2)) (Err NonceMismatch) ≡ Ok got
+        → Accepted limits client_nonce text got
+    third _ _ _ false _ e = absurd (cc only e)
+    third it is quiet true longer e =
+      counted it is quiet longer (read_salt it.1) refl (read_count limits it.2) refl e
+    second : (it : Parts) → required text ≡ Some it → (f : Option Error) → extensions_fault it.3 ≡ f
+        → elim f [
+            Some fault ↦ Err fault
+          | None ↦
+            cond (extends client_nonce it.0) (with_salt it.0 (read_salt it.1) (read_count limits it.2))
+              (Err NonceMismatch)
+          ] ≡ Ok got
+        → Accepted limits client_nonce text got
+    second _ _ (Some _) _ e = absurd (cc only e)
+    second it is None quiet e = third it is quiet (extends client_nonce it.0) refl e
+    parts : (p : Option Parts) → required text ≡ p → checked limits client_nonce p ≡ Ok got
+        → Accepted limits client_nonce text got
+    parts None _ e = absurd (cc only e)
+    parts (Some it) is e = second it is (extensions_fault it.3) refl e
+    first : (m : Option (List ℕ))
+        → elim m [ Some _ ↦ Err MandatoryExtension | None ↦ checked limits client_nonce (required text) ] ≡ Ok got
+        → Accepted limits client_nonce text got
+    first (Some _) e = absurd (cc only e)
+    first None e = parts (required text) refl e
+
+-- The nonce of a message that is accepted is the client's with something after it.
+pub nonce_extends : (limits : Limits) (client_nonce text : List ℕ) (got : Challenge)
+    → read_server_first limits client_nonce text ≡ Ok got
+    → (more : List ℕ) × (more ≢ []) × (got.0 ≡ client_nonce ++ more)
+nonce_extends limits client_nonce text got h =
+    extends_is client_nonce got.0 (read_is limits client_nonce text got h).4
+
+-- ---- The client's last message
+
+-- What it takes for `respond` to answer: a challenge that is accepted. The answer is then the one of the RFC.
+pub respond_is : (bare nonce password server_first : List ℕ) (limits : Limits) (signature last : List ℕ)
+    → respond (bare, nonce) password server_first limits ≡ Ok (signature, last)
+    → (got : Challenge) × (read_server_first limits nonce server_first ≡ Ok got)
+      × (answer bare password server_first got ≡ (signature, last))
+respond_is bare nonce password server_first limits signature last h =
+    go (read_server_first limits nonce server_first) h
+  where
+    go : (r : Result Challenge Error) → answered bare password server_first r ≡ Ok (signature, last)
+        → (got : Challenge) × (r ≡ Ok got) × (answer bare password server_first got ≡ (signature, last))
+    go (Err _) e = absurd (cc only e)
+    go (Ok got) e = (got, refl, cc only e)
+
+-- A server's nonce that is not the client's with something after it is always refused, whatever comes after it.
+pub nonce_refused : (bare nonce password sent rest : List ℕ) (limits : Limits) → extends nonce sent ≡ false
+    → is_nonce sent ≡ true → (it : List ℕ × List ℕ)
+    → respond (bare, nonce) password (bytes "r=" ++ sent ++ bytes "," ++ rest) limits ≢ Ok it
+nonce_refused bare nonce password sent rest limits short sent_is it h =
+    let text = bytes "r=" ++ sent ++ bytes "," ++ rest in
+    let r = respond_is bare nonce password text limits it.0 it.1 h in
+    let a = read_is limits nonce text r.0 r.1 in
+    let after : Option (List ℕ) = Some (0x73 ∷ 0x3d ∷ encode r.0.1 ++ bytes ",i=" ++ a.0 ++ tail_of a.1) in
+    let left : sent ++ tail_of (Some rest) ≡ r.0.0 ++ tail_of after =
+        grind (append_assoc, a.2) in
+    let same_nonce : sent ≡ r.0.0 =
+        ap (λ (c : List ℕ × Option (List ℕ)). c.0)
+          (sym (cut_after sent (Some rest) (nonce_is_whole sent sent_is))
+            ∙ ap cut left
+            ∙ cut_after r.0.0 after (nonce_is_whole r.0.0 a.3)) in
+    absurd (cc only (short, a.4, same_nonce))
+
+-- ---- The whole exchange
+
+-- If a client that started with this name and nonce gets an answer from `respond` and success from `finish`, the
+-- server's last message has the ServerSignature of the RFC, for this password and for the messages of this exchange.
+pub authenticated : (user nonce password server_first server_last : List ℕ) (limits : Limits)
+    → (signature last : List ℕ)
+    → respond (start user nonce).0 password server_first limits ≡ Ok (signature, last)
+    → finish signature server_last ≡ Ok tt
+    → (got : Challenge) × (read_server_first limits nonce server_first ≡ Ok got)
+      × (server_last
+          ≡ bytes "v="
+            ++ encode
+                (server_signature (salted_password password got.1 got.2)
+                  (auth_message (client_first_bare user nonce) server_first (client_final_without_proof got.0))))
+authenticated user nonce password server_first server_last limits signature last answered_is finished =
+    let r = respond_is (client_first_bare user nonce) nonce password server_first limits signature last answered_is in
+    ( r.0, r.1
+    , finish_only signature server_last finished
+        ∙ ap (λ (it : List ℕ × List ℕ). bytes "v=" ++ encode it.0) (sym r.2) )
+
+-- The client's last message, written out. The name, the nonce, the password and the server's message determine it.
+pub client_final_is : (user nonce password server_first : List ℕ) (limits : Limits) (signature last : List ℕ)
+    → respond (start user nonce).0 password server_first limits ≡ Ok (signature, last)
+    → (got : Challenge) × (read_server_first limits nonce server_first ≡ Ok got)
+      × (last
+          ≡ bytes "c=biws,r=" ++ got.0 ++ bytes ",p="
+            ++ encode
+                (client_proof (salted_password password got.1 got.2)
+                  (auth_message (client_first_bare user nonce) server_first (bytes "c=biws,r=" ++ got.0))))
+client_final_is user nonce password server_first limits signature last answered_is =
+    let r = respond_is (client_first_bare user nonce) nonce password server_first limits signature last answered_is in
+    let bound : client_final_without_proof r.0.0 ≡ bytes "c=biws,r=" ++ r.0.0 = grind in
+    ( r.0, r.1
+    , ap (λ (it : List ℕ × List ℕ). it.1) (sym r.2)
+        ∙ ap (λ (l : List ℕ).
+              l ++ bytes ",p="
+                ++ encode
+                    (client_proof (salted_password password r.0.1 r.0.2)
+                      (auth_message (client_first_bare user nonce) server_first l)))
+            bound )

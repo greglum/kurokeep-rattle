@@ -1,0 +1,127 @@
+-- The pieces of SCRAM messages (RFC 5802, section 7). A byte is a natural number below 256.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.utf8.specs use decode_all
+from RattleOwnership.References use RefValue
+
+-- ---- Strings
+
+abbrev pub same : (left right : List ℕ) → Bool
+same [] [] = true
+same [] (_ ∷ _) = false
+same (_ ∷ _) [] = false
+same (x ∷ xs) (y ∷ ys) = eqb x y && same xs ys
+
+abbrev pub is_empty : List ℕ → Bool
+is_empty [] = true
+is_empty (_ ∷ _) = false
+
+abbrev pub all : (ℕ → Bool) → List ℕ → Bool
+all _ [] = true
+all test (byte ∷ rest) = test byte && all test rest
+
+abbrev pub is_one_of : ℕ → List ℕ → Bool
+is_one_of _ [] = false
+is_one_of byte (one ∷ others) = eqb byte one || is_one_of byte others
+
+-- Whether `whole` is `start` with something after it.
+abbrev pub extends : (start whole : List ℕ) → Bool
+extends [] whole = not (is_empty whole)
+extends (_ ∷ _) [] = false
+extends (x ∷ start) (y ∷ whole) = eqb x y && extends start whole
+
+-- ---- Characters
+
+-- printable = %x21-2B / %x2D-7E: ASCII without the space, the comma and the control characters
+abbrev pub is_printable : ℕ → Bool
+is_printable byte = (leb 0x21 byte && leb byte 0x2b) || (leb 0x2d byte && leb byte 0x7e)
+
+-- ALPHA
+abbrev pub is_letter : ℕ → Bool
+is_letter byte = (leb 0x41 byte && leb byte 0x5a) || (leb 0x61 byte && leb byte 0x7a)
+
+-- DIGIT
+abbrev pub is_digit : ℕ → Bool
+is_digit byte = leb 0x30 byte && leb byte 0x39
+
+abbrev pub has_nul : List ℕ → Bool
+has_nul [] = false
+has_nul (byte ∷ rest) = eqb byte 0 || has_nul rest
+
+abbrev pub is_utf8 : List ℕ → Bool
+is_utf8 text = elim (decode_all text) [ None ↦ false | Some _ ↦ true ]
+
+-- *(value-char / ","): UTF-8 without the character NUL
+abbrev pub is_text : List ℕ → Bool
+is_text text = is_utf8 text && not (has_nul text)
+
+-- A nonce is a sequence of printable characters (section 5.1, `r`), and here at least one.
+abbrev pub is_nonce : List ℕ → Bool
+is_nonce text = not (is_empty text) && all is_printable text
+
+-- posit-number = %x31-39 *DIGIT
+abbrev pub is_count : List ℕ → Bool
+is_count [] = false
+is_count (first ∷ rest) = leb 0x31 first && leb first 0x39 && all is_digit rest
+
+-- The number that decimal digits stand for, after others that stand for `sofar`.
+abbrev pub number_after : (sofar : ℕ) → List ℕ → ℕ
+number_after sofar [] = sofar
+number_after sofar (digit ∷ rest) = number_after (10 * sofar + (digit - 0x30)) rest
+
+abbrev pub number : List ℕ → ℕ
+number digits = number_after 0 digits
+
+-- saslname: a user name with "=" (0x3d) sent as "=3D", and "," (0x2c) as "=2C" (section 5.1, `n`). Nothing else
+-- is changed. In particular SASLprep is not applied.
+abbrev pub escape_byte : ℕ → List ℕ
+escape_byte byte =
+  cond (eqb byte 0x3d) [ 0x3d, 0x33, 0x44 ] (cond (eqb byte 0x2c) [ 0x3d, 0x32, 0x43 ] [ byte ])
+
+abbrev pub escape : List ℕ → List ℕ
+escape [] = []
+escape (byte ∷ rest) = escape_byte byte ++ escape rest
+
+-- ---- Attributes, which commas separate
+
+-- What is before the first comma (0x2c), and what is after it, if there is one.
+abbrev pub cut : List ℕ → List ℕ × Option (List ℕ)
+cut [] = ([], None)
+cut (byte ∷ rest) = cond (eqb byte 0x2c) ([], Some rest) (byte ∷ (cut rest).0, (cut rest).1)
+
+abbrev pub onto_first : ℕ → List (List ℕ) → List (List ℕ)
+onto_first byte [] = [ [ byte ] ]
+onto_first byte (first ∷ others) = (byte ∷ first) ∷ others
+
+-- Everything between the commas.
+abbrev pub split : List ℕ → List (List ℕ)
+split [] = [ [] ]
+split (byte ∷ rest) = cond (eqb byte 0x2c) ([] ∷ split rest) (onto_first byte (split rest))
+
+-- The value of an attribute with this name: the name, "=" (0x3d) and the value.
+abbrev pub value_of : (name : ℕ) → List ℕ → Option (List ℕ)
+value_of name (letter ∷ equals ∷ value) = cond (eqb letter name && eqb equals 0x3d) (Some value) None
+value_of _ _ = None
+
+-- ---- The lists that references point to
+
+abbrev pub bytes_of : Option (RefValue (List ℕ)) → Option (List ℕ)
+bytes_of None = None
+bytes_of (Some text) = Some text.now
+
+abbrev pub piece_of : RefValue (List ℕ) × Option (RefValue (List ℕ)) → List ℕ × Option (List ℕ)
+piece_of it = (it.0.now, bytes_of it.1)
+
+abbrev pub pieces_of :
+    Option (RefValue (List ℕ) × RefValue (List ℕ) × RefValue (List ℕ) × Option (RefValue (List ℕ)))
+    → Option (List ℕ × List ℕ × List ℕ × Option (List ℕ))
+pieces_of None = None
+pieces_of (Some it) = Some (it.0.now, it.1.now, it.2.now, bytes_of it.3)
+
+abbrev pub names_of : List (RefValue (List ℕ)) → List (List ℕ)
+names_of [] = []
+names_of (name ∷ rest) = name.now ∷ names_of rest

@@ -1,0 +1,202 @@
+-- A message that is accepted has the form of server-first-message, and says what was read from it.
+
+from Rattle.base64.specs use decode, encode
+from Rattle.base64.specs.Lemmas.RoundTrip use decode-some-encode
+from Rattle.scram.specs.Messages use
+    after_none, after_one, read_salt, required, three, values, within
+from Rattle.scram.specs.Syntax use
+    all, cut, extends, is_count, is_empty, is_nonce, is_printable, value_of
+from Rattle.scram.types use BadSalt, Limits, TooFewIterations, TooManyIterations
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append, length-take_of_le,
+    lengths, replicate, set, take-length
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+from text.TextBytes use bytes
+
+-- ---- Commas
+
+-- What follows a piece: nothing, or a comma and the rest.
+abbrev pub tail_of : Option (List ℕ) → List ℕ
+tail_of None = []
+tail_of (Some rest) = 0x2c ∷ rest
+
+pub cut_joined : (text : List ℕ) → (cut text).0 ++ tail_of (cut text).1 ≡ text
+cut_joined [] = refl
+cut_joined (byte ∷ rest) = go (cut_joined rest) (eqb byte 0x2c) refl
+  where
+    go : (cut rest).0 ++ tail_of (cut rest).1 ≡ rest → (t : Bool) → eqb byte 0x2c ≡ t
+        → (cond {A = List ℕ × Option (List ℕ)} t ([], Some rest) (byte ∷ (cut rest).0, (cut rest).1)).0
+            ++ tail_of (cond {A = List ℕ × Option (List ℕ)} t ([], Some rest) (byte ∷ (cut rest).0, (cut rest).1)).1
+          ≡ byte ∷ rest
+    go ih true comma = let is : byte ≡ 0x2c = grind only comma in ap (λ b. b ∷ rest) (sym is)
+    go ih false _ = ap (λ (l : List ℕ). byte ∷ l) ih
+
+-- A piece without a comma is cut off where it ends.
+pub cut_after : (piece : List ℕ) (more : Option (List ℕ)) → (cut piece).1 ≡ None
+    → cut (piece ++ tail_of more) ≡ (piece, more)
+cut_after [] None _ = refl
+cut_after [] (Some rest) _ = refl
+cut_after (byte ∷ piece) more alone = go (cut_after piece more) (eqb byte 0x2c) refl alone
+  where
+    go : ((cut piece).1 ≡ None → cut (piece ++ tail_of more) ≡ (piece, more)) → (t : Bool) → eqb byte 0x2c ≡ t
+        → (cond {A = List ℕ × Option (List ℕ)} t ([], Some piece) (byte ∷ (cut piece).0, (cut piece).1)).1 ≡ None
+        → cond {A = List ℕ × Option (List ℕ)} (eqb byte 0x2c) ([], Some (piece ++ tail_of more))
+            (byte ∷ (cut (piece ++ tail_of more)).0, (cut (piece ++ tail_of more)).1)
+          ≡ (byte ∷ piece, more)
+    go _ true _ h = absurd (cc only h)
+    go ih false other h = rw other (ap (λ (it : List ℕ × Option (List ℕ)). (byte ∷ it.0, it.1)) (ih h))
+
+pub no_comma : (test : ℕ → Bool) → test 0x2c ≡ false → (text : List ℕ) → all test text ≡ true
+    → (cut text).1 ≡ None
+no_comma _ _ [] _ = refl
+no_comma test not_it (byte ∷ rest) h =
+    go (no_comma test not_it rest) (test byte) refl (eqb byte 0x2c) refl h
+  where
+    go : (all test rest ≡ true → (cut rest).1 ≡ None) → (s : Bool) → test byte ≡ s → (t : Bool) → eqb byte 0x2c ≡ t → (s && all test rest) ≡ true
+        → (cond {A = List ℕ × Option (List ℕ)} (eqb byte 0x2c) ([], Some rest) (byte ∷ (cut rest).0, (cut rest).1)).1
+          ≡ None
+    go _ false _ _ _ h = absurd (cc only h)
+    go _ true tested true comma _ =
+      let is : byte ≡ 0x2c = grind only comma in
+      let no : test byte ≡ false = ap test is ∙ not_it in
+      absurd (cc only (tested, no))
+    go ih true _ false other h = rw other (ih h)
+
+pub nonce_is_whole : (nonce : List ℕ) → is_nonce nonce ≡ true → (cut nonce).1 ≡ None
+nonce_is_whole nonce h = no_comma is_printable refl nonce (grind only h)
+
+-- ---- Nonces
+
+pub extends_is : (start whole : List ℕ) → extends start whole ≡ true
+    → (more : List ℕ) × (more ≢ []) × (whole ≡ start ++ more)
+extends_is [] [] h = absurd (cc only h)
+extends_is [] (y ∷ whole) _ = (y ∷ whole, λ e. absurd (cc only e), refl)
+extends_is (_ ∷ _) [] h = absurd (cc only h)
+extends_is (x ∷ start) (y ∷ whole) h =
+    let ih = extends_is start whole (grind only h) in
+    let first : x ≡ y = grind only h in
+    (ih.0, ih.1, grind only (ih.2, first))
+
+pub extends_more : (start more : List ℕ) → is_empty more ≡ false → extends start (start ++ more) ≡ true
+extends_more [] more h = rw h refl
+extends_more (x ∷ start) more h =
+    let ih = extends_more start more h in
+    grind only ih
+
+-- ---- Attributes
+
+pub value_back : (name : ℕ) (text value : List ℕ) → value_of name text ≡ Some value → text ≡ name ∷ 0x3d ∷ value
+value_back _ [] _ h = absurd (cc only h)
+value_back _ (_ ∷ []) _ h = absurd (cc only h)
+value_back name (letter ∷ equals ∷ rest) value h = grind only h
+
+abbrev pub Parts : Type 0
+Parts = List ℕ × List ℕ × List ℕ × Option (List ℕ)
+
+pub values_back : (a b c : Option (List ℕ)) (more : Option (List ℕ)) (it : Parts) → values a b c more ≡ Some it
+    → (a ≡ Some it.0) × (b ≡ Some it.1) × (c ≡ Some it.2) × (more ≡ it.3) × (is_nonce it.0 ≡ true)
+      × (is_count it.2 ≡ true)
+values_back None _ _ _ _ h = absurd (cc only h)
+values_back (Some _) None _ _ _ h = absurd (cc only h)
+values_back (Some _) (Some _) None _ _ h = absurd (cc only h)
+values_back (Some n) (Some s) (Some k) more it h = go (is_nonce n) (is_count k) refl refl h
+  where
+    go : (p q : Bool) → is_nonce n ≡ p → is_count k ≡ q → cond (p && q) (Some (n, s, k, more)) None ≡ Some it
+        → (Some n ≡ Some it.0) × (Some s ≡ Some it.1) × (Some k ≡ Some it.2) × (more ≡ it.3)
+          × (is_nonce it.0 ≡ true) × (is_count it.2 ≡ true)
+    go false _ _ _ e = absurd (cc only e)
+    go true false _ _ e = absurd (cc only e)
+    go true true hn hk e =
+      let is : (n, s, k, more) ≡ it = cc only e in
+      ( ap (λ (i : Parts). Some i.0) is, ap (λ (i : Parts). Some i.1) is, ap (λ (i : Parts). Some i.2) is
+      , ap (λ (i : Parts). i.3) is, ap (λ (i : Parts). is_nonce i.0) (sym is) ∙ hn
+      , ap (λ (i : Parts). is_count i.2) (sym is) ∙ hk )
+
+pub three_back : (text : List ℕ) (it : Parts) → three text ≡ Some it
+    → text ≡ it.0 ++ 0x2c ∷ (it.1 ++ 0x2c ∷ (it.2 ++ tail_of it.3))
+three_back text it h = go (cut text) (cut_joined text) h
+  where
+    last : (first second rest : List ℕ) → Some (first, second, (cut rest).0, (cut rest).1) ≡ Some it
+        → first ++ 0x2c ∷ (second ++ 0x2c ∷ rest) ≡ it.0 ++ 0x2c ∷ (it.1 ++ 0x2c ∷ (it.2 ++ tail_of it.3))
+    last first second rest e =
+      let is : (first, second, (cut rest).0, (cut rest).1) ≡ it = cc only e in
+      ap (λ (l : List ℕ). first ++ 0x2c ∷ (second ++ 0x2c ∷ l)) (sym (cut_joined rest))
+        ∙ ap (λ (i : Parts). i.0 ++ 0x2c ∷ (i.1 ++ 0x2c ∷ (i.2 ++ tail_of i.3))) is
+    middle : (first : List ℕ) (c : List ℕ × Option (List ℕ)) → after_one first c ≡ Some it
+        → first ++ 0x2c ∷ (c.0 ++ tail_of c.1) ≡ it.0 ++ 0x2c ∷ (it.1 ++ 0x2c ∷ (it.2 ++ tail_of it.3))
+    middle _ (_, None) e = absurd (cc only e)
+    middle first (second, Some rest) e = last first second rest e
+    go : (c : List ℕ × Option (List ℕ)) → c.0 ++ tail_of c.1 ≡ text → after_none c ≡ Some it
+        → text ≡ it.0 ++ 0x2c ∷ (it.1 ++ 0x2c ∷ (it.2 ++ tail_of it.3))
+    go (_, None) _ e = absurd (cc only e)
+    go (first, Some rest) joined e =
+      sym joined ∙ ap (λ (l : List ℕ). first ++ 0x2c ∷ l) (sym (cut_joined rest)) ∙ middle first (cut rest) e
+
+-- The three attributes, in the form that the RFC gives them.
+abbrev pub attributes : (nonce salt count : List ℕ) → Option (List ℕ) → List ℕ
+attributes nonce salt count more =
+  bytes "r=" ++ nonce ++ bytes ",s=" ++ salt ++ bytes ",i=" ++ count ++ tail_of more
+
+pub attributes_are : (nonce salt count : List ℕ) (more : Option (List ℕ))
+    → attributes nonce salt count more
+      ≡ (0x72 ∷ 0x3d ∷ nonce) ++ 0x2c ∷ ((0x73 ∷ 0x3d ∷ salt) ++ 0x2c ∷ ((0x69 ∷ 0x3d ∷ count) ++ tail_of more))
+attributes_are nonce salt count more = grind (append_assoc)
+
+pub required_back : (text : List ℕ) (it : Parts) → required text ≡ Some it
+    → (text ≡ attributes it.0 it.1 it.2 it.3) × (is_nonce it.0 ≡ true) × (is_count it.2 ≡ true)
+required_back text it h = go (three text) refl h
+  where
+    go : (t : Option Parts) → three text ≡ t
+        → elim t [ None ↦ None | Some p ↦ values (value_of 0x72 p.0) (value_of 0x73 p.1) (value_of 0x69 p.2) p.3 ]
+          ≡ Some it
+        → (text ≡ attributes it.0 it.1 it.2 it.3) × (is_nonce it.0 ≡ true) × (is_count it.2 ≡ true)
+    go None _ e = absurd (cc only e)
+    go (Some p) is e =
+      let v = values_back (value_of 0x72 p.0) (value_of 0x73 p.1) (value_of 0x69 p.2) p.3 it e in
+      let r = value_back 0x72 p.0 it.0 v.0 in
+      let s = value_back 0x73 p.1 it.1 v.1 in
+      let i = value_back 0x69 p.2 it.2 v.2 in
+      ( three_back text p is
+          ∙ ap (λ (l : List ℕ). l ++ 0x2c ∷ (p.1 ++ 0x2c ∷ (p.2 ++ tail_of p.3))) r
+          ∙ ap (λ (l : List ℕ). (0x72 ∷ 0x3d ∷ it.0) ++ 0x2c ∷ (l ++ 0x2c ∷ (p.2 ++ tail_of p.3))) s
+          ∙ ap (λ (l : List ℕ). (0x72 ∷ 0x3d ∷ it.0) ++ 0x2c ∷ ((0x73 ∷ 0x3d ∷ it.1) ++ 0x2c ∷ (l ++ tail_of p.3))) i
+          ∙ ap (λ m. (0x72 ∷ 0x3d ∷ it.0) ++ 0x2c ∷ ((0x73 ∷ 0x3d ∷ it.1) ++ 0x2c ∷ ((0x69 ∷ 0x3d ∷ it.2) ++ tail_of m))) v.3
+          ∙ sym (attributes_are it.0 it.1 it.2 it.3)
+      , v.4, v.5 )
+
+-- ---- The whole message
+
+pub salt_back : (text salt : List ℕ) → read_salt text ≡ Ok salt → (text ≡ encode salt) × (is_empty salt ≡ false)
+salt_back text salt h = go (decode text) refl h
+  where
+    go : (d : Option (List ℕ)) → decode text ≡ d
+        → elim d [ None ↦ Err BadSalt | Some s ↦ cond (is_empty s) (Err BadSalt) (Ok s) ] ≡ Ok salt
+        → (text ≡ encode salt) × (is_empty salt ≡ false)
+    go None _ e = absurd (cc only e)
+    go (Some []) _ e = absurd (cc only e)
+    go (Some (b ∷ s)) is e =
+      let same : b ∷ s ≡ salt = cc only e in
+      (sym (decode-some-encode text salt (is ∙ ap (λ (l : List ℕ). Some l) same)), ap is_empty (sym same))
+
+pub count_back : (limits : Limits) (n m : ℕ) → within limits n ≡ Ok m
+    → (n ≡ m) × (limits.min_iterations ≤ m) × (m ≤ limits.max_iterations)
+count_back limits n m h =
+    go (ltb n limits.min_iterations) refl (ltb limits.max_iterations n) refl h
+  where
+    go : (s : Bool) → ltb n limits.min_iterations ≡ s → (t : Bool) → ltb limits.max_iterations n ≡ t
+        → cond s (Err TooFewIterations) (cond t (Err TooManyIterations) (Ok n)) ≡ Ok m
+        → (n ≡ m) × (limits.min_iterations ≤ m) × (m ≤ limits.max_iterations)
+    go true _ _ _ e = absurd (cc only e)
+    go false _ true _ e = absurd (cc only e)
+    go false low false high e =
+      let is : n ≡ m = cc only e in
+      (is, grind only (is, low), grind only (is, high))

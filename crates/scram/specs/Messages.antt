@@ -1,0 +1,176 @@
+-- The four messages (RFC 5802, section 7), with the restrictions that the README lists.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.base64.specs use decode, encode
+from Rattle.scram.specs.Syntax use
+    cut, escape, extends, is_count, is_empty, is_letter, is_nonce, is_one_of, is_text, number, same, split, value_of
+from Rattle.scram.types use
+    BadSalt, ChannelBindingNotSupported, ChannelBindingsDontMatch, Error, ExtensionsNotSupported, InvalidEncoding,
+    InvalidProof, InvalidUsernameEncoding, Limits, Malformed, MandatoryExtension, NoResources, NonceMismatch,
+    OtherError, Reason, ServerDoesSupportChannelBinding, ServerRefused, TooFewIterations, TooManyIterations,
+    UnknownUser, UnsupportedChannelBindingType, WrongSignature
+from RattleOwnership.References use RefValue
+from text.TextBytes use bytes
+
+-- ---- What the client writes
+
+-- gs2-header: no channel binding, and no other identity to act as
+abbrev pub gs2_header : List ℕ
+gs2_header = bytes "n,,"
+
+-- client-first-message-bare = username "," nonce. The RFC asks for a name that isn't empty. PostgreSQL ignores the
+-- name and takes an empty one too.
+abbrev pub client_first_bare : (user nonce : List ℕ) → List ℕ
+client_first_bare user nonce = bytes "n=" ++ escape user ++ bytes ",r=" ++ nonce
+
+-- client-first-message = gs2-header client-first-message-bare
+abbrev pub client_first : (user nonce : List ℕ) → List ℕ
+client_first user nonce = gs2_header ++ client_first_bare user nonce
+
+-- client-final-message-without-proof = channel-binding "," nonce, where the binding is the header in base64, and the
+-- nonce is the server's.
+abbrev pub client_final_without_proof : (nonce : List ℕ) → List ℕ
+client_final_without_proof nonce = bytes "c=" ++ encode gs2_header ++ bytes ",r=" ++ nonce
+
+-- client-final-message = client-final-message-without-proof "," proof
+abbrev pub client_final : (nonce proof : List ℕ) → List ℕ
+client_final nonce proof = client_final_without_proof nonce ++ bytes ",p=" ++ encode proof
+
+-- ---- server-first-message = [reserved-mext ","] nonce "," salt "," iteration-count ["," extensions]
+
+-- What is between the first three commas, and what is after the third, if there is one.
+abbrev pub after_two : List ℕ → List ℕ → List ℕ × Option (List ℕ) → Option (List ℕ × List ℕ × List ℕ × Option (List ℕ))
+after_two first second third = Some (first, second, third.0, third.1)
+
+abbrev pub after_one : List ℕ → List ℕ × Option (List ℕ) → Option (List ℕ × List ℕ × List ℕ × Option (List ℕ))
+after_one _ (_, None) = None
+after_one first (second, Some rest) = after_two first second (cut rest)
+
+abbrev pub after_none : List ℕ × Option (List ℕ) → Option (List ℕ × List ℕ × List ℕ × Option (List ℕ))
+after_none (_, None) = None
+after_none (first, Some rest) = after_one first (cut rest)
+
+abbrev pub three : List ℕ → Option (List ℕ × List ℕ × List ℕ × Option (List ℕ))
+three text = after_none (cut text)
+
+-- The values of the attributes, if they can be a nonce and an iteration count.
+abbrev pub values :
+    (nonce salt count : Option (List ℕ)) → Option (List ℕ) → Option (List ℕ × List ℕ × List ℕ × Option (List ℕ))
+values (Some nonce) (Some salt) (Some count) more =
+  cond (is_nonce nonce && is_count count) (Some (nonce, salt, count, more)) None
+values None _ _ _ = None
+values (Some _) None _ _ = None
+values (Some _) (Some _) None _ = None
+
+-- The values of `r` (0x72), `s` (0x73) and `i` (0x69), and what comes after them.
+abbrev pub required : List ℕ → Option (List ℕ × List ℕ × List ℕ × Option (List ℕ))
+required text =
+  elim (three text) [
+    None ↦ None
+  | Some it ↦ values (value_of 0x72 it.0) (value_of 0x73 it.1) (value_of 0x69 it.2) it.3
+  ]
+
+-- The attributes that section 5.1 defines: a, n, m, r, c, s, i, p, v and e.
+abbrev pub is_assigned : ℕ → Bool
+is_assigned name = is_one_of name (bytes "anmrcsipve")
+
+-- extensions = attr-val *("," attr-val), and attr-val = ALPHA "=" 1*value-char. Only names that have no meaning yet
+-- can be extensions, and `m` (0x6d) has to be refused wherever it is (section 5.1).
+abbrev pub extension_fault : List ℕ → Option Error
+extension_fault (name ∷ equals ∷ value) =
+  cond (not (eqb equals 0x3d)) (Some Malformed)
+    (cond (eqb name 0x6d) (Some MandatoryExtension)
+      (cond (is_letter name && not (is_assigned name) && not (is_empty value)) None (Some Malformed)))
+extension_fault _ = Some Malformed
+
+abbrev pub or_else : Option Error → Option Error → Option Error
+or_else (Some fault) _ = Some fault
+or_else None other = other
+
+abbrev pub first_fault : List (List ℕ) → Option Error
+first_fault [] = None
+first_fault (one ∷ others) = or_else (extension_fault one) (first_fault others)
+
+abbrev pub extensions_fault : Option (List ℕ) → Option Error
+extensions_fault None = None
+extensions_fault (Some all) = cond (is_text all) (first_fault (split all)) (Some Malformed)
+
+-- salt = "s=" base64, where the RFC would allow an empty one.
+abbrev pub read_salt : List ℕ → Result (List ℕ) Error
+read_salt text =
+  elim (decode text) [ None ↦ Err BadSalt | Some salt ↦ cond (is_empty salt) (Err BadSalt) (Ok salt) ]
+
+-- iteration-count = "i=" posit-number, within the client's limits
+abbrev pub within : Limits → ℕ → Result ℕ Error
+within limits n =
+  cond (ltb n limits.min_iterations) (Err TooFewIterations)
+    (cond (ltb limits.max_iterations n) (Err TooManyIterations) (Ok n))
+
+abbrev pub read_count : Limits → List ℕ → Result ℕ Error
+read_count limits text = within limits (number text)
+
+abbrev pub with_count : (nonce salt : List ℕ) → Result ℕ Error → Result (List ℕ × List ℕ × ℕ) Error
+with_count _ _ (Err why) = Err why
+with_count nonce salt (Ok n) = Ok (nonce, salt, n)
+
+abbrev pub with_salt : (nonce : List ℕ) → Result (List ℕ) Error → Result ℕ Error → Result (List ℕ × List ℕ × ℕ) Error
+with_salt _ (Err why) _ = Err why
+with_salt nonce (Ok salt) count = with_count nonce salt count
+
+-- The checks of a message that has the three attributes, in the order in which they are made.
+abbrev pub checked :
+    Limits → (client_nonce : List ℕ) → Option (List ℕ × List ℕ × List ℕ × Option (List ℕ))
+    → Result (List ℕ × List ℕ × ℕ) Error
+checked _ _ None = Err Malformed
+checked limits client_nonce (Some it) =
+  elim (extensions_fault it.3) [
+    Some fault ↦ Err fault
+  | None ↦
+    cond (extends client_nonce it.0) (with_salt it.0 (read_salt it.1) (read_count limits it.2)) (Err NonceMismatch)
+  ]
+
+-- The nonce, the salt and the iteration count that the server sent to a client with this nonce.
+abbrev pub read_server_first : Limits → (client_nonce text : List ℕ) → Result (List ℕ × List ℕ × ℕ) Error
+read_server_first limits client_nonce text =
+  elim (value_of 0x6d text) [
+    Some _ ↦ Err MandatoryExtension
+  | None ↦ checked limits client_nonce (required text)
+  ]
+
+abbrev pub challenge_of : Result (RefValue (List ℕ) × List ℕ × ℕ) Error → Result (List ℕ × List ℕ × ℕ) Error
+challenge_of (Err why) = Err why
+challenge_of (Ok it) = Ok (it.0.now, it.1, it.2)
+
+-- ---- server-final-message = (server-error / verifier) ["," extensions]
+
+-- verifier, and nothing after it: the RFC would allow extensions here.
+abbrev pub server_final : (signature : List ℕ) → List ℕ
+server_final signature = bytes "v=" ++ encode signature
+
+-- server-error-value
+abbrev pub reason_named : List ℕ → Reason
+reason_named name =
+  cond (same name (bytes "invalid-encoding")) InvalidEncoding
+  (cond (same name (bytes "extensions-not-supported")) ExtensionsNotSupported
+  (cond (same name (bytes "invalid-proof")) InvalidProof
+  (cond (same name (bytes "channel-bindings-dont-match")) ChannelBindingsDontMatch
+  (cond (same name (bytes "server-does-support-channel-binding")) ServerDoesSupportChannelBinding
+  (cond (same name (bytes "channel-binding-not-supported")) ChannelBindingNotSupported
+  (cond (same name (bytes "unsupported-channel-binding-type")) UnsupportedChannelBindingType
+  (cond (same name (bytes "unknown-user")) UnknownUser
+  (cond (same name (bytes "invalid-username-encoding")) InvalidUsernameEncoding
+  (cond (same name (bytes "no-resources")) NoResources
+    OtherError)))))))))
+
+-- What a message says that is not the one with the right signature. With `v` (0x76) it has a wrong signature, or
+-- something after the right one. With `e` (0x65) it has a reason, up to a comma or the end.
+abbrev pub final_fault : List ℕ → Error
+final_fault text =
+  elim (value_of 0x76 text) [
+    Some _ ↦ WrongSignature
+  | None ↦ elim (value_of 0x65 text) [ Some reason ↦ ServerRefused (reason_named (cut reason).0) | None ↦ Malformed ]
+  ]

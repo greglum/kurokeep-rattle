@@ -1,0 +1,148 @@
+//! The three steps of the client.
+
+use crate::keys::{client_proof, salted_password, server_signature};
+use crate::server_final::{final_fault, has_signature};
+use crate::server_first::read_server_first;
+use crate::writing::{push, push_escaped};
+use crate::{Error, Limits};
+use std::marker::Model;
+
+/// A client that sent its first message.
+///
+/// It holds that message without its first three bytes, and the nonce. Both went over the wire, so neither is
+/// a secret.
+#[derive(Drop)]
+pub struct Started {
+    bare: Vec<u8>,
+    nonce: Vec<u8>,
+}
+
+impl Model for Started {
+    ghost Value = { List ℕ × List ℕ };
+    ghost Started = { λ bare nonce. (bare, nonce) };
+}
+
+/// A client that sent its proof. **The server is not authenticated yet**: `finish` has to accept its answer.
+///
+/// It holds the signature that the server has to send, and neither the password nor a key made from it. The
+/// signature is a secret until the server sent it: whoever reads it can pose as the server in this one
+/// exchange. It is not wiped.
+#[derive(Drop)]
+pub struct Answered {
+    signature: [u8; 32],
+}
+
+impl Model for Answered {
+    ghost Value = { List ℕ };
+    ghost Answered = { λ signature. signature };
+}
+
+/// Starts an exchange. Send the bytes as the first response, with the mechanism `MECHANISM`.
+///
+/// `client_nonce` has to be new and random for every exchange: use at least 18 random bytes, in base64. A nonce
+/// that was used before lets a recorded server be replayed. `is_nonce` checks its form, and `is_user` that of the
+/// name.
+///
+/// PostgreSQL ignores the name here and takes the one of the StartupMessage, so `user` can be empty.
+#[total]
+pub fn start(user: &[u8], client_nonce: &[u8]) -> (Started, Vec<u8>)
+    requires user { specs.is_text user.now ≡ true }
+    requires nonce { specs.is_nonce client_nonce.now ≡ true }
+    ensures { result ≡ specs.start user.now client_nonce.now }
+{
+    let mut bare = Vec::new();
+    push(&mut bare, b"n=");
+    push_escaped(&mut bare, user);
+    push(&mut bare, b",r=");
+    push(&mut bare, client_nonce);
+    let mut nonce = Vec::new();
+    push(&mut nonce, client_nonce);
+    let mut message = Vec::new();
+    push(&mut message, b"n,,");
+    push(&mut message, &bare);
+    (Started { bare, nonce }, message)
+}
+
+/// The client's last message without its proof.
+#[total]
+fn without_proof(nonce: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.client_final_without_proof nonce.now }
+{
+    let mut out = Vec::new();
+    push(&mut out, b"c=biws,r=");
+    push(&mut out, nonce);
+    out
+}
+
+/// AuthMessage: what both sides sign.
+#[total]
+fn auth_message(bare: &[u8], server_first: &[u8], without_proof: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.auth_message bare.now server_first.now without_proof.now }
+{
+    let mut out = Vec::new();
+    push(&mut out, bare);
+    push(&mut out, b",");
+    push(&mut out, server_first);
+    push(&mut out, b",");
+    push(&mut out, without_proof);
+    out
+}
+
+/// The answer to a server that sent this nonce, salt and count.
+#[total]
+fn answer(
+    bare: &[u8],
+    password: &[u8],
+    server_first: &[u8],
+    nonce: &[u8],
+    salt: &[u8],
+    iterations: u32,
+) -> (Answered, Vec<u8>)
+    requires { 1 ≤ iterations }
+    ensures { result ≡ specs.answer bare.now password.now server_first.now (nonce.now, salt.now, iterations) }
+{
+    let mut message = without_proof(nonce);
+    let auth = auth_message(bare, server_first, &message);
+    let salted = salted_password(password, salt, iterations);
+    let proof = client_proof(&salted, &auth);
+    push(&mut message, b",p=");
+    push(&mut message, &base64::encode(&proof));
+    (Answered { signature: server_signature(&salted, &auth) }, message)
+}
+
+/// Reads the server's first message and makes the client's last one. Send the bytes as the next response.
+///
+/// The password is used as it is, without SASLprep. The time grows with the iteration count, which the server
+/// chooses within the limits, and shows the length of the password.
+#[total]
+pub fn respond(
+    state: Started,
+    password: &[u8],
+    server_first: &[u8],
+    limits: Limits,
+) -> Result<(Answered, Vec<u8>), Error>
+    ensures { result ≡ specs.respond state password.now server_first.now limits }
+{
+    let Started { bare, nonce } = state;
+    match read_server_first(limits, &nonce, server_first) {
+        Err(why) => return Err(why),
+        Ok((combined, salt, iterations)) => {
+            return Ok(answer(&bare, password, server_first, combined, &salt, iterations));
+        }
+    }
+}
+
+/// Checks the server's last message. `Ok` means that the server knows the password's keys, and that both sides
+/// saw the same messages. Until then nothing that the server says can be trusted.
+///
+/// The signature is compared with `ct::equal`, so the time does not show how many of its bytes were right.
+#[total]
+pub fn finish(state: Answered, server_last: &[u8]) -> Result<(), Error>
+    ensures { result ≡ specs.finish state server_last.now }
+{
+    let Answered { signature } = state;
+    if has_signature(server_last, &signature) {
+        return Ok(());
+    }
+    Err(final_fault(server_last))
+}

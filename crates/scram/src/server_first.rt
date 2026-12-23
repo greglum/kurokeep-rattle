@@ -1,0 +1,179 @@
+//! The server's first message: its nonce, the salt and the iteration count.
+
+use crate::syntax::{cut, is_count, is_nonce, is_text, number, same, value_of};
+use crate::{Error, Limits};
+
+/// What is before the first, the second and the third comma, and what is after the third, if there is one.
+#[total]
+fn three(text: &[u8]) -> Option<(&[u8], &[u8], &[u8], Option<&[u8]>)>
+    ensures { specs.pieces_of result ≡ specs.three text.now }
+{
+    let (first, rest) = cut(text);
+    let Some(rest) = rest else { return None };
+    let (second, rest) = cut(rest);
+    let Some(rest) = rest else { return None };
+    let (third, more) = cut(rest);
+    Some((first, second, third, more))
+}
+
+/// The values of `r`, `s` and `i`, in this order, and what comes after them.
+#[total]
+fn required(text: &[u8]) -> Option<(&[u8], &[u8], &[u8], Option<&[u8]>)>
+    ensures { specs.pieces_of result ≡ specs.required text.now }
+{
+    let Some((first, second, third, more)) = three(text) else { return None };
+    let Some(nonce) = value_of(b'r', first) else { return None };
+    let Some(salt) = value_of(b's', second) else { return None };
+    let Some(count) = value_of(b'i', third) else { return None };
+    if !is_nonce(nonce) {
+        return None;
+    }
+    if !is_count(count) {
+        return None;
+    }
+    Some((nonce, salt, count, more))
+}
+
+#[total]
+fn is_letter(byte: u8) -> bool
+    ensures { result ≡ specs.is_letter byte }
+{
+    (0x41 <= byte && byte <= 0x5a) || (0x61 <= byte && byte <= 0x7a)
+}
+
+/// Whether RFC 5802 gives this attribute a meaning.
+#[total]
+fn is_assigned(name: u8) -> bool
+    ensures { result ≡ specs.is_assigned name }
+{
+    name == b'a' || name == b'n' || name == b'm' || name == b'r' || name == b'c'
+        || name == b's' || name == b'i' || name == b'p' || name == b'v' || name == b'e'
+}
+
+/// What is wrong with one extension, if anything is.
+#[total]
+fn extension_fault(one: &[u8]) -> Option<Error>
+    ensures { result ≡ specs.extension_fault one.now }
+{
+    if one.len() < 2 {
+        return Some(Error::Malformed);
+    }
+    if one[1] != b'=' {
+        return Some(Error::Malformed);
+    }
+    if one[0] == b'm' {
+        return Some(Error::MandatoryExtension);
+    }
+    if !is_letter(one[0]) {
+        return Some(Error::Malformed);
+    }
+    if is_assigned(one[0]) {
+        return Some(Error::Malformed);
+    }
+    if one.len() == 2 {
+        return Some(Error::Malformed);
+    }
+    None
+}
+
+/// What is wrong with the first of the extensions that has a fault.
+#[total]
+fn list_fault(all: &[u8]) -> Option<Error>
+    ensures { result ≡ specs.first_fault (specs.split all.now) }
+{
+    let mut left = all;
+    'each: loop {
+        let (one, next) = cut(left);
+        match extension_fault(one) {
+            Some(fault) => return Some(fault),
+            None => {}
+        }
+        match next {
+            Some(rest) => left = rest,
+            None => return None,
+        }
+    }
+}
+
+/// What is wrong with whatever follows the iteration count.
+#[total]
+fn extensions_fault(more: Option<&[u8]>) -> Option<Error>
+    ensures { result ≡ specs.extensions_fault (specs.bytes_of more) }
+{
+    let Some(all) = more else { return None };
+    if !is_text(all) {
+        return Some(Error::Malformed);
+    }
+    list_fault(all)
+}
+
+/// Whether `whole` is `start` with something after it.
+#[total]
+fn extends(start: &[u8], whole: &[u8]) -> bool
+    ensures { result ≡ specs.extends start.now whole.now }
+{
+    if whole.len() <= start.len() {
+        return false;
+    }
+    same(&whole[..start.len()], start)
+}
+
+/// The salt, from its base64.
+#[total]
+fn read_salt(text: &[u8]) -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.read_salt text.now }
+{
+    let Some(salt) = base64::decode(text) else { return Err(Error::BadSalt) };
+    if salt.len() == 0 {
+        return Err(Error::BadSalt);
+    }
+    Ok(salt)
+}
+
+/// The iteration count, if it is within the limits.
+#[total]
+fn read_count(limits: Limits, text: &[u8]) -> Result<u32, Error>
+    requires { specs.is_count text.now ≡ true }
+    ensures value { result ≡ specs.read_count limits text.now }
+    ensures positive { (n : ℕ) → result ≡ Ok n → 1 ≤ n }
+{
+    let n = number(text);
+    if n < limits.min_iterations as u64 {
+        return Err(Error::TooFewIterations);
+    }
+    if n > limits.max_iterations as u64 {
+        return Err(Error::TooManyIterations);
+    }
+    Ok(n as u32)
+}
+
+/// The nonce, the salt and the iteration count, if the message is one that answers a client with this nonce.
+#[total]
+pub fn read_server_first<'a>(
+    limits: Limits,
+    client_nonce: &[u8],
+    text: &'a [u8],
+) -> Result<(&'a [u8], Vec<u8>, u32), Error>
+    ensures value { specs.challenge_of result ≡ specs.read_server_first limits client_nonce.now text.now }
+    ensures positive { (got : _) → result ≡ Ok got → 1 ≤ got.2 }
+{
+    match value_of(b'm', text) {
+        Some(_) => return Err(Error::MandatoryExtension),
+        None => {}
+    }
+    let Some((nonce, salt, count, more)) = required(text) else { return Err(Error::Malformed) };
+    match extensions_fault(more) {
+        Some(fault) => return Err(fault),
+        None => {}
+    }
+    if !extends(client_nonce, nonce) {
+        return Err(Error::NonceMismatch);
+    }
+    match read_salt(salt) {
+        Err(why) => return Err(why),
+        Ok(salt) => match read_count(limits, count) {
+            Err(why) => return Err(why),
+            Ok(n) => return Ok((nonce, salt, n)),
+        },
+    }
+}

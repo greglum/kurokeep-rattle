@@ -1,0 +1,103 @@
+//! What is refused in the server's first message. The bytes are changes of the example's, and the rules are those
+//! of RFC 5802, sections 5.1 and 7, `server-first-message`.
+
+use super::*;
+
+#[test]
+fn nonce_does_not_extend_the_clients() {
+    let salt_and_count = b",s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
+    // Another one, of which only the first character differs
+    assert!(refused(
+        &joined(b"r=sOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0", salt_and_count),
+        Error::NonceMismatch,
+    ));
+    // One of which only the client's last character differs
+    assert!(refused(
+        &joined(b"r=rOprNGfwEbeRWgbNEkqP%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0", salt_and_count),
+        Error::NonceMismatch,
+    ));
+    // The client's own, and one that is shorter
+    assert!(refused(&joined(b"r=rOprNGfwEbeRWgbNEkqO", salt_and_count), Error::NonceMismatch));
+    assert!(refused(&joined(b"r=rOprNGfwEbeRWgbNEkq", salt_and_count), Error::NonceMismatch));
+}
+
+#[test]
+fn nonce_with_other_characters() {
+    let salt_and_count = b",s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
+    assert!(refused(&joined(b"r=", salt_and_count), Error::Malformed));
+    assert!(refused(&joined(b"r=rOprNGfwEbeRWgbNEkqO x", salt_and_count), Error::Malformed));
+    assert!(refused(&joined(b"r=rOprNGfwEbeRWgbNEkqO\x7f", salt_and_count), Error::Malformed));
+}
+
+#[test]
+fn attributes_missing_or_reordered() {
+    assert!(refused(b"", Error::Malformed));
+    assert!(refused(b"r=rOprNGfwEbeRWgbNEkqOx", Error::Malformed));
+    assert!(refused(b"r=rOprNGfwEbeRWgbNEkqOx,s=W22ZaJ0SNY7soEsUEjb6gQ==", Error::Malformed));
+    assert!(refused(b"r=rOprNGfwEbeRWgbNEkqOx,i=4096", Error::Malformed));
+    assert!(refused(b"s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", Error::Malformed));
+    assert!(refused(b"s=W22ZaJ0SNY7soEsUEjb6gQ==,r=rOprNGfwEbeRWgbNEkqOx,i=4096", Error::Malformed));
+    assert!(refused(b"r=rOprNGfwEbeRWgbNEkqOx,i=4096,s=W22ZaJ0SNY7soEsUEjb6gQ==", Error::Malformed));
+    assert!(refused(b"R=rOprNGfwEbeRWgbNEkqOx,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", Error::Malformed));
+    assert!(refused(b" r=rOprNGfwEbeRWgbNEkqOx,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", Error::Malformed));
+}
+
+/// Section 5.1, `m`: its presence must make the exchange fail.
+#[test]
+fn mandatory_extension() {
+    assert!(refused(
+        b"m=x,r=rOprNGfwEbeRWgbNEkqOx,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096",
+        Error::MandatoryExtension,
+    ));
+    assert!(refused(b"m=", Error::MandatoryExtension));
+    assert!(count_refused(b"4096,m=x", Error::MandatoryExtension));
+    assert!(count_refused(b"4096,x=1,m=y", Error::MandatoryExtension));
+}
+
+#[test]
+fn bad_salt() {
+    // No padding, bits left over that are not zero, a character of the URL-safe alphabet, and nothing
+    assert!(refused(b"r=rOprNGfwEbeRWgbNEkqOx,s=W22ZaJ0SNY7soEsUEjb6gQ,i=4096", Error::BadSalt));
+    assert!(refused(b"r=rOprNGfwEbeRWgbNEkqOx,s=W22ZaJ0SNY7soEsUEjb6gR==,i=4096", Error::BadSalt));
+    assert!(refused(b"r=rOprNGfwEbeRWgbNEkqOx,s=W22-,i=4096", Error::BadSalt));
+    assert!(refused(b"r=rOprNGfwEbeRWgbNEkqOx,s=,i=4096", Error::BadSalt));
+}
+
+#[test]
+fn count_that_is_no_number() {
+    assert!(count_refused(b"0", Error::Malformed));
+    assert!(count_refused(b"04096", Error::Malformed));
+    assert!(count_refused(b"4096x", Error::Malformed));
+    assert!(count_refused(b"x", Error::Malformed));
+    assert!(count_refused(b"", Error::Malformed));
+    assert!(count_refused(b"-4096", Error::Malformed));
+    assert!(count_refused(b"+4096", Error::Malformed));
+    assert!(count_refused(b" 4096", Error::Malformed));
+    assert!(count_refused(b"99999999999999999999x", Error::Malformed));
+}
+
+#[test]
+fn count_outside_the_limits() {
+    assert!(count_refused(b"1", Error::TooFewIterations));
+    assert!(count_refused(b"4095", Error::TooFewIterations));
+    assert!(count_refused(b"600001", Error::TooManyIterations));
+    // 2^32, 2^32 + 4096, 2^64 + 4096 and 2^128 + 4096, which would be 0 or 4096 if they wrapped
+    assert!(count_refused(b"4294967296", Error::TooManyIterations));
+    assert!(count_refused(b"4294971392", Error::TooManyIterations));
+    assert!(count_refused(b"18446744073709555712", Error::TooManyIterations));
+    assert!(count_refused(b"340282366920938463463374607431768215552", Error::TooManyIterations));
+}
+
+#[test]
+fn malformed_extensions() {
+    assert!(count_refused(b"4096,", Error::Malformed));
+    assert!(count_refused(b"4096,x", Error::Malformed));
+    assert!(count_refused(b"4096,x=", Error::Malformed));
+    assert!(count_refused(b"4096,1=2", Error::Malformed));
+    assert!(count_refused(b"4096,x=1,", Error::Malformed));
+    assert!(count_refused(b"4096,m", Error::Malformed));
+    assert!(count_refused(b"4096,x=\x00", Error::Malformed));
+    assert!(count_refused(b"4096,x=\xff", Error::Malformed));
+    // A second count, which another reader might take
+    assert!(count_refused(b"4096,i=1", Error::Malformed));
+}
