@@ -1,0 +1,189 @@
+-- The specification, case by case, in the order in which the code decides.
+
+from Rattle.rsa.specs.Opened use opened
+from Rattle.rsa.specs.Rfc8017 use
+    both_same, emsa_pkcs1_v15_encode, emsa_pss_verify, encoded_message, hash, hash_length, i2osp, key_accepted,
+    key_numbers, key_sizes, key_starts, octets, os2ip, pss_consistent, rsavp1, same_bytes, verify_pkcs1_v15,
+    verify_pkcs1_v15_prehashed, verify_pss, verify_pss_prehashed
+from Rattle.rsa.types use HashAlg
+from native.Bool use eqb-eq-true_iff
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next, written_next
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append, length-take_of_le,
+    lengths, replicate, set, take-length
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Truth values
+
+pub same_truth : (a b : Bool) → (a ≡ true) ↔ (b ≡ true) → a ≡ b
+same_truth true b both = sym (both.0 refl)
+same_truth false true both = both.1 refl
+same_truth false false both = refl
+
+both_true : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both_true true b h = (refl, h)
+both_true false b h = (h, absurd (grind only h))
+
+-- ---- Equality of strings
+
+pub same_bytes-itself : (xs : List ℕ) → same_bytes xs xs ≡ true
+same_bytes-itself [] = refl
+same_bytes-itself (x ∷ xs) = (λ i. (eqb-eq-true_iff x x).1 refl i && same_bytes xs xs) ∙ same_bytes-itself xs
+
+pub same_bytes-same : (xs ys : List ℕ) → same_bytes xs ys ≡ true → xs ≡ ys
+same_bytes-same [] [] _ = refl
+same_bytes-same [] (y ∷ ys) h = absurd (grind only h)
+same_bytes-same (x ∷ xs) [] h = absurd (grind only h)
+same_bytes-same (x ∷ xs) (y ∷ ys) h =
+    let parts = both_true (eqb x y) (same_bytes xs ys) h in
+    λ i. (eqb-eq-true_iff x y).0 parts.0 i ∷ same_bytes-same xs ys parts.1 i
+
+pub equal_is : (answer : Bool) (xs ys : List ℕ) → (answer ≡ true) ↔ (xs ≡ ys) → answer ≡ same_bytes xs ys
+equal_is answer xs ys means =
+    same_truth answer (same_bytes xs ys)
+      (λ yes. ap (λ l. same_bytes xs l) (sym (means.0 yes)) ∙ same_bytes-itself xs, λ h. means.1 (same_bytes-same xs ys h))
+
+-- ---- From the key and the signature to the encoded message
+
+pub no_sizes : (n e s : List ℕ) → key_sizes n e ≡ false → opened n e s ≡ None
+unfolding opened key_accepted
+no_sizes n e s h =
+    ap (λ b. cond (b && (key_starts n e && key_numbers (os2ip n) (os2ip e))) (encoded_message n e s (length n)) None) h
+
+pub no_starts : (n e s : List ℕ) → key_sizes n e ≡ true → key_starts n e ≡ false → opened n e s ≡ None
+unfolding opened key_accepted
+no_starts n e s a h =
+    (λ i. cond (a i && (h i && key_numbers (os2ip n) (os2ip e))) (encoded_message n e s (length n)) None)
+
+pub no_numbers : (n e s : List ℕ) → key_sizes n e ≡ true → key_starts n e ≡ true
+    → key_numbers (os2ip n) (os2ip e) ≡ false → opened n e s ≡ None
+unfolding opened key_accepted
+no_numbers n e s a b h = λ i. cond (a i && (b i && h i)) (encoded_message n e s (length n)) None
+
+accepted : (n e s : List ℕ) → key_sizes n e ≡ true → key_starts n e ≡ true
+    → key_numbers (os2ip n) (os2ip e) ≡ true → opened n e s ≡ encoded_message n e s (length n)
+unfolding opened key_accepted
+accepted n e s a b c = λ i. cond (a i && (b i && c i)) (encoded_message n e s (length n)) None
+
+pub no_size : (n e s : List ℕ) → key_sizes n e ≡ true → key_starts n e ≡ true
+    → key_numbers (os2ip n) (os2ip e) ≡ true → eqb (length s) (length n) ≡ false → opened n e s ≡ None
+unfolding encoded_message
+no_size n e s a b c h =
+    accepted n e s a b c
+      ∙ ap (λ t. cond t (octets (length n) (rsavp1 (os2ip n) (os2ip e) (os2ip s))) None) h
+
+pub no_range : (n e s : List ℕ) → key_sizes n e ≡ true → key_starts n e ≡ true
+    → key_numbers (os2ip n) (os2ip e) ≡ true → eqb (length s) (length n) ≡ true
+    → ltb (os2ip s) (os2ip n) ≡ false → opened n e s ≡ None
+unfolding encoded_message rsavp1 octets
+no_range n e s a b c d h =
+    accepted n e s a b c
+      ∙ (λ i. cond (d i) (octets (length n) (cond (h i) (Some (os2ip s ^ os2ip e % os2ip n)) None)) None)
+
+pub all_well : (n e s : List ℕ) → key_sizes n e ≡ true → key_starts n e ≡ true
+    → key_numbers (os2ip n) (os2ip e) ≡ true → eqb (length s) (length n) ≡ true
+    → ltb (os2ip s) (os2ip n) ≡ true → os2ip s ^ os2ip e % os2ip n < 256 ^ length n
+    → opened n e s ≡ Some (big_endian (length n) (os2ip s ^ os2ip e % os2ip n))
+unfolding encoded_message rsavp1 octets i2osp
+all_well n e s a b c d h fits =
+    let m = os2ip s ^ os2ip e % os2ip n in
+    let room : ltb m (256 ^ length n) ≡ true = grind only fits in
+    accepted n e s a b c
+      ∙ (λ i. cond (d i) (octets (length n) (cond (h i) (Some m) None)) None)
+      ∙ ap (λ t. cond t (Some (big_endian (length n) m)) None) room
+
+-- The two verifications from `opened`: a refused key and a refused signature give the same answer.
+pub pkcs1_from_opened : (n e : List ℕ) (h : HashAlg) (digest s : List ℕ) → eqb (length digest) (hash_length h) ≡ true
+    → verify_pkcs1_v15_prehashed n e h digest s ≡ both_same (opened n e s) (emsa_pkcs1_v15_encode h digest (length n))
+unfolding verify_pkcs1_v15_prehashed opened both_same
+pkcs1_from_opened n e h digest s sized =
+    ap (λ t. t && (key_accepted n e && both_same (encoded_message n e s (length n)) expected)) sized
+      ∙ go (key_accepted n e)
+  where
+    expected : Option (List ℕ)
+    expected = emsa_pkcs1_v15_encode h digest (length n)
+    go : (t : Bool) → (t && both_same (encoded_message n e s (length n)) expected)
+        ≡ both_same (cond t (encoded_message n e s (length n)) None) expected
+    go true = refl
+    go false = sym (nothing expected)
+      where
+        nothing : (o : Option (List ℕ)) → both_same None o ≡ false
+        nothing o = refl
+
+pub em_size : (k : ℕ) → 1 ≤ k → (8 * k - 1 + 7) / 8 ≡ k
+em_size k some = omega
+
+pub pss_from_opened : (n e : List ℕ) (h : HashAlg) (digest s : List ℕ) → eqb (length digest) (hash_length h) ≡ true
+    → 1 ≤ length n
+    → verify_pss_prehashed n e h digest s ≡ pss_consistent h digest (8 * length n - 1) (opened n e s)
+unfolding verify_pss_prehashed opened pss_consistent
+pss_from_opened n e h digest s sized some =
+    (λ i. sized i && (key_accepted n e
+        && pss_consistent h digest (8 * length n - 1) (encoded_message n e s (em_size (length n) some i))))
+      ∙ go (key_accepted n e)
+  where
+    go : (t : Bool) → (t && pss_consistent h digest (8 * length n - 1) (encoded_message n e s (length n)))
+        ≡ pss_consistent h digest (8 * length n - 1) (cond t (encoded_message n e s (length n)) None)
+    go true = refl
+    go false = refl
+
+-- ---- Refusals, and the two hashes of a message
+
+pub none_same : (o : Option (List ℕ)) → both_same None o ≡ false
+unfolding both_same
+none_same o = refl
+
+pub some_same : (a b : List ℕ) → both_same (Some a) (Some b) ≡ same_bytes a b
+unfolding both_same
+some_same a b = refl
+
+pub pss_some : (h : HashAlg) (digest em : List ℕ) (bits : ℕ)
+    → pss_consistent h digest bits (Some em) ≡ emsa_pss_verify h digest em bits
+unfolding pss_consistent
+pss_some h digest em bits = refl
+
+pub pkcs1_digest : (n e : List ℕ) (h : HashAlg) (digest s : List ℕ) → eqb (length digest) (hash_length h) ≡ false
+    → verify_pkcs1_v15_prehashed n e h digest s ≡ false
+unfolding verify_pkcs1_v15_prehashed
+pkcs1_digest n e h digest s wrong =
+    ap (λ t. t && (key_accepted n e
+      && both_same (encoded_message n e s (length n)) (emsa_pkcs1_v15_encode h digest (length n)))) wrong
+
+pub pss_digest : (n e : List ℕ) (h : HashAlg) (digest s : List ℕ) → eqb (length digest) (hash_length h) ≡ false
+    → verify_pss_prehashed n e h digest s ≡ false
+unfolding verify_pss_prehashed
+pss_digest n e h digest s wrong =
+    ap (λ t. t && (key_accepted n e
+      && pss_consistent h digest (8 * length n - 1) (encoded_message n e s ((8 * length n - 1 + 7) / 8)))) wrong
+
+pub pss_refused : (n e : List ℕ) (h : HashAlg) (digest s : List ℕ) → eqb (length digest) (hash_length h) ≡ true
+    → opened n e s ≡ None → verify_pss_prehashed n e h digest s ≡ false
+unfolding verify_pss_prehashed key_accepted pss_consistent
+pss_refused [] e h digest s sized none =
+    ap (λ t. t && (key_accepted [] e
+      && pss_consistent h digest (8 * 0 - 1) (encoded_message [] e s ((8 * 0 - 1 + 7) / 8)))) sized
+pss_refused (x ∷ n) e h digest s sized none =
+    pss_from_opened (x ∷ n) e h digest s sized omega
+      ∙ ap (pss_consistent h digest (8 * length (x ∷ n) - 1)) none
+
+pub pkcs1_message : (n e : List ℕ) (h : HashAlg) (message s : List ℕ)
+    → verify_pkcs1_v15 n e h message s ≡ verify_pkcs1_v15_prehashed n e h (hash h message) s
+unfolding verify_pkcs1_v15
+pkcs1_message n e h message s = refl
+
+pub pss_message : (n e : List ℕ) (h : HashAlg) (message s : List ℕ)
+    → verify_pss n e h message s ≡ verify_pss_prehashed n e h (hash h message) s
+unfolding verify_pss
+pss_message n e h message s = refl
+
+pub sizes_are : (n e : List ℕ) → key_sizes n e ≡ true → (256 ≤ length n) × (length n ≤ 512)
+sizes_are n e sized = (grind only sized, grind only sized)

@@ -1,0 +1,150 @@
+-- The blocks of the two encodings.
+
+from Rattle.ct.specs use all_zero
+from Rattle.rsa.specs.Rfc8017 use
+    clear_leftmost, digest_info, emsa_pkcs1_v15_encode, emsa_pss_steps, emsa_pss_verify, hash, hash_length, mgf1,
+    mgf1_blocks, same_bytes, xor_bytes
+from Rattle.rsa.types use HashAlg, Sha256, Sha384, Sha512
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next, written_next
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append, length-take_of_le,
+    lengths, replicate, set, take-length
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub hash_length-bounds : (h : HashAlg) → (32 ≤ hash_length h) × (hash_length h ≤ 64)
+hash_length-bounds Sha256 = (omega, omega)
+hash_length-bounds Sha384 = (omega, omega)
+hash_length-bounds Sha512 = (omega, omega)
+
+pub digest_info-length : (h : HashAlg) → length (digest_info h) ≡ 19
+digest_info-length Sha256 = refl
+digest_info-length Sha384 = refl
+digest_info-length Sha512 = refl
+
+replicate-suc : (n x : ℕ) → replicate (suc n) x ≡ x ∷ replicate n x
+unfolding replicate
+replicate-suc n x = refl
+
+pub replicate-zero : (x : ℕ) → replicate 0 x ≡ []
+unfolding replicate
+replicate-zero x = refl
+
+-- One more copy at the end is one more copy.
+pub replicate-snoc : (n x : ℕ) → replicate n x ++ [ x ] ≡ replicate (suc n) x
+replicate-snoc zero x =
+    ap (λ l. l ++ [ x ]) (replicate-zero x) ∙ sym (replicate-suc 0 x ∙ ap (λ l. x ∷ l) (replicate-zero x))
+replicate-snoc (suc n) x =
+    ap (λ l. l ++ [ x ]) (replicate-suc n x) ∙ ap (λ l. x ∷ l) (replicate-snoc n x) ∙ sym (replicate-suc (suc n) x)
+
+-- ---- EMSA-PKCS1-v1_5
+
+pub encode_is : (h : HashAlg) (digest : List ℕ) (size padding : ℕ) → 256 ≤ size → length digest ≤ 64
+    → padding ≡ size - (19 + length digest) - 3
+    → emsa_pkcs1_v15_encode h digest size
+      ≡ Some ([ 0, 1 ] ++ (replicate padding 255 ++ ([ 0 ] ++ (digest_info h ++ digest))))
+unfolding emsa_pkcs1_v15_encode
+encode_is h digest size padding room short is =
+    let T = digest_info h ++ digest in
+    let whole : length T ≡ 19 + length digest =
+        length-append (digest_info h) digest ∙ ap (λ k. k + length digest) (digest_info-length h) in
+    let long : ltb size (length T + 11) ≡ false = grind only (whole, room, short) in
+    let same : size - length T - 3 ≡ padding = omega only (whole, is) in
+    λ i. cond (long i) None (Some ([ 0, 1 ] ++ (replicate (same i) 255 ++ ([ 0 ] ++ T))))
+
+-- ---- MGF1
+
+pub mgf1_blocks-zero : (h : HashAlg) (seed : List ℕ) → mgf1_blocks h seed 0 ≡ []
+unfolding mgf1_blocks
+mgf1_blocks-zero h seed = refl
+
+pub mgf1_blocks-suc : (h : HashAlg) (seed : List ℕ) (counter : ℕ)
+    → mgf1_blocks h seed (suc counter) ≡ mgf1_blocks h seed counter ++ hash h (seed ++ big_endian 4 counter)
+unfolding mgf1_blocks
+mgf1_blocks-suc h seed counter = refl
+
+-- ---- EMSA-PSS
+
+pub xor_bytes-snoc : (xs ys : List ℕ) (x y : ℕ) → length xs ≡ length ys
+    → xor_bytes (xs ++ [ x ]) (ys ++ [ y ]) ≡ xor_bytes xs ys ++ [ bit_xor x y ]
+xor_bytes-snoc [] [] x y _ = refl
+xor_bytes-snoc [] (_ ∷ _) x y same = absurd omega
+xor_bytes-snoc (_ ∷ _) [] x y same = absurd omega
+xor_bytes-snoc (a ∷ xs) (b ∷ ys) x y same = ap (λ rest. bit_xor a b ∷ rest) (xor_bytes-snoc xs ys x y omega)
+
+-- The RFC's steps for emLen = k and one unused bit, with hLen as a variable.
+abbrev steps : (h : HashAlg) (digest em : List ℕ) (k each : ℕ) → Bool
+steps h digest em k each =
+    let H = take each (drop (k - each - 1) em) in
+    let DB = clear_leftmost 1 (xor_bytes (take (k - each - 1) em) (mgf1 h H (k - each - 1))) in
+    leb (each + each + 2) k
+      && (eqb (get_or em (k - 1) 0) 0xbc
+      && (eqb (get_or (take (k - each - 1) em) 0 0 / 128) 0
+      && (all_zero (take (k - each - each - 2) DB)
+      && (eqb (get_or DB (k - each - each - 2) 0) 1
+      && same_bytes H (hash h (replicate 8 0 ++ (digest ++ drop (k - each - 1 - each) DB)))))))
+
+verify_is_steps : (h : HashAlg) (digest em : List ℕ) (k : ℕ) → 1 ≤ k
+    → emsa_pss_verify h digest em (8 * k - 1) ≡ steps h digest em k (hash_length h)
+unfolding emsa_pss_verify emsa_pss_steps
+verify_is_steps h digest em k some =
+    let size : (8 * k - 1 + 7) / 8 ≡ k = omega only some in
+    let unused : 8 * k - (8 * k - 1) ≡ 1 = omega only some in
+    ap (λ s. emsa_pss_steps h digest em s (8 * s - (8 * k - 1))) size ∙ ap (emsa_pss_steps h digest em k) unused
+
+-- What the code computes is that.
+pub pss_is : (h : HashAlg) (digest em : List ℕ) (k each : ℕ) → 256 ≤ k → each ≡ hash_length h
+    → (H DB : List ℕ) → H ≡ take each (drop (k - each - 1) em)
+    → DB ≡ clear_leftmost 1 (xor_bytes (take (k - each - 1) em) (mgf1 h H (k - each - 1)))
+    → (last first one : ℕ) → last ≡ get_or em (k - 1) 0 → first ≡ get_or (take (k - each - 1) em) 0 0
+    → one ≡ get_or DB (k - each - each - 2) 0
+    → (again : List ℕ) → again ≡ hash h (replicate 8 0 ++ (digest ++ drop (k - each - 1 - each) DB))
+    → (eqb last 0xbc && (eqb (first / 128) 0 && (all_zero (take (k - each - each - 2) DB)
+        && (eqb one 1 && same_bytes H again))))
+      ≡ emsa_pss_verify h digest em (8 * k - 1)
+pss_is h digest em k each room is_each H DB is_H is_DB last first one is_last is_first is_one again is_again =
+    let bounds = hash_length-bounds h in
+    let fits : leb (each + each + 2) k ≡ true = grind only (bounds.1, is_each, room) in
+    let cut = k - each - 1 in
+    let zeros = k - each - each - 2 in
+    let H' = take each (drop cut em) in
+    let DB' = clear_leftmost 1 (xor_bytes (take cut em) (mgf1 h H' cut)) in
+    let db : DB ≡ DB' = is_DB ∙ ap (λ x. clear_leftmost 1 (xor_bytes (take cut em) (mgf1 h x cut))) is_H in
+    let one' : one ≡ get_or DB' zeros 0 = is_one ∙ ap (λ l. get_or l zeros 0) db in
+    let again' : again ≡ hash h (replicate 8 0 ++ (digest ++ drop (cut - each) DB')) =
+        is_again ∙ ap (λ l. hash h (replicate 8 0 ++ (digest ++ drop (cut - each) l))) db in
+    let some : 1 ≤ k = omega only room in
+    (λ i. sym fits i && (eqb (is_last i) 0xbc && (eqb (is_first i / 128) 0 && (all_zero (take zeros (db i))
+        && (eqb (one' i) 1 && same_bytes (is_H i) (again' i))))))
+      ∙ ap (steps h digest em k) is_each ∙ sym (verify_is_steps h digest em k some)
+
+pub mgf1_is : (h : HashAlg) (seed : List ℕ) (size : ℕ)
+    → take size (mgf1_blocks h seed ((size + (hash_length h - 1)) / hash_length h)) ≡ mgf1 h seed size
+unfolding mgf1
+mgf1_is h seed size = refl
+
+-- The block in the order in which the code appends its parts.
+pub appended : (r info digest : List ℕ)
+    → ((([ 0, 1 ] ++ r) ++ [ 0 ]) ++ info) ++ digest ≡ [ 0, 1 ] ++ (r ++ ([ 0 ] ++ (info ++ digest)))
+appended r info digest =
+    ap (λ l. [ 0, 1 ] ++ (l ++ digest)) (append_assoc r [ 0 ] info)
+      ∙ ap (λ l. [ 0, 1 ] ++ l) (append_assoc r ([ 0 ] ++ info) digest)
+
+pub eight_zeros : replicate {A = ℕ} 8 0 ≡ [ 0, 0, 0, 0, 0, 0, 0, 0 ]
+unfolding replicate
+eight_zeros = refl
+
+-- An element that was read, as the specification reads it.
+pub read : (xs : List ℕ) (i v : ℕ) → get_elem? xs i ≡ Some v → v ≡ get_or xs i 0
+read xs i v found =
+    let below : i < length xs = at_bound xs i found in
+    let same : Some (get_or xs i 0) ≡ Some v = sym (get_elem?-eq-get_or xs 0 below) ∙ found in
+    cc only same

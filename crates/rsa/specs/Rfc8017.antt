@@ -1,0 +1,192 @@
+-- RFC 8017 (PKCS #1 version 2.2): what RSA signature verification computes, on lists of bytes.
+--
+-- A byte is a natural number below 256. Steps have the RFC's numbers. Where the RFC says "invalid
+-- signature" or "inconsistent", the answer is `false`, and where a step gives an error, it is `None`.
+
+from Rattle.ct.specs use all_zero
+from Rattle.rsa.types use HashAlg, Sha256, Sha384, Sha512
+from Rattle.sha256.specs use sha256
+from Rattle.sha512.specs use sha384, sha512
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next, written_next
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append, length-take_of_le,
+    lengths, replicate, set, take-length
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Section 4: numbers and bytes, the highest first
+
+-- 4.2
+abbrev pub os2ip : List ℕ → ℕ
+os2ip = of_big_endian
+
+-- 4.1: "integer too large" is None.
+unfoldable pub i2osp : (x size : ℕ) → Option (List ℕ)
+i2osp x size = cond (ltb x (256 ^ size)) (Some (big_endian size x)) None
+
+-- ---- The keys that are accepted: this library's policy, and not the RFC's
+
+-- A modulus has 256 to 512 bytes and an exponent has 1 to 5.
+abbrev pub key_sizes : (n e : List ℕ) → Bool
+key_sizes n e = leb 256 (length n) && (leb (length n) 512 && (leb 1 (length e) && leb (length e) 5))
+
+-- The top bit of the modulus is set, so its size in bits is 8 times its size in bytes: any multiple
+-- of 8 from 2048 to 4096. The exponent has no leading zero byte.
+abbrev pub key_starts : (n e : List ℕ) → Bool
+key_starts n e = leb 128 (get_or n 0 0) && leb 1 (get_or e 0 0)
+
+-- Both are odd, and the exponent is from 3 to 2 ^ 32 + 1.
+abbrev pub key_numbers : (n e : ℕ) → Bool
+key_numbers n e = eqb (n % 2) 1 && (eqb (e % 2) 1 && (leb 3 e && leb e (2 ^ 32 + 1)))
+
+unfoldable pub key_accepted : (n e : List ℕ) → Bool
+key_accepted n e = key_sizes n e && (key_starts n e && key_numbers (os2ip n) (os2ip e))
+
+-- modBits: the size of an accepted modulus in bits.
+abbrev pub modulus_bits : List ℕ → ℕ
+modulus_bits n = 8 * length n
+
+-- ---- Section 5.2.2: RSAVP1, where "signature representative out of range" is None
+
+unfoldable pub rsavp1 : (n e s : ℕ) → Option ℕ
+rsavp1 n e s = cond (ltb s n) (Some (s ^ e % n)) None
+
+unfoldable pub octets : (size : ℕ) → Option ℕ → Option (List ℕ)
+octets size None = None
+octets size (Some m) = i2osp m size
+
+-- Steps 1 and 2 of 8.1.2 and of 8.2.2: the signature has as many bytes as the modulus, and the
+-- encoded message EM is I2OSP (RSAVP1 ((n, e), OS2IP (S)), size).
+unfoldable pub encoded_message : (n e signature : List ℕ) (size : ℕ) → Option (List ℕ)
+encoded_message n e signature size =
+    cond (eqb (length signature) (length n)) (octets size (rsavp1 (os2ip n) (os2ip e) (os2ip signature))) None
+
+-- ---- The hash functions
+
+abbrev pub hash_length : HashAlg → ℕ
+hash_length Sha256 = 32
+hash_length Sha384 = 48
+hash_length Sha512 = 64
+
+abbrev pub hash : HashAlg → List ℕ → List ℕ
+hash Sha256 = sha256
+hash Sha384 = sha384
+hash Sha512 = sha512
+
+-- Whether two strings are the same.
+abbrev pub same_bytes : List ℕ → List ℕ → Bool
+same_bytes [] [] = true
+same_bytes [] (_ ∷ _) = false
+same_bytes (_ ∷ _) [] = false
+same_bytes (x ∷ xs) (y ∷ ys) = eqb x y && same_bytes xs ys
+
+-- ---- Section 9.2: EMSA-PKCS1-v1_5
+
+-- Note 1: the DER encoding of the DigestInfo value, without the digest at its end.
+abbrev pub digest_info : HashAlg → List ℕ
+digest_info Sha256 = [
+    0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20,
+  ]
+digest_info Sha384 = [
+    0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05, 0x00, 0x04, 0x30,
+  ]
+digest_info Sha512 = [
+    0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05, 0x00, 0x04, 0x40,
+  ]
+
+-- EM = 0x00 || 0x01 || PS || 0x00 || T, where PS is bytes 0xff. "Intended encoded message length too
+-- short" is None.
+unfoldable pub emsa_pkcs1_v15_encode : (h : HashAlg) (digest : List ℕ) (size : ℕ) → Option (List ℕ)
+emsa_pkcs1_v15_encode h digest size =
+    let T = digest_info h ++ digest in
+    cond (ltb size (length T + 11)) None
+      (Some ([ 0, 1 ] ++ (replicate (size - length T - 3) 255 ++ ([ 0 ] ++ T))))
+
+-- ---- Section 8.2.2: RSASSA-PKCS1-v1_5 verification
+
+-- Step 4: the two encoded messages are compared whole.
+unfoldable pub both_same : Option (List ℕ) → Option (List ℕ) → Bool
+both_same None _ = false
+both_same (Some _) None = false
+both_same (Some one) (Some other) = same_bytes one other
+
+-- With a digest in place of the message. It has to have the size of the hash function's output.
+unfoldable pub verify_pkcs1_v15_prehashed : (n e : List ℕ) (h : HashAlg) (digest signature : List ℕ) → Bool
+verify_pkcs1_v15_prehashed n e h digest signature =
+    eqb (length digest) (hash_length h)
+      && (key_accepted n e
+        && both_same (encoded_message n e signature (length n)) (emsa_pkcs1_v15_encode h digest (length n)))
+
+unfoldable pub verify_pkcs1_v15 : (n e : List ℕ) (h : HashAlg) (message signature : List ℕ) → Bool
+verify_pkcs1_v15 n e h message signature = verify_pkcs1_v15_prehashed n e h (hash h message) signature
+
+-- ---- Appendix B.2.1: MGF1
+
+-- The hashes for the counters 0 to count - 1, one after the other.
+unfoldable pub mgf1_blocks : (h : HashAlg) (seed : List ℕ) (count : ℕ) → List ℕ
+mgf1_blocks h seed zero = []
+mgf1_blocks h seed (suc counter) = mgf1_blocks h seed counter ++ hash h (seed ++ big_endian 4 counter)
+
+-- The first `size` bytes of ceil (size / hLen) hashes. The RFC's error "mask too long" is for sizes
+-- above 2 ^ 32 * hLen, and here a mask is shorter than a modulus.
+unfoldable pub mgf1 : (h : HashAlg) (seed : List ℕ) (size : ℕ) → List ℕ
+mgf1 h seed size = take size (mgf1_blocks h seed ((size + (hash_length h - 1)) / hash_length h))
+
+-- ---- Section 9.1.2: EMSA-PSS verification, with a salt as long as the hash (RFC 8446, section 4.2.3)
+
+abbrev pub xor_bytes : List ℕ → List ℕ → List ℕ
+xor_bytes [] _ = []
+xor_bytes (_ ∷ _) [] = []
+xor_bytes (x ∷ xs) (y ∷ ys) = bit_xor x y ∷ xor_bytes xs ys
+
+-- Sets the leftmost `bits` bits of the leftmost byte to zero.
+abbrev pub clear_leftmost : (bits : ℕ) → List ℕ → List ℕ
+clear_leftmost bits [] = []
+clear_leftmost bits (byte ∷ rest) = byte % 2 ^ (8 - bits) ∷ rest
+
+-- Steps 3 to 14, for emLen = size. `unused` is 8 * emLen - emBits.
+unfoldable pub emsa_pss_steps : (h : HashAlg) (digest em : List ℕ) (size unused : ℕ) → Bool
+emsa_pss_steps h digest em size unused =
+    let hLen = hash_length h in
+    let sLen = hLen in
+    let maskedDB = take (size - hLen - 1) em in
+    let H = take hLen (drop (size - hLen - 1) em) in
+    let DB = clear_leftmost unused (xor_bytes maskedDB (mgf1 h H (size - hLen - 1))) in
+    let zeros = size - hLen - sLen - 2 in
+    let salt = drop (size - hLen - 1 - sLen) DB in
+    leb (hLen + sLen + 2) size
+      && (eqb (get_or em (size - 1) 0) 0xbc
+      && (eqb (get_or maskedDB 0 0 / 2 ^ (8 - unused)) 0
+      && (all_zero (take zeros DB)
+      && (eqb (get_or DB zeros 0) 1
+      && same_bytes H (hash h (replicate 8 0 ++ (digest ++ salt)))))))
+
+unfoldable pub emsa_pss_verify : (h : HashAlg) (digest em : List ℕ) (em_bits : ℕ) → Bool
+emsa_pss_verify h digest em em_bits =
+    let size = (em_bits + 7) / 8 in
+    emsa_pss_steps h digest em size (8 * size - em_bits)
+
+-- ---- Section 8.1.2: RSASSA-PSS verification
+
+unfoldable pub pss_consistent : (h : HashAlg) (digest : List ℕ) (em_bits : ℕ) → Option (List ℕ) → Bool
+pss_consistent h digest em_bits None = false
+pss_consistent h digest em_bits (Some em) = emsa_pss_verify h digest em em_bits
+
+-- With a digest in place of the message. It has to have the size of the hash function's output.
+unfoldable pub verify_pss_prehashed : (n e : List ℕ) (h : HashAlg) (digest signature : List ℕ) → Bool
+verify_pss_prehashed n e h digest signature =
+    let em_bits = modulus_bits n - 1 in
+    eqb (length digest) (hash_length h)
+      && (key_accepted n e
+        && pss_consistent h digest em_bits (encoded_message n e signature ((em_bits + 7) / 8)))
+
+unfoldable pub verify_pss : (n e : List ℕ) (h : HashAlg) (message signature : List ℕ) → Bool
+verify_pss n e h message signature = verify_pss_prehashed n e h (hash h message) signature

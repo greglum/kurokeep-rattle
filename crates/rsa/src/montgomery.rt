@@ -1,0 +1,155 @@
+//! Powers modulo an odd number, by Montgomery's multiplication.
+//!
+//! With M words, a number x is held as `x * weight M % n`. A product of two such numbers is again
+//! one after a division by `weight M`, which is exact once the right multiple of n is added.
+
+use crate::limbs::{append_words, load, reduce_once, row};
+
+/// The negated inverse of an odd word modulo 2 ^ 64, by Newton's iteration: if n0 * z + 1 is e, then
+/// for the next z it is e * e.
+#[total]
+fn negated_inverse(n0: u64) -> u64
+    requires { n0 % 2 ≡ 1 }
+    ensures { (n0 * result + 1) % 2 ^ 64 ≡ 0 }
+{
+    let mut z: u64 = 1;
+    for i in 0..6usize {
+        let more = n0.wrapping_mul(z).wrapping_add(2);
+        z = z.wrapping_mul(more);
+    }
+    z
+}
+
+/// `(t + a * b + q * n) / 2 ^ 64`, for the word q that makes the division exact.
+#[total]
+fn pass(a: &[u64], b: u64, t: &[u64], n: &[u64], inverse: u64) -> Vec<u64>
+    requires sizes { (1 ≤ length n.now) × (length a.now ≡ length n.now) × (length t.now ≡ length n.now) }
+    requires inverted { (specs.value n.now * inverse + 1) % 2 ^ 64 ≡ 0 }
+    requires bounds {
+        (specs.value a.now < specs.value n.now) × (specs.value t.now < 2 * specs.value n.now)
+            × (2 * specs.value n.now ≤ specs.weight (length n.now))
+    }
+    ensures number {
+        (q : ℕ) × (specs.value result * 2 ^ 64
+            ≡ specs.value t.now + specs.value a.now * b + q * specs.value n.now)
+    }
+    ensures small { specs.value result < 2 * specs.value n.now }
+    ensures sized { length result ≡ length n.now }
+{
+    let (u, c) = row(a, b, t, 0);
+    let q = u[0].wrapping_mul(inverse);
+    let (v, d) = row(n, q, &u, 0);
+    let mut out = Vec::new();
+    append_words(&mut out, &v[1..]);
+    out.push(c + d);
+    out
+}
+
+/// `a * b / weight M` modulo n.
+#[total]
+fn multiply(a: &[u64], b: &[u64], n: &[u64], inverse: u64) -> Vec<u64>
+    requires sizes { (1 ≤ length n.now) × (length a.now ≡ length n.now) × (length b.now ≡ length n.now) }
+    requires inverted { (specs.value n.now * inverse + 1) % 2 ^ 64 ≡ 0 }
+    requires bounds {
+        (specs.value a.now < specs.value n.now) × (2 * specs.value n.now ≤ specs.weight (length n.now))
+    }
+    ensures number {
+        specs.value result * specs.weight (length n.now) % specs.value n.now
+            ≡ specs.value a.now * specs.value b.now % specs.value n.now
+    }
+    ensures small { specs.value result < specs.value n.now }
+    ensures sized { length result ≡ length n.now }
+{
+    let mut t = crate::limbs::zero(n.len());
+    for i in 0..n.len() {
+        t = pass(a, b[i], &t, n, inverse);
+    }
+    reduce_once(t, n)
+}
+
+/// `x * 2 ^ 64` modulo n, by doubling.
+#[total]
+fn shift_word(start: &[u64], n: &[u64]) -> Vec<u64>
+    requires sized { length start.now ≡ length n.now }
+    requires bounds {
+        (specs.value start.now < specs.value n.now) × (2 * specs.value n.now ≤ specs.weight (length n.now))
+    }
+    ensures number { specs.value result ≡ specs.value start.now * 2 ^ 64 % specs.value n.now }
+    ensures sized { length result ≡ length n.now }
+{
+    let mut x = Vec::new();
+    append_words(&mut x, start);
+    for i in 0..64usize {
+        let (twice, _) = row(&x, 1, &x, 0);
+        x = reduce_once(twice, n);
+    }
+    x
+}
+
+/// `s * weight M` modulo n: how the number s is held.
+#[total]
+fn enter(s: &[u64], n: &[u64]) -> Vec<u64>
+    requires sized { length s.now ≡ length n.now }
+    requires bounds {
+        (specs.value s.now < specs.value n.now) × (2 * specs.value n.now ≤ specs.weight (length n.now))
+    }
+    ensures number {
+        specs.value result ≡ specs.value s.now * specs.weight (length n.now) % specs.value n.now
+    }
+    ensures sized { length result ≡ length n.now }
+{
+    let mut x = Vec::new();
+    append_words(&mut x, s);
+    for i in 0..n.len() {
+        x = shift_word(&x, n);
+    }
+    x
+}
+
+/// The power of a held number, held: by squaring, from the exponent's highest bit down.
+#[total]
+fn held_power(base: &[u64], e: u64, n: &[u64], inverse: u64) -> Vec<u64>
+    requires exponent { 1 ≤ e }
+    requires sizes { (1 ≤ length n.now) × (length base.now ≡ length n.now) }
+    requires inverted { (specs.value n.now * inverse + 1) % 2 ^ 64 ≡ 0 }
+    requires bounds {
+        (specs.value base.now < specs.value n.now) × (2 * specs.value n.now ≤ specs.weight (length n.now))
+    }
+    ensures number {
+        (s : ℕ) → specs.value base.now ≡ s * specs.weight (length n.now) % specs.value n.now
+            → specs.value result ≡ s ^ e * specs.weight (length n.now) % specs.value n.now
+    }
+    ensures small { specs.value result < specs.value n.now }
+    ensures sized { length result ≡ length n.now }
+{
+    if e == 1 {
+        let mut same = Vec::new();
+        append_words(&mut same, base);
+        return same;
+    }
+    let half = held_power(base, e / 2, n, inverse);
+    let square = multiply(&half, &half, n, inverse);
+    if e % 2 == 0 {
+        return square;
+    }
+    multiply(&square, base, n, inverse)
+}
+
+/// `s ^ e` modulo n.
+#[total]
+pub fn power(s: &[u64], e: u64, n: &[u64]) -> Vec<u64>
+    requires exponent { 1 ≤ e }
+    requires sizes { (1 ≤ length n.now) × (length s.now ≡ length n.now) }
+    requires odd { specs.value n.now % 2 ≡ 1 }
+    requires bounds {
+        (specs.value s.now < specs.value n.now) × (2 * specs.value n.now ≤ specs.weight (length n.now))
+    }
+    ensures number { specs.value result ≡ specs.value s.now ^ e % specs.value n.now }
+    ensures sized { length result ≡ length n.now }
+{
+    let inverse = negated_inverse(n[0]);
+    let base = enter(s, n);
+    let held = held_power(&base, e, n, inverse);
+    let one = load(&[1], n.len());
+    multiply(&held, &one, n, inverse)
+}

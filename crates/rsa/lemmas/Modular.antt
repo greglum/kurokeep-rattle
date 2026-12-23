@@ -1,0 +1,138 @@
+-- Arithmetic modulo an odd number n, and Montgomery's reduction.
+
+from Rattle.rsa.specs.Held use weight
+from Rattle.rsa.specs.Lemmas.Limbs use weight-suc, weight-zero
+from native.Nat use
+    add-mul-mod_self_left, mod-eq_of_lt, mod-mod, mod-mul-mod, mul-le-mul, mul-mod, mul-mod_right, pow-add,
+    pow-suc, pow-zero
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next, written_next
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append, length-take_of_le,
+    lengths, replicate, set, take-length
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub congruent : (m a b k l : ℕ) → a + m * k ≡ b + m * l → a % m ≡ b % m
+congruent m a b k l same =
+    sym (add-mul-mod_self_left a m k) ∙ ap (λ x. x % m) same ∙ add-mul-mod_self_left b m l
+
+-- ---- Newton's iteration
+
+pub newton_step : (n z p s y q1 q2 q3 : ℕ) → n * z ≡ p + 2 ^ 64 * q1 → p + 2 ≡ s + 2 ^ 64 * q2
+    → z * s ≡ y + 2 ^ 64 * q3
+    → (n * y + 1) % 2 ^ 64 ≡ (n * z + 1) * (n * z + 1) % 2 ^ 64
+newton_step n z p s y q1 q2 q3 e1 e2 e3 =
+    congruent (2 ^ 64) (n * y + 1) ((n * z + 1) * (n * z + 1)) (n * (q3 + z * q2 + z * q1)) 0
+      (omega only (ap (λ k. n * (z * k)) e1, ap (λ k. n * (z * k)) e2, ap (λ k. n * k) e3))
+
+pub square_power : (m x c k : ℕ) → x % m ≡ c ^ k % m → x * x % m ≡ c ^ (k + k) % m
+square_power m x c k e =
+    mul-mod x x m ∙ ap (λ r. r * r % m) e ∙ sym (mul-mod (c ^ k) (c ^ k) m) ∙ ap (λ r. r % m) (sym (pow-add c k k))
+
+pub double_power : (c k : ℕ) → (2 * c) ^ k ≡ 2 ^ k * c ^ k
+double_power c zero = omega (pow-zero (2 * c), pow-zero c)
+double_power c (suc k) =
+    pow-suc (2 * c) k ∙ ap (λ p. p * (2 * c)) (double_power c k)
+      ∙ omega (pow-suc 2 k, ap (λ p. p * (c ^ k * c)) (pow-suc 2 k), ap (λ p. 2 ^ suc k * p) (pow-suc c k))
+
+pub all_out : (n : ℕ) → n % 2 ≡ 1 → (n + 1) ^ 64 % 2 ^ 64 ≡ 0
+all_out n odd =
+    let c = (n + 1) / 2 in
+    let even : n + 1 ≡ 2 * c = omega only odd in
+    ap (λ x. x ^ 64 % 2 ^ 64) even ∙ ap (λ x. x % 2 ^ 64) (double_power c 64) ∙ mul-mod_right (2 ^ 64) (c ^ 64)
+
+-- ---- Division by 2
+
+half_out : (n x y : ℕ) → n % 2 ≡ 1 → 2 * x % n ≡ 2 * y % n → x % n ≡ y % n
+half_out n x y odd same =
+    let h = (n + 1) / 2 in
+    let even : 2 * h ≡ n + 1 = omega only odd in
+    let back : (z : ℕ) → 2 * z % n * h % n ≡ z % n =
+        λ z. mod-mul-mod (2 * z) h n ∙ congruent n (2 * z * h) z 0 z (omega only (ap (λ k. z * k) even)) in
+    sym (back x) ∙ ap (λ r. r * h % n) same ∙ back y
+
+halves_out : (n k x y : ℕ) → n % 2 ≡ 1 → 2 ^ k * x % n ≡ 2 ^ k * y % n → x % n ≡ y % n
+halves_out n zero x y odd same =
+    ap (λ z. z % n) {x = x} {y = 2 ^ 0 * x} omega ∙ same ∙ ap (λ z. z % n) {x = 2 ^ 0 * y} {y = y} omega
+halves_out n (suc k) x y odd same =
+    let up : (z : ℕ) → 2 ^ k * (2 * z) ≡ 2 ^ suc k * z = λ z. omega (ap (λ p. p * z) (pow-suc 2 k)) in
+    half_out n x y odd (halves_out n k (2 * x) (2 * y) odd
+      (ap (λ z. z % n) (up x) ∙ same ∙ ap (λ z. z % n) (sym (up y))))
+
+-- An odd n has no factor in common with a weight, so the weight can go.
+pub weight_out : (n i x y : ℕ) → n % 2 ≡ 1 → x * weight i % n ≡ y * weight i % n → x % n ≡ y % n
+weight_out n zero x y odd same =
+    let one : (z : ℕ) → z * weight 0 ≡ z = λ z. omega (ap (λ w. z * w) weight-zero) in
+    ap (λ z. z % n) (sym (one x)) ∙ same ∙ ap (λ z. z % n) (one y)
+weight_out n (suc i) x y odd same =
+    let up : (z : ℕ) → 2 ^ 64 * z * weight i ≡ z * weight (suc i) = λ z. omega (ap (λ w. z * w) (weight-suc i)) in
+    halves_out n 64 x y odd (weight_out n i (2 ^ 64 * x) (2 ^ 64 * y) odd
+      (ap (λ z. z % n) (up x) ∙ same ∙ ap (λ z. z % n) (sym (up y))))
+
+-- ---- One pass
+
+-- The multiple q of n makes the lowest word 0.
+pub clears : (n inverse q u0 u v0 v : ℕ) → (n * inverse + 1) % 2 ^ 64 ≡ 0 → q ≡ u0 * inverse % 2 ^ 64
+    → v0 < 2 ^ 64 → v0 + 2 ^ 64 * v ≡ n * q + (u0 + 2 ^ 64 * u) → v0 ≡ 0
+clears n inverse q u0 u v0 v inverted is small total =
+    let j = (n * inverse + 1) / 2 ^ 64 in
+    let k = u0 * inverse / 2 ^ 64 in
+    let whole : n * inverse + 1 ≡ 2 ^ 64 * j = omega only inverted in
+    let part : u0 * inverse ≡ q + 2 ^ 64 * k = omega only is in
+    sym (mod-eq_of_lt small)
+      ∙ congruent (2 ^ 64) v0 0 (v + n * k) (u0 * j + u)
+        (omega only (total, ap (λ z. u0 * z) whole, ap (λ z. n * z) part))
+
+pub pass_below : (r a b t n q : ℕ) → a < n → b < 2 ^ 64 → q < 2 ^ 64 → t < 2 * n
+    → r * 2 ^ 64 ≡ t + a * b + q * n → r < 2 * n
+pass_below r a b t n q ha hb hq ht total =
+    let ab : a * b ≤ n * (2 ^ 64 - 1) = mul-le-mul {n₁ = a} {n₂ = n} (omega only ha) (omega only hb) in
+    let qn : q * n ≤ (2 ^ 64 - 1) * n = mul-le-mul {n₁ = q} {m₁ = n} {m₂ = n} (omega only hq) omega in
+    omega only (ab, qn, ht, total)
+
+-- ---- All passes
+
+pub pass_step : (r t a b q n w done k : ℕ) → r * 2 ^ 64 ≡ t + a * b + q * n → t * w ≡ a * done + k * n
+    → r * (2 ^ 64 * w) ≡ a * (done + b * w) + (k + q * w) * n
+pass_step r t a b q n w done k now so_far = omega only (ap (λ z. z * w) now, so_far)
+
+pub product_is : (r t w ab k n : ℕ) → r ≡ t % n → t * w ≡ ab + k * n → r * w % n ≡ ab % n
+product_is r t w ab k n is all =
+    ap (λ z. z * w % n) is ∙ mod-mul-mod t w n ∙ congruent n (t * w) ab 0 k (omega only all)
+
+-- ---- Numbers held as multiples of a weight
+
+-- The product of two held numbers is their product, held.
+pub held_product : (n i r a b x y : ℕ) → n % 2 ≡ 1 → r < n → r * weight i % n ≡ a * b % n
+    → a ≡ x * weight i % n → b ≡ y * weight i % n → r ≡ x * y * weight i % n
+held_product n i r a b x y odd small is held_a held_b =
+    let w = weight i in
+    let both : a * b % n ≡ x * y * w * w % n =
+        (λ j. held_a j * held_b j % n) ∙ sym (mul-mod (x * w) (y * w) n)
+          ∙ ap (λ z. z % n) {x = x * w * (y * w)} {y = x * y * w * w} (omega) in
+    sym (mod-eq_of_lt small) ∙ weight_out n i r (x * y * w) odd (is ∙ both)
+
+-- The product of a held number and 1 is the number.
+pub leaves : (n i r a x : ℕ) → n % 2 ≡ 1 → r < n → r * weight i % n ≡ a * 1 % n → a ≡ x * weight i % n
+    → r ≡ x % n
+leaves n i r a x odd small is held =
+    let one : a * 1 % n ≡ x * weight i % n =
+        ap (λ z. z % n) {x = a * 1} {y = a} (omega) ∙ ap (λ z. z % n) held ∙ mod-mod (x * weight i) n in
+    sym (mod-eq_of_lt small) ∙ weight_out n i r x odd (is ∙ one)
+
+pub power_even : (s e h : ℕ) → e % 2 ≡ 0 → h ≡ e / 2 → s ^ h * s ^ h ≡ s ^ e
+power_even s e h even is =
+    sym (pow-add s h h) ∙ ap (λ k. s ^ k) {x = h + h} {y = e} (omega only (even, is))
+
+pub power_odd : (s e h : ℕ) → e % 2 ≡ 1 → h ≡ e / 2 → s ^ h * s ^ h * s ≡ s ^ e
+power_odd s e h odd is =
+    ap (λ p. p * s) (sym (pow-add s h h)) ∙ sym (pow-suc s (h + h))
+      ∙ ap (λ k. s ^ k) {x = suc (h + h)} {y = e} (omega only (odd, is))
