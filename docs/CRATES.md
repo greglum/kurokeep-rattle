@@ -14,7 +14,7 @@ takes from files under `vectors/`, skipped ones included, as its run reported (s
 | [`hex`](../crates/hex/README.md) | L0 | Lowercase encoder and strict decoder equal the definitions and are exact inverses | RFC 4648, section 8, in lowercase | none | count not stated | 7 | Timing |
 | [`utf8`](../crates/utf8/README.md) | L0 | Validation, decoding and encoding match the definitions; only well-formed, shortest forms pass | RFC 3629 | none | count not stated | 12 | Timing, resource exhaustion |
 | [`base64`](../crates/base64/README.md) | L0 | Encoders and decoders equal the definitions; a text decodes only if it is what the encoder writes | RFC 4648, sections 4 and 5 | none | count not stated | 7, none for the URL-safe form | Timing, resource exhaustion |
-| [`json`](../crates/json/README.md) | L0 | The parser accepts only what the specification accepts, within depth and size limits; parsing a canonical print gives the value back (proved for the specification without the limits) | RFC 8259 | `utf8` | 7 | 311 | Timing, resource exhaustion |
+| [`json`](../crates/json/README.md) | L0 | The parser accepts only what the specification accepts, within depth and size limits; parsing a canonical print gives the value back; `parse_strict` also refuses duplicate keys (round trip proved for the specification without the limits) | RFC 8259 | `utf8` | 13 | 323 | Timing, resource exhaustion |
 | [`ct`](../crates/ct/README.md) | L1 | `equal` is true exactly for equal byte strings, `is_zero` exactly for all zeros | none | none | 5, handwritten | none | Timing, although avoiding early exit is the purpose |
 | [`sha256`](../crates/sha256/README.md) | L1 | One-shot and streaming digests equal the specification, for messages below 2^61 bytes | FIPS 180-4 | none | 16 | 78 | Timing, memory wiping |
 | [`sha512`](../crates/sha512/README.md) | L1 | SHA-512 and SHA-384, one-shot and streaming, equal the specification, for messages below 2^125 bytes | FIPS 180-4 | none | 26 | 278 | Timing, memory wiping |
@@ -22,7 +22,8 @@ takes from files under `vectors/`, skipped ones included, as its run reported (s
 | [`chacha20poly1305`](../crates/chacha20poly1305/README.md) | L1 | Cipher, authenticator and AEAD equal the specification; what opens is exactly what sealing makes | RFC 8439 | `ct`, `hex` | 52 | 345 | Security, fresh nonces, timing, memory wiping |
 | [`x25519`](../crates/x25519/README.md) | L1 | The code computes the function of the standard. `shared_secret` refuses an all-zero result; plain `x25519` leaves that to the caller. Nothing about the group law | RFC 7748 | `ct`, `hex` | 28 | 526 | Security, timing, memory wiping |
 | [`ed25519`](../crates/ed25519/README.md) | L1 | Signature verification equals the specification (cofactorless equation); the lemmas prove that p is prime and that the curve points form a group | RFC 8032, section 5.1.7 | `hex`, `sha512` | 42 | not in the runner | Security, timing (variable time, public inputs only), refusal of small-order keys |
-| [`http1`](../crates/http1/README.md) | L4 | Head, chunk-line and trailer parsers against a written grammar; no input has two accepted readings; no accepted head mixes `Content-Length` and `Transfer-Encoding` | RFC 9110 and 9112 | none | count not stated | not in the runner | Timing, allocation failure, agreement of the grammar with the text of the RFCs |
+| [`p256`](../crates/p256/README.md) | L1 | Point decoding, ECDH and ECDSA verification equal the specification; the complete addition formula is proved equal to the affine group law | FIPS 186-5 section 6.4.2, SP 800-56A section 5.7.1.2, SEC 1 | `hex`, `sha256` | 127 | not in the runner | Security, timing, memory wiping, that n is the order of G (tested), signing (there is none), reading DER signatures |
+| [`http1`](../crates/http1/README.md) | L4 | Head, chunk-line and trailer parsers and one chunked-body step against a written grammar; request target form and Host rules; response framing by request kind; no input has two accepted readings; no accepted head mixes `Content-Length` and `Transfer-Encoding` | RFC 9110 and 9112 | none | 24 | not in the runner | Timing, allocation failure, agreement of the grammar with the text of the RFCs |
 | [`vecrun`](../crates/vecrun/README.md) | test tool | Nothing of its own: it has no contracts beyond the bounds that its calls need | none | the crates above except `http1` | none | runs them | Everything about its own input handling |
 | `m0_echo` | toolchain check | Nothing beyond memory safety: a TCP echo server that shows the toolchain works | none | none | none | none | What the server does; it has no contracts and no README |
 
@@ -45,8 +46,9 @@ its 5 traces.
 | State | Crates |
 | --- | --- |
 | Reviewed, fixes applied | `hex`, `utf8`, `base64`, `sha256`, `chacha20poly1305`, `ct`, `kdf`, `x25519`, `sha512` |
-| Reviewed, fixes open | `ed25519`, `http1`, `json` |
-| Not yet reviewed | `vecrun` |
+| Fixes applied, second review running | `http1`, `json` |
+| Reviewed, fixes open | `ed25519` |
+| Not yet reviewed | `p256`, `vecrun` |
 
 No review is recorded for `m0_echo`. A review is a second reading of the contracts and code. It is
 not a security audit, and Rattle itself is a research preview that is not security audited.
