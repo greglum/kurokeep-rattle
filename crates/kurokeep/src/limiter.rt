@@ -1,0 +1,136 @@
+//! A bucket for each client, in memory. The crate `pacing` has the arithmetic.
+
+use std::sync::Mutex;
+use std::time::Instant;
+
+use bytetext::{copied, same};
+use pacing::{refilled, spend};
+
+/// As many clients as the Rust gateway keeps (`crates/access/src/ratelimit.rs:12`).
+const MOST_CLIENTS: usize = 10000;
+
+#[derive(Drop)]
+struct Bucket {
+    client: Vec<u8>,
+    credit: u64,
+    seen: u64,
+}
+
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub struct Limiter {
+    /// The milliseconds that it takes to earn one use.
+    price: u64,
+    /// The credit of a full bucket.
+    most: u64,
+    start: Option<Instant>,
+    buckets: Mutex<Vec<Bucket>>,
+}
+
+impl Limiter {
+    /// `burst` uses at once, and then one each `price` milliseconds.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn new(burst: u64, price: u64) -> Limiter {
+        let start = match Instant::try_now() {
+            Ok(now) => Some(now),
+            Err(_) => None,
+        };
+        Limiter { price, most: burst.saturating_mul(price), start, buckets: Mutex::new(Vec::new()) }
+    }
+
+    /// The milliseconds since the limiter was made. Without a clock no time passes, so nothing is earned.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn now(&self) -> u64 {
+        let Some(start) = self.start else { return 0 };
+        match Instant::try_now() {
+            Ok(now) => {
+                let since = now.saturating_duration_since(start);
+                return since.as_secs().saturating_mul(1000).saturating_add((since.subsec_nanos() / 1000000) as u64);
+            }
+            Err(_) => return 0,
+        }
+    }
+
+    /// Takes one use from the client's bucket. `false` if there is none.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn take(&self, client: &[u8]) -> bool {
+        let now = self.now();
+        let mut guard = self.buckets.lock();
+        let buckets: &mut Vec<Bucket> = &mut *guard;
+        if let Some(place) = place_of(buckets.as_slice(), client) {
+            let Some(bucket) = buckets.get_mut(place) else { return false };
+            let credit = refilled(bucket.credit, now.saturating_sub(bucket.seen), self.most);
+            bucket.seen = now;
+            match spend(credit, self.price) {
+                Some(left) => {
+                    bucket.credit = left;
+                    return true;
+                }
+                None => {
+                    bucket.credit = credit;
+                    return false;
+                }
+            }
+        }
+        let Some(left) = spend(self.most, self.price) else { return false };
+        let bucket = Bucket { client: copied(client), credit: left, seen: now };
+        if buckets.len() < MOST_CLIENTS {
+            buckets.push(bucket);
+            return true;
+        }
+        // The client that wasn't seen for the longest time makes room.
+        let oldest = oldest_of(buckets.as_slice());
+        if let Some(place) = buckets.get_mut(oldest) {
+            *place = bucket;
+        }
+        true
+    }
+
+    /// Whether the client has used up its bucket. This takes nothing.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn is_empty(&self, client: &[u8]) -> bool {
+        let now = self.now();
+        let buckets = self.buckets.lock();
+        let Some(place) = place_of(buckets.as_slice(), client) else { return false };
+        let Some(bucket) = buckets.get(place) else { return false };
+        spend(refilled(bucket.credit, now.saturating_sub(bucket.seen), self.most), self.price).is_none()
+    }
+}
+
+#[partial]
+#[never_panics]
+fn place_of(buckets: &[Bucket], client: &[u8]) -> Option<usize> {
+    let mut place: usize = 0;
+    for bucket in buckets {
+        if same(&bucket.client, client) {
+            return Some(place);
+        }
+        place = place.saturating_add(1);
+    }
+    None
+}
+
+#[partial]
+#[never_panics]
+fn oldest_of(buckets: &[Bucket]) -> usize {
+    let mut oldest: usize = 0;
+    let mut seen: u64 = 18446744073709551615;
+    let mut place: usize = 0;
+    for bucket in buckets {
+        if bucket.seen < seen {
+            seen = bucket.seen;
+            oldest = place;
+        }
+        place = place.saturating_add(1);
+    }
+    oldest
+}

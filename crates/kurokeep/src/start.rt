@@ -1,0 +1,155 @@
+//! From the settings file to a gateway that can answer.
+
+use std::sync::Arc;
+
+use bytetext::{append, copied};
+use origins::{Kind, Place};
+use settings::{Secret, Settings};
+
+use crate::database::{Account, Database, Pool, account_of};
+use crate::gate::Gate;
+use crate::limiter::Limiter;
+use crate::log::{say, say_both};
+use crate::state::State;
+use crate::{migrate, people, table};
+
+/// (`crates/kernel/src/config.rs`: `MAX_CONCURRENT_REQUESTS`)
+const MOST_REQUESTS: usize = 256;
+/// A sign-in route may be used ten times at once, and then once in a second. (`crates/access/src/ratelimit.rs:24-29`)
+const SIGN_IN_BURST: u64 = 10;
+const SIGN_IN_MILLIS: u64 = 1000;
+/// A sign-in may be begun once in two minutes, after as many as the settings say.
+const START_MILLIS: u64 = 120000;
+/// Ten operator tokens in a minute may be wrong. (`crates/access/src/session.rs:40-44`)
+const BAD_TOKEN_BURST: u64 = 10;
+const BAD_TOKEN_MILLIS: u64 = 6000;
+
+/// Reads and checks the settings. What is wrong with them is in the log.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn read_settings(path: &str) -> Option<Settings> {
+    let Ok(content) = std::fs::read(path) else {
+        say_both(b"can't read the settings file ", path.as_bytes());
+        return None;
+    };
+    match settings::load(&content) {
+        Ok(it) => return Some(it),
+        Err(why) => {
+            say_both(b"settings: ", &why);
+            return None;
+        }
+    }
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn needed_secret(name: &[u8], secret: &Secret) -> Option<Vec<u8>> {
+    let value = settings::resolve(secret);
+    if value.is_none() {
+        say_both(b"there is no value for the secret in the setting ", name);
+    }
+    value
+}
+
+/// Finds the database, and brings its tables up to date.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn prepare_database(settings: &Settings) -> Option<Account> {
+    let url = needed_secret(b"database_url", &settings.database_url)?;
+    let Some(account) = account_of(&url) else {
+        say(b"database_url must be postgres://user:password@host:port/database");
+        return None;
+    };
+    let Ok(mut database) = Database::open(&account) else {
+        say(b"can't log in to the database");
+        return None;
+    };
+    if migrate::migrate(&mut database).is_err() {
+        say(b"the database's tables can't be brought up to date");
+        return None;
+    }
+    if people::promote(&mut database, &settings.bootstrap_operators).is_err() {
+        say(b"the bootstrap operators can't be applied");
+        return None;
+    }
+    Some(account)
+}
+
+/// The console may show frames from the preview origin, if there is one.
+#[partial]
+#[never_panics]
+fn content_policy(settings: &Settings) -> Vec<u8> {
+    for origin in &settings.origins {
+        if origin.kind == Kind::Preview {
+            return replies::console_policy(&replies::frame_source(&crate::state::without_slashes(&origin.public_url)));
+        }
+    }
+    replies::console_policy(b"'none'")
+}
+
+/// Everything that the requests share.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn state_of(settings: Settings, account: Account) -> Option<Arc<State>> {
+    let client_secret = match &settings.issuer.client_secret {
+        Some(secret) => Some(needed_secret(b"oidc.client_secret", secret)?),
+        None => None,
+    };
+    let mut scopes = Vec::new();
+    for scope in &settings.issuer.scopes {
+        if !scopes.is_empty() {
+            scopes.push(b' ');
+        }
+        append(&mut scopes, scope);
+    }
+    let end_session = match &settings.issuer.end_session_endpoint {
+        Some(url) => Some(copied(url)),
+        None => None,
+    };
+    let issuer = oidc::Client::new(
+        &settings.issuer.issuer,
+        copied(&settings.issuer.client_id),
+        client_secret,
+        scopes,
+        end_session,
+        settings.has_insecure_cookies,
+    );
+    let mut places = Vec::new();
+    for origin in &settings.origins {
+        places.push(Place { host: copied(&origin.host), kind: origin.kind });
+    }
+    let (routes, handlers) = table::table();
+    let content_policy = content_policy(&settings);
+    let burst = settings.limits.login_starts_burst;
+    Some(Arc::new(State {
+        settings,
+        places,
+        routes,
+        handlers,
+        content_policy,
+        issuer,
+        pool: Pool::new(account),
+        work: Gate::new(MOST_REQUESTS),
+        probe: Gate::new(1),
+        sign_ins: Limiter::new(SIGN_IN_BURST, SIGN_IN_MILLIS),
+        sign_in_starts: Limiter::new(burst, START_MILLIS),
+        bad_tokens: Limiter::new(BAD_TOKEN_BURST, BAD_TOKEN_MILLIS),
+    }))
+}
+
+/// The folders that the Rust gateway makes when it starts. (`crates/releases/src/lib.rs:78-82`)
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn make_folders(settings: &Settings) -> bool {
+    let Ok(path) = std::str::from_utf8(&settings.artifacts_dir) else { return false };
+    if std::fs::create_dir_all(path).is_err() {
+        say(b"can't make the folder in the setting artifacts_dir");
+        return false;
+    }
+    true
+}

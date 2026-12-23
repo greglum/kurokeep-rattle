@@ -1,0 +1,103 @@
+//! The gateway's process: `kurokeep serve --config FILE`.
+
+#![targets("x86_64-linux")]
+
+mod admin;
+mod apps;
+mod budgets;
+mod database;
+mod dates;
+mod flows;
+mod gate;
+mod grants;
+mod keys;
+mod limiter;
+mod log;
+mod migrate;
+mod pages;
+mod people;
+mod reply;
+mod router;
+mod server;
+mod signin;
+mod source;
+mod start;
+mod state;
+mod table;
+
+use log::say;
+
+const USAGE: &[u8] = b"usage: kurokeep serve|migrate|check-config --config FILE";
+
+/// The command, and the path of the settings: after `--config`, or in one of the variables that the Rust gateway reads
+/// (`crates/server/src/main.rs:41-45`).
+#[partial]
+#[never_panics]
+#[unconfined]
+fn asked() -> Option<(String, String)> {
+    let mut words = match std::env::try_args() {
+        Ok(words) => words,
+        Err(_) => return None,
+    };
+    words.next();
+    let mut command: Option<String> = None;
+    let mut path: Option<String> = None;
+    while let Some(word) = words.next() {
+        if bytetext::same(word.as_bytes(), b"--config") {
+            path = Some(words.next()?);
+        } else if command.is_none() {
+            command = Some(word);
+        } else {
+            return None;
+        }
+    }
+    let names: [&'static str; 3] = ["KUROKEEP_CONFIG", "MW_CONFIG", "MIDDLEWARE_CONFIG"];
+    for name in names {
+        if path.is_none() {
+            if let Ok(value) = std::env::var(name) {
+                if !value.is_empty() {
+                    path = Some(value);
+                }
+            }
+        }
+    }
+    Some((command?, path?))
+}
+
+/// 0: done. 1: it can't go on, and the log says why. 2: that is no command.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn main() -> u8 {
+    let Some((command, path)) = asked() else {
+        say(USAGE);
+        return 2;
+    };
+    let is_serve = bytetext::same(command.as_bytes(), b"serve");
+    let is_migrate = bytetext::same(command.as_bytes(), b"migrate");
+    if !is_serve && !is_migrate && !bytetext::same(command.as_bytes(), b"check-config") {
+        say(USAGE);
+        return 2;
+    }
+    let Some(settings) = start::read_settings(&path) else { return 1 };
+    if !is_serve && !is_migrate {
+        say(b"config ok");
+        return 0;
+    }
+    let Some(account) = start::prepare_database(&settings) else { return 1 };
+    if is_migrate {
+        say(b"migrations applied");
+        return 0;
+    }
+    if !start::make_folders(&settings) {
+        return 1;
+    }
+    let Some(state) = start::state_of(settings, account) else { return 1 };
+    if server::serve(state).is_err() {
+        say(b"can't listen at the address in the settings");
+    }
+    1
+}
+
+#[cfg(test)]
+mod tests;

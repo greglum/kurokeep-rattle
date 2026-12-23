@@ -1,0 +1,142 @@
+//! API keys and operator tokens, as far as this build knows them: it can tell whether a request has something of the
+//! right form, and it accepts none. It can't make any either.
+//!
+//! The rules and the words are those of the Rust gateway's `crates/access/src/api_key_auth.rs:106-201` and
+//! `crates/kernel/src/operator_token.rs:60-81`.
+
+use bytetext::{copied, cut, lower, past, same, starts_with, trim};
+use httplink::values_of;
+use origins::Surface;
+
+use crate::reply::Reply;
+use crate::state::{Call, State, without_slashes};
+use replies::{Code, Refusal};
+
+#[partial]
+#[never_panics]
+fn is_label_byte(byte: u8) -> bool {
+    (byte >= b'a' && byte <= b'z')
+        || (byte >= b'A' && byte <= b'Z')
+        || (byte >= b'0' && byte <= b'9')
+        || byte == b'_'
+        || byte == b'-'
+}
+
+/// Whether the text is `tag`, eight letters or digits, a dot, and 16 to 128 visible characters.
+#[partial]
+#[never_panics]
+fn has_form(token: &[u8], tag: &[u8]) -> bool {
+    let (label, after) = cut(token, b'.');
+    let Some(secret) = after else { return false };
+    if !starts_with(label, tag) || label.len() != 12 {
+        return false;
+    }
+    for &byte in past(label, 4) {
+        if !is_label_byte(byte) {
+            return false;
+        }
+    }
+    secret.len() >= 16 && secret.len() <= 128 && bytetext::all_visible(secret)
+}
+
+/// What follows the word `Bearer`.
+#[partial]
+#[never_panics]
+fn after_bearer(value: &[u8]) -> Option<&[u8]> {
+    let trimmed = trim(value);
+    if !starts_with(&lower(trimmed), b"bearer ") {
+        return None;
+    }
+    Some(trim(past(trimmed, 7)))
+}
+
+/// The key in the fields with this name. Two of them have to be the same.
+#[partial]
+#[never_panics]
+fn key_in(call: &Call, name: &[u8], is_bearer: bool, bad: &'static [u8]) -> Result<Option<Vec<u8>>, &'static [u8]> {
+    let mut found: Option<Vec<u8>> = None;
+    for value in values_of(name, &call.fields) {
+        let token = if is_bearer { after_bearer(&value) } else { Some(trim(&value)) };
+        let Some(token) = token else { return Err(bad) };
+        if !has_form(token, b"kkp_") {
+            return Err(bad);
+        }
+        if let Some(other) = &found {
+            if !ct::equal(other, token) {
+                return Err(b"Conflicting API key headers.");
+            }
+        }
+        found = Some(copied(token));
+    }
+    Ok(found)
+}
+
+/// Why the request has no key that is accepted.
+#[partial]
+#[never_panics]
+fn why_not(call: &Call, surface: Surface) -> &'static [u8] {
+    let bearer = match key_in(call, b"authorization", true, b"Invalid or missing API key.") {
+        Ok(key) => key,
+        Err(why) => return why,
+    };
+    let other = match surface {
+        Surface::Anthropic => match key_in(call, b"x-api-key", false, b"Invalid API key.") {
+            Ok(key) => key,
+            Err(why) => return why,
+        },
+        _ => None,
+    };
+    match (&bearer, &other) {
+        (None, None) => return b"Invalid or missing API key.",
+        (Some(one), Some(two)) if !ct::equal(one, two) => return b"Conflicting API key headers.",
+        _ => return b"Invalid API key.",
+    }
+}
+
+/// Whether the `Origin` field, if there is one, names this origin. A browser sends it for a page of another site.
+#[partial]
+#[never_panics]
+fn comes_from_here(state: &State, call: &Call) -> bool {
+    let origins = values_of(b"origin", &call.fields);
+    let Some(first) = origins.first() else { return true };
+    let Some(ours) = state.settings.origins.get(call.origin) else { return false };
+    origins.len() == 1 && same(&without_slashes(first), &without_slashes(&ours.public_url))
+}
+
+/// The answer to every request for a gateway path. Nobody has a key yet, so it is always a refusal.
+#[partial]
+#[never_panics]
+pub fn refuse_key(state: &State, call: &Call, surface: Surface, is_modern: bool) -> Reply {
+    if surface == Surface::Mcp && !comes_from_here(state, call) {
+        return Reply::empty(403);
+    }
+    let it = Refusal {
+        status: 401,
+        kind: b"authentication_error",
+        code: b"invalid_api_key",
+        message: why_not(call, surface),
+    };
+    Reply::gateway(surface, is_modern, it)
+}
+
+/// The answer to a request with an `Authorization` field on a route that takes operator tokens.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn refuse_operator_token(state: &State, call: &Call) -> Reply {
+    if state.bad_tokens.is_empty(&call.client) {
+        let message = b"Too many failed operator token attempts. Try again shortly.";
+        return Reply::explain(Code::Overloaded, message, None, &call.request_id);
+    }
+    state.bad_tokens.take(&call.client);
+    let values = values_of(b"authorization", &call.fields);
+    let mut message: &'static [u8] = b"Invalid operator token.";
+    if values.len() == 1 {
+        if let Some(token) = after_bearer(&values[0]) {
+            if has_form(token, b"kko_") {
+                message = b"Invalid or expired operator token.";
+            }
+        }
+    }
+    Reply::explain(Code::Unauthenticated, message, None, &call.request_id)
+}

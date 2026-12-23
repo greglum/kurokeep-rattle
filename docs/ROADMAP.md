@@ -52,6 +52,8 @@ over TLS once the handshake exists, and storage on top.
 
 **M7.** The pure core of `ledger` is proved and committed. `authorize` is proved and committed, reviewed once, with the fixes awaiting a second review. A PostgreSQL store for the ledger is in progress.
 
+**First binary.** `crates/kurokeep` runs: it serves the origins, OIDC sign-in, sessions with CSRF, and the first admin calls (apps, budgets, grants) on PostgreSQL. `tools/conform/run.sh` runs the conformance suite against it: 34 of 351 cases pass, and every other case stops at a route that answers 501, the first being `POST /api/v1/admin/connections`. Three of the passes only show that a request with no key is refused; this build refuses every key. Not there yet: API keys, connections, resources, the gateway surfaces, the console, releases, previews, TLS to the issuer and the database, graceful shutdown.
+
 One receipt covers the whole tree: at commit `b52c1c4` every crate builds with its proofs checked
 and no axioms, every unit-test target passes, and the vector runner reports no failure.
 A later receipt, at commit `ffd7b56`, was taken from a clean export of that commit: all 26 crates

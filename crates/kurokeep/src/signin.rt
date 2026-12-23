@@ -1,0 +1,304 @@
+//! Signing in and out, and what the console asks first. It goes as in the Rust gateway's `crates/access/src/login.rs`
+//! and `crates/access/src/principals.rs`.
+
+use bytetext::{append, copied};
+use httplink::values_of;
+use json::Value;
+use origins::Kind;
+use replies::Code;
+use sessions::{cookie_value, is_return_path, set_cookie};
+
+use crate::admin::member;
+use crate::database::Trouble;
+use crate::flows::{Begun, Entry, FLOW_SECONDS, SESSION_SECONDS, begin_flow, end_flow, enter};
+use crate::people::{Person, leave, published_by};
+use crate::reply::Reply;
+use crate::state::{Call, State, new_token, visit_of, without_slashes};
+
+const SESSION_COOKIE: &[u8] = b"mw_session";
+const LOGIN_COOKIE: &[u8] = b"mw_login";
+
+/// The token of the session cookie, if there is one.
+#[partial]
+#[never_panics]
+pub fn session_token(state: &State, call: &Call) -> Option<Vec<u8>> {
+    cookie_value(&values_of(b"cookie", &call.fields), &state.cookie_name(SESSION_COOKIE))
+}
+
+/// The answer to a database that didn't do what it should.
+#[partial]
+#[never_panics]
+pub fn trouble(why: Trouble, call: &Call) -> Reply {
+    match why {
+        Trouble::Unavailable => return Reply::refuse(Code::Unavailable, &call.request_id),
+        Trouble::Failed | Trouble::NoSuchRow => return Reply::refuse(Code::Internal, &call.request_id),
+    }
+}
+
+/// Refuses paths of the other kind of origin, origins without a sign-in, and clients that ask too often.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn refused(state: &State, call: &Call) -> Option<Reply> {
+    let has_login = match state.settings.origins.get(call.origin) {
+        Some(origin) => origin.has_login,
+        None => false,
+    };
+    let is_for_apps = bytetext::starts_with(&call.path, b"/_mw/");
+    let is_right = match call.kind {
+        Kind::Management => !is_for_apps,
+        Kind::App => is_for_apps,
+        Kind::Preview => false,
+    };
+    if !has_login || !is_right {
+        return Some(Reply::refuse(Code::NotFound, &call.request_id));
+    }
+    if !state.sign_ins.take(&call.client) {
+        return Some(too_often(call));
+    }
+    None
+}
+
+#[partial]
+#[never_panics]
+fn too_often(call: &Call) -> Reply {
+    let message = b"Too many sign-in attempts. Try again shortly.";
+    Reply::explain(Code::Overloaded, message, None, &call.request_id)
+}
+
+/// The only value that the query gives to the name. `Err`: there is more than one.
+#[partial]
+#[never_panics]
+pub fn asked(call: &Call, name: &[u8]) -> Result<Option<Vec<u8>>, Reply> {
+    let mut found = oidc::values(&call.query, name);
+    if found.len() > 1 {
+        let message = b"The query string is invalid.";
+        return Err(Reply::explain(Code::ValidationFailed, message, None, &call.request_id));
+    }
+    Ok(found.pop())
+}
+
+/// Where the issuer sends the browser back to.
+#[partial]
+#[never_panics]
+fn callback_url(state: &State, call: &Call) -> Vec<u8> {
+    let mut out = match state.settings.origins.get(call.origin) {
+        Some(origin) => without_slashes(&origin.public_url),
+        None => Vec::new(),
+    };
+    match call.kind {
+        Kind::App => append(&mut out, b"/_mw/auth/callback"),
+        _ => append(&mut out, b"/auth/callback"),
+    }
+    out
+}
+
+/// `GET /auth/login`: sends the browser to the issuer.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn login(state: &State, call: &Call) -> Reply {
+    match begin(state, call) {
+        Ok(reply) => return reply,
+        Err(reply) => return reply,
+    }
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn begin(state: &State, call: &Call) -> Result<Reply, Reply> {
+    let asked_for = asked(call, b"return_to")?;
+    if let Some(reply) = refused(state, call) {
+        return Err(reply);
+    }
+    if !state.sign_in_starts.take(&call.client) {
+        return Err(too_often(call));
+    }
+    let return_to = match asked_for {
+        Some(path) => path,
+        None => copied(b"/"),
+    };
+    if !is_return_path(&return_to) {
+        let message = b"return_to must be a relative path on this origin.";
+        return Err(Reply::explain(Code::ValidationFailed, message, None, &call.request_id));
+    }
+    if state.issuer.check().is_err() {
+        return Err(Reply::refuse(Code::UpstreamFailed, &call.request_id));
+    }
+    let Some(origin) = state.settings.origins.get(call.origin) else {
+        return Err(Reply::refuse(Code::Internal, &call.request_id));
+    };
+    let (Some(flow_state), Some(nonce), Some(verifier), Some(binding)) =
+        (new_token(), new_token(), new_token(), new_token())
+    else {
+        return Err(Reply::refuse(Code::Internal, &call.request_id));
+    };
+    let begun = Begun { nonce, verifier, return_to };
+    match begin_flow(state, &visit_of(origin), &flow_state, &binding, &begun) {
+        Ok(true) => {}
+        Ok(false) => {
+            crate::log::say(b"too many sign-ins are open for one host");
+            let message = b"Sign-in is busy. Try again shortly.";
+            return Err(Reply::explain(Code::Overloaded, message, None, &call.request_id));
+        }
+        Err(why) => return Err(trouble(why, call)),
+    }
+    let callback = callback_url(state, call);
+    let Ok(location) = state.issuer.authorize_url(&callback, &flow_state, &begun.nonce, &begun.verifier) else {
+        return Err(Reply::refuse(Code::UpstreamFailed, &call.request_id));
+    };
+    let mut reply = Reply::redirect(&location);
+    let cookie = set_cookie(&state.cookie_name(LOGIN_COOKIE), &binding, FLOW_SECONDS, state.is_secure());
+    reply.add(b"set-cookie", &cookie);
+    Ok(reply)
+}
+
+/// Takes the cookie of the sign-in away.
+#[partial]
+#[never_panics]
+fn forget_login(state: &State, reply: &mut Reply) {
+    reply.add(b"set-cookie", &set_cookie(&state.cookie_name(LOGIN_COOKIE), b"", b"0", state.is_secure()));
+}
+
+/// `GET /auth/callback`: the issuer sent the browser back. Whatever goes wrong, the sign-in's cookie goes too.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn callback(state: &State, call: &Call) -> Reply {
+    match end(state, call) {
+        Ok(reply) => return reply,
+        Err(mut reply) => {
+            forget_login(state, &mut reply);
+            return reply;
+        }
+    }
+}
+
+/// One answer for every bad callback. Only the log says why, and there is no audit line: anyone could write as many as
+/// they like.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn start_again(why: &'static [u8], call: &Call) -> Reply {
+    crate::log::say_both(b"sign-in callback refused: ", why);
+    Reply::explain(Code::Unauthenticated, b"Sign-in failed. Start again.", None, &call.request_id)
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn end(state: &State, call: &Call) -> Result<Reply, Reply> {
+    let code = asked(call, b"code")?;
+    let flow_state = asked(call, b"state")?;
+    let error = asked(call, b"error")?;
+    if let Some(reply) = refused(state, call) {
+        return Err(reply);
+    }
+    let (Some(code), Some(flow_state)) = (code, flow_state) else {
+        if error.is_some() {
+            return Err(start_again(b"the issuer said no", call));
+        }
+        return Err(start_again(b"no code", call));
+    };
+    let cookies = values_of(b"cookie", &call.fields);
+    let Some(binding) = cookie_value(&cookies, &state.cookie_name(LOGIN_COOKIE)) else {
+        return Err(start_again(b"no cookie", call));
+    };
+    let Some(origin) = state.settings.origins.get(call.origin) else {
+        return Err(Reply::refuse(Code::Internal, &call.request_id));
+    };
+    let visit = visit_of(origin);
+    let begun = match end_flow(state, &visit, &flow_state, &binding) {
+        Ok(Some(begun)) => begun,
+        Ok(None) => return Err(start_again(b"unknown state", call)),
+        Err(why) => return Err(trouble(why, call)),
+    };
+    let callback = callback_url(state, call);
+    let who = match state.issuer.exchange(&code, &begun.verifier, &callback, &begun.nonce) {
+        Ok(who) => who,
+        Err(oidc::Trouble::Refused) => return Err(start_again(b"the token was refused", call)),
+        Err(oidc::Trouble::Upstream) => return Err(Reply::refuse(Code::UpstreamFailed, &call.request_id)),
+    };
+    let old = session_token(state, call);
+    let token = match enter(state, &visit, &who, old, &call.request_id) {
+        Ok(Entry::Entered(token)) => token,
+        Ok(Entry::AppDisabled) => return Err(Reply::refuse(Code::Forbidden, &call.request_id)),
+        Ok(Entry::PersonDisabled) => {
+            let fix = b"An operator disabled this account; ask an operator to enable it.";
+            let message = replies::message_of(Code::Forbidden);
+            return Err(Reply::explain(Code::Forbidden, message, Some(fix), &call.request_id));
+        }
+        Err(why) => return Err(trouble(why, call)),
+    };
+    let mut reply = Reply::redirect(&begun.return_to);
+    let cookie = set_cookie(&state.cookie_name(SESSION_COOKIE), &token, SESSION_SECONDS, state.is_secure());
+    reply.add(b"set-cookie", &cookie);
+    forget_login(state, &mut reply);
+    Ok(reply)
+}
+
+/// `POST /auth/logout`: ends the session, and says where the browser goes to sign out at the issuer too.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn logout(state: &State, call: &Call, person: &Option<Person>) -> Reply {
+    if let Some(reply) = refused(state, call) {
+        return reply;
+    }
+    if let Some(person) = person {
+        if let Err(why) = leave(state, person, &call.request_id) {
+            return trouble(why, call);
+        }
+    }
+    let mut home = match state.settings.origins.get(call.origin) {
+        Some(origin) => without_slashes(&origin.public_url),
+        None => Vec::new(),
+    };
+    home.push(b'/');
+    let location = match state.issuer.end_session_url(&home) {
+        Some(url) => url,
+        None => copied(b"/"),
+    };
+    let mut members = Vec::new();
+    members.push((copied(b"redirect"), Value::String(location)));
+    let mut reply = Reply::json(200, &Value::Object(members));
+    reply.add(b"cache-control", b"no-store");
+    reply.add(b"set-cookie", &set_cookie(&state.cookie_name(SESSION_COOKIE), b"", b"0", state.is_secure()));
+    reply
+}
+
+/// `GET /api/v1/me`: who is signed in to the console, and the token that changes need.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn me(state: &State, call: &Call, person: &Option<Person>) -> Reply {
+    let Some(person) = person else { return Reply::refuse(Code::Unauthenticated, &call.request_id) };
+    let apps = match published_by(state, &person.id) {
+        Ok(apps) => apps,
+        Err(why) => return trouble(why, call),
+    };
+    let mut published = Vec::new();
+    for app in apps {
+        published.push(Value::String(app));
+    }
+    let name = match &person.name {
+        Some(name) => Value::String(copied(name)),
+        None => Value::Null,
+    };
+    let mut principal = Vec::new();
+    principal.push(member(b"id", Value::String(copied(&person.id))));
+    principal.push(member(b"issuer", Value::String(copied(&person.issuer))));
+    principal.push(member(b"subject", Value::String(copied(&person.subject))));
+    principal.push(member(b"display_name", name));
+    principal.push(member(b"is_operator", Value::Bool(person.is_operator)));
+    let mut body = Vec::new();
+    body.push(member(b"auth_mode", Value::String(copied(b"cookie"))));
+    body.push(member(b"csrf_token", Value::String(copied(&person.token))));
+    body.push(member(b"is_operator", Value::Bool(person.is_operator)));
+    body.push(member(b"principal", Value::Object(principal)));
+    body.push(member(b"publisher_apps", Value::Array(published)));
+    let mut reply = Reply::json(200, &Value::Object(body));
+    reply.add(b"cache-control", b"no-store");
+    reply
+}

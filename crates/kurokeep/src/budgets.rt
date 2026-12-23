@@ -1,0 +1,150 @@
+//! What an app may spend in a month, as in the Rust gateway's `crates/resources/src/admin_ledger.rs:143-203`. This only
+//! keeps the numbers. The router has checked that the caller is an operator.
+
+use bytetext::copied;
+use json::Value;
+use replies::Code;
+
+use crate::admin::{Deed, bad_body, done, member, object, parsed, piece, printed, text_member};
+use crate::database::{Database, Trouble, is_true_at, text_at};
+use crate::people::{Person, borrowed, record, settled};
+use crate::reply::Reply;
+use crate::signin::trouble;
+use crate::source::Source;
+use crate::state::{Call, State};
+
+/// A whole number, and its text.
+#[partial]
+#[never_panics]
+fn whole(value: &Value) -> Option<(i64, Vec<u8>)> {
+    let Value::Number(text) = value else { return None };
+    Some((json::as_i64(text)?, copied(text)))
+}
+
+#[derive(Drop)]
+struct Budget {
+    tokens: Vec<u8>,
+    micros: Option<Vec<u8>>,
+    calls: Vec<u8>,
+    is_sound: bool,
+}
+
+/// `None`: the body doesn't have the right members.
+#[partial]
+#[never_panics]
+fn budget_of(value: &Value) -> Option<Budget> {
+    let (tokens, tokens_text) = whole(json::get(value, b"token_limit")?)?;
+    let (calls, calls_text) = whole(json::get(value, b"max_concurrent")?)?;
+    if calls < -2147483648 || calls > 2147483647 {
+        return None;
+    }
+    let mut is_sound = tokens >= 0 && calls >= 1;
+    let micros = match json::get(value, b"cost_limit_micros") {
+        None | Some(Value::Null) => None,
+        Some(it) => {
+            let (micros, text) = whole(it)?;
+            is_sound = is_sound && micros >= 0;
+            Some(text)
+        }
+    };
+    Some(Budget { tokens: tokens_text, micros, calls: calls_text, is_sound })
+}
+
+#[partial]
+#[never_panics]
+fn described(budget: &Budget) -> Value {
+    let micros = match &budget.micros {
+        Some(text) => Value::Number(copied(text)),
+        None => Value::Null,
+    };
+    let mut members = Vec::new();
+    members.push(member(b"cost_limit_micros", micros));
+    members.push(member(b"max_concurrent", Value::Number(copied(&budget.calls))));
+    members.push(member(b"token_limit", Value::Number(copied(&budget.tokens))));
+    Value::Object(members)
+}
+
+/// `GET /api/v1/admin/budgets/{app}`
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn get(state: &State, call: &Call) -> Result<Reply, Reply> {
+    let app = piece(call, 5)?;
+    let found = state.pool.run(
+        b"SELECT json_build_object('app_id', app_id, 'cost_limit_micros', cost_limit_micros,
+                    'max_concurrent', max_concurrent, 'period', 'monthly_utc', 'token_limit', token_limit,
+                    'updated_at', updated_at)
+            FROM app_budgets WHERE app_id = $1",
+        &[Some(&app)],
+    );
+    let found = match found {
+        Ok(found) => found,
+        Err(why) => return Err(trouble(why, call)),
+    };
+    let Some(row) = found.rows.first() else { return Err(Reply::refuse(Code::NotFound, &call.request_id)) };
+    match parsed(&text_at(row, 0).unwrap_or(Vec::new())) {
+        Some(budget) => return Ok(Reply::json(200, &budget)),
+        None => return Err(trouble(Trouble::Failed, call)),
+    }
+}
+
+/// `PUT /api/v1/admin/budgets/{app}`
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn put(state: &State, call: &Call, person: &Person, source: &mut Source<'_>) -> Result<Reply, Reply> {
+    let app = piece(call, 5)?;
+    let names: [&[u8]; 3] = [b"token_limit", b"cost_limit_micros", b"max_concurrent"];
+    let value = object(state, call, source, &names)?;
+    let Some(budget) = budget_of(&value) else { return Err(bad_body(call)) };
+    if !budget.is_sound {
+        return Err(Reply::refuse(Code::ValidationFailed, &call.request_id));
+    }
+    let mut database = match state.pool.take() {
+        Ok(database) => database,
+        Err(why) => return Err(trouble(why, call)),
+    };
+    let out = match database.begin() {
+        Ok(()) => {
+            let kept = keep(&mut database, call, person, &app, &budget);
+            settled(&mut database, kept)
+        }
+        Err(why) => Err(why),
+    };
+    state.pool.give(database);
+    match out {
+        Ok(true) => {}
+        Ok(false) => return Err(Reply::refuse(Code::NotFound, &call.request_id)),
+        Err(why) => return Err(trouble(why, call)),
+    }
+    let mut body = Vec::new();
+    body.push(text_member(b"app_id", &app));
+    body.push(member(b"budget", described(&budget)));
+    Ok(Reply::json(200, &Value::Object(body)))
+}
+
+/// `false`: there is no such app.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn keep(database: &mut Database, call: &Call, person: &Person, app: &[u8], budget: &Budget) -> Result<bool, Trouble> {
+    let found = database.run(b"SELECT EXISTS (SELECT 1 FROM apps WHERE id = $1)", &[Some(app)])?;
+    let is_there = match found.rows.first() {
+        Some(row) => is_true_at(row, 0),
+        None => false,
+    };
+    if !is_there {
+        return Ok(false);
+    }
+    database.run(
+        b"INSERT INTO app_budgets (app_id, token_limit, cost_limit_micros, max_concurrent, updated_by, updated_at)
+          VALUES ($1, $2, $3, $4, $5, now())
+          ON CONFLICT (app_id) DO UPDATE SET token_limit = $2, cost_limit_micros = $3, max_concurrent = $4,
+                                             updated_by = $5, updated_at = now()",
+        &[Some(app), Some(&budget.tokens), borrowed(&budget.micros), Some(&budget.calls), Some(&person.id)],
+    )?;
+    let deed = Deed { action: b"budget.update", target_kind: b"app", target: app };
+    let detail = printed(&described(budget));
+    record(database, done(call, person, deed, &detail))?;
+    Ok(true)
+}

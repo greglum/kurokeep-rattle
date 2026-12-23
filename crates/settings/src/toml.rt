@@ -1,0 +1,395 @@
+//! Reads the part of TOML 1.0 that a settings file needs, into a JSON value: tables and lists of tables with a plain
+//! name, one-line strings, whole numbers and fractions, booleans, lists, and inline tables. Anything else is refused with
+//! the number of its line. That includes dates, strings of several lines, and names with a dot.
+
+use json::Value;
+
+const MOST_BYTES: usize = 1048576;
+const MOST_DEPTH: u8 = 8;
+
+type Members = Vec<(Vec<u8>, Value)>;
+
+/// Where the settings go that are read now.
+#[derive(Drop)]
+enum Section {
+    Top,
+    /// `[name]`
+    Table(Vec<u8>),
+    /// `[[name]]`
+    Item(Vec<u8>),
+}
+
+#[derive(Drop)]
+struct Reader<'a> {
+    text: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    /// The next byte, or 0 at the end. The text itself has no 0.
+    #[partial]
+    #[never_panics]
+    fn peek(&self) -> u8 {
+        match self.text.get(self.at) {
+            Some(byte) => return *byte,
+            None => return 0,
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    fn step(&mut self) {
+        self.at = self.at.saturating_add(1);
+    }
+
+    /// Goes past the byte if it is the next one.
+    #[partial]
+    #[never_panics]
+    fn takes(&mut self, byte: u8) -> bool {
+        if self.peek() != byte {
+            return false;
+        }
+        self.step();
+        true
+    }
+
+    #[partial]
+    #[never_panics]
+    fn skip_blanks(&mut self) {
+        while self.peek() == b' ' || self.peek() == b'\t' {
+            self.step();
+        }
+    }
+
+    /// Goes past blanks, comments and line ends.
+    #[partial]
+    #[never_panics]
+    fn skip_lines(&mut self) {
+        loop {
+            self.skip_blanks();
+            self.skip_comment();
+            if self.peek() != b'\n' && self.peek() != b'\r' {
+                return;
+            }
+            self.step();
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    fn skip_comment(&mut self) {
+        if self.peek() != b'#' {
+            return;
+        }
+        while self.peek() != b'\n' && self.peek() != 0 {
+            self.step();
+        }
+    }
+
+    /// Nothing but blanks and a comment may follow on the line.
+    #[partial]
+    #[never_panics]
+    fn ends_line(&mut self) -> bool {
+        self.skip_blanks();
+        self.skip_comment();
+        self.takes(b'\r');
+        self.peek() == 0 || self.takes(b'\n')
+    }
+
+    #[partial]
+    #[never_panics]
+    fn name(&mut self) -> Option<Vec<u8>> {
+        if self.peek() == b'"' || self.peek() == b'\'' {
+            return self.string();
+        }
+        let mut out = Vec::new();
+        while is_name_byte(self.peek()) {
+            out.push(self.peek());
+            self.step();
+        }
+        if out.is_empty() {
+            return None;
+        }
+        Some(out)
+    }
+
+    #[partial]
+    #[never_panics]
+    fn string(&mut self) -> Option<Vec<u8>> {
+        let mark = self.peek();
+        self.step();
+        let mut out = Vec::new();
+        loop {
+            let byte = self.peek();
+            self.step();
+            if byte == mark {
+                return Some(out);
+            }
+            if byte < 32 && byte != b'\t' {
+                return None;
+            }
+            if byte == b'\\' && mark == b'"' {
+                out.push(escaped(self.peek())?);
+                self.step();
+            } else {
+                out.push(byte);
+            }
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    fn word(&mut self, word: &[u8], value: Value) -> Option<Value> {
+        for &byte in word {
+            if !self.takes(byte) {
+                return None;
+            }
+        }
+        Some(value)
+    }
+
+    /// A number, without its `+` and without `_`.
+    #[partial]
+    #[never_panics]
+    fn number(&mut self) -> Option<Value> {
+        let mut out = Vec::new();
+        if !self.takes(b'+') && self.takes(b'-') {
+            out.push(b'-');
+        }
+        let mut was_digit = false;
+        loop {
+            let byte = self.peek();
+            if byte == b'_' && was_digit {
+                was_digit = false;
+            } else if (byte >= b'0' && byte <= b'9') || (byte == b'.' && was_digit) {
+                out.push(byte);
+                was_digit = byte != b'.';
+            } else {
+                break;
+            }
+            self.step();
+        }
+        let number = Value::Number(out);
+        if !was_digit || !json::is_valid(&number) {
+            return None;
+        }
+        Some(number)
+    }
+
+    #[partial]
+    #[never_panics]
+    fn list(&mut self, depth: u8) -> Option<Value> {
+        self.step();
+        let mut items = Vec::new();
+        loop {
+            self.skip_lines();
+            if self.takes(b']') {
+                return Some(Value::Array(items));
+            }
+            items.push(self.value(depth.saturating_add(1))?);
+            self.skip_lines();
+            if self.takes(b',') {
+                continue;
+            }
+            if !self.takes(b']') {
+                return None;
+            }
+            return Some(Value::Array(items));
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    fn inline_table(&mut self, depth: u8) -> Option<Value> {
+        self.step();
+        let mut members: Members = Vec::new();
+        self.skip_blanks();
+        if self.takes(b'}') {
+            return Some(Value::Object(members));
+        }
+        loop {
+            self.skip_blanks();
+            self.setting(&mut members, depth.saturating_add(1))?;
+            self.skip_blanks();
+            if self.takes(b'}') {
+                return Some(Value::Object(members));
+            }
+            if !self.takes(b',') {
+                return None;
+            }
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    fn value(&mut self, depth: u8) -> Option<Value> {
+        if depth > MOST_DEPTH {
+            return None;
+        }
+        match self.peek() {
+            b'"' => return Some(Value::String(self.string()?)),
+            b'\'' => return Some(Value::String(self.string()?)),
+            b't' => return self.word(b"true", Value::Bool(true)),
+            b'f' => return self.word(b"false", Value::Bool(false)),
+            b'[' => return self.list(depth),
+            b'{' => return self.inline_table(depth),
+            _ => return self.number(),
+        }
+    }
+
+    /// `name = value`. No name may come twice.
+    #[partial]
+    #[never_panics]
+    fn setting(&mut self, members: &mut Members, depth: u8) -> Option<()> {
+        let name = self.name()?;
+        if place_of(members, &name).is_some() {
+            return None;
+        }
+        self.skip_blanks();
+        if !self.takes(b'=') {
+            return None;
+        }
+        self.skip_blanks();
+        let value = self.value(depth)?;
+        members.push((name, value));
+        Some(())
+    }
+
+    /// `[name]` or `[[name]]`.
+    #[partial]
+    #[never_panics]
+    fn header(&mut self) -> Option<Section> {
+        self.step();
+        let is_item = self.takes(b'[');
+        self.skip_blanks();
+        let name = self.name()?;
+        self.skip_blanks();
+        if !self.takes(b']') {
+            return None;
+        }
+        if !is_item {
+            return Some(Section::Table(name));
+        }
+        if !self.takes(b']') {
+            return None;
+        }
+        Some(Section::Item(name))
+    }
+
+    #[partial]
+    #[never_panics]
+    fn file(&mut self) -> Option<Members> {
+        let mut top: Members = Vec::new();
+        let mut section = Section::Top;
+        let mut members: Members = Vec::new();
+        loop {
+            self.skip_lines();
+            if self.peek() == 0 {
+                put(&mut top, section, members)?;
+                return Some(top);
+            }
+            if self.peek() == b'[' {
+                let next = self.header()?;
+                put(&mut top, section, members)?;
+                section = next;
+                members = Vec::new();
+            } else {
+                self.setting(&mut members, 0)?;
+            }
+            if !self.ends_line() {
+                return None;
+            }
+        }
+    }
+}
+
+#[partial]
+#[never_panics]
+fn is_name_byte(byte: u8) -> bool {
+    (byte >= b'a' && byte <= b'z')
+        || (byte >= b'A' && byte <= b'Z')
+        || (byte >= b'0' && byte <= b'9')
+        || byte == b'_'
+        || byte == b'-'
+}
+
+/// What a `\` and this byte stand for in a string.
+#[partial]
+#[never_panics]
+fn escaped(byte: u8) -> Option<u8> {
+    match byte {
+        b'"' => return Some(b'"'),
+        b'\\' => return Some(b'\\'),
+        b'n' => return Some(b'\n'),
+        b't' => return Some(b'\t'),
+        b'r' => return Some(b'\r'),
+        _ => return None,
+    }
+}
+
+#[partial]
+#[never_panics]
+fn place_of(members: &Members, name: &[u8]) -> Option<usize> {
+    let mut i: usize = 0;
+    for (key, _) in members {
+        if bytetext::same(key, name) {
+            return Some(i);
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+/// Puts a finished section where it belongs. `None` if its name is taken.
+#[partial]
+#[never_panics]
+fn put(top: &mut Members, section: Section, members: Members) -> Option<()> {
+    match section {
+        Section::Top => {
+            *top = members;
+            return Some(());
+        }
+        Section::Table(name) => {
+            if place_of(top, &name).is_some() {
+                return None;
+            }
+            top.push((name, Value::Object(members)));
+            return Some(());
+        }
+        Section::Item(name) => {
+            let Some(place) = place_of(top, &name) else {
+                top.push((name, Value::Array(vec![Value::Object(members)])));
+                return Some(());
+            };
+            let Some((_, Value::Array(items))) = top.get_mut(place) else { return None };
+            items.push(Value::Object(members));
+            return Some(());
+        }
+    }
+}
+
+/// The file as one object, or the number of the first line that can't be read.
+#[partial]
+#[never_panics]
+pub fn read(text: &[u8]) -> Result<Value, u64> {
+    if text.len() > MOST_BYTES || bytetext::has_byte(text, 0) || !utf8::validate(text) {
+        return Err(0);
+    }
+    let mut reader = Reader { text, at: 0 };
+    match reader.file() {
+        Some(members) => return Ok(Value::Object(members)),
+        None => {}
+    }
+    let mut line: u64 = 1;
+    let mut at: usize = 0;
+    for &byte in text {
+        if at >= reader.at.saturating_sub(1) {
+            break;
+        }
+        if byte == b'\n' {
+            line = line.saturating_add(1);
+        }
+        at = at.saturating_add(1);
+    }
+    Err(line)
+}

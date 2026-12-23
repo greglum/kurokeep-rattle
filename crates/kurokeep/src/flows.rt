@@ -1,0 +1,335 @@
+//! What the database does in a sign-in: it keeps the ones that began, and ends each at most once with a new session. Each
+//! statement does what the one in the Rust gateway's `crates/access/src/login.rs` does.
+
+use bytetext::copied;
+use sessions::{Flow, Verdict, Visit, judge};
+
+use crate::database::{Database, Rows, Trouble, is_true_at, number_at, text_at};
+use crate::people::{Event, borrowed, promotion, record, settled};
+use crate::state::{State, hashed, new_id, new_token};
+
+/// How long a sign-in may take, and how many may be open for one host. (`crates/kernel/src/config.rs`,
+/// `crates/access/src/login.rs:32-36`)
+pub const FLOW_SECONDS: &[u8] = b"600";
+const MOST_FLOWS: &[u8] = b"10000";
+/// Eight hours.
+pub const SESSION_SECONDS: &[u8] = b"28800";
+
+/// A sign-in that a callback may end.
+#[derive(Drop)]
+pub struct Begun {
+    pub nonce: Vec<u8>,
+    pub verifier: Vec<u8>,
+    pub return_to: Vec<u8>,
+}
+
+/// How a sign-in ended in the database.
+#[derive(Drop)]
+pub enum Entry {
+    /// The new session's token, for the cookie.
+    Entered(Vec<u8>),
+    AppDisabled,
+    PersonDisabled,
+}
+
+/// Keeps a sign-in that begins. `false` if too many are open for this host.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn begin_flow(
+    state: &State,
+    visit: &Visit,
+    flow_state: &[u8],
+    binding: &[u8],
+    begun: &Begun,
+) -> Result<bool, Trouble> {
+    let done = state.pool.run(
+        b"INSERT INTO login_flows
+              (state_hash, binding_hash, nonce, pkce_verifier, return_to, host, kind, app_id, expires_at)
+          SELECT $1, $2, $3, $4, $5, $6, $7, $8, now() + make_interval(secs => $9)
+           WHERE (SELECT count(*) FROM login_flows WHERE host = $6 AND expires_at > now()) < $10",
+        &[
+            Some(&hashed(flow_state)),
+            Some(&hashed(binding)),
+            Some(&begun.nonce),
+            Some(&begun.verifier),
+            Some(&begun.return_to),
+            Some(&visit.host),
+            Some(&visit.kind),
+            borrowed(&visit.app),
+            Some(FLOW_SECONDS),
+            Some(MOST_FLOWS),
+        ],
+    )?;
+    Ok(done.count > 0)
+}
+
+/// Looks up the sign-in that a callback names, and uses it up if `judge` says so. `None`: the callback is refused.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn end_flow(state: &State, visit: &Visit, flow_state: &[u8], binding: &[u8]) -> Result<Option<Begun>, Trouble> {
+    let mut database = state.pool.take()?;
+    let out = match database.begin() {
+        Ok(()) => {
+            let judged = end_flow_with(&mut database, visit, &hashed(flow_state), &hashed(binding));
+            settled(&mut database, judged)
+        }
+        Err(trouble) => Err(trouble),
+    };
+    state.pool.give(database);
+    out
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn end_flow_with(database: &mut Database, visit: &Visit, hash: &[u8], binding: &[u8]) -> Result<Option<Begun>, Trouble> {
+    let found = database.run(
+        b"SELECT host, kind, app_id, binding_hash,
+                 greatest(0, ceil(extract(epoch FROM expires_at - now()) * 1000000))::bigint,
+                 nonce, pkce_verifier, return_to
+            FROM login_flows WHERE state_hash = $1 FOR UPDATE",
+        &[Some(hash)],
+    )?;
+    let Some(row) = found.rows.first() else { return Ok(None) };
+    let flow = Flow {
+        host: text_at(row, 0).unwrap_or(Vec::new()),
+        kind: text_at(row, 1).unwrap_or(Vec::new()),
+        app: text_at(row, 2),
+        binding_hash: text_at(row, 3).unwrap_or(Vec::new()),
+        left: number_at(row, 4).unwrap_or(0),
+    };
+    let is_accepted = match judge(&flow, binding, visit) {
+        Verdict::Leave => return Ok(None),
+        Verdict::Spend => false,
+        Verdict::Accept => true,
+    };
+    // Whatever comes next, this sign-in can't be used again.
+    database.run(b"DELETE FROM login_flows WHERE state_hash = $1", &[Some(hash)])?;
+    if !is_accepted {
+        return Ok(None);
+    }
+    let (Some(nonce), Some(verifier), Some(return_to)) = (text_at(row, 5), text_at(row, 6), text_at(row, 7)) else {
+        return Ok(None);
+    };
+    Ok(Some(Begun { nonce, verifier, return_to }))
+}
+
+/// At most 200 characters of a name.
+#[partial]
+#[never_panics]
+fn shortened(name: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut count: u32 = 0;
+    for &byte in name {
+        // A byte from 80 to bf goes on with a character.
+        if byte < 0x80 || byte > 0xbf {
+            if count >= 200 {
+                return out;
+            }
+            count = count.saturating_add(1);
+        }
+        out.push(byte);
+    }
+    out
+}
+
+/// Signs a person in who the issuer vouched for. `old` is the token of the session that the browser had.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn enter(
+    state: &State,
+    visit: &Visit,
+    who: &oidc::Identity,
+    old: Option<Vec<u8>>,
+    request_id: &[u8],
+) -> Result<Entry, Trouble> {
+    let mut database = state.pool.take()?;
+    let out = match database.begin() {
+        Ok(()) => enter_with(state, &mut database, visit, who, old, request_id),
+        Err(trouble) => Err(trouble),
+    };
+    state.pool.give(database);
+    out
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn enter_with(
+    state: &State,
+    database: &mut Database,
+    visit: &Visit,
+    who: &oidc::Identity,
+    old: Option<Vec<u8>>,
+    request_id: &[u8],
+) -> Result<Entry, Trouble> {
+    if let Some(app) = &visit.app {
+        match app_is_open(database, app) {
+            Ok(true) => {}
+            Ok(false) => {
+                let known = database.run(
+                    b"SELECT id FROM principals WHERE issuer = $1 AND subject = $2",
+                    &[Some(state.issuer.issuer()), Some(&who.subject)],
+                );
+                database.roll_back();
+                let actor = first_text(known);
+                refuse_entry(database, borrowed(&actor), b"app", app, b"{\"reason\":\"app_disabled\"}", request_id);
+                return Ok(Entry::AppDisabled);
+            }
+            Err(trouble) => {
+                database.roll_back();
+                return Err(trouble);
+            }
+        }
+    }
+    let (person, is_disabled) = match welcome(state, database, who) {
+        Ok(found) => found,
+        Err(trouble) => {
+            database.roll_back();
+            return Err(trouble);
+        }
+    };
+    if is_disabled {
+        database.roll_back();
+        let detail = b"{\"reason\":\"principal_disabled\"}";
+        refuse_entry(database, Some(&person), b"origin", &visit.host, detail, request_id);
+        return Ok(Entry::PersonDisabled);
+    }
+    let made = new_session(database, visit, &person, old, request_id);
+    Ok(Entry::Entered(settled(database, made)?))
+}
+
+#[partial]
+#[never_panics]
+fn first_text(found: Result<Rows, Trouble>) -> Option<Vec<u8>> {
+    let Ok(found) = found else { return None };
+    let Some(row) = found.rows.first() else { return None };
+    text_at(row, 0)
+}
+
+/// Whether the app exists and is switched on. It stays so until the transaction ends.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn app_is_open(database: &mut Database, app: &[u8]) -> Result<bool, Trouble> {
+    let found = database.run(b"SELECT enabled FROM apps WHERE id = $1 FOR SHARE", &[Some(app)])?;
+    match found.rows.first() {
+        Some(row) => return Ok(is_true_at(row, 0)),
+        None => return Ok(false),
+    }
+}
+
+/// Writes down that a sign-in was refused. The refusal stands even if that fails.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn refuse_entry(
+    database: &mut Database,
+    actor: Option<&[u8]>,
+    target_kind: &[u8],
+    target: &[u8],
+    detail: &[u8],
+    request_id: &[u8],
+) {
+    let event = Event {
+        actor,
+        action: b"auth.login",
+        target_kind,
+        target,
+        outcome: b"refused",
+        request_id: Some(request_id),
+        detail,
+    };
+    if record(database, event).is_err() {
+        crate::log::say(b"a refused sign-in is missing in the audit log");
+    }
+}
+
+/// Inserts or updates the person. The answer is their id, and whether an operator disabled them.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn welcome(state: &State, database: &mut Database, who: &oidc::Identity) -> Result<(Vec<u8>, bool), Trouble> {
+    let Some(id) = new_id() else { return Err(Trouble::Failed) };
+    let name = match (&who.name, &who.email) {
+        (Some(name), _) => Some(shortened(name)),
+        (None, Some(email)) => Some(shortened(email)),
+        (None, None) => None,
+    };
+    let is_bootstrap = state.is_bootstrap(state.issuer.issuer(), &who.subject);
+    let is_operator: &[u8] = if is_bootstrap { b"t" } else { b"f" };
+    let found = database.run(
+        b"INSERT INTO principals (id, issuer, subject, display_name, is_operator, last_login_at)
+          VALUES ($1, $2, $3, $4, $5, now())
+          ON CONFLICT (issuer, subject) DO UPDATE
+             SET display_name = EXCLUDED.display_name, last_login_at = now()
+          RETURNING id, (xmax = 0), disabled_at IS NOT NULL",
+        &[
+            Some(&id),
+            Some(state.issuer.issuer()),
+            Some(&who.subject),
+            borrowed(&name),
+            Some(is_operator),
+        ],
+    )?;
+    let Some(row) = found.rows.first() else { return Err(Trouble::Failed) };
+    let Some(person) = text_at(row, 0) else { return Err(Trouble::Failed) };
+    if is_bootstrap && is_true_at(row, 1) {
+        record(database, promotion(&person))?;
+    }
+    Ok((person, is_true_at(row, 2)))
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn new_session(
+    database: &mut Database,
+    visit: &Visit,
+    person: &[u8],
+    old: Option<Vec<u8>>,
+    request_id: &[u8],
+) -> Result<Vec<u8>, Trouble> {
+    if let Some(token) = old {
+        database.run(
+            b"UPDATE sessions SET revoked_at = now() WHERE token_hash = $1 AND host = $2 AND revoked_at IS NULL",
+            &[Some(&hashed(&token)), Some(&visit.host)],
+        )?;
+    }
+    let (Some(id), Some(token), Some(csrf)) = (new_id(), new_token(), new_token()) else {
+        return Err(Trouble::Failed);
+    };
+    database.run(
+        b"INSERT INTO sessions (id, token_hash, principal_id, kind, app_id, host, csrf_token, expires_at)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, now() + make_interval(secs => $8))",
+        &[
+            Some(&id),
+            Some(&hashed(&token)),
+            Some(person),
+            Some(&visit.kind),
+            borrowed(&visit.app),
+            Some(&visit.host),
+            Some(&csrf),
+            Some(SESSION_SECONDS),
+        ],
+    )?;
+    let mut detail = copied(b"{\"kind\":\"");
+    bytetext::append(&mut detail, &visit.kind);
+    bytetext::append(&mut detail, b"\"}");
+    record(
+        database,
+        Event {
+            actor: Some(person),
+            action: b"auth.login",
+            target_kind: b"origin",
+            target: &visit.host,
+            outcome: b"success",
+            request_id: Some(request_id),
+            detail: &detail,
+        },
+    )?;
+    Ok(token)
+}

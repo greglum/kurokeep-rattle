@@ -1,0 +1,342 @@
+//! From the head of a request to its answer. The steps come in the order of the Rust gateway's layers
+//! (`crates/server/src/main.rs:88-152`): the origin, the count of running requests, the session, the paths of the
+//! origin, the API key, the size of the body, and then the route.
+
+use bytetext::{append, copied, same, starts_with};
+use httplink::{Head, values_of};
+use origins::{Admission, Kind, Surface, admits, path_of, surface_of};
+use replies::{Code, Refusal};
+use routes::Found;
+use sessions::{is_change, is_verified};
+
+use crate::people::{Person, person_of};
+use crate::reply::Reply;
+use crate::source::Source;
+use crate::state::{Call, State, new_id, visit_of};
+use crate::table::Handler;
+use crate::{apps, budgets, grants, keys, pages, signin};
+
+/// Answers a request. The reply has everything but what the connection adds.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn answer(state: &State, head: Head, client: &[u8], source: &mut Source<'_>) -> Reply {
+    let request_id = match new_id() {
+        Some(id) => id,
+        None => return Reply::empty(500),
+    };
+    let host = origins::host_of(&values_of(b"host", &head.fields));
+    let found = match host {
+        Some(name) => origins::find(&state.places, &name),
+        None => None,
+    };
+    let Some(found) = found else { return unknown_host(&request_id) };
+    let Some(origin) = state.settings.origins.get(found.index) else { return unknown_host(&request_id) };
+    let kind = origin.kind;
+    let (_, query) = bytetext::cut(&head.target, b'?');
+    let query = match query {
+        Some(text) => copied(text),
+        None => Vec::new(),
+    };
+    let call = Call {
+        method: head.method,
+        path: copied(path_of(&head.target)),
+        query,
+        fields: head.fields,
+        origin: found.index,
+        kind,
+        request_id,
+        client: copied(client),
+    };
+    let trace = traceparent(&call);
+    let mut reply = admitted(state, &call, source);
+    let fields = std::mem::take(&mut reply.fields);
+    reply.fields = replies::secured(kind, state.is_secure(), &state.content_policy, fields);
+    reply.add(b"x-mw-request-id", &call.request_id);
+    if let Some(value) = trace {
+        reply.add(b"traceparent", &value);
+    }
+    reply
+}
+
+/// A host name that no origin has gets nothing but this. (`crates/kernel/src/context.rs:148-160`)
+#[partial]
+#[never_panics]
+pub fn unknown_host(request_id: &[u8]) -> Reply {
+    let fix = b"Use a host name this deployment serves; an operator configures origins.";
+    let message = replies::message_of(Code::UnknownOrigin);
+    let mut reply = Reply::explain(Code::UnknownOrigin, message, Some(fix), request_id);
+    reply.add(b"x-mw-request-id", request_id);
+    reply
+}
+
+/// The value of the field `traceparent`: the caller's trace if there is one, and a new span.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn traceparent(call: &Call) -> Option<Vec<u8>> {
+    let values = values_of(b"traceparent", &call.fields);
+    let parent = match httplink_only(&values) {
+        Some(value) => traces::read_parent(value),
+        None => None,
+    };
+    let Ok(random) = random::array::<24>() else { return None };
+    let digits = hex::encode(&random);
+    let (trace, span) = (bytetext::front(&digits, 32), bytetext::past(&digits, 32));
+    match parent {
+        Some(known) => return Some(traces::traceparent(&known.trace, span, known.is_sampled)),
+        None => return Some(traces::traceparent(trace, span, false)),
+    }
+}
+
+/// The value, if there is exactly one.
+#[partial]
+#[never_panics]
+fn httplink_only(values: &[Vec<u8>]) -> Option<&[u8]> {
+    if values.len() != 1 {
+        return None;
+    }
+    match values.first() {
+        Some(value) => return Some(value),
+        None => return None,
+    }
+}
+
+#[partial]
+#[never_panics]
+fn has_field(call: &Call, name: &[u8]) -> bool {
+    !values_of(name, &call.fields).is_empty()
+}
+
+/// Whether the client speaks a revision of MCP without a handshake.
+#[partial]
+#[never_panics]
+fn is_modern(call: &Call) -> bool {
+    let versions = values_of(b"mcp-protocol-version", &call.fields);
+    replies::is_modern(has_field(call, b"mcp-method"), has_field(call, b"mcp-name"), &versions)
+}
+
+/// A request without credentials that only asks whether the process is alive. One place is kept for it, so that a busy
+/// gateway isn't taken for a dead one.
+#[partial]
+#[never_panics]
+fn is_probe(call: &Call) -> bool {
+    same(&call.method, b"GET")
+        && same(&call.path, b"/healthz")
+        && call.query.is_empty()
+        && !has_field(call, b"cookie")
+        && !has_field(call, b"authorization")
+        && !has_field(call, b"x-api-key")
+}
+
+/// Answers the request if there is room for it.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn admitted(state: &State, call: &Call, source: &mut Source<'_>) -> Reply {
+    if state.work.enter() {
+        let reply = with_session(state, call, source);
+        state.work.leave();
+        return reply;
+    }
+    if is_probe(call) && state.probe.enter() {
+        let reply = with_session(state, call, source);
+        state.probe.leave();
+        return reply;
+    }
+    match surface_of(&call.path) {
+        Some(surface) => {
+            let it = Refusal {
+                status: 503,
+                kind: b"service_unavailable",
+                code: b"overloaded",
+                message: b"The gateway is busy. Retry shortly.",
+            };
+            return Reply::gateway(surface, is_modern(call), it);
+        }
+        None => return Reply::refuse(Code::Overloaded, &call.request_id),
+    }
+}
+
+/// Finds out who asks. Gateway paths have keys and no sessions.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn with_session(state: &State, call: &Call, source: &mut Source<'_>) -> Reply {
+    if surface_of(&call.path).is_some() {
+        return within_origin(state, call, source, &None);
+    }
+    let cookie = signin::session_token(state, call);
+    let takes_tokens = call.kind == Kind::Management
+        && (same(&call.path, b"/api/v1/me") || starts_with(&call.path, b"/api/v1/admin/"));
+    if takes_tokens && has_field(call, b"authorization") {
+        if cookie.is_some() {
+            let message = b"Do not combine cookie and bearer credentials.";
+            return Reply::explain(Code::Unauthenticated, message, None, &call.request_id);
+        }
+        return keys::refuse_operator_token(state, call);
+    }
+    let Some(origin) = state.settings.origins.get(call.origin) else {
+        return Reply::refuse(Code::Internal, &call.request_id);
+    };
+    let person = match cookie {
+        None => None,
+        Some(token) => match person_of(state, &token, &visit_of(origin)) {
+            Ok(person) => person,
+            Err(why) => return signin::trouble(why, call),
+        },
+    };
+    if let Some(known) = &person {
+        let tokens = values_of(b"x-csrf-token", &call.fields);
+        let from = values_of(b"origin", &call.fields);
+        if is_change(&call.method) && !is_verified(&known.token, &tokens, &from, &origin.public_url) {
+            return Reply::refuse(Code::CsrfFailed, &call.request_id);
+        }
+    }
+    within_origin(state, call, source, &person)
+}
+
+/// Refuses the paths that this origin doesn't have, and says what is wrong with a body in the words of the path.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn within_origin(state: &State, call: &Call, source: &mut Source<'_>, person: &Option<Person>) -> Reply {
+    match admits(call.kind, &call.path) {
+        Admission::Served => {}
+        Admission::NoPath => return Reply::refuse(Code::NotFound, &call.request_id),
+        Admission::NoSurface(surface) => {
+            let it =
+                Refusal { status: 404, kind: b"invalid_request_error", code: b"not_found", message: b"Not found." };
+            return Reply::gateway(surface, is_modern(call), it);
+        }
+    }
+    match surface_of(&call.path) {
+        // Every key is refused so far, and that comes before a look at the body or the route.
+        Some(surface) => return keys::refuse_key(state, call, surface, is_modern(call)),
+        None => return routed(state, call, source, person),
+    }
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn routed(state: &State, call: &Call, source: &mut Source<'_>, person: &Option<Person>) -> Reply {
+    let found = routes::find(&state.routes, &call.method, &call.path);
+    let handler = match found {
+        Found::Here(place) => match state.handlers.get(place) {
+            Some(handler) => Some(*handler),
+            None => None,
+        },
+        _ => None,
+    };
+    if handler != Some(Handler::LaterUpload) {
+        if let Some(size) = source.named_size() {
+            if size > state.settings.limits.request_body_bytes {
+                return Reply::text(413, b"length limit exceeded");
+            }
+        }
+    }
+    let Some(handler) = handler else {
+        match found {
+            Found::OtherMethods(place) => return other_methods(state, place),
+            _ => return pages::unknown(state, call),
+        }
+    };
+    match handler {
+        Handler::Health => return Reply::text(200, b"ok"),
+        Handler::Readiness => return pages::readiness(state),
+        Handler::Login => return signin::login(state, call),
+        Handler::Callback => return signin::callback(state, call),
+        Handler::Logout => return signin::logout(state, call, person),
+        Handler::Me => return signin::me(state, call, person),
+        Handler::Apps | Handler::App | Handler::Budget | Handler::Grants => {
+            match operated(state, call, source, person, handler) {
+                Ok(reply) => return reply,
+                Err(reply) => return reply,
+            }
+        }
+        Handler::LaterForOperators => return later(call, person, true),
+        Handler::LaterUpload | Handler::LaterForPeople => return later(call, person, false),
+        Handler::LaterForKeys => return not_here(),
+    }
+}
+
+/// The routes for operators that are built. Whoever is no operator is refused before the path, the query or the body is
+/// looked at.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn operated(
+    state: &State,
+    call: &Call,
+    source: &mut Source<'_>,
+    person: &Option<Person>,
+    handler: Handler,
+) -> Result<Reply, Reply> {
+    let operator = operator_of(call, person)?;
+    let is_post = same(&call.method, b"POST");
+    let is_delete = same(&call.method, b"DELETE");
+    match handler {
+        Handler::Apps if is_post => return apps::create(state, call, operator, source),
+        Handler::Apps => return apps::list(state, call),
+        Handler::App => return apps::update(state, call, operator, source),
+        Handler::Budget if same(&call.method, b"PUT") => return budgets::put(state, call, operator, source),
+        Handler::Budget => return budgets::get(state, call),
+        Handler::Grants if is_post || is_delete => return grants::change(state, call, operator, source, is_post),
+        _ => return Err(not_here()),
+    }
+}
+
+/// The caller, if an operator. (`crates/access/src/session.rs`, `OperatorSession`)
+#[partial]
+#[never_panics]
+fn operator_of<'a>(call: &Call, person: &'a Option<Person>) -> Result<&'a Person, Reply> {
+    let Some(person) = person else { return Err(Reply::refuse(Code::Unauthenticated, &call.request_id)) };
+    if person.is_operator {
+        return Ok(person);
+    }
+    let fix = b"This route needs an operator; ask an operator to make you one.";
+    Err(Reply::explain(Code::Forbidden, replies::message_of(Code::Forbidden), Some(fix), &call.request_id))
+}
+
+/// 405 with the methods that the route has.
+#[partial]
+#[never_panics]
+fn other_methods(state: &State, place: usize) -> Reply {
+    let mut reply = Reply::empty(405);
+    let Some(route) = state.routes.get(place) else { return reply };
+    let mut names: Vec<u8> = Vec::new();
+    for method in &route.methods {
+        if !names.is_empty() {
+            names.push(b',');
+        }
+        append(&mut names, method);
+        if same(method, b"GET") {
+            append(&mut names, b",HEAD");
+        }
+    }
+    reply.add(b"allow", &names);
+    reply
+}
+
+/// A route that the Rust gateway has and this build doesn't. Whoever may not call it gets the same refusal as there,
+/// and everybody else learns that it isn't here.
+#[partial]
+#[never_panics]
+fn later(call: &Call, person: &Option<Person>, is_for_operators: bool) -> Reply {
+    if is_for_operators {
+        if let Err(reply) = operator_of(call, person) {
+            return reply;
+        }
+    } else if person.is_none() {
+        return Reply::refuse(Code::Unauthenticated, &call.request_id);
+    }
+    not_here()
+}
+
+/// The Rust gateway never answers with 501. So nobody can take this for a thing that wasn't found.
+#[partial]
+#[never_panics]
+fn not_here() -> Reply {
+    Reply::plain(501, b"This build does not have this route yet.")
+}

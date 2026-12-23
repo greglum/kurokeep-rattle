@@ -1,0 +1,155 @@
+//! The encoding of forms and queries (`application/x-www-form-urlencoded`).
+
+use bytetext::{append, cut, same, split};
+
+#[total]
+fn is_plain(byte: u8) -> bool
+    ensures { result ≡ specs.is_plain byte }
+{
+    (byte >= 48 && byte <= 57)
+        || (byte >= 65 && byte <= 90)
+        || (byte >= 97 && byte <= 122)
+        || byte == 42
+        || byte == 45
+        || byte == 46
+        || byte == 95
+}
+
+#[total]
+fn digit(value: u8) -> u8
+    requires { value < 16 }
+    ensures { result ≡ specs.digit value }
+{
+    if value < 10 {
+        return 48 + value;
+    }
+    55 + value
+}
+
+#[total]
+fn push_encoded(out: &mut Vec<u8>, byte: u8)
+    ensures { out.new ≡ out.old ++ specs.encoded_byte byte }
+{
+    if is_plain(byte) {
+        out.push(byte);
+        return;
+    }
+    if byte == 32 {
+        out.push(43);
+        return;
+    }
+    out.push(37);
+    out.push(digit(byte / 16));
+    out.push(digit(byte % 16));
+}
+
+/// The text as part of a form: letters, digits and `*-._` as they are, a space as `+`, and any other byte as `%` and
+/// two digits.
+#[total]
+pub fn encoded(text: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.encoded text.now }
+{
+    let mut out = Vec::new();
+    for &byte in text {
+        push_encoded(&mut out, byte);
+    }
+    out
+}
+
+/// The value of a hexadecimal digit in either case.
+#[total]
+fn value_of(byte: u8) -> Option<u8> {
+    if byte >= 48 && byte <= 57 {
+        return Some(byte - 48);
+    }
+    if byte >= 65 && byte <= 70 {
+        return Some(byte - 55);
+    }
+    if byte >= 97 && byte <= 102 {
+        return Some(byte - 87);
+    }
+    None
+}
+
+/// The text that part of a form stands for. A `%` without two digits after it stands for itself.
+#[total]
+pub fn decoded(text: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    // What came of a "%": nothing, the sign, or the sign and one digit.
+    let mut first: Option<Option<(u8, u8)>> = None;
+    for &byte in text {
+        match first {
+            None => {
+                if byte == 37 {
+                    first = Some(None);
+                } else if byte == 43 {
+                    out.push(32);
+                } else {
+                    out.push(byte);
+                }
+            }
+            Some(None) => match value_of(byte) {
+                Some(high) => first = Some(Some((byte, high))),
+                None => {
+                    out.push(37);
+                    if byte != 37 {
+                        out.push(if byte == 43 { 32 } else { byte });
+                        first = None;
+                    }
+                }
+            },
+            Some(Some((sign, high))) => match value_of(byte) {
+                Some(low) => {
+                    out.push((high % 16) * 16 + low % 16);
+                    first = None;
+                }
+                None => {
+                    out.push(37);
+                    out.push(sign);
+                    if byte == 37 {
+                        first = Some(None);
+                    } else {
+                        out.push(if byte == 43 { 32 } else { byte });
+                        first = None;
+                    }
+                }
+            },
+        }
+    }
+    match first {
+        None => {}
+        Some(None) => out.push(37),
+        Some(Some((sign, _))) => {
+            out.push(37);
+            out.push(sign);
+        }
+    }
+    out
+}
+
+/// The values that a query gives to a name, in their order.
+#[total]
+pub fn values(query: &[u8], name: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for pair in split(query, b'&') {
+        let (key, after) = cut(&pair, b'=');
+        if pair.len() > 0 && same(&decoded(key), name) {
+            match after {
+                Some(value) => out.push(decoded(value)),
+                None => out.push(Vec::new()),
+            }
+        }
+    }
+    out
+}
+
+/// Puts `name=value` at the end of a form or of an address.
+#[total]
+pub(crate) fn push_pair(out: &mut Vec<u8>, separator: u8, name: &[u8], value: &[u8])
+    ensures { out.new ≡ out.old ++ specs.pair separator name.now value.now }
+{
+    out.push(separator);
+    append(out, name);
+    out.push(61);
+    append(out, &encoded(value));
+}

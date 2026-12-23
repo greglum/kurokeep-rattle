@@ -1,0 +1,130 @@
+//! Refusals on gateway paths, in the words of each surface.
+
+use bytetext::{copied, same};
+use json::Value;
+use origins::Surface;
+
+use crate::Refusal;
+
+/// The word for a status in an error of the Anthropic surface.
+#[total]
+fn anthropic_kind(status: u16) -> &'static [u8] {
+    match status {
+        401 => return b"authentication_error",
+        403 => return b"permission_error",
+        404 => return b"not_found_error",
+        429 => return b"rate_limit_error",
+        400 => return b"invalid_request_error",
+        409 => return b"invalid_request_error",
+        413 => return b"invalid_request_error",
+        422 => return b"invalid_request_error",
+        408 => return b"timeout_error",
+        503 => return b"overloaded_error",
+        _ => return b"api_error",
+    }
+}
+
+/// The number for a status in an error of the MCP surface, as JSON text.
+#[total]
+fn rpc_code(status: u16) -> &'static [u8] {
+    match status {
+        401 => return b"-32001",
+        403 => return b"-32002",
+        429 => return b"-32003",
+        404 => return b"-32601",
+        _ => return b"-32603",
+    }
+}
+
+#[total]
+fn text(key: &[u8], value: &[u8]) -> (Vec<u8>, Value) {
+    (copied(key), Value::String(copied(value)))
+}
+
+#[total]
+fn object(key: &[u8], members: Vec<(Vec<u8>, Value)>) -> (Vec<u8>, Value) {
+    (copied(key), Value::Object(members))
+}
+
+/// The body of a refusal on a gateway path. A modern MCP client gets no `id`, and an older one gets `null`. `None`: the
+/// answer has no body, which is how a modern MCP client is told of a 403.
+#[total]
+pub fn refusal(surface: Surface, is_modern: bool, it: Refusal<'_>) -> Option<Value> {
+    match surface {
+        Surface::OpenAi => {
+            let mut error: Vec<(Vec<u8>, Value)> = Vec::new();
+            error.push(text(b"code", it.code));
+            error.push(text(b"message", it.message));
+            error.push((copied(b"param"), Value::Null));
+            error.push(text(b"type", it.kind));
+            let mut body: Vec<(Vec<u8>, Value)> = Vec::new();
+            body.push(object(b"error", error));
+            return Some(Value::Object(body));
+        }
+        Surface::Anthropic => {
+            let mut error: Vec<(Vec<u8>, Value)> = Vec::new();
+            error.push(text(b"message", it.message));
+            error.push(text(b"type", anthropic_kind(it.status)));
+            let mut body: Vec<(Vec<u8>, Value)> = Vec::new();
+            body.push(object(b"error", error));
+            body.push(text(b"type", b"error"));
+            return Some(Value::Object(body));
+        }
+        Surface::Mcp => {
+            if is_modern && it.status == 403 {
+                return None;
+            }
+            let mut detail: Vec<(Vec<u8>, Value)> = Vec::new();
+            detail.push(text(b"code", it.code));
+            let mut error: Vec<(Vec<u8>, Value)> = Vec::new();
+            error.push((copied(b"code"), Value::Number(copied(rpc_code(it.status)))));
+            error.push(object(b"data", detail));
+            error.push(text(b"message", it.message));
+            let mut body: Vec<(Vec<u8>, Value)> = Vec::new();
+            body.push(object(b"error", error));
+            if !is_modern {
+                body.push((copied(b"id"), Value::Null));
+            }
+            body.push(text(b"jsonrpc", b"2.0"));
+            return Some(Value::Object(body));
+        }
+    }
+}
+
+/// Whether these revisions of MCP begin with `initialize`.
+#[total]
+fn is_handshake_revision(version: &[u8]) -> bool {
+    same(version, b"2024-11-05")
+        || same(version, b"2025-03-26")
+        || same(version, b"2025-06-18")
+        || same(version, b"2025-11-25")
+}
+
+/// Whether the fields of a request alone show a client of a revision of MCP without a handshake. `has_method` and
+/// `has_name` say whether there is a field `Mcp-Method` or `Mcp-Name`, and `versions` are the values of all fields
+/// `MCP-Protocol-Version`.
+#[total]
+pub fn is_modern(has_method: bool, has_name: bool, versions: &[Vec<u8>]) -> bool {
+    if has_method || has_name {
+        return true;
+    }
+    for version in versions {
+        if !is_handshake_revision(version) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The text of a JSON value. `None` if it holds something that is no JSON, such as a string that isn't UTF-8.
+#[total]
+pub fn printed(value: &Value) -> Option<Vec<u8>>
+    ensures { result ≡ specs.printed value.now }
+{
+    if !json::is_valid(value) {
+        return None;
+    }
+    let mut out = Vec::new();
+    json::print(value, &mut out);
+    Some(out)
+}

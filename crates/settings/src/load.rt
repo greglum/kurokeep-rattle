@@ -1,0 +1,249 @@
+//! From the text of the file to settings that were checked. The checks are those of the Rust gateway's
+//! `crates/kernel/src/config/limits.rs`.
+
+use bytetext::{append, copied, has_byte, lower, same, starts_with};
+use json::Value;
+use origins::Kind;
+
+use crate::checks::{is_bare_origin, is_local_host};
+use crate::fields::{Problem, flag, limit, list, needed, only_known, problem, text};
+use crate::secrets::secret;
+use crate::{Issuer, Limits, Origin, Person, Settings, toml};
+
+const TOP: [&[u8]; 16] = [
+    b"listen", b"database_url", b"artifacts_dir", b"staging_dir", b"console_dir", b"console_base_path",
+    b"connection_secrets_dir", b"origins", b"trusted_proxies", b"oidc", b"dev_insecure_cookies",
+    b"dev_fixture_providers", b"experimental_sqlserver", b"limits", b"bootstrap_operators", b"telemetry",
+];
+const ISSUER: [&[u8]; 6] =
+    [b"issuer", b"client_id", b"client_secret", b"scopes", b"end_session_endpoint", b"groups_claim"];
+const ORIGIN: [&[u8]; 5] = [b"host", b"kind", b"app", b"public_url", b"login"];
+const LIMIT: [&[u8]; 26] = [
+    b"request_body_bytes", b"request_timeout_secs", b"login_starts_burst", b"upload_compressed_bytes",
+    b"upload_unpacked_bytes", b"upload_max_files", b"sql_max_rows", b"sql_max_bytes", b"sql_timeout_ms",
+    b"vector_max_matches", b"model_max_input_chars", b"model_max_output_tokens", b"model_max_items",
+    b"model_timeout_secs", b"model_max_concurrency", b"model_queue_depth", b"resource_pool_max",
+    b"resource_pools_max", b"resource_pool_acquire_secs", b"idempotency_window_secs",
+    b"idempotency_future_skew_secs", b"retention_days", b"retention_batch", b"min_free_disk_bytes",
+    b"shutdown_grace_secs", b"public_egress_budget_bytes",
+];
+
+/// The settings in the text of a file. The error is a sentence for the operator, and never has a secret in it.
+#[partial]
+#[never_panics]
+pub fn load(content: &[u8]) -> Result<Settings, Vec<u8>> {
+    let table = match toml::read(content) {
+        Ok(table) => table,
+        Err(line) => {
+            let mut out = copied(b"the file can't be read. Look at line ");
+            append(&mut out, &bytetext::decimal(line));
+            return Err(out);
+        }
+    };
+    only_known(&table, &TOP)?;
+    refuse_unbuilt(&table)?;
+    let has_insecure_cookies = flag(&table, b"dev_insecure_cookies")?.unwrap_or(false);
+    let origins = origins_of(&table, has_insecure_cookies)?;
+    let Some(oidc) = json::get(&table, b"oidc") else { return Err(problem(b"oidc", b"is missing")) };
+    // The reference has no default for this one, so a file without it works for neither.
+    needed(&table, b"staging_dir")?;
+    Ok(Settings {
+        listen: needed(&table, b"listen")?,
+        database_url: secret(b"database_url", &needed(&table, b"database_url")?)?,
+        artifacts_dir: needed(&table, b"artifacts_dir")?,
+        console_dir: needed(&table, b"console_dir")?,
+        origins,
+        issuer: issuer_of(oidc, has_insecure_cookies)?,
+        has_insecure_cookies,
+        bootstrap_operators: operators_of(&table)?,
+        limits: limits_of(json::get(&table, b"limits"))?,
+    })
+}
+
+/// What the Rust gateway has and this build has not. To ignore such a setting would be worse than to stop.
+#[partial]
+#[never_panics]
+fn refuse_unbuilt(table: &Value) -> Result<(), Problem> {
+    if !list(table, b"trusted_proxies")?.is_empty() {
+        return Err(problem(b"trusted_proxies", b"is not built yet"));
+    }
+    if json::get(table, b"telemetry").is_some() {
+        return Err(problem(b"telemetry", b"is not built yet"));
+    }
+    if let Some(path) = text(table, b"console_base_path")? {
+        if !same(&path, b"/") {
+            return Err(problem(b"console_base_path", b"can only be / so far"));
+        }
+    }
+    Ok(())
+}
+
+#[partial]
+#[never_panics]
+fn kind_of(name: &[u8]) -> Option<Kind> {
+    if same(name, b"management") {
+        return Some(Kind::Management);
+    }
+    if same(name, b"app") {
+        return Some(Kind::App);
+    }
+    if same(name, b"preview") {
+        return Some(Kind::Preview);
+    }
+    None
+}
+
+#[partial]
+#[never_panics]
+fn origin_of(table: &Value, is_insecure: bool) -> Result<Origin, Problem> {
+    only_known(table, &ORIGIN)?;
+    let host = needed(table, b"host")?;
+    let Some(kind) = kind_of(&needed(table, b"kind")?) else {
+        return Err(problem(&host, b"has a kind that is none of management, app and preview"));
+    };
+    let app = text(table, b"app")?;
+    let public_url = needed(table, b"public_url")?;
+    let login = flag(table, b"login")?;
+    if host.is_empty() || !same(&host, &lower(&host)) || has_byte(&host, b':') {
+        return Err(problem(&host, b"must be a host in lower case, without a port"));
+    }
+    if app.is_some() != (kind == Kind::App) {
+        return Err(problem(&host, b"must name an app if it is an app origin, and only then"));
+    }
+    if kind == Kind::Management && login == Some(false) {
+        return Err(problem(&host, b"can't disable login"));
+    }
+    if kind == Kind::Preview && login == Some(true) {
+        return Err(problem(&host, b"can't enable login"));
+    }
+    if is_insecure && !is_local_host(&host) {
+        return Err(problem(b"dev_insecure_cookies", b"is only allowed when every origin is local"));
+    }
+    if !starts_with(&public_url, b"https://") && !(is_insecure && starts_with(&public_url, b"http://")) {
+        return Err(problem(&host, b"must have a public_url with https"));
+    }
+    if !is_bare_origin(&public_url, &host) {
+        return Err(problem(&host, b"must have a public_url of a scheme, the host, and a port if it isn't the usual one"));
+    }
+    let has_login = login.unwrap_or(kind == Kind::Management);
+    Ok(Origin { host, kind, app, public_url, has_login })
+}
+
+/// Whether `host` is below `parent`, as in `a.example.test` and `example.test`.
+#[partial]
+#[never_panics]
+fn is_below(host: &[u8], parent: &[u8]) -> bool {
+    let mut suffix = copied(b".");
+    append(&mut suffix, parent);
+    host.len() > suffix.len() && same(bytetext::past(host, host.len().saturating_sub(suffix.len())), &suffix)
+}
+
+#[partial]
+#[never_panics]
+fn origins_of(table: &Value, is_insecure: bool) -> Result<Vec<Origin>, Problem> {
+    let mut out: Vec<Origin> = Vec::new();
+    let mut managements: u8 = 0;
+    let mut previews: u8 = 0;
+    for item in list(table, b"origins")? {
+        let origin = origin_of(item, is_insecure)?;
+        match origin.kind {
+            Kind::Management => managements = managements.saturating_add(1),
+            Kind::Preview => previews = previews.saturating_add(1),
+            Kind::App => {}
+        }
+        for other in &out {
+            if same(&other.host, &origin.host) {
+                return Err(problem(&origin.host, b"is listed twice"));
+            }
+            if (other.kind == Kind::Preview && is_below(&origin.host, &other.host))
+                || (origin.kind == Kind::Preview && is_below(&other.host, &origin.host))
+            {
+                return Err(problem(&origin.host, b"overlaps with the names of previews"));
+            }
+        }
+        out.push(origin);
+    }
+    if managements != 1 {
+        return Err(problem(b"origins", b"must have exactly one management origin"));
+    }
+    if previews > 1 {
+        return Err(problem(b"origins", b"can have one preview origin at most"));
+    }
+    Ok(out)
+}
+
+#[partial]
+#[never_panics]
+fn issuer_of(table: &Value, is_insecure: bool) -> Result<Issuer, Problem> {
+    only_known(table, &ISSUER)?;
+    if json::get(table, b"groups_claim").is_some() {
+        return Err(problem(b"oidc.groups_claim", b"is not built yet"));
+    }
+    let issuer = needed(table, b"issuer")?;
+    if !starts_with(&issuer, b"https://") && !(is_insecure && starts_with(&issuer, b"http://")) {
+        return Err(problem(b"oidc.issuer", b"must be https"));
+    }
+    let mut scopes = Vec::new();
+    if json::get(table, b"scopes").is_none() {
+        scopes.push(copied(b"openid"));
+        scopes.push(copied(b"email"));
+    }
+    for item in list(table, b"scopes")? {
+        let Value::String(scope) = item else { return Err(problem(b"oidc.scopes", b"must have strings")) };
+        scopes.push(copied(scope));
+    }
+    let client_secret = match text(table, b"client_secret")? {
+        Some(reference) => Some(secret(b"oidc.client_secret", &reference)?),
+        None => None,
+    };
+    Ok(Issuer {
+        issuer,
+        client_id: needed(table, b"client_id")?,
+        client_secret,
+        scopes,
+        end_session_endpoint: text(table, b"end_session_endpoint")?,
+    })
+}
+
+#[partial]
+#[never_panics]
+fn operators_of(table: &Value) -> Result<Vec<Person>, Problem> {
+    let mut out = Vec::new();
+    for item in list(table, b"bootstrap_operators")? {
+        out.push(Person { issuer: needed(item, b"issuer")?, subject: needed(item, b"subject")? });
+    }
+    Ok(out)
+}
+
+#[partial]
+#[never_panics]
+fn limits_of(table: Option<&Value>) -> Result<Limits, Problem> {
+    if let Some(given) = table {
+        let Value::Object(members) = given else { return Err(problem(b"limits", b"must be a table")) };
+        for (key, _) in members {
+            if !same(key, b"model_monthly_cost_micros") && !same(key, b"idempotency_future_skew_secs")
+                && !same(key, b"min_free_disk_bytes")
+            {
+                limit(table, key, 1)?;
+            }
+            let mut is_known = same(key, b"model_monthly_cost_micros");
+            for name in LIMIT {
+                if same(key, name) {
+                    is_known = true;
+                }
+            }
+            if !is_known {
+                return Err(problem(key, b"is no limit"));
+            }
+        }
+    }
+    let request_timeout_secs = limit(table, b"request_timeout_secs", 30)?;
+    if limit(table, b"model_timeout_secs", 25)? >= request_timeout_secs {
+        return Err(problem(b"model_timeout_secs", b"must be below request_timeout_secs"));
+    }
+    Ok(Limits {
+        request_body_bytes: limit(table, b"request_body_bytes", 1048576)?,
+        request_timeout_secs,
+        login_starts_burst: limit(table, b"login_starts_burst", 5)?,
+    })
+}

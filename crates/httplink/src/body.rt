@@ -1,0 +1,88 @@
+//! Which bytes of the input are the body.
+
+use http1::{ChunkedState, ChunkedStep, Framing};
+
+use crate::{Collected, Remaining};
+
+/// How much is to come after the head. `None` if what follows is not HTTP.
+#[total]
+pub fn start_of(framing: Framing) -> Option<Remaining>
+    ensures { result ≡ specs.start_of framing }
+{
+    match framing {
+        Framing::NoBody => return Some(Remaining::Nothing),
+        Framing::Length(size) => {
+            if size == 0 {
+                return Some(Remaining::Nothing);
+            }
+            return Some(Remaining::Exactly(size));
+        }
+        Framing::Chunked => return Some(Remaining::Chunks(ChunkedState::AtChunkLine)),
+        Framing::UntilClose => return Some(Remaining::UntilClose),
+        Framing::Tunnel => return None,
+    }
+}
+
+/// The next step for a body that isn't chunked, if `waiting` bytes wait and at most `room` more are taken. A length that
+/// is over `room` is refused at once, before anything of the body is kept.
+#[total]
+fn plain(remaining: Remaining, waiting: usize, room: usize) -> Collected
+    ensures { result ≡ specs.plain remaining waiting room }
+{
+    match remaining {
+        Remaining::Nothing => return Collected::Done { consumed: 0 },
+        Remaining::Exactly(size) => {
+            if size > room as u64 {
+                return Collected::TooLarge;
+            }
+            if waiting == 0 {
+                return Collected::More;
+            }
+            if waiting as u64 >= size {
+                return Collected::Took { consumed: size as usize, body_bytes: size as usize, next: Remaining::Nothing };
+            }
+            let left = size - waiting as u64;
+            return Collected::Took { consumed: waiting, body_bytes: waiting, next: Remaining::Exactly(left) };
+        }
+        Remaining::UntilClose => {
+            if waiting > room {
+                return Collected::TooLarge;
+            }
+            if waiting == 0 {
+                return Collected::More;
+            }
+            return Collected::Took { consumed: waiting, body_bytes: waiting, next: Remaining::UntilClose };
+        }
+        Remaining::Chunks(_) => return Collected::Bad,
+    }
+}
+
+/// What a step of `http1` through a chunked body means here.
+#[total]
+fn chunked(step: ChunkedStep, room: usize) -> Collected
+    ensures { result ≡ specs.chunked step room }
+{
+    match step {
+        ChunkedStep::NeedMore => return Collected::More,
+        ChunkedStep::BadChunk(_) => return Collected::Bad,
+        ChunkedStep::BadTrailer(_) => return Collected::Bad,
+        ChunkedStep::Advance { consumed, body_bytes, next } => {
+            if body_bytes > room {
+                return Collected::TooLarge;
+            }
+            return Collected::Took { consumed, body_bytes, next: Remaining::Chunks(next) };
+        }
+        ChunkedStep::Finished { trailers: _, consumed } => return Collected::Done { consumed },
+    }
+}
+
+/// The next step through a body. `input` is what waits, and at most `room` more bytes of body are taken.
+#[total]
+pub fn collect(remaining: Remaining, input: &[u8], room: usize, limits: http1::Limits) -> Collected
+    ensures { specs.Collects remaining input.now room limits result }
+{
+    if let Remaining::Chunks(state) = remaining {
+        return chunked(http1::decode_chunk_step(state, input, limits), room);
+    }
+    plain(remaining, input.len(), room)
+}

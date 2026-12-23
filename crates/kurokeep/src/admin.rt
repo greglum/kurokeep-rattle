@@ -1,0 +1,235 @@
+//! What the routes for operators have in common: their bodies, their paths, and the audit of what they refuse. The
+//! rules for bodies are those of the Rust gateway's `crates/kernel/src/extract.rs`.
+
+use bytetext::{copied, same};
+use httplink::Failure;
+use json::Value;
+use replies::Code;
+
+use crate::people::{Event, Person, record};
+use crate::reply::Reply;
+use crate::source::{Source, is_json};
+use crate::state::{Call, State};
+
+/// The depth is that of the Rust gateway's JSON library. The size has a limit of its own already.
+const LIMITS: json::Limits = json::Limits { max_size: 1073741824, max_depth: 128 };
+
+/// 422 with a message.
+#[partial]
+#[never_panics]
+pub fn invalid(call: &Call, message: &[u8]) -> Reply {
+    Reply::explain(Code::ValidationFailed, message, None, &call.request_id)
+}
+
+/// The body doesn't say what is wrong with it, since that could repeat what the client sent.
+#[partial]
+#[never_panics]
+pub fn bad_body(call: &Call) -> Reply {
+    invalid(call, b"The JSON body is invalid.")
+}
+
+/// The body as a JSON object that has only these members, each at most once.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn object(state: &State, call: &Call, source: &mut Source<'_>, names: &[&[u8]]) -> Result<Value, Reply> {
+    if !is_json(&call.fields) {
+        return Err(bad_body(call));
+    }
+    let content = match source.read(state.settings.limits.request_body_bytes) {
+        Ok(content) => content,
+        Err(Failure::TimedOut) => return Err(Reply::empty(408)),
+        Err(_) => return Err(bad_body(call)),
+    };
+    let Ok(value) = json::parse(&content, LIMITS) else { return Err(bad_body(call)) };
+    if !has_only(&value, names) {
+        return Err(bad_body(call));
+    }
+    Ok(value)
+}
+
+#[partial]
+#[never_panics]
+fn has_only(value: &Value, names: &[&[u8]]) -> bool {
+    let Value::Object(members) = value else { return false };
+    let mut known: usize = 0;
+    for name in names {
+        let mut count: usize = 0;
+        for member in members {
+            if same(&member.0, name) {
+                count = count.saturating_add(1);
+            }
+        }
+        if count > 1 {
+            return false;
+        }
+        known = known.saturating_add(count);
+    }
+    known == members.len()
+}
+
+/// A text that has to be there. `None`: the body is invalid. So it is with the functions below.
+#[partial]
+#[never_panics]
+pub fn text(value: &Value, name: &[u8]) -> Option<Vec<u8>> {
+    match json::get(value, name) {
+        Some(Value::String(it)) => return Some(copied(it)),
+        _ => return None,
+    }
+}
+
+/// A text that may be missing or null.
+#[partial]
+#[never_panics]
+pub fn maybe_text(value: &Value, name: &[u8]) -> Option<Option<Vec<u8>>> {
+    match json::get(value, name) {
+        None | Some(Value::Null) => return Some(None),
+        Some(Value::String(it)) => return Some(Some(copied(it))),
+        _ => return None,
+    }
+}
+
+#[partial]
+#[never_panics]
+pub fn maybe_flag(value: &Value, name: &[u8]) -> Option<Option<bool>> {
+    match json::get(value, name) {
+        None | Some(Value::Null) => return Some(None),
+        Some(Value::Bool(it)) => return Some(Some(*it)),
+        _ => return None,
+    }
+}
+
+/// `true` or `false`, or `usual` if it is missing. Null is invalid here.
+#[partial]
+#[never_panics]
+pub fn flag(value: &Value, name: &[u8], usual: bool) -> Option<bool> {
+    match json::get(value, name) {
+        None => return Some(usual),
+        Some(Value::Bool(it)) => return Some(*it),
+        _ => return None,
+    }
+}
+
+/// How the database reads a flag.
+#[partial]
+#[never_panics]
+pub fn flag_text(flag: bool) -> &'static [u8] {
+    if flag {
+        return b"t";
+    }
+    b"f"
+}
+
+/// JSON as text, for a column of the database.
+#[partial]
+#[never_panics]
+pub fn printed(value: &Value) -> Vec<u8> {
+    match replies::printed(value) {
+        Some(it) => return it,
+        None => return copied(b"{}"),
+    }
+}
+
+/// JSON that the database made.
+#[partial]
+#[never_panics]
+pub fn parsed(text: &[u8]) -> Option<Value> {
+    match json::parse(text, LIMITS) {
+        Ok(value) => return Some(value),
+        Err(_) => return None,
+    }
+}
+
+#[partial]
+#[never_panics]
+pub fn member(name: &[u8], value: Value) -> (Vec<u8>, Value) {
+    (copied(name), value)
+}
+
+#[partial]
+#[never_panics]
+pub fn text_member(name: &[u8], value: &[u8]) -> (Vec<u8>, Value) {
+    (copied(name), Value::String(copied(value)))
+}
+
+/// One piece of the path, without its escapes. `/a/b` has the pieces "", "a" and "b".
+#[partial]
+#[never_panics]
+pub fn piece(call: &Call, place: usize) -> Result<Vec<u8>, Reply> {
+    let pieces = bytetext::split(&call.path, b'/');
+    let Some(raw) = pieces.get(place) else { return Err(invalid(call, b"The path is invalid.")) };
+    let plain = match crate::database::plain(raw) {
+        Some(it) => it,
+        None => copied(raw),
+    };
+    if !utf8::validate(&plain) {
+        return Err(invalid(call, b"The path is invalid."));
+    }
+    Ok(plain)
+}
+
+/// The size of a list's page: what the query asks for, from 1 to 200, or 50. (`crates/kernel/src/extract.rs:51-54`)
+#[partial]
+#[never_panics]
+pub fn page_size(call: &Call) -> Result<u64, Reply> {
+    let Some(asked) = crate::signin::asked(call, b"limit")? else { return Ok(50) };
+    let is_below = bytetext::starts_with(&asked, b"-");
+    let digits = if is_below { bytetext::past(&asked, 1) } else { &asked };
+    if !bytetext::is_digits(digits) || digits.len() > 18 {
+        return Err(invalid(call, b"The query string is invalid."));
+    }
+    if is_below {
+        return Ok(1);
+    }
+    let mut size: u64 = 0;
+    for &digit in digits {
+        size = size.saturating_mul(10).saturating_add(digit.saturating_sub(b'0') as u64);
+    }
+    Ok(size.max(1).min(200))
+}
+
+/// What an operator did, or tried to do, to one thing.
+#[derive(Copy, Clone)]
+pub struct Deed<'a> {
+    pub action: &'a [u8],
+    pub target_kind: &'a [u8],
+    pub target: &'a [u8],
+}
+
+/// The line of the audit log for something that was done.
+#[partial]
+#[never_panics]
+pub fn done<'a>(call: &'a Call, person: &'a Person, deed: Deed<'a>, detail: &'a [u8]) -> Event<'a> {
+    Event {
+        actor: Some(&person.id),
+        action: deed.action,
+        target_kind: deed.target_kind,
+        target: deed.target,
+        outcome: b"success",
+        request_id: Some(&call.request_id),
+        detail,
+    }
+}
+
+/// Writes down that something was refused. The refusal stands even if that fails. (`crates/kernel/src/audit.rs`)
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn note_refusal(state: &State, call: &Call, person: &Person, deed: Deed<'_>, why: &[u8]) {
+    let mut members = Vec::new();
+    members.push(text_member(b"reason", why));
+    let detail = printed(&Value::Object(members));
+    let mut event = done(call, person, deed, &detail);
+    event.outcome = b"refused";
+    let written = match state.pool.take() {
+        Ok(mut database) => {
+            let out = record(&mut database, event);
+            state.pool.give(database);
+            out
+        }
+        Err(trouble) => Err(trouble),
+    };
+    if written.is_err() {
+        crate::log::say_both(b"missing in the audit log: a refused ", deed.action);
+    }
+}

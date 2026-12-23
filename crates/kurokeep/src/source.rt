@@ -1,0 +1,125 @@
+//! The body of a request, which stays on the connection until a handler asks for it. So nothing of a body is kept for a
+//! client that may not send one.
+
+use std::time::Duration;
+
+use bytetext::{copied, lower, same, trim};
+use http1::{Framing, Limits};
+use httplink::{Failure, Inflow, TcpLink, Transport, read_body, values_of};
+
+/// The Rust gateway gives a request 30 seconds. (`crates/server/src/main.rs`, its timeout layer)
+const BODY_TIME: Duration = Duration::from_secs(30);
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+#[total]
+enum Progress {
+    Untouched,
+    /// The next bytes on the connection belong to the next request.
+    Whole,
+    Broken,
+}
+
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub struct Source<'a> {
+    link: &'a mut TcpLink,
+    inflow: &'a mut Inflow,
+    framing: Framing,
+    limits: Limits,
+    /// Whether the client waits for a word before it sends the body.
+    is_waiting: bool,
+    progress: Progress,
+}
+
+/// Whether the field `Expect` asks for an answer before the body. (RFC 9110, section 10.1.1)
+#[partial]
+#[never_panics]
+fn expects_word(fields: &[(Vec<u8>, Vec<u8>)]) -> bool {
+    for value in values_of(b"expect", fields) {
+        if same(&lower(trim(&value)), b"100-continue") {
+            return true;
+        }
+    }
+    false
+}
+
+impl<'a> Source<'a> {
+    #[partial]
+    #[never_panics]
+    pub fn new(
+        link: &'a mut TcpLink,
+        inflow: &'a mut Inflow,
+        framing: Framing,
+        limits: Limits,
+        fields: &[(Vec<u8>, Vec<u8>)],
+    ) -> Source<'a> {
+        Source { link, inflow, framing, limits, is_waiting: expects_word(fields), progress: Progress::Untouched }
+    }
+
+    /// The size that the head names.
+    #[partial]
+    #[never_panics]
+    pub fn named_size(&self) -> Option<u64> {
+        match self.framing {
+            Framing::Length(size) => return Some(size),
+            _ => return None,
+        }
+    }
+
+    /// The whole body, if it has at most `most` bytes. This works once.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn read(&mut self, most: u64) -> Result<Vec<u8>, Failure> {
+        if self.progress != Progress::Untouched {
+            return Err(Failure::Malformed);
+        }
+        self.progress = Progress::Broken;
+        if self.is_waiting {
+            self.link.write(b"HTTP/1.1 100 Continue\r\n\r\n", BODY_TIME)?;
+        }
+        let body = read_body(self.link, self.inflow, self.framing, most as usize, self.limits, BODY_TIME)?;
+        self.progress = Progress::Whole;
+        Ok(body)
+    }
+
+    /// Whether the connection can go on, once a body that nobody read is out of the way. `most` is how long that one may
+    /// be.
+    #[partial]
+    #[never_panics]
+    pub fn can_go_on(&self, most: u64) -> bool {
+        match self.progress {
+            Progress::Whole => return true,
+            Progress::Broken => return false,
+            Progress::Untouched => {}
+        }
+        match self.framing {
+            Framing::NoBody => return true,
+            Framing::Length(size) => return size <= most && !self.is_waiting,
+            _ => return false,
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    pub fn is_untouched(&self) -> bool {
+        self.progress == Progress::Untouched
+    }
+}
+
+/// Whether the body is said to be JSON: `application/json`, or another type of `application/` that ends in `+json`.
+#[partial]
+#[never_panics]
+pub fn is_json(fields: &[(Vec<u8>, Vec<u8>)]) -> bool {
+    let values = values_of(b"content-type", fields);
+    let Some(value) = values.first() else { return false };
+    let (essence, _) = bytetext::cut(value, b';');
+    let kind = copied(trim(&lower(essence)));
+    if same(&kind, b"application/json") {
+        return true;
+    }
+    bytetext::starts_with(&kind, b"application/")
+        && kind.len() > 17
+        && same(bytetext::past(&kind, kind.len().saturating_sub(5)), b"+json")
+}

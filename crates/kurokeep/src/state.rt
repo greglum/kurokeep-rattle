@@ -1,0 +1,142 @@
+//! What all requests share.
+
+use bytetext::{copied, same};
+use origins::{Kind, Place};
+use routes::Route;
+use sessions::Visit;
+use settings::{Origin, Settings};
+
+use crate::database::Pool;
+use crate::gate::Gate;
+use crate::limiter::Limiter;
+use crate::table::Handler;
+
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub struct State {
+    pub settings: Settings,
+    /// The names of the settings' origins, in the same order.
+    pub places: Vec<Place>,
+    pub routes: Vec<Route>,
+    pub handlers: Vec<Handler>,
+    /// The console's content policy.
+    pub content_policy: Vec<u8>,
+    pub issuer: oidc::Client,
+    pub pool: Pool,
+    /// The requests that are being answered, and the place that is kept for a health check.
+    pub work: Gate,
+    pub probe: Gate,
+    /// Sign-in routes, sign-ins that are begun, and operator tokens that were refused, for each client.
+    pub sign_ins: Limiter,
+    pub sign_in_starts: Limiter,
+    pub bad_tokens: Limiter,
+}
+
+impl State {
+    /// Whether browsers reach the deployment over TLS, so that a cookie may say `Secure`.
+    #[partial]
+    #[never_panics]
+    pub fn is_secure(&self) -> bool {
+        !self.settings.has_insecure_cookies
+    }
+
+    /// A cookie's name. Browsers take the prefix `__Host-` only over TLS.
+    #[partial]
+    #[never_panics]
+    pub fn cookie_name(&self, name: &'static [u8]) -> Vec<u8> {
+        if self.is_secure() {
+            let mut out = copied(b"__Host-");
+            bytetext::append(&mut out, name);
+            return out;
+        }
+        copied(name)
+    }
+
+    /// The people that the settings make operators.
+    #[partial]
+    #[never_panics]
+    pub fn is_bootstrap(&self, issuer: &[u8], subject: &[u8]) -> bool {
+        for person in &self.settings.bootstrap_operators {
+            if same(&without_slashes(&person.issuer), issuer) && same(&person.subject, subject) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// One request, once its origin is known.
+#[derive(Drop)]
+pub struct Call {
+    pub method: Vec<u8>,
+    pub path: Vec<u8>,
+    pub query: Vec<u8>,
+    pub fields: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The origin's place in the settings.
+    pub origin: usize,
+    pub kind: Kind,
+    pub request_id: Vec<u8>,
+    /// Whom the limits count this request for.
+    pub client: Vec<u8>,
+}
+
+/// The kind as the database has it.
+#[partial]
+#[never_panics]
+pub fn kind_name(kind: Kind) -> &'static [u8] {
+    match kind {
+        Kind::Management => return b"management",
+        Kind::App => return b"app",
+        Kind::Preview => return b"preview",
+    }
+}
+
+#[partial]
+#[never_panics]
+pub fn visit_of(origin: &Origin) -> Visit {
+    let app = match &origin.app {
+        Some(name) => Some(copied(name)),
+        None => None,
+    };
+    Visit { host: copied(&origin.host), kind: copied(kind_name(origin.kind)), app }
+}
+
+#[partial]
+#[never_panics]
+pub fn without_slashes(text: &[u8]) -> Vec<u8> {
+    let mut out = copied(text);
+    while out.last() == Some(&b'/') {
+        out.pop();
+    }
+    out
+}
+
+/// The SHA-256 of a text, in hexadecimal digits. The database has only this of a token.
+#[partial]
+#[never_panics]
+pub fn hashed(text: &[u8]) -> Vec<u8> {
+    hex::encode(&sha256::digest(text))
+}
+
+/// A new token: 32 random bytes in base64 for addresses. `None` if the system gives no random bytes.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn new_token() -> Option<Vec<u8>> {
+    match random::array::<32>() {
+        Ok(bytes) => return Some(base64::encode_url_nopad(&bytes)),
+        Err(_) => return None,
+    }
+}
+
+/// A new id for a row or a request.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn new_id() -> Option<Vec<u8>> {
+    let Ok(bytes) = random::array::<10>() else { return None };
+    let Ok(since) = std::time::UNIX_EPOCH.try_elapsed() else { return None };
+    let millis = since.as_secs().saturating_mul(1000).saturating_add((since.subsec_nanos() / 1000000) as u64);
+    Some(traces::request_id(millis, bytes))
+}

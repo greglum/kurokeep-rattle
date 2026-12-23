@@ -1,0 +1,223 @@
+//! What the database has of people, their sessions and what they did. Each statement does what the one
+//! in the Rust gateway does. The crate `sessions` decides what a row is worth.
+
+use bytetext::copied;
+use sessions::{Session, Visit, is_live};
+
+use crate::database::{Database, Trouble, is_true_at, number_at, text_at};
+use crate::state::{State, hashed};
+
+/// Whoever is signed in, and the session.
+#[derive(Drop)]
+pub struct Person {
+    pub session: Vec<u8>,
+    pub token: Vec<u8>,
+    pub kind: Vec<u8>,
+    pub id: Vec<u8>,
+    pub issuer: Vec<u8>,
+    pub subject: Vec<u8>,
+    pub name: Option<Vec<u8>>,
+    pub is_operator: bool,
+}
+
+/// One line of the audit log.
+#[derive(Copy, Clone)]
+pub struct Event<'a> {
+    pub actor: Option<&'a [u8]>,
+    pub action: &'a [u8],
+    pub target_kind: &'a [u8],
+    pub target: &'a [u8],
+    pub outcome: &'a [u8],
+    pub request_id: Option<&'a [u8]>,
+    /// A JSON object.
+    pub detail: &'a [u8],
+}
+
+#[partial]
+#[never_panics]
+pub fn borrowed(text: &Option<Vec<u8>>) -> Option<&[u8]> {
+    match text {
+        Some(it) => return Some(it),
+        None => return None,
+    }
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn record(database: &mut Database, event: Event<'_>) -> Result<(), Trouble> {
+    database.run(
+        b"INSERT INTO audit_events (actor_principal, action, target_kind, target_id, outcome, request_id, detail)
+          VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        &[
+            event.actor,
+            Some(event.action),
+            Some(event.target_kind),
+            Some(event.target),
+            Some(event.outcome),
+            event.request_id,
+            Some(event.detail),
+        ],
+    )?;
+    Ok(())
+}
+
+/// The session that a cookie's token names, if this request may use it.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn person_of(state: &State, token: &[u8], visit: &Visit) -> Result<Option<Person>, Trouble> {
+    let hash = hashed(token);
+    let found = state.pool.run(
+        b"SELECT s.id, s.host, s.kind, s.app_id, s.revoked_at IS NOT NULL,
+                 greatest(0, ceil(extract(epoch FROM s.expires_at - now()) * 1000000))::bigint,
+                 p.disabled_at IS NOT NULL, s.csrf_token, p.id, p.issuer, p.subject, p.display_name, p.is_operator,
+                 s.last_seen_at < now() - interval '60 seconds'
+            FROM sessions s JOIN principals p ON p.id = s.principal_id
+           WHERE s.token_hash = $1",
+        &[Some(&hash)],
+    )?;
+    let Some(row) = found.rows.first() else { return Ok(None) };
+    let session = Session {
+        host: text_at(row, 1).unwrap_or(Vec::new()),
+        kind: text_at(row, 2).unwrap_or(Vec::new()),
+        app: text_at(row, 3),
+        is_revoked: is_true_at(row, 4),
+        left: number_at(row, 5).unwrap_or(0),
+        is_principal_disabled: is_true_at(row, 6),
+    };
+    if !is_live(&session, visit) {
+        return Ok(None);
+    }
+    let person = Person {
+        session: text_at(row, 0).unwrap_or(Vec::new()),
+        token: text_at(row, 7).unwrap_or(Vec::new()),
+        kind: copied(&session.kind),
+        id: text_at(row, 8).unwrap_or(Vec::new()),
+        issuer: text_at(row, 9).unwrap_or(Vec::new()),
+        subject: text_at(row, 10).unwrap_or(Vec::new()),
+        name: text_at(row, 11),
+        is_operator: is_true_at(row, 12),
+    };
+    if is_true_at(row, 13) {
+        // Only for the list of sessions, so the request goes on without it.
+        let _ = state.pool.run(b"UPDATE sessions SET last_seen_at = now() WHERE id = $1", &[Some(&person.session)]);
+    }
+    Ok(Some(person))
+}
+
+/// Ends a transaction: with its changes if the result is good, and without them if not.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn settled<T: Drop>(database: &mut Database, result: Result<T, Trouble>) -> Result<T, Trouble> {
+    match result {
+        Ok(value) => match database.commit() {
+            Ok(()) => return Ok(value),
+            Err(trouble) => {
+                database.roll_back();
+                return Err(trouble);
+            }
+        },
+        Err(trouble) => {
+            database.roll_back();
+            return Err(trouble);
+        }
+    }
+}
+
+#[partial]
+#[never_panics]
+pub fn promotion<'a>(person: &'a [u8]) -> Event<'a> {
+    Event {
+        actor: None,
+        action: b"principal.bootstrap_operator",
+        target_kind: b"principal",
+        target: person,
+        outcome: b"success",
+        request_id: None,
+        detail: b"{\"source\":\"config\"}",
+    }
+}
+
+/// Ends the session, so that its cookie is worth nothing.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn leave(state: &State, person: &Person, request_id: &[u8]) -> Result<(), Trouble> {
+    let mut database = state.pool.take()?;
+    let out = match database.begin() {
+        Ok(()) => {
+            let done = leave_with(&mut database, person, request_id);
+            settled(&mut database, done)
+        }
+        Err(trouble) => Err(trouble),
+    };
+    state.pool.give(database);
+    out
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn leave_with(database: &mut Database, person: &Person, request_id: &[u8]) -> Result<(), Trouble> {
+    database.run(
+        b"UPDATE sessions SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL",
+        &[Some(&person.session)],
+    )?;
+    record(
+        database,
+        Event {
+            actor: Some(&person.id),
+            action: b"auth.logout",
+            target_kind: b"session",
+            target: &person.session,
+            outcome: b"success",
+            request_id: Some(request_id),
+            detail: b"{}",
+        },
+    )
+}
+
+/// The apps that the person publishes.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn published_by(state: &State, person: &[u8]) -> Result<Vec<Vec<u8>>, Trouble> {
+    let found =
+        state.pool.run(b"SELECT app_id FROM app_publishers WHERE principal_id = $1 ORDER BY app_id", &[Some(person)])?;
+    let mut out = Vec::new();
+    for row in &found.rows {
+        if let Some(app) = text_at(row, 0) {
+            out.push(app);
+        }
+    }
+    Ok(out)
+}
+
+/// Makes the people of the settings operators if they are known already. The others become operators when they sign in.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn promote(database: &mut Database, people: &[settings::Person]) -> Result<(), Trouble> {
+    for person in people {
+        let issuer = crate::state::without_slashes(&person.issuer);
+        database.begin()?;
+        let done = promote_one(database, &issuer, &person.subject);
+        settled(database, done)?;
+    }
+    Ok(())
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn promote_one(database: &mut Database, issuer: &[u8], subject: &[u8]) -> Result<(), Trouble> {
+    let found = database.run(
+        b"UPDATE principals SET is_operator = true WHERE issuer = $1 AND subject = $2 AND NOT is_operator RETURNING id",
+        &[Some(issuer), Some(subject)],
+    )?;
+    let Some(row) = found.rows.first() else { return Ok(()) };
+    let Some(id) = text_at(row, 0) else { return Err(Trouble::Failed) };
+    record(database, promotion(&id))
+}

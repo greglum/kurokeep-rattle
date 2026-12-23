@@ -1,0 +1,112 @@
+//! A TCP stream as a transport. Nothing here is proved but that it has no undefined behavior and doesn't panic.
+
+use std::io::{Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::time::Duration;
+
+use bytetext::{copied, front, past};
+
+use crate::clock::Deadline;
+use crate::endings::{connect_failure, read_hitch, write_failure};
+use crate::{Failure, Hitch, Received, Transport};
+
+/// A TCP connection.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub struct TcpLink {
+    stream: TcpStream,
+}
+
+impl TcpLink {
+    /// Takes over a stream that was accepted.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn new(stream: TcpStream) -> TcpLink {
+        // Without it, small messages may wait for each other. That is slow, and nothing worse.
+        let _ = stream.set_nodelay(true);
+        TcpLink { stream }
+    }
+
+    /// Connects to the first address that answers. To look up the name takes its own time, which `timeout` doesn't cut
+    /// short.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn connect(address: &str, timeout: Duration) -> Result<TcpLink, Failure> {
+        let deadline = Deadline::new(timeout)?;
+        let Ok(found) = address.to_socket_addrs() else {
+            return Err(Failure::NotConnected);
+        };
+        let mut places: Vec<SocketAddr> = Vec::new();
+        for place in found {
+            places.push(place);
+        }
+        let mut last = Failure::NotConnected;
+        for place in places {
+            match TcpStream::connect_timeout(&place, deadline.left()?) {
+                Ok(stream) => return Ok(TcpLink::new(stream)),
+                Err(error) => last = connect_failure(error.kind()),
+            }
+        }
+        Err(last)
+    }
+}
+
+impl Transport for TcpLink {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn read(&mut self, timeout: Duration) -> Result<Received, Failure> {
+        let deadline = Deadline::new(timeout)?;
+        let mut chunk = [0u8; 16384];
+        loop {
+            if self.stream.set_read_timeout(Some(deadline.left()?)).is_err() {
+                return Err(Failure::TimeoutRefused);
+            }
+            match self.stream.read(&mut chunk) {
+                Ok(0) => return Ok(Received::Closed),
+                Ok(count) => return Ok(Received::Content(copied(front(&chunk, count)))),
+                Err(error) => match read_hitch(error.kind()) {
+                    Hitch::Retry => {}
+                    Hitch::EndOfStream => return Ok(Received::Closed),
+                    Hitch::Broken(failure) => return Err(failure),
+                },
+            }
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn write(&mut self, content: &[u8], timeout: Duration) -> Result<(), Failure> {
+        let deadline = Deadline::new(timeout)?;
+        let mut rest = content;
+        while rest.len() > 0 {
+            if self.stream.set_write_timeout(Some(deadline.left()?)).is_err() {
+                return Err(Failure::TimeoutRefused);
+            }
+            match self.stream.write(rest) {
+                Ok(0) => return Err(Failure::WriteFailed),
+                Ok(count) => rest = past(rest, count),
+                Err(error) => {
+                    if let Some(failure) = write_failure(error.kind()) {
+                        return Err(failure);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn close(&mut self, _timeout: Duration) -> Result<(), Failure> {
+        match self.stream.shutdown(Shutdown::Write) {
+            Ok(()) => return Ok(()),
+            Err(_) => return Err(Failure::WriteFailed),
+        }
+    }
+}

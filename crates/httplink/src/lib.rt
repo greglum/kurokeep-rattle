@@ -1,0 +1,125 @@
+//! HTTP/1.1 messages over a transport that is already connected. The crate `http1` decides everything about the syntax.
+//! This one moves bytes, looks at the clock, and keeps to the limits.
+//!
+//! What an error means, how long to wait and how a body is put together are decided by total functions, each proved
+//! equal to its definition in `specs/`. The sockets and the clock are used in `tcp`, `serve` and `ask`, which are not
+//! proved.
+
+#![targets("x86_64-linux")]
+
+mod ask;
+mod body;
+mod clock;
+mod endings;
+mod fields;
+mod persistence;
+mod serve;
+mod tcp;
+mod writing;
+
+pub use ask::{Answer, ask};
+pub use body::{collect, start_of};
+pub use clock::{Deadline, is_usable, time_left};
+pub use endings::{connect_failure, read_hitch, write_failure};
+pub use fields::{only, owned, piece, target_range, values_of};
+pub use persistence::keeps_open;
+pub use serve::{Arrival, Head, Inflow, finish, next_request, read_body};
+pub use tcp::TcpLink;
+pub use writing::{head, is_name, is_value};
+
+use std::time::Duration;
+
+use http1::ChunkedState;
+
+/// Why a call didn't do what it was asked.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Failure {
+    /// The timeout is nothing, which the system would take for no timeout at all.
+    ZeroTimeout,
+    /// The clock can't be read.
+    NoClock,
+    /// No connection was made.
+    NotConnected,
+    /// The system refused to set a timeout.
+    TimeoutRefused,
+    /// The time was over while more was awaited.
+    TimedOut,
+    /// The time was over before all bytes were sent.
+    Stalled,
+    ReadFailed,
+    WriteFailed,
+    /// The other side ended the stream in the middle of a message.
+    CutShort,
+    /// What came is not HTTP/1.1 as `http1` reads it.
+    Malformed,
+    /// The body is longer than the caller takes.
+    TooLarge,
+}
+
+/// What a transport gives when it is read.
+#[derive(Drop)]
+pub enum Received {
+    /// At least one byte.
+    Content(Vec<u8>),
+    /// Nothing more will come, and nothing was cut off.
+    Closed,
+}
+
+/// Something that is connected: a TCP stream, or later a TLS session. Each call has its own time, which is never
+/// nothing. An implementation says of each method that it doesn't panic.
+pub trait Transport {
+    /// Some bytes, as soon as there are any.
+    #[unconfined]
+    fn read(&mut self, timeout: Duration) -> Result<Received, Failure>;
+
+    /// Sends all the bytes, or fails. After a failure nothing more may be sent.
+    #[unconfined]
+    fn write(&mut self, content: &[u8], timeout: Duration) -> Result<(), Failure>;
+
+    /// Says that nothing more will be sent. Reading goes on.
+    #[unconfined]
+    fn close(&mut self, timeout: Duration) -> Result<(), Failure>;
+}
+
+/// How much of a body is still to come.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Remaining {
+    Nothing,
+    /// This many bytes, and at least one.
+    Exactly(u64),
+    Chunks(ChunkedState),
+    /// Whatever comes until the stream ends.
+    UntilClose,
+}
+
+/// What an error of a read means.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Hitch {
+    /// Do it again.
+    Retry,
+    /// The stream ended.
+    EndOfStream,
+    Broken(Failure),
+}
+
+/// What to do with the bytes that wait.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Collected {
+    /// Wait for more bytes. If none can come, the body was cut short.
+    More,
+    /// The first `body_bytes` bytes that wait are body. Drop the first `consumed`, and go on with `next`.
+    Took {
+        consumed: usize,
+        body_bytes: usize,
+        next: Remaining,
+    },
+    /// The body is complete once the first `consumed` bytes are dropped.
+    Done { consumed: usize },
+    /// The body is longer than there is room for.
+    TooLarge,
+    /// This is no chunked body.
+    Bad,
+}
+
+#[cfg(test)]
+mod tests;

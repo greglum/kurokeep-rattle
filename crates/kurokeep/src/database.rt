@@ -1,0 +1,395 @@
+//! Connections to PostgreSQL. Each has one user at a time, and one that failed is not used again.
+
+use std::mem::ManuallyDrop;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use bytetext::{append, copied, cut, past, starts_with};
+use pgclient::{BatchBuilder, Connection, End, Event};
+
+use crate::gate::Gate;
+
+/// As in the Rust gateway: `crates/kernel/src/lib.rs`, the options of its pool.
+const MOST_CONNECTIONS: usize = 16;
+const LOGIN_TIME: Duration = Duration::from_secs(5);
+const CLOSE_TIME: Duration = Duration::from_secs(1);
+/// A little more than the server's own limit for a statement, so that its error arrives.
+const CALL_TIME: Duration = Duration::from_secs(125);
+/// How long to wait for a connection that others use: 500 naps.
+const NAP: Duration = Duration::from_millis(10);
+const MOST_NAPS: u32 = 500;
+const MOST_ANSWER: pgclient::Budget = pgclient::Budget { messages: 100000, bytes: 16777216 };
+
+/// Why a statement has no result.
+#[derive(Copy, Clone, PartialEq, Eq)]
+#[total]
+pub enum Trouble {
+    /// There is no connection to use.
+    Unavailable,
+    /// The server refused the statement, or the connection broke.
+    Failed,
+    /// The statement names a row of another table that isn't there: SQLSTATE 23503.
+    NoSuchRow,
+}
+
+/// Where the database is, and who asks.
+#[derive(Drop)]
+pub struct Account {
+    /// `host:port`
+    pub address: Vec<u8>,
+    pub user: Vec<u8>,
+    pub password: Vec<u8>,
+    pub database: Vec<u8>,
+}
+
+/// The rows of a result, and how many rows the statement read or changed.
+#[derive(Drop)]
+pub struct Rows {
+    pub rows: Vec<Vec<Option<Vec<u8>>>>,
+    pub count: u64,
+}
+
+pub struct Database {
+    /// The contract of its own `drop` allows a panic, which would end the process. So `drop` below closes the socket,
+    /// and a few bytes of the closed connection are leaked.
+    connection: ManuallyDrop<Connection>,
+}
+
+impl Drop for Database {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub struct Pool {
+    account: Account,
+    idle: Mutex<Vec<Database>>,
+    open: Gate,
+}
+
+#[partial]
+#[never_panics]
+fn digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => return Some(byte - b'0'),
+        b'a'..=b'f' => return Some(byte - b'a' + 10),
+        b'A'..=b'F' => return Some(byte - b'A' + 10),
+        _ => return None,
+    }
+}
+
+/// The text with each `%` and its two digits replaced by the byte that they stand for.
+#[partial]
+#[never_panics]
+pub fn plain(text: &[u8]) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut rest = text;
+    loop {
+        let (before, after) = cut(rest, b'%');
+        append(&mut out, before);
+        let Some(digits) = after else { return Some(out) };
+        let (Some(&high), Some(&low)) = (digits.get(0), digits.get(1)) else { return None };
+        let (Some(high), Some(low)) = (digit(high), digit(low)) else { return None };
+        out.push((high % 16) * 16 + low % 16);
+        rest = past(digits, 2);
+    }
+}
+
+/// Reads `postgres://user:password@host:port/database`. Parameters after a `?` are refused, since they could ask for
+/// TLS, which isn't there yet.
+#[partial]
+#[never_panics]
+pub fn account_of(url: &[u8]) -> Option<Account> {
+    let rest = if starts_with(url, b"postgres://") {
+        past(url, 11)
+    } else if starts_with(url, b"postgresql://") {
+        past(url, 13)
+    } else {
+        return None;
+    };
+    if bytetext::has_byte(rest, b'?') {
+        return None;
+    }
+    let (person, place) = cut(rest, b'@');
+    let (user, password) = cut(person, b':');
+    let (address, database) = cut(place?, b'/');
+    if address.is_empty() || user.is_empty() {
+        return None;
+    }
+    let mut address = copied(address);
+    if !bytetext::has_byte(&address, b':') {
+        append(&mut address, b":5432");
+    }
+    let user = plain(user)?;
+    let database = match database {
+        Some(name) if !name.is_empty() => plain(name)?,
+        _ => copied(&user),
+    };
+    Some(Account { address, user, password: plain(password?)?, database })
+}
+
+/// The number at the end of a command's tag, such as `INSERT 0 1`.
+#[partial]
+#[never_panics]
+fn count_in(tag: &[u8]) -> u64 {
+    let words = bytetext::split(tag, b' ');
+    let Some(last) = words.last() else { return 0 };
+    let mut out: u64 = 0;
+    for &byte in last {
+        if byte < b'0' || byte > b'9' {
+            return 0;
+        }
+        out = out.saturating_mul(10).saturating_add((byte - b'0') as u64);
+    }
+    out
+}
+
+/// Tells the operator the code of an error, and nothing of what it says, which could have values in it.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn report(code: &Option<Vec<u8>>) {
+    match code {
+        Some(code) => crate::log::say_both(b"database error ", code),
+        None => crate::log::say(b"database error without a code"),
+    }
+}
+
+impl Database {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn open(account: &Account) -> Result<Database, Trouble> {
+        let Ok(address) = std::str::from_utf8(&account.address) else { return Err(Trouble::Unavailable) };
+        let (connection, _) =
+            pgclient::login(address, &account.user, &account.database, b"kurokeep", &account.password, LOGIN_TIME);
+        let Some(connection) = connection else { return Err(Trouble::Unavailable) };
+        let mut out = Database { connection: ManuallyDrop::new(connection) };
+        out.connection.set_budget(MOST_ANSWER);
+        if out.connection.set_timeout(CALL_TIME).is_err() {
+            return Err(Trouble::Unavailable);
+        }
+        // As the Rust gateway's pool does for each connection.
+        out.simple(b"SET statement_timeout = '120s'")?;
+        Ok(out)
+    }
+
+    /// How long each call from now on may take.
+    #[partial]
+    #[never_panics]
+    pub fn set_timeout(&mut self, time: Duration) -> Result<(), Trouble> {
+        match self.connection.set_timeout(time) {
+            Ok(()) => return Ok(()),
+            Err(_) => return Err(Trouble::Unavailable),
+        }
+    }
+
+    /// Runs statements without parameters.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn simple(&mut self, text: &[u8]) -> Result<Rows, Trouble> {
+        let answer = self.connection.query(text);
+        gathered(answer)
+    }
+
+    /// Runs one statement. The parameters are in the text form of their types, and `None` is NULL.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn run(&mut self, text: &[u8], params: &[Option<&[u8]>]) -> Result<Rows, Trouble> {
+        let mut batch = BatchBuilder::new();
+        if batch.parse(b"", text, &[]).is_err()
+            || batch.bind(b"", b"", &[], params, &[]).is_err()
+            || batch.describe_portal(b"").is_err()
+            || batch.execute(b"", 0).is_err()
+        {
+            return Err(Trouble::Failed);
+        }
+        let batch = batch.sync();
+        let answer = self.connection.extended(&batch);
+        gathered(answer)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn begin(&mut self) -> Result<(), Trouble> {
+        self.simple(b"BEGIN")?;
+        Ok(())
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn commit(&mut self) -> Result<(), Trouble> {
+        self.simple(b"COMMIT")?;
+        Ok(())
+    }
+
+    /// Ends the transaction without its changes. If that fails, the connection is of no more use.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn roll_back(&mut self) {
+        if self.simple(b"ROLLBACK").is_err() {
+            self.close();
+        }
+    }
+
+    /// Ends the session. The socket is closed afterwards, whatever the server says.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn close(&mut self) {
+        if self.connection.is_closed() {
+            return;
+        }
+        let _ = self.connection.set_timeout(CLOSE_TIME);
+        let _ = self.connection.terminate();
+    }
+
+    #[partial]
+    #[never_panics]
+    pub fn is_closed(&self) -> bool {
+        self.connection.is_closed()
+    }
+}
+
+/// What came, if the exchange ended well and nothing in it was an error.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn gathered(answer: pgclient::Answer) -> Result<Rows, Trouble> {
+    let mut out = Rows { rows: Vec::new(), count: 0 };
+    let mut failure: Option<Trouble> = None;
+    for event in answer.events {
+        match event {
+            Event::Row(values) => out.rows.push(values),
+            Event::Completed(tag) => out.count = count_in(&tag),
+            Event::Failed(error) => {
+                if is_missing_row(&error.code) {
+                    failure = Some(Trouble::NoSuchRow);
+                } else {
+                    failure = Some(Trouble::Failed);
+                    report(&error.code);
+                }
+            }
+            _ => {}
+        }
+    }
+    match answer.end {
+        End::ReadyAgain => {}
+        _ => {
+            crate::log::say(b"database connection lost");
+            return Err(Trouble::Failed);
+        }
+    }
+    match failure {
+        Some(trouble) => return Err(trouble),
+        None => return Ok(out),
+    }
+}
+
+/// Whether the error is a foreign key that has no row to point to.
+#[partial]
+#[never_panics]
+fn is_missing_row(code: &Option<Vec<u8>>) -> bool {
+    match code {
+        Some(code) => return bytetext::same(code, b"23503"),
+        None => return false,
+    }
+}
+
+impl Pool {
+    #[partial]
+    #[never_panics]
+    pub fn new(account: Account) -> Pool {
+        Pool { account, idle: Mutex::new(Vec::new()), open: Gate::new(MOST_CONNECTIONS) }
+    }
+
+    /// A connection that nobody else uses. Give it back with `give`, whatever happened.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn take(&self) -> Result<Database, Trouble> {
+        let mut naps: u32 = 0;
+        while !self.open.enter() {
+            if naps >= MOST_NAPS || std::thread::try_sleep(NAP).is_err() {
+                return Err(Trouble::Unavailable);
+            }
+            naps = naps.saturating_add(1);
+        }
+        let known = self.idle.lock().pop();
+        if let Some(mut database) = known {
+            // The server may have closed it since. This is a round trip, as in the Rust gateway's pool.
+            if database.simple(b"SELECT 1").is_ok() {
+                return Ok(database);
+            }
+        }
+        match Database::open(&self.account) {
+            Ok(database) => return Ok(database),
+            Err(trouble) => {
+                self.open.leave();
+                return Err(trouble);
+            }
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn give(&self, database: Database) {
+        if !database.is_closed() {
+            self.idle.lock().push(database);
+        }
+        self.open.leave();
+    }
+
+    /// Runs one statement on some connection.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn run(&self, text: &[u8], params: &[Option<&[u8]>]) -> Result<Rows, Trouble> {
+        let mut database = self.take()?;
+        let out = database.run(text, params);
+        self.give(database);
+        out
+    }
+}
+
+/// The text at a place in a row. `None` if it is NULL or isn't there.
+#[partial]
+#[never_panics]
+pub fn text_at(row: &[Option<Vec<u8>>], place: usize) -> Option<Vec<u8>> {
+    match row.get(place) {
+        Some(Some(value)) => return Some(copied(value)),
+        _ => return None,
+    }
+}
+
+/// Whether the value at a place in a row is true.
+#[partial]
+#[never_panics]
+pub fn is_true_at(row: &[Option<Vec<u8>>], place: usize) -> bool {
+    match row.get(place) {
+        Some(Some(value)) => return bytetext::same(value, b"t"),
+        _ => return false,
+    }
+}
+
+/// The whole number at a place in a row, if there is one that isn't negative.
+#[partial]
+#[never_panics]
+pub fn number_at(row: &[Option<Vec<u8>>], place: usize) -> Option<u64> {
+    match row.get(place) {
+        Some(Some(value)) if bytetext::is_digits(value) => return Some(count_in(value)),
+        _ => return None,
+    }
+}

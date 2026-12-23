@@ -1,0 +1,367 @@
+//! Adds and takes away grants, as in the Rust gateway's `crates/access/src/admin_grants.rs` and `grant_spec.rs`. This
+//! only keeps rows. What a grant allows is decided elsewhere, and not in this build. The router has checked that the
+//! caller is an operator.
+
+use bytetext::{append, copied, lower, past, same, starts_with};
+use json::Value;
+use names::is_id;
+use replies::Code;
+
+use crate::admin::{
+    Deed, bad_body, done, invalid, maybe_text, member, note_refusal, object, printed, text, text_member,
+};
+use crate::database::{Database, Trouble, text_at};
+use crate::people::{Person, record, settled};
+use crate::reply::Reply;
+use crate::signin::trouble;
+use crate::source::Source;
+use crate::state::{Call, State};
+
+/// A kind of grant: its name, whom and what it links, and the statements that add and remove it.
+struct Kind {
+    name: &'static [u8],
+    who: &'static [u8],
+    what: &'static [u8],
+    has_operation: bool,
+    /// What a request may not have with this kind, as the refusal says it.
+    unused: &'static [u8],
+    add: &'static [u8],
+    remove: &'static [u8],
+}
+
+const KINDS: [Kind; 6] = [
+    Kind {
+        name: b"user_app",
+        who: b"principal_id",
+        what: b"app_id",
+        has_operation: false,
+        unused: b"group_id/resource_id/operation is not used by this grant type",
+        add: b"INSERT INTO user_app_access (principal_id, app_id, granted_by) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+        remove: b"DELETE FROM user_app_access WHERE principal_id = $1 AND app_id = $2",
+    },
+    Kind {
+        name: b"publisher",
+        who: b"principal_id",
+        what: b"app_id",
+        has_operation: false,
+        unused: b"group_id/resource_id/operation is not used by this grant type",
+        add: b"INSERT INTO app_publishers (principal_id, app_id, granted_by) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+        remove: b"DELETE FROM app_publishers WHERE principal_id = $1 AND app_id = $2",
+    },
+    Kind {
+        name: b"group_app",
+        who: b"group_id",
+        what: b"app_id",
+        has_operation: false,
+        unused: b"principal_id/resource_id/operation is not used by this grant type",
+        add: b"INSERT INTO group_app_access (group_id, app_id, granted_by) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+        remove: b"DELETE FROM group_app_access WHERE group_id = $1 AND app_id = $2",
+    },
+    Kind {
+        name: b"app_resource",
+        who: b"app_id",
+        what: b"resource_id",
+        has_operation: true,
+        unused: b"principal_id/group_id is not used by this grant type",
+        add: b"INSERT INTO app_resource_grants (app_id, resource_id, operation, granted_by) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+        remove: b"DELETE FROM app_resource_grants WHERE app_id = $1 AND resource_id = $2 AND operation = $3",
+    },
+    Kind {
+        name: b"user_resource",
+        who: b"principal_id",
+        what: b"resource_id",
+        has_operation: true,
+        unused: b"app_id/group_id is not used by this grant type",
+        add: b"INSERT INTO user_resource_grants (principal_id, resource_id, operation, granted_by) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+        remove: b"DELETE FROM user_resource_grants WHERE principal_id = $1 AND resource_id = $2 AND operation = $3",
+    },
+    Kind {
+        name: b"group_resource",
+        who: b"group_id",
+        what: b"resource_id",
+        has_operation: true,
+        unused: b"principal_id/app_id is not used by this grant type",
+        add: b"INSERT INTO group_resource_grants (group_id, resource_id, operation, granted_by) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+        remove: b"DELETE FROM group_resource_grants WHERE group_id = $1 AND resource_id = $2 AND operation = $3",
+    },
+];
+
+/// Each operation, and the kind of resource that has it. (`crates/kernel/src/authz.rs:42-67`)
+const OPERATIONS: [(&[u8], &[u8]); 6] = [
+    (b"sql.query", b"sql"),
+    (b"vector.search", b"vector"),
+    (b"search.query", b"vector"),
+    (b"model.generate", b"model"),
+    (b"model.embed", b"model"),
+    (b"model.decide", b"model"),
+];
+
+const KIND_RULE: &[u8] =
+    b"type must be user_app, group_app, app_resource, user_resource, group_resource or publisher";
+const OPERATION_RULE: &[u8] =
+    b"operation must be sql.query, vector.search, search.query, model.generate, model.embed or model.decide";
+
+/// A grant that has what its kind needs and nothing else.
+#[derive(Drop)]
+struct Grant {
+    place: usize,
+    who: Vec<u8>,
+    what: Vec<u8>,
+    /// The operation, and the kind of resource that it needs.
+    operation: Option<(Vec<u8>, &'static [u8])>,
+}
+
+#[partial]
+#[never_panics]
+fn is_hex(byte: u8) -> bool {
+    (byte >= b'0' && byte <= b'9') || (byte >= b'a' && byte <= b'f')
+}
+
+/// A UUID in its usual form. It is read with or without hyphens, in braces, or as a URN, as by the Rust gateway's
+/// library.
+#[partial]
+#[never_panics]
+pub fn uuid_of(text: &[u8]) -> Option<Vec<u8>> {
+    let lowered = lower(text);
+    let mut inner: &[u8] = &lowered;
+    if inner.len() == 45 && starts_with(inner, b"urn:uuid:") {
+        inner = past(inner, 9);
+    } else if inner.len() == 38 && starts_with(inner, b"{") && inner.last() == Some(&b'}') {
+        inner = bytetext::front(past(inner, 1), 36);
+    }
+    let has_hyphens = inner.len() == 36;
+    if !has_hyphens && (inner.len() != 32 || text.len() != 32) {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut place: u32 = 0;
+    for &byte in inner {
+        if has_hyphens && (place == 8 || place == 13 || place == 18 || place == 23) {
+            if byte != b'-' {
+                return None;
+            }
+            out.push(byte);
+        } else {
+            if !is_hex(byte) {
+                return None;
+            }
+            if !has_hyphens && (place == 8 || place == 12 || place == 16 || place == 20) {
+                out.push(b'-');
+            }
+            out.push(byte);
+        }
+        place = place.saturating_add(1);
+    }
+    Some(out)
+}
+
+/// The members of a grant's body, before its kind says which of them it needs.
+#[derive(Drop)]
+struct Asked {
+    kind: Vec<u8>,
+    ids: [(&'static [u8], Option<Vec<u8>>); 4],
+    operation: Option<Vec<u8>>,
+}
+
+/// `None`: the body doesn't have the right members.
+#[partial]
+#[never_panics]
+fn asked_of(value: &Value) -> Option<Asked> {
+    let principal = match maybe_text(value, b"principal_id")? {
+        Some(it) => Some(uuid_of(&it)?),
+        None => None,
+    };
+    Some(Asked {
+        kind: text(value, b"type")?,
+        ids: [
+            (b"principal_id", principal),
+            (b"group_id", maybe_text(value, b"group_id")?),
+            (b"app_id", maybe_text(value, b"app_id")?),
+            (b"resource_id", maybe_text(value, b"resource_id")?),
+        ],
+        operation: maybe_text(value, b"operation")?,
+    })
+}
+
+/// The id with this name, or what is wrong with it.
+#[partial]
+#[never_panics]
+fn id_in(asked: &Asked, name: &'static [u8]) -> Result<Vec<u8>, Vec<u8>> {
+    let is_principal = same(name, b"principal_id");
+    for one in &asked.ids {
+        if same(one.0, name) {
+            if let Some(it) = &one.1 {
+                if is_principal || is_id(it) {
+                    return Ok(copied(it));
+                }
+            }
+        }
+    }
+    let mut out = copied(name);
+    append(&mut out, if is_principal { b" is required" } else { b" is required and must be a valid id" });
+    Err(out)
+}
+
+#[partial]
+#[never_panics]
+fn operation_in(asked: &Asked) -> Result<(Vec<u8>, &'static [u8]), Vec<u8>> {
+    if let Some(name) = &asked.operation {
+        for (known, kind) in OPERATIONS {
+            if same(known, name) {
+                return Ok((copied(name), kind));
+            }
+        }
+    }
+    Err(copied(OPERATION_RULE))
+}
+
+/// The grant, or what is wrong with it.
+#[partial]
+#[never_panics]
+fn grant_of(asked: &Asked) -> Result<Grant, Vec<u8>> {
+    let mut place: usize = 0;
+    for kind in &KINDS {
+        if same(kind.name, &asked.kind) {
+            let mut has_unused = asked.operation.is_some() && !kind.has_operation;
+            for one in &asked.ids {
+                let is_used = same(one.0, kind.who) || same(one.0, kind.what);
+                has_unused = has_unused || (one.1.is_some() && !is_used);
+            }
+            if has_unused {
+                return Err(copied(kind.unused));
+            }
+            let who = id_in(asked, kind.who)?;
+            let what = id_in(asked, kind.what)?;
+            let operation = if kind.has_operation { Some(operation_in(asked)?) } else { None };
+            return Ok(Grant { place, who, what, operation });
+        }
+        place = place.saturating_add(1);
+    }
+    Err(copied(KIND_RULE))
+}
+
+/// What became of a change.
+#[derive(Drop)]
+enum Outcome {
+    Changed,
+    /// It was so already.
+    Same,
+    NoResource,
+    /// The resource is of this kind, and the operation isn't for it.
+    WrongKind(Vec<u8>),
+}
+
+/// `POST` or `DELETE /api/v1/admin/grants`
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn change(state: &State, call: &Call, person: &Person, source: &mut Source<'_>, is_new: bool) -> Result<Reply, Reply> {
+    let names: [&[u8]; 6] = [b"type", b"principal_id", b"group_id", b"app_id", b"resource_id", b"operation"];
+    let value = object(state, call, source, &names)?;
+    let Some(asked) = asked_of(&value) else { return Err(bad_body(call)) };
+    let action: &'static [u8] = if is_new { b"grant.create" } else { b"grant.delete" };
+    let deed = Deed { action, target_kind: b"grant", target: &asked.kind };
+    let grant = match grant_of(&asked) {
+        Ok(grant) => grant,
+        Err(fault) => {
+            note_refusal(state, call, person, deed, b"validation_failed");
+            return Err(invalid(call, &fault));
+        }
+    };
+    let mut database = match state.pool.take() {
+        Ok(database) => database,
+        Err(why) => return Err(trouble(why, call)),
+    };
+    let out = match database.begin() {
+        Ok(()) => {
+            let changed = apply(&mut database, call, person, deed, &grant, is_new);
+            settled(&mut database, changed)
+        }
+        Err(why) => Err(why),
+    };
+    state.pool.give(database);
+    let missing: &'static [u8] = match out {
+        Ok(Outcome::Changed) => {
+            if !is_new {
+                return Ok(Reply::empty(204));
+            }
+            return Ok(created(201, true));
+        }
+        Ok(Outcome::Same) if is_new => return Ok(created(200, false)),
+        Ok(Outcome::Same) => b"No such grant.",
+        Ok(Outcome::NoResource) => b"Resource not found.",
+        Ok(Outcome::WrongKind(kind)) => {
+            note_refusal(state, call, person, deed, b"validation_failed");
+            let mut message = copied(b"operation ");
+            if let Some((name, _)) = &grant.operation {
+                append(&mut message, name);
+            }
+            append(&mut message, b" does not apply to a ");
+            append(&mut message, &kind);
+            append(&mut message, b" resource");
+            return Err(invalid(call, &message));
+        }
+        Err(Trouble::NoSuchRow) => b"Principal, group, app or resource not found.",
+        Err(why) => return Err(trouble(why, call)),
+    };
+    note_refusal(state, call, person, deed, b"not_found");
+    Err(Reply::explain(Code::NotFound, missing, None, &call.request_id))
+}
+
+#[partial]
+#[never_panics]
+fn created(status: u16, is_new: bool) -> Reply {
+    let mut body = Vec::new();
+    body.push(member(b"created", Value::Bool(is_new)));
+    Reply::json(status, &Value::Object(body))
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn apply(
+    database: &mut Database,
+    call: &Call,
+    person: &Person,
+    deed: Deed<'_>,
+    grant: &Grant,
+    is_new: bool,
+) -> Result<Outcome, Trouble> {
+    let Some(kind) = KINDS.get(grant.place) else { return Err(Trouble::Failed) };
+    if let Some((_, needed)) = &grant.operation {
+        if is_new {
+            let found = database.run(b"SELECT kind FROM resources WHERE id = $1", &[Some(&grant.what)])?;
+            let Some(row) = found.rows.first() else { return Ok(Outcome::NoResource) };
+            let it = text_at(row, 0).unwrap_or(Vec::new());
+            if !same(&it, needed) {
+                return Ok(Outcome::WrongKind(it));
+            }
+        }
+    }
+    let mut params: Vec<Option<&[u8]>> = Vec::new();
+    params.push(Some(&grant.who));
+    params.push(Some(&grant.what));
+    if let Some((name, _)) = &grant.operation {
+        params.push(Some(name));
+    }
+    if is_new {
+        params.push(Some(&person.id));
+    }
+    let made = database.run(if is_new { kind.add } else { kind.remove }, &params)?;
+    if !is_new && made.count == 0 {
+        return Ok(Outcome::Same);
+    }
+    let mut detail = Vec::new();
+    detail.push(text_member(kind.who, &grant.who));
+    detail.push(text_member(kind.what, &grant.what));
+    if let Some((name, _)) = &grant.operation {
+        detail.push(text_member(b"operation", name));
+    }
+    detail.push(member(b"changed", Value::Bool(made.count > 0)));
+    let detail = printed(&Value::Object(detail));
+    record(database, done(call, person, deed, &detail))?;
+    if made.count > 0 {
+        return Ok(Outcome::Changed);
+    }
+    Ok(Outcome::Same)
+}

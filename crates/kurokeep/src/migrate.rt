@@ -1,0 +1,211 @@
+//! Brings the database's tables up to date. The statements are the Rust gateway's own files (`migrations/`), byte for
+//! byte, and what was applied is recorded in the table and the form of its library, so either gateway can go on where
+//! the other one stopped.
+
+use std::time::{Duration, Instant};
+
+use bytetext::{append, copied, decimal, same};
+
+use crate::database::{Database, Trouble, is_true_at, number_at, text_at};
+use crate::log::{say, say_both};
+
+/// As in the Rust gateway's `crates/server/src/main.rs`, for `serve`: 75 seconds for a statement and for all of it.
+const ALL_TIME: Duration = Duration::from_secs(75);
+const LIMITS: &[u8] =
+    b"SET statement_timeout = 75000; SET lock_timeout = '30s'; SET client_connection_check_interval = '1s'";
+const NO_LIMITS: &[u8] =
+    b"SET statement_timeout = '120s'; RESET lock_timeout; RESET client_connection_check_interval";
+const RECORDS: &[u8] = b"CREATE TABLE IF NOT EXISTS _sqlx_migrations (
+    version BIGINT PRIMARY KEY,
+    description TEXT NOT NULL,
+    installed_on TIMESTAMPTZ NOT NULL DEFAULT now(),
+    success BOOLEAN NOT NULL,
+    checksum BYTEA NOT NULL,
+    execution_time BIGINT NOT NULL
+)";
+/// Any number that no other program takes. It isn't the Rust gateway's, so don't start both at once on a new database.
+const LOCK: &[u8] = b"SELECT pg_advisory_lock(7310867213346920481)";
+const UNLOCK: &[u8] = b"SELECT pg_advisory_unlock(7310867213346920481)";
+
+/// The version, what it is about, and the statements.
+type Migration = (u64, &'static [u8], &'static str);
+
+const ALL: [Migration; 44] = [
+    (1, b"control", include_str!("migrations/0001_control.sql")),
+    (2, b"grant order", include_str!("migrations/0002_grant_order.sql")),
+    (3, b"audit filters publisher apps", include_str!("migrations/0003_audit_filters_publisher_apps.sql")),
+    (4, b"api keys", include_str!("migrations/0004_api_keys.sql")),
+    (1000, b"access", include_str!("migrations/1000_access.sql")),
+    (1001, b"sessions revoked index", include_str!("migrations/1001_sessions_revoked_index.sql")),
+    (1002, b"principal disabled", include_str!("migrations/1002_principal_disabled.sql")),
+    (1100, b"releases", include_str!("migrations/1100_releases.sql")),
+    (1101, b"release activation", include_str!("migrations/1101_release_activation.sql")),
+    (1102, b"release last activation", include_str!("migrations/1102_release_last_activation.sql")),
+    (2000, b"resources", include_str!("migrations/2000_resources.sql")),
+    (2001, b"connections", include_str!("migrations/2001_connections.sql")),
+    (2002, b"connection protocols", include_str!("migrations/2002_connection_protocols.sql")),
+    (2003, b"model decide", include_str!("migrations/2003_model_decide.sql")),
+    (2004, b"native finish reason", include_str!("migrations/2004_native_finish_reason.sql")),
+    (2005, b"search query", include_str!("migrations/2005_search_query.sql")),
+    (2006, b"search stores", include_str!("migrations/2006_search_stores.sql")),
+    (2007, b"search managed", include_str!("migrations/2007_search_managed.sql")),
+    (2008, b"idempotency request index", include_str!("migrations/2008_idempotency_request_index.sql")),
+    (2009, b"paid operations state", include_str!("migrations/2009_paid_operations_state.sql")),
+    (2010, b"paid period totals", include_str!("migrations/2010_paid_period_totals.sql")),
+    (2011, b"paid app period totals", include_str!("migrations/2011_paid_app_period_totals.sql")),
+    (2012, b"corpus grants by resource", include_str!("migrations/2012_corpus_grants_by_resource.sql")),
+    (2013, b"request api key", include_str!("migrations/2013_request_api_key.sql")),
+    (2014, b"guardrails", include_str!("migrations/2014_guardrails.sql")),
+    (2015, b"prompts", include_str!("migrations/2015_prompts.sql")),
+    (2016, b"model routes", include_str!("migrations/2016_model_routes.sql")),
+    (2017, b"usage quotas", include_str!("migrations/2017_usage_quotas.sql")),
+    (2018, b"groups", include_str!("migrations/2018_groups.sql")),
+    (2019, b"corpus ingest", include_str!("migrations/2019_corpus_ingest.sql")),
+    (2020, b"threads", include_str!("migrations/2020_threads.sql")),
+    (2021, b"api key prefix", include_str!("migrations/2021_api_key_prefix.sql")),
+    (2022, b"responses", include_str!("migrations/2022_responses.sql")),
+    (2023, b"mcp upstreams", include_str!("migrations/2023_mcp_upstreams.sql")),
+    (2024, b"mcp upstream tools", include_str!("migrations/2024_mcp_upstream_tools.sql")),
+    (2025, b"guardrail policy generation", include_str!("migrations/2025_guardrail_policy_generation.sql")),
+    (2026, b"drop redundant thread index", include_str!("migrations/2026_drop_redundant_thread_index.sql")),
+    (2027, b"mcp upstream protocol version", include_str!("migrations/2027_mcp_upstream_protocol_version.sql")),
+    (
+        2028,
+        b"drop redundant request api key index",
+        include_str!("migrations/2028_drop_redundant_request_api_key_index.sql"),
+    ),
+    (
+        2029,
+        b"drop unused paid operations period index",
+        include_str!("migrations/2029_drop_unused_paid_operations_period_index.sql"),
+    ),
+    (
+        2030,
+        b"drop unused responses owner created index",
+        include_str!("migrations/2030_drop_unused_responses_owner_created_index.sql"),
+    ),
+    (2031, b"request diagnostics", include_str!("migrations/2031_request_diagnostics.sql")),
+    (2032, b"operator tokens", include_str!("migrations/2032_operator_tokens.sql")),
+    (2033, b"route lowest latency", include_str!("migrations/2033_route_lowest_latency.sql")),
+];
+
+/// How many migrations there are.
+#[partial]
+#[never_panics]
+pub fn count() -> u64 {
+    44
+}
+
+/// The versions as an array in the database's text form: `{1,2,3}`.
+#[partial]
+#[never_panics]
+pub fn versions() -> Vec<u8> {
+    let mut out = copied(b"{");
+    let mut is_first = true;
+    for (version, _, _) in ALL {
+        if !is_first {
+            out.push(b',');
+        }
+        is_first = false;
+        append(&mut out, &decimal(version));
+    }
+    out.push(b'}');
+    out
+}
+
+/// The checksum that is recorded for the statements, in the database's text form.
+#[partial]
+#[never_panics]
+fn checksum(text: &str) -> Vec<u8> {
+    let mut out = copied(b"\\x");
+    append(&mut out, &hex::encode(&sha512::digest384(text.as_bytes())));
+    out
+}
+
+/// Applies what is missing. It refuses to go on if a recorded migration failed, isn't known, or was another text.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn migrate(database: &mut Database) -> Result<(), Trouble> {
+    if database.set_timeout(ALL_TIME).is_err() {
+        return Err(Trouble::Failed);
+    }
+    database.simple(LIMITS)?;
+    database.simple(LOCK)?;
+    let out = apply_all(database);
+    // If this fails, the end of the connection gives the lock back.
+    let _ = database.simple(UNLOCK);
+    out?;
+    database.simple(NO_LIMITS)?;
+    Ok(())
+}
+
+#[partial]
+#[never_panics]
+#[unconfined]
+fn apply_all(database: &mut Database) -> Result<(), Trouble> {
+    let Ok(start) = Instant::try_now() else { return Err(Trouble::Failed) };
+    database.simple(RECORDS)?;
+    let known =
+        database.simple(b"SELECT version, success, '\\x' || encode(checksum, 'hex') FROM _sqlx_migrations ORDER BY version")?;
+    for row in &known.rows {
+        let version = number_at(row, 0).unwrap_or(0);
+        if !is_true_at(row, 1) {
+            say_both(b"a migration failed before and has to be repaired: ", &decimal(version));
+            return Err(Trouble::Failed);
+        }
+        let mut is_ours = false;
+        for (ours, _, text) in ALL {
+            if ours == version {
+                is_ours = match text_at(row, 2) {
+                    Some(recorded) => same(&recorded, &checksum(text)),
+                    None => false,
+                };
+            }
+        }
+        if !is_ours {
+            say_both(b"the database has a migration that this build doesn't have, or not like that: ", &decimal(version));
+            return Err(Trouble::Failed);
+        }
+    }
+    for (version, about, text) in ALL {
+        let mut is_applied = false;
+        for row in &known.rows {
+            is_applied = is_applied || number_at(row, 0) == Some(version);
+        }
+        if is_applied {
+            continue;
+        }
+        let Ok(now) = Instant::try_now() else { return Err(Trouble::Failed) };
+        if now.saturating_duration_since(start) >= ALL_TIME {
+            say(b"the migrations took too long");
+            return Err(Trouble::Failed);
+        }
+        database.begin()?;
+        if let Err(trouble) = apply(database, version, about, text) {
+            say_both(b"this migration failed: ", &decimal(version));
+            database.roll_back();
+            return Err(trouble);
+        }
+        database.commit()?;
+    }
+    Ok(())
+}
+
+/// One migration and its record.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn apply(database: &mut Database, version: u64, about: &[u8], text: &str) -> Result<(), Trouble> {
+    let Ok(start) = Instant::try_now() else { return Err(Trouble::Failed) };
+    database.simple(text.as_bytes())?;
+    let Ok(end) = Instant::try_now() else { return Err(Trouble::Failed) };
+    let time = end.saturating_duration_since(start);
+    let nanos = time.as_secs().saturating_mul(1000000000).saturating_add(time.subsec_nanos() as u64);
+    database.run(
+        b"INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+          VALUES ($1, $2, TRUE, $3, $4)",
+        &[Some(&decimal(version)), Some(about), Some(&checksum(text)), Some(&decimal(nanos))],
+    )?;
+    Ok(())
+}

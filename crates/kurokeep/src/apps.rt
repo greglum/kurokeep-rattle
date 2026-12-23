@@ -1,0 +1,431 @@
+//! The list of apps, as in the Rust gateway's `crates/access/src/admin_apps.rs`. The router has checked that the caller is
+//! an operator.
+
+use bytetext::{append, copied, same};
+use json::Value;
+use names::{is_cursor, is_field_value, is_id};
+use replies::Code;
+
+use crate::admin::{
+    Deed, bad_body, done, flag, flag_text, invalid, maybe_flag, maybe_text, member, note_refusal, object, page_size,
+    parsed, piece,printed, text, text_member,
+};
+use crate::database::{Database, Trouble, text_at};
+use crate::people::{Person, borrowed, record, settled};
+use crate::reply::Reply;
+use crate::signin::{asked, trouble};
+use crate::source::Source;
+use crate::state::{Call, State};
+
+const ID_RULE: &[u8] = b"id must match ^[a-z][a-z0-9-]{1,39}$";
+const NAME_RULE: &[u8] = b"display_name must be 1-200 characters, with no control characters";
+const VISIBILITY_RULE: &[u8] = b"asset_visibility must be public or protected";
+
+/// The header fields that an operator may set for an app. (`crates/releases/src/headers.rs:20-29`)
+const ALLOWED: [&[u8]; 8] = [
+    b"x-content-type-options",
+    b"content-security-policy",
+    b"strict-transport-security",
+    b"x-frame-options",
+    b"referrer-policy",
+    b"permissions-policy",
+    b"cross-origin-opener-policy",
+    b"cross-origin-resource-policy",
+];
+
+/// The name to keep, without blanks at its ends. `None`: it is blank, has more than 200 characters, or a control
+/// character. (`crates/kernel/src/id.rs:46-52`)
+#[partial]
+#[never_panics]
+pub fn shown_name(name: &[u8]) -> Option<Vec<u8>> {
+    let mut count: u32 = 0;
+    let mut before: u8 = 0;
+    for &byte in name {
+        // The controls are 00 to 1f, 7f, and c2 80 to c2 9f. A byte from 80 to bf goes on with a character.
+        if byte < 0x20 || byte == 0x7f || (before == 0xc2 && byte >= 0x80 && byte <= 0x9f) {
+            return None;
+        }
+        if byte < 0x80 || byte > 0xbf {
+            count = count.saturating_add(1);
+        }
+        before = byte;
+    }
+    let Ok(whole) = std::str::from_utf8(name) else { return None };
+    let kept = whole.trim();
+    if kept.is_empty() || count > 200 {
+        return None;
+    }
+    Some(copied(kept.as_bytes()))
+}
+
+#[partial]
+#[never_panics]
+fn is_visibility(text: &[u8]) -> bool {
+    same(text, b"public") || same(text, b"protected")
+}
+
+#[partial]
+#[never_panics]
+fn about_field(name: &[u8], rest: &[u8]) -> Vec<u8> {
+    let mut out = copied(b"header ");
+    append(&mut out, name);
+    append(&mut out, rest);
+    out
+}
+
+/// What is wrong with the header fields for an app. (`crates/releases/src/headers.rs:36-52`)
+#[partial]
+#[never_panics]
+pub fn policy_fault(policy: &Value) -> Option<Vec<u8>> {
+    let Value::Object(members) = policy else { return None };
+    for one in members {
+        let mut is_allowed = false;
+        for name in ALLOWED {
+            is_allowed = is_allowed || same(name, &one.0);
+        }
+        if !is_allowed {
+            return Some(about_field(&printed(&Value::String(copied(&one.0))), b" is not allowed in header_policy"));
+        }
+        let Value::String(value) = &one.1 else { return Some(about_field(&one.0, b" must be a string")) };
+        if !is_field_value(value) {
+            return Some(about_field(&one.0, b" must be 1 to 4096 printable ASCII characters"));
+        }
+    }
+    None
+}
+
+/// `GET /api/v1/admin/apps`: one page, in the order of the ids.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn list(state: &State, call: &Call) -> Result<Reply, Reply> {
+    let size = page_size(call)?;
+    let cursor = asked(call, b"cursor")?;
+    if let Some(from) = &cursor {
+        if !is_cursor(from) {
+            return Err(invalid(call, b"Invalid cursor."));
+        }
+    }
+    let found = state.pool.run(
+        b"SELECT id, json_build_object('active_release', active_release, 'asset_visibility', asset_visibility,
+                    'display_name', display_name, 'enabled', enabled, 'header_policy', header_policy, 'id', id,
+                    'release_version', release_version, 'store_threads', store_threads, 'updated_at', updated_at)
+            FROM apps WHERE ($1::text IS NULL OR id > $1) ORDER BY id LIMIT $2",
+        &[borrowed(&cursor), Some(&bytetext::decimal(size))],
+    );
+    let found = match found {
+        Ok(found) => found,
+        Err(why) => return Err(trouble(why, call)),
+    };
+    let mut items = Vec::new();
+    let mut last = None;
+    for row in &found.rows {
+        last = text_at(row, 0);
+        match parsed(&text_at(row, 1).unwrap_or(Vec::new())) {
+            Some(item) => items.push(item),
+            None => return Err(trouble(Trouble::Failed, call)),
+        }
+    }
+    let next = match last {
+        Some(id) if items.len() as u64 == size => Value::String(id),
+        _ => Value::Null,
+    };
+    let mut body = Vec::new();
+    body.push(member(b"items", Value::Array(items)));
+    body.push(member(b"next_cursor", next));
+    Ok(Reply::json(200, &Value::Object(body)))
+}
+
+#[derive(Drop)]
+struct NewApp {
+    id: Vec<u8>,
+    name: Vec<u8>,
+    visibility: Vec<u8>,
+    is_enabled: bool,
+    keeps_threads: bool,
+    policy: Vec<u8>,
+    fault: Option<Vec<u8>>,
+}
+
+#[partial]
+#[never_panics]
+fn is_object(value: &Value) -> bool {
+    match value {
+        Value::Object(_) => return true,
+        _ => return false,
+    }
+}
+
+/// `None`: the body doesn't have the right members.
+#[partial]
+#[never_panics]
+fn new_app(value: &Value) -> Option<NewApp> {
+    let visibility = match json::get(value, b"asset_visibility") {
+        None => copied(b"protected"),
+        Some(_) => text(value, b"asset_visibility")?,
+    };
+    let (policy, policy_fault) = match json::get(value, b"header_policy") {
+        None => (copied(b"{}"), None),
+        Some(it) => {
+            if !is_object(it) {
+                return None;
+            }
+            (printed(it), policy_fault(it))
+        }
+    };
+    let id = text(value, b"id")?;
+    let asked_name = text(value, b"display_name")?;
+    let name = shown_name(&asked_name);
+    let fault = if !is_id(&id) {
+        Some(copied(ID_RULE))
+    } else if name.is_none() {
+        Some(copied(NAME_RULE))
+    } else if !is_visibility(&visibility) {
+        Some(copied(VISIBILITY_RULE))
+    } else {
+        policy_fault
+    };
+    Some(NewApp {
+        id,
+        name: name.unwrap_or(Vec::new()),
+        visibility,
+        is_enabled: flag(value, b"enabled", true)?,
+        keeps_threads: flag(value, b"store_threads", false)?,
+        policy,
+        fault,
+    })
+}
+
+#[partial]
+#[never_panics]
+fn id_only(status: u16, id: &[u8]) -> Reply {
+    let mut body = Vec::new();
+    body.push(text_member(b"id", id));
+    Reply::json(status, &Value::Object(body))
+}
+
+/// `POST /api/v1/admin/apps`
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn create(state: &State, call: &Call, person: &Person, source: &mut Source<'_>) -> Result<Reply, Reply> {
+    let names: [&[u8]; 6] =
+        [b"id", b"display_name", b"asset_visibility", b"enabled", b"store_threads", b"header_policy"];
+    let value = object(state, call, source, &names)?;
+    let Some(app) = new_app(&value) else { return Err(bad_body(call)) };
+    let deed = Deed { action: b"app.create", target_kind: b"app", target: &app.id };
+    if let Some(fault) = &app.fault {
+        let target: &[u8] = if is_id(&app.id) { &app.id } else { b"invalid" };
+        note_refusal(state, call, person, Deed { target, ..deed }, b"validation_failed");
+        return Err(invalid(call, fault));
+    }
+    let mut database = match state.pool.take() {
+        Ok(database) => database,
+        Err(why) => return Err(trouble(why, call)),
+    };
+    let out = match database.begin() {
+        Ok(()) => {
+            let made = insert(&mut database, call, person, deed, &app);
+            settled(&mut database, made)
+        }
+        Err(why) => Err(why),
+    };
+    state.pool.give(database);
+    match out {
+        Ok(true) => return Ok(id_only(201, &app.id)),
+        Ok(false) => {
+            note_refusal(state, call, person, deed, b"exists");
+            let mut message = copied(b"An app with ID ");
+            append(&mut message, &app.id);
+            append(&mut message, b" already exists.");
+            let fix = Some(b"Choose another ID.".as_slice());
+            return Err(Reply::pointed(Code::Conflict, &message, Some(b"/id"), fix, &call.request_id));
+        }
+        Err(why) => return Err(trouble(why, call)),
+    }
+}
+
+/// `false`: there is one with this id, and nothing was changed.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn insert(database: &mut Database, call: &Call, person: &Person, deed: Deed<'_>, app: &NewApp) -> Result<bool, Trouble> {
+    let made = database.run(
+        b"INSERT INTO apps (id, display_name, enabled, asset_visibility, header_policy, store_threads)
+          VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO NOTHING",
+        &[
+            Some(&app.id),
+            Some(&app.name),
+            Some(flag_text(app.is_enabled)),
+            Some(&app.visibility),
+            Some(&app.policy),
+            Some(flag_text(app.keeps_threads)),
+        ],
+    )?;
+    if made.count == 0 {
+        return Ok(false);
+    }
+    let mut detail = Vec::new();
+    detail.push(member(b"enabled", Value::Bool(app.is_enabled)));
+    detail.push(text_member(b"asset_visibility", &app.visibility));
+    detail.push(member(b"store_threads", Value::Bool(app.keeps_threads)));
+    let detail = printed(&Value::Object(detail));
+    record(database, done(call, person, deed, &detail))?;
+    Ok(true)
+}
+
+/// What to change. What is `None` stays as it is.
+#[derive(Drop)]
+struct Change {
+    name: Option<Vec<u8>>,
+    is_enabled: Option<bool>,
+    visibility: Option<Vec<u8>>,
+    keeps_threads: Option<bool>,
+    policy: Option<Vec<u8>>,
+    fault: Option<Vec<u8>>,
+}
+
+#[partial]
+#[never_panics]
+fn change_of(value: &Value) -> Option<Change> {
+    let (policy, policy_fault) = match json::get(value, b"header_policy") {
+        None | Some(Value::Null) => (None, None),
+        Some(it) => {
+            if !is_object(it) {
+                return None;
+            }
+            (Some(printed(it)), policy_fault(it))
+        }
+    };
+    let asked_name = maybe_text(value, b"display_name")?;
+    let name = match &asked_name {
+        Some(it) => shown_name(it),
+        None => None,
+    };
+    let visibility = maybe_text(value, b"asset_visibility")?;
+    let is_visible = match &visibility {
+        Some(it) => is_visibility(it),
+        None => true,
+    };
+    let fault = if asked_name.is_some() && name.is_none() {
+        Some(copied(NAME_RULE))
+    } else if !is_visible {
+        Some(copied(VISIBILITY_RULE))
+    } else {
+        policy_fault
+    };
+    Some(Change {
+        name,
+        is_enabled: maybe_flag(value, b"enabled")?,
+        visibility,
+        keeps_threads: maybe_flag(value, b"store_threads")?,
+        policy,
+        fault,
+    })
+}
+
+/// `PATCH /api/v1/admin/apps/{app}`
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn update(state: &State, call: &Call, person: &Person, source: &mut Source<'_>) -> Result<Reply, Reply> {
+    let id = piece(call, 5)?;
+    let names: [&[u8]; 5] = [b"display_name", b"enabled", b"asset_visibility", b"store_threads", b"header_policy"];
+    let value = object(state, call, source, &names)?;
+    let Some(change) = change_of(&value) else { return Err(bad_body(call)) };
+    let deed = Deed { action: b"app.update", target_kind: b"app", target: &id };
+    if !is_id(&id) {
+        note_refusal(state, call, person, Deed { target: b"invalid", ..deed }, b"validation_failed");
+        return Err(invalid(call, ID_RULE));
+    }
+    if let Some(fault) = &change.fault {
+        note_refusal(state, call, person, deed, b"validation_failed");
+        return Err(invalid(call, fault));
+    }
+    let mut database = match state.pool.take() {
+        Ok(database) => database,
+        Err(why) => return Err(trouble(why, call)),
+    };
+    let out = match database.begin() {
+        Ok(()) => {
+            let changed = apply(&mut database, call, person, deed, &change);
+            settled(&mut database, changed)
+        }
+        Err(why) => Err(why),
+    };
+    state.pool.give(database);
+    match out {
+        Ok(true) => return Ok(id_only(200, &id)),
+        Ok(false) => return Err(Reply::refuse(Code::NotFound, &call.request_id)),
+        Err(why) => return Err(trouble(why, call)),
+    }
+}
+
+#[partial]
+#[never_panics]
+fn maybe_flag_text(flag: Option<bool>) -> Option<&'static [u8]> {
+    match flag {
+        Some(it) => return Some(flag_text(it)),
+        None => return None,
+    }
+}
+
+#[partial]
+#[never_panics]
+fn maybe_bool(flag: Option<bool>) -> Value {
+    match flag {
+        Some(it) => return Value::Bool(it),
+        None => return Value::Null,
+    }
+}
+
+/// `false`: there is no such app.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn apply(database: &mut Database, call: &Call, person: &Person, deed: Deed<'_>, to: &Change) -> Result<bool, Trouble> {
+    let made = database.run(
+        b"UPDATE apps SET display_name = COALESCE($2, display_name),
+                          enabled = COALESCE($3, enabled),
+                          asset_visibility = COALESCE($4, asset_visibility),
+                          header_policy = COALESCE($5, header_policy),
+                          store_threads = COALESCE($6, store_threads),
+                          threads_generation = CASE
+                              WHEN store_threads AND $6 IS FALSE THEN threads_generation + 1
+                              ELSE threads_generation
+                          END,
+                          updated_at = now()
+           WHERE id = $1",
+        &[
+            Some(deed.target),
+            borrowed(&to.name),
+            maybe_flag_text(to.is_enabled),
+            borrowed(&to.visibility),
+            borrowed(&to.policy),
+            maybe_flag_text(to.keeps_threads),
+        ],
+    )?;
+    if made.count == 0 {
+        return Ok(false);
+    }
+    let parts: [(bool, &[u8]); 5] = [
+        (to.name.is_some(), b"display_name"),
+        (to.is_enabled.is_some(), b"enabled"),
+        (to.visibility.is_some(), b"asset_visibility"),
+        (to.keeps_threads.is_some(), b"store_threads"),
+        (to.policy.is_some(), b"header_policy"),
+    ];
+    let mut changed = Vec::new();
+    for (is_changed, name) in parts {
+        if is_changed {
+            changed.push(Value::String(copied(name)));
+        }
+    }
+    let mut detail = Vec::new();
+    detail.push(member(b"changed", Value::Array(changed)));
+    detail.push(member(b"enabled", maybe_bool(to.is_enabled)));
+    detail.push(member(b"store_threads", maybe_bool(to.keeps_threads)));
+    let detail = printed(&Value::Object(detail));
+    record(database, done(call, person, deed, &detail))?;
+    Ok(true)
+}

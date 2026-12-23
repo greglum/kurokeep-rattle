@@ -1,0 +1,185 @@
+//! The side that answers: it reads requests from a transport, and sends what the caller makes of them. Nothing here is
+//! proved but that it has no undefined behavior and doesn't panic.
+
+use std::time::Duration;
+
+use bytetext::{append, copied, front, has_byte, past};
+use http1::{Framing, HeadError, HeadResult, Limits};
+
+use crate::body::{collect, start_of};
+use crate::clock::Deadline;
+use crate::fields::{owned, piece, target_range, values_of};
+use crate::persistence::keeps_open;
+use crate::{Collected, Failure, Received, Remaining, Transport};
+
+/// The head of a request.
+#[derive(Drop)]
+pub struct Head {
+    pub method: Vec<u8>,
+    /// The path, and the query after a `?` if there is one. It starts with `/`, or it is `*`.
+    pub target: Vec<u8>,
+    pub fields: Vec<(Vec<u8>, Vec<u8>)>,
+    pub framing: Framing,
+    /// Whether the client can send another request after this one.
+    pub is_kept: bool,
+}
+
+/// What `next_request` found.
+#[derive(Drop)]
+pub enum Arrival {
+    Request(Head),
+    /// This is no request that can be answered as one. Send a refusal and close.
+    Refused(HeadError),
+    /// The client is gone, or it said nothing in time. There is nobody to answer.
+    Gone,
+}
+
+/// What came from the client and was not used yet.
+#[derive(Drop)]
+pub struct Inflow {
+    waiting: Vec<u8>,
+}
+
+impl Inflow {
+    #[total]
+    pub fn new() -> Inflow {
+        Inflow { waiting: Vec::new() }
+    }
+
+    /// These bytes came already.
+    #[total]
+    pub(crate) fn with(waiting: Vec<u8>) -> Inflow {
+        Inflow { waiting }
+    }
+
+    #[total]
+    fn drop_front(&mut self, count: usize) {
+        let rest = copied(past(&self.waiting, count));
+        self.waiting = rest;
+    }
+}
+
+/// The next request. The client has the time `idle` to begin it, and then the time `whole` to send its head.
+///
+/// The head is parsed only when a line end came, since there is no answer before one. So a client that sends one byte at
+/// a time can't make this read the same bytes over and over.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn next_request<T: Transport>(link: &mut T, inflow: &mut Inflow, limits: Limits, idle: Duration, whole: Duration) -> Arrival {
+    let mut has_news = inflow.waiting.len() > 0;
+    let mut deadline: Option<Deadline> = None;
+    loop {
+        if has_news {
+            match http1::parse_request_head(&inflow.waiting, limits) {
+                HeadResult::Incomplete => {}
+                HeadResult::Invalid(error) => return Arrival::Refused(error),
+                HeadResult::Complete { method, target, form, authority, version, headers, head_length, framing, port: _ } => {
+                    let bytes = front(&inflow.waiting, head_length);
+                    let mut path = piece(bytes, target_range(form, target, authority));
+                    if path.len() == 0 || (path[0] != b'/' && path[0] != b'*') {
+                        let mut with_slash = b"/".to_vec();
+                        append(&mut with_slash, &path);
+                        path = with_slash;
+                    }
+                    let fields = owned(bytes, &headers);
+                    let head = Head {
+                        method: piece(bytes, method),
+                        target: path,
+                        framing,
+                        is_kept: keeps_open(version, &values_of(b"connection", &fields)),
+                        fields,
+                    };
+                    inflow.drop_front(head_length);
+                    return Arrival::Request(head);
+                }
+            }
+        }
+        let wait = match deadline {
+            None => idle,
+            Some(running) => match running.left() {
+                Ok(left) => left,
+                Err(_) => return Arrival::Gone,
+            },
+        };
+        match link.read(wait) {
+            Ok(Received::Content(more)) => {
+                if deadline.is_none() {
+                    match Deadline::new(whole) {
+                        Ok(started) => deadline = Some(started),
+                        Err(_) => return Arrival::Gone,
+                    }
+                }
+                append(&mut inflow.waiting, &more);
+                has_news = has_byte(&more, b'\n') || inflow.waiting.len() >= limits.head_bytes;
+            }
+            Ok(Received::Closed) => return Arrival::Gone,
+            Err(_) => return Arrival::Gone,
+        }
+    }
+}
+
+/// The whole body, if it has at most `most` bytes and comes in time. A length that is over that is refused before
+/// anything of it is read. `UntilClose` can't come up in a request.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn read_body<T: Transport>(
+    link: &mut T,
+    inflow: &mut Inflow,
+    framing: Framing,
+    most: usize,
+    limits: Limits,
+    timeout: Duration,
+) -> Result<Vec<u8>, Failure> {
+    let mut body: Vec<u8> = Vec::new();
+    let Some(first) = start_of(framing) else {
+        return Err(Failure::Malformed);
+    };
+    let mut remaining = first;
+    let deadline = Deadline::new(timeout)?;
+    loop {
+        match collect(remaining, &inflow.waiting, most.saturating_sub(body.len()), limits) {
+            Collected::Done { consumed } => {
+                inflow.drop_front(consumed);
+                return Ok(body);
+            }
+            Collected::TooLarge => return Err(Failure::TooLarge),
+            Collected::Bad => return Err(Failure::Malformed),
+            Collected::Took { consumed, body_bytes, next } => {
+                append(&mut body, front(&inflow.waiting, body_bytes));
+                inflow.drop_front(consumed);
+                remaining = next;
+            }
+            Collected::More => match link.read(deadline.left()?)? {
+                Received::Content(more) => append(&mut inflow.waiting, &more),
+                Received::Closed => {
+                    match remaining {
+                        Remaining::UntilClose => return Ok(body),
+                        _ => return Err(Failure::CutShort),
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Says that nothing more will be sent, and then takes what the client still sends for a short time. If the socket were
+/// closed with bytes unread, the client could lose the answer.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn finish<T: Transport>(link: &mut T, time: Duration) {
+    if link.close(time).is_err() {
+        return;
+    }
+    let Ok(deadline) = Deadline::new(time) else { return };
+    loop {
+        let Ok(left) = deadline.left() else { return };
+        match link.read(left) {
+            Ok(Received::Content(_)) => {}
+            Ok(Received::Closed) => return,
+            Err(_) => return,
+        }
+    }
+}

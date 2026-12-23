@@ -1,0 +1,136 @@
+//! The header fields that go with every answer of an origin.
+
+use bytetext::{append, copied, cut, has_byte, same};
+use origins::Kind;
+
+/// Whether one of the fields has this name. Both are in lower case.
+#[total]
+fn has_name(name: &[u8], fields: &[(Vec<u8>, Vec<u8>)]) -> bool
+    ensures { result ≡ specs.has_name name.now fields.now }
+{
+    for field in fields {
+        if same(&field.0, name) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `first`, and each of `second` whose name isn't in `first`.
+#[total]
+fn merged(first: Vec<(Vec<u8>, Vec<u8>)>, second: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<(Vec<u8>, Vec<u8>)>
+    ensures { result ≡ specs.merged first second }
+{
+    let mut more: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for field in second {
+        if !has_name(&field.0, &first) {
+            more.push(field);
+        }
+    }
+    let mut out = first;
+    out.append(&mut more);
+    out
+}
+
+#[total]
+fn field(name: &[u8], value: &[u8]) -> (Vec<u8>, Vec<u8>)
+    ensures { result ≡ (name.now, value.now) }
+{
+    (copied(name), copied(value))
+}
+
+const HSTS: &[u8] = b"max-age=63072000; includeSubDomains";
+
+/// Where the console may show a frame from: the names below the preview origin. `public_url` is that of the preview
+/// origin, without a `/` at the end.
+#[total]
+pub fn frame_source(public_url: &[u8]) -> Vec<u8> {
+    let (scheme, after) = cut(public_url, b':');
+    let Some(rest) = after else { return copied(public_url) };
+    if scheme.len() == 0 || rest.len() < 3 {
+        return copied(public_url);
+    }
+    if rest[0] != b'/' || rest[1] != b'/' {
+        return copied(public_url);
+    }
+    let authority = &rest[2..];
+    if has_byte(authority, b'/') {
+        return copied(public_url);
+    }
+    let mut out = copied(scheme);
+    append(&mut out, b"://*.");
+    append(&mut out, authority);
+    out
+}
+
+/// The content policy of the console. `frames` is where it may show a frame from, or `'none'`.
+#[total]
+pub fn console_policy(frames: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    append(&mut out, b"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; ");
+    append(&mut out, b"font-src 'self' data:; connect-src 'self'; frame-src ");
+    append(&mut out, frames);
+    append(&mut out, b"; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'");
+    out
+}
+
+#[total]
+fn management_fields(content_policy: &[u8], is_secure: bool) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut out = Vec::new();
+    out.push(field(b"content-security-policy", content_policy));
+    out.push(field(b"x-frame-options", b"DENY"));
+    out.push(field(b"x-content-type-options", b"nosniff"));
+    out.push(field(b"referrer-policy", b"no-referrer"));
+    out.push(field(b"cross-origin-opener-policy", b"same-origin"));
+    out.push(field(b"permissions-policy", b"camera=(), microphone=(), geolocation=()"));
+    if is_secure {
+        out.push(field(b"strict-transport-security", HSTS));
+    }
+    out
+}
+
+/// `is_framing_set`: an answer that already says who may show it in a frame keeps that.
+#[total]
+fn app_fields(is_framing_set: bool) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut out = Vec::new();
+    out.push(field(b"x-content-type-options", b"nosniff"));
+    out.push(field(b"referrer-policy", b"strict-origin-when-cross-origin"));
+    if !is_framing_set {
+        out.push(field(b"content-security-policy", b"frame-ancestors 'none'"));
+    }
+    out
+}
+
+#[total]
+fn preview_fields(is_secure: bool) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut out = Vec::new();
+    out.push(field(b"x-content-type-options", b"nosniff"));
+    out.push(field(b"referrer-policy", b"no-referrer"));
+    out.push(field(b"x-robots-tag", b"noindex"));
+    out.push(field(b"cache-control", b"no-store"));
+    out.push(field(b"content-security-policy", b"default-src 'none'; frame-ancestors 'none'"));
+    out.push(field(b"cross-origin-resource-policy", b"same-origin"));
+    if is_secure {
+        out.push(field(b"strict-transport-security", HSTS));
+    }
+    out
+}
+
+/// The fields of an answer, with those that its origin adds. On the management origin the origin's fields win. On the
+/// others an answer may have a value of its own. `is_secure`: the deployment is reached over TLS.
+#[total]
+pub fn secured(
+    kind: Kind,
+    is_secure: bool,
+    content_policy: &[u8],
+    fields: Vec<(Vec<u8>, Vec<u8>)>,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    match kind {
+        Kind::Management => return merged(management_fields(content_policy, is_secure), fields),
+        Kind::App => {
+            let is_set = has_name(b"content-security-policy", &fields) || has_name(b"x-frame-options", &fields);
+            return merged(fields, app_fields(is_set));
+        }
+        Kind::Preview => return merged(fields, preview_fields(is_secure)),
+    }
+}

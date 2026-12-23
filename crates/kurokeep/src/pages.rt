@@ -1,0 +1,120 @@
+//! Health, and what a path that no route has gets.
+
+use bytetext::{append, copied, has_byte, same, starts_with};
+use json::Value;
+use origins::Kind;
+use replies::Code;
+
+use crate::database::number_at;
+use crate::reply::Reply;
+use crate::state::{Call, State, without_slashes};
+
+/// `GET /readyz`: whether the folder for releases is there and the database has every migration. The answer has no
+/// body. (`crates/server/src/health.rs:21-44`)
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn readiness(state: &State) -> Reply {
+    let has_folder = match std::str::from_utf8(&state.settings.artifacts_dir) {
+        Ok(path) => match std::fs::metadata(path) {
+            Ok(about) => about.is_dir(),
+            Err(_) => false,
+        },
+        Err(_) => false,
+    };
+    if !has_folder {
+        return Reply::empty(503);
+    }
+    let applied = state.pool.run(
+        b"SELECT count(DISTINCT version) FROM _sqlx_migrations WHERE success AND version = ANY($1)",
+        &[Some(&crate::migrate::versions())],
+    );
+    let Ok(applied) = applied else { return Reply::empty(503) };
+    let count = match applied.rows.first() {
+        Some(row) => number_at(row, 0),
+        None => None,
+    };
+    if count != Some(crate::migrate::count()) {
+        return Reply::empty(503);
+    }
+    Reply::empty(200)
+}
+
+#[partial]
+#[never_panics]
+fn is_reading(call: &Call) -> bool {
+    same(&call.method, b"GET") || same(&call.method, b"HEAD")
+}
+
+/// What follows the last slash.
+#[partial]
+#[never_panics]
+fn last_piece(path: &[u8]) -> Vec<u8> {
+    match bytetext::split(path, b'/').pop() {
+        Some(piece) => return piece,
+        None => return Vec::new(),
+    }
+}
+
+/// The answer for a path without a route. The console, releases and previews aren't served yet, so this is what the
+/// Rust gateway says when none is installed. (`crates/releases/src/console.rs:47-121`, `app_origin.rs:152-168`,
+/// `preview.rs:473-520`)
+#[partial]
+#[never_panics]
+pub fn unknown(state: &State, call: &Call) -> Reply {
+    match call.kind {
+        Kind::Management => {}
+        Kind::App => {
+            if starts_with(&call.path, b"/_mw") && (call.path.len() == 4 || starts_with(&call.path, b"/_mw/")) {
+                return Reply::refuse(Code::NotFound, &call.request_id);
+            }
+            return Reply::plain(404, b"Not found.");
+        }
+        Kind::Preview => return Reply::refuse(Code::Forbidden, &call.request_id),
+    }
+    let is_for_programs = same(&call.path, b"/api")
+        || same(&call.path, b"/auth")
+        || starts_with(&call.path, b"/api/")
+        || starts_with(&call.path, b"/auth/");
+    if is_for_programs || !is_reading(call) || !starts_with(&call.path, b"/") {
+        return Reply::refuse(Code::NotFound, &call.request_id);
+    }
+    if same(&call.path, b"/config.json") {
+        return console_settings(state);
+    }
+    if has_byte(&last_piece(&call.path), b'.') {
+        return Reply::plain(404, b"Not found.");
+    }
+    Reply::plain(404, b"Console is not installed.")
+}
+
+#[partial]
+#[never_panics]
+fn text(name: &[u8], value: Vec<u8>) -> (Vec<u8>, Value) {
+    (copied(name), Value::String(value))
+}
+
+/// What the console has to know of the deployment: addresses, and no secret.
+#[partial]
+#[never_panics]
+fn console_settings(state: &State) -> Reply {
+    let mut home = Vec::new();
+    for origin in &state.settings.origins {
+        if origin.kind == Kind::Management && home.is_empty() {
+            home = without_slashes(&origin.public_url);
+        }
+    }
+    let mut api = copied(&home);
+    append(&mut api, b"/api/v1");
+    let mut auth = copied(&home);
+    append(&mut auth, b"/auth");
+    let mut members = Vec::new();
+    members.push(text(b"apiBase", api));
+    members.push(text(b"authBase", auth));
+    members.push(text(b"basePath", copied(b"/")));
+    members.push(text(b"managementBasePath", copied(b"/")));
+    members.push(text(b"managementOrigin", home));
+    let mut reply = Reply::json(200, &Value::Object(members));
+    reply.add(b"cache-control", b"no-cache");
+    reply
+}

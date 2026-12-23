@@ -1,0 +1,63 @@
+//! The side that asks: one request on a connection, and its answer. Nothing here is proved but that it has no undefined
+//! behavior and doesn't panic.
+
+use std::time::Duration;
+
+use bytetext::{append, front, past};
+use http1::{Limits, RequestKind, ResponseHeadResult};
+
+use crate::clock::Deadline;
+use crate::fields::owned;
+use crate::serve::{Inflow, read_body};
+use crate::{Failure, Received, Transport};
+
+/// What the server said.
+#[derive(Drop)]
+pub struct Answer {
+    pub status: u16,
+    pub fields: Vec<(Vec<u8>, Vec<u8>)>,
+    pub body: Vec<u8>,
+}
+
+/// Sends the request, and reads the answer to it. An answer with a status from 100 to 199 is only an announcement, and is
+/// skipped. The connection is of no use for another request afterwards: ask the server to close it, and drop it.
+///
+/// `request` is all of it, the head and the body. The time is for the whole exchange, and the body of the answer may have
+/// at most `most` bytes.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn ask<T: Transport>(
+    link: &mut T,
+    request: &[u8],
+    kind: RequestKind,
+    limits: Limits,
+    most: usize,
+    timeout: Duration,
+) -> Result<Answer, Failure> {
+    let deadline = Deadline::new(timeout)?;
+    link.write(request, deadline.left()?)?;
+    let mut waiting: Vec<u8> = Vec::new();
+    loop {
+        match http1::parse_response_head(&waiting, kind, limits) {
+            ResponseHeadResult::Invalid(_) => return Err(Failure::Malformed),
+            ResponseHeadResult::Complete { version: _, status, reason: _, headers, head_length, framing } => {
+                let rest = past(&waiting, head_length).to_vec();
+                if status >= 200 {
+                    let fields = owned(front(&waiting, head_length), &headers);
+                    let mut inflow = Inflow::with(rest);
+                    let body = read_body(link, &mut inflow, framing, most, limits, deadline.left()?)?;
+                    return Ok(Answer { status, fields, body });
+                }
+                if status == 101 {
+                    return Err(Failure::Malformed);
+                }
+                waiting = rest;
+            }
+            ResponseHeadResult::Incomplete => match link.read(deadline.left()?)? {
+                Received::Content(more) => append(&mut waiting, &more),
+                Received::Closed => return Err(Failure::CutShort),
+            },
+        }
+    }
+}

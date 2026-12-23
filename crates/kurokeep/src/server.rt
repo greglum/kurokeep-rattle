@@ -1,0 +1,216 @@
+//! Takes connections, and gives each one a thread.
+
+use std::net::{IpAddr, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::thread::Builder;
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use bytetext::{append, copied, decimal, same};
+use http1::{Framing, HeadError, Limits};
+use httplink::{Arrival, Inflow, TcpLink, Transport, finish, next_request, read_body};
+
+use crate::dates::http_date;
+use crate::gate::Gate;
+use crate::reply::{Reply, reason};
+use crate::router;
+use crate::source::Source;
+use crate::state::{State, new_id};
+
+/// What the Rust gateway's HTTP library takes: a head of 408 KiB, 100 fields, and 16 KiB for the size of a chunk.
+const LIMITS: Limits = Limits { head_bytes: 417792, headers: 100, chunk_line_bytes: 16384 };
+/// How long a connection may do nothing between two requests.
+const IDLE: Duration = Duration::from_secs(900);
+/// How long the head of a request may take once it began.
+const HEAD_TIME: Duration = Duration::from_secs(60);
+const WRITE_TIME: Duration = Duration::from_secs(60);
+const FINISH_TIME: Duration = Duration::from_secs(2);
+/// A body that nobody asked for is read and dropped if it is this short. After a longer one the connection ends.
+const MOST_DROPPED: usize = 65536;
+const DROP_TIME: Duration = Duration::from_secs(5);
+/// Each connection has a thread, and this is how many there may be.
+const MOST_CONNECTIONS: usize = 1024;
+const STACK_BYTES: usize = 1048576;
+const PAUSE: Duration = Duration::from_millis(50);
+
+/// Listens at the settings' address until the process ends. It returns only if it can't listen.
+#[partial]
+#[never_panics]
+#[unconfined]
+pub fn serve(state: Arc<State>) -> Result<(), ()> {
+    let Ok(address) = std::str::from_utf8(&state.settings.listen) else { return Err(()) };
+    let Ok(listener) = TcpListener::bind(address) else { return Err(()) };
+    crate::log::say_both(b"listening on ", address.as_bytes());
+    let connections = Arc::new(Gate::new(MOST_CONNECTIONS));
+    loop {
+        let (stream, peer) = match listener.accept() {
+            Ok(it) => it,
+            Err(_) => {
+                // Such as too many open files. Without a pause this would keep a core busy.
+                let _ = std::thread::try_sleep(PAUSE);
+                continue;
+            }
+        };
+        if !connections.enter() {
+            drop(stream);
+            continue;
+        }
+        let theirs = connections.clone();
+        let shared = state.clone();
+        let client = client_of(peer.ip());
+        let started = Builder::new().stack_size(STACK_BYTES).spawn(move || {
+            talk(&shared, stream, &client);
+            theirs.leave();
+        });
+        if started.is_err() {
+            connections.leave();
+        }
+    }
+}
+
+/// Whom the limits count a client as: its IPv4 address, or the first half of its IPv6 address, since one host usually
+/// has all of the other half.
+#[partial]
+#[never_panics]
+fn client_of(address: IpAddr) -> Vec<u8> {
+    match address.to_canonical() {
+        IpAddr::V4(it) => return it.octets().to_vec(),
+        IpAddr::V6(it) => return copied(bytetext::front(&it.octets(), 8)),
+    }
+}
+
+/// Answers the requests of one connection, one after the other.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn talk(state: &State, stream: TcpStream, client: &[u8]) {
+    let mut link = TcpLink::new(stream);
+    let mut inflow = Inflow::new();
+    loop {
+        match next_request(&mut link, &mut inflow, LIMITS, IDLE, HEAD_TIME) {
+            Arrival::Gone => return,
+            Arrival::Refused(error) => {
+                let _ = send(&mut link, refusal_of(error), false, false);
+                finish(&mut link, FINISH_TIME);
+                return;
+            }
+            Arrival::Request(head) => {
+                let start = Instant::try_now();
+                let framing = head.framing;
+                let may_stay = head.is_kept;
+                let is_head = same(&head.method, b"HEAD");
+                let method = known_method(&head.method);
+                let (reply, is_kept, is_untouched) = {
+                    let mut source = Source::new(&mut link, &mut inflow, framing, LIMITS, &head.fields);
+                    let reply = router::answer(state, head, client, &mut source);
+                    (reply, may_stay && source.can_go_on(MOST_DROPPED as u64), source.is_untouched())
+                };
+                let status = reply.status;
+                let request_id = match reply.value(b"x-mw-request-id") {
+                    Some(id) => copied(id),
+                    None => Vec::new(),
+                };
+                if send(&mut link, reply, is_kept, is_head).is_err() {
+                    return;
+                }
+                tell(method, status, &request_id, start.ok());
+                if !is_kept || (is_untouched && drop_body(&mut link, &mut inflow, framing).is_err()) {
+                    finish(&mut link, FINISH_TIME);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Gets a body that no handler read out of the way of the next request.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn drop_body(link: &mut TcpLink, inflow: &mut Inflow, framing: Framing) -> Result<(), httplink::Failure> {
+    read_body(link, inflow, framing, MOST_DROPPED, LIMITS, DROP_TIME)?;
+    Ok(())
+}
+
+/// The answer to a head that can't be read. The Rust gateway's HTTP library sends these without a body, but it leaves
+/// a `Host` field that is missing, double or bad to the gateway, which knows no such origin.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn refusal_of(error: HeadError) -> Reply {
+    match error {
+        HeadError::HeadTooLarge | HeadError::TooManyHeaders => return Reply::empty(431),
+        HeadError::MissingHost | HeadError::DuplicateHost | HeadError::InvalidHost => match new_id() {
+            Some(id) => return router::unknown_host(&id),
+            None => return Reply::empty(500),
+        },
+        _ => return Reply::empty(400),
+    }
+}
+
+/// Sends an answer. The body of an answer to HEAD is left out, and its length stays.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn send(link: &mut TcpLink, reply: Reply, is_kept: bool, is_head: bool) -> Result<(), httplink::Failure> {
+    let mut first = copied(b"HTTP/1.1 ");
+    append(&mut first, &decimal(reply.status as u64));
+    first.push(b' ');
+    append(&mut first, reason(reply.status));
+    let mut fields = reply.fields;
+    // RFC 9110, section 8.6: an answer without content has no length.
+    if reply.status != 204 {
+        fields.push((copied(b"content-length"), decimal(reply.body.len() as u64)));
+    }
+    if let Ok(since) = UNIX_EPOCH.try_elapsed() {
+        fields.push((copied(b"date"), http_date(since.as_secs())));
+    }
+    if !is_kept {
+        fields.push((copied(b"connection"), copied(b"close")));
+    }
+    let mut out = match httplink::head(&first, &fields) {
+        Some(head) => head,
+        None => {
+            // A field has a byte in it that can't be sent. Then nothing of the answer is.
+            crate::log::say(b"an answer had a header field that can't be sent");
+            let empty = b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+            link.write(empty, WRITE_TIME)?;
+            return Err(httplink::Failure::WriteFailed);
+        }
+    };
+    if !is_head {
+        append(&mut out, &reply.body);
+    }
+    link.write(&out, WRITE_TIME)
+}
+
+/// The method if it is a usual one, since a client can put anything there.
+#[partial]
+#[never_panics]
+fn known_method(method: &[u8]) -> &'static [u8] {
+    let usual: [&'static [u8]; 7] = [b"GET", b"HEAD", b"POST", b"PUT", b"PATCH", b"DELETE", b"OPTIONS"];
+    for name in usual {
+        if same(name, method) {
+            return name;
+        }
+    }
+    b"OTHER"
+}
+
+/// One line for each answer. The path isn't in it, since a path can have a secret in it.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn tell(method: &[u8], status: u16, request_id: &[u8], start: Option<Instant>) {
+    let mut line = copied(method);
+    line.push(b' ');
+    append(&mut line, &decimal(status as u64));
+    if let (Some(start), Ok(now)) = (start, Instant::try_now()) {
+        let time = now.saturating_duration_since(start);
+        line.push(b' ');
+        append(&mut line, &decimal(time.as_secs().saturating_mul(1000000).saturating_add((time.subsec_nanos() / 1000) as u64)));
+        append(&mut line, b"us");
+    }
+    line.push(b' ');
+    append(&mut line, request_id);
+    crate::log::say(&line);
+}
