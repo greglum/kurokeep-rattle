@@ -1,0 +1,170 @@
+//! The messages of the server from EncryptedExtensions to Finished, and the client's Finished (RFC 8446, sections 4.3 and 4.4).
+
+use crate::buffer::{append, copied, joined};
+use crate::signature::is_signed;
+use crate::spans::spans;
+use crate::wire::{hashed, keyed, same_secret, sealed};
+use crate::{Chain, Client, Counts, Half, LeafKey, Stage, Step, Turn};
+use tls13::{AlertDescription, ContentType, Message, Secret};
+
+/// The message is in its place and good: it goes into the transcript, and the next one is waited for.
+#[total]
+fn heard(now: &Client, stage: Stage, whole: &[u8], step: Option<Step>) -> Turn
+    ensures { result ≡ specs.heard_message now.now stage whole.now step }
+{
+    Turn {
+        stage,
+        counts: now.counts,
+        offers: None,
+        log: Some(joined(&now.log, whole)),
+        read: None,
+        write: None,
+        step,
+    }
+}
+
+/// Section 4.3.1.
+#[total]
+pub fn on_settings(now: &Client, master: &Secret, message: &Message) -> Result<Turn, AlertDescription>
+    ensures { result ≡ specs.on_settings now.now master.now message.now }
+{
+    match tls13::encrypted_extensions(&now.offers, message.body) {
+        Err(alert) => return Err(alert),
+        Ok(settings) => {
+            let stage = Stage::Certificates(same_secret(master), settings.http1);
+            return Ok(heard(now, stage, message.whole, None));
+        }
+    }
+}
+
+/// Section 4.4.2. `next_message` reads no longer message than 2^17 bytes, so the first test never fails.
+#[total]
+pub fn on_certificate(
+    now: &Client,
+    master: &Secret,
+    http1: bool,
+    message: &Message,
+) -> Result<Turn, AlertDescription>
+    ensures { result ≡ specs.on_certificate now.now master.now http1 message.now }
+{
+    if message.body.len() > 131_072 {
+        return Err(AlertDescription::InternalError);
+    }
+    match tls13::certificate(&now.offers, message.body) {
+        Err(alert) => return Err(alert),
+        Ok(entries) => {
+            let chain = Chain { body: copied(message.body), entries: spans(&entries, 4) };
+            let stage = Stage::Judging(same_secret(master), http1);
+            return Ok(heard(now, stage, message.whole, Some(Step::Judge(chain))));
+        }
+    }
+}
+
+/// Section 4.4.3: the signature is of the transcript up to the Certificate, by the key of that certificate.
+#[total]
+pub fn on_signature(
+    now: &Client,
+    master: &Secret,
+    http1: bool,
+    key: &LeafKey,
+    message: &Message,
+) -> Result<Turn, AlertDescription>
+    ensures { result ≡ specs.on_signature now.now master.now http1 key.now message.now }
+{
+    match tls13::certificate_verify(message.body) {
+        Err(alert) => return Err(alert),
+        Ok(signed) => {
+            let content = tls13::signed_content(&hashed(tls13::suite_of(master), &now.log));
+            if !is_signed(key, signed.scheme, &content, signed.signature) {
+                return Err(AlertDescription::DecryptError);
+            }
+            let stage = Stage::Finish(same_secret(master), http1);
+            return Ok(heard(now, stage, message.whole, None));
+        }
+    }
+}
+
+/// What is wrong with the server's Finished, if anything. The bytes are compared in constant time.
+#[total]
+fn finished_problem(read: &Half, log: &[u8], master: &Secret, body: &[u8]) -> Option<AlertDescription>
+    ensures { result ≡ specs.finished_problem_of read.now log.now master.now body.now }
+{
+    match read {
+        Half::Keyed(traffic, _, _) => {
+            return tls13::finished_problem(traffic, &hashed(tls13::suite_of(master), log), body);
+        }
+        _ => return Some(AlertDescription::InternalError),
+    }
+}
+
+/// Section 4.4.4: the client's Finished. `log` ends with the server's.
+#[total]
+fn own_finished(write: &Half, master: &Secret, log: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.own_finished write.now master.now log.now }
+{
+    match write {
+        Half::Keyed(traffic, _, _) => {
+            let Some(data) = tls13::verify_data(traffic, &hashed(tls13::suite_of(master), log)) else { return None };
+            return Some(tls13::finished(&data));
+        }
+        _ => return None,
+    }
+}
+
+/// Section 7.1: the keys for application data, those of the server first. `log` ends with the server's Finished.
+#[total]
+fn application_keys(master: &Secret, log: &[u8]) -> Option<(Half, Half)>
+    ensures { result ≡ specs.application_keys master.now log.now }
+{
+    let heard = hashed(tls13::suite_of(master), log);
+    let Some(theirs) = tls13::server_application_traffic_secret(master, &heard) else { return None };
+    let Some(ours) = tls13::client_application_traffic_secret(master, &heard) else { return None };
+    Some((keyed(theirs), keyed(ours)))
+}
+
+/// The server's Finished is good: the client's goes out with the keys of the handshake, and both directions get the keys for
+/// application data.
+#[total]
+fn completed(
+    counts: Counts,
+    write: &Half,
+    master: &Secret,
+    http1: bool,
+    before: Vec<u8>,
+) -> Result<Turn, AlertDescription>
+    ensures { result ≡ specs.completed counts write.now master.now http1 before }
+{
+    let Some(mine) = own_finished(write, master, &before) else { return Err(AlertDescription::InternalError) };
+    let Some(bytes) = sealed(write, ContentType::Handshake, &mine) else {
+        return Err(AlertDescription::InternalError);
+    };
+    let Some((read, write)) = application_keys(master, &before) else {
+        return Err(AlertDescription::InternalError);
+    };
+    let mut log = before;
+    append(&mut log, &mine);
+    Ok(Turn {
+        stage: Stage::Open,
+        counts,
+        offers: None,
+        log: Some(log),
+        read: Some(read),
+        write: Some(write),
+        step: Some(Step::Complete(bytes, http1)),
+    })
+}
+
+#[total]
+pub fn on_finished(
+    now: &Client,
+    master: &Secret,
+    http1: bool,
+    message: &Message,
+) -> Result<Turn, AlertDescription>
+    ensures { result ≡ specs.on_finished now.now master.now http1 message.now }
+{
+    if let Some(alert) = finished_problem(&now.read, &now.log, master, message.body) {
+        return Err(alert);
+    }
+    completed(now.counts, &now.write, master, http1, joined(&now.log, message.whole))
+}

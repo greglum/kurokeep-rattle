@@ -7,14 +7,14 @@ from RattleGenerated.Prelude use
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 from Rattle.core.specs.Numbers.Bits use big_endian
-from Rattle.tls13.specs.Extensions use found
+from Rattle.tls13.specs.Extensions use extensions_problem, found, has_duplicate
 from Rattle.tls13.specs.Groups use or_illegal
 from Rattle.tls13.specs.Hello use
-    answered, answered_after, chosen_suite, current_problem, fields_of, hello, hello_of, hello_problem, is_downgrade, is_retry, retried, retry_random,
-    selected_problem, server_hello, server_hello_after_retry, suite_numbered
+    answered, answered_after, chosen_suite, current_problem, fields_of, hello, hello_of, hello_problem, is_downgrade, is_retry,
+    retried, retry_random, selected_problem, server_hello, server_hello_after_retry, suite_numbered, version_problem
 from Rattle.tls13.specs.Lemmas.Hello use HelloFits, hello-written
 from Rattle.tls13.specs.Lemmas.Steps use same_bytes_is
-from Rattle.tls13.specs.Reading use Slice, and_then, or_decode_error, ref, unless, vector_of
+from Rattle.tls13.specs.Reading use Slice, and_then, or_decode_error, ref, same_bytes, unless, vector_of
 from Rattle.tls13.types use AlertDescription, HelloFields, Offered, Place, RetryRequest
 from std.Path use ap, sym, ◌∙◌
 
@@ -80,6 +80,14 @@ older-refused offered body h read none =
     refused offered body h (older_alert h.random.now) read
       (λ place. older_problem place offered.extensions.now offered.session_id.now h none)
 
+-- The same after a HelloRetryRequest. A second HelloRetryRequest is refused for what it is, with another alert.
+pub older-refused-after_retry : (offered : Offered) (retry : RetryRequest) (body : List ℕ) (h : HelloFields) → hello body ≡ Some h
+    → is_retry h ≡ false → found h.extensions 43 ≡ None
+    → server_hello_after_retry offered retry body ≡ Err (older_alert h.random.now)
+older-refused-after_retry offered retry body h read other none =
+    refused_after offered retry body h (older_alert h.random.now) read other
+      (older_problem Place.InServerHello offered.extensions.now offered.session_id.now h none)
+
 -- "TLS 1.3 clients receiving a ServerHello indicating TLS 1.2 or below MUST check that the last 8 bytes are not equal to
 -- either of these values" and abort with "illegal_parameter" if they are.
 pub downgrade-refused : (offered : Offered) (body : List ℕ) (h : HelloFields) → hello body ≡ Some h
@@ -127,22 +135,111 @@ chosen_is place offered session_id h selected there =
       ]) there
 
 -- SSL 3.0 "MUST NOT be negotiated for any reason" (appendix D.5): the version 0x0300 is "protocol_version".
+ssl3_problem : (place : Place) (offered session_id : List ℕ) (h : HelloFields) (selected : Slice)
+    → found h.extensions 43 ≡ Some selected → h.version ≡ 0x0300
+    → hello_problem place offered session_id h ≡ Some AlertDescription.ProtocolVersion
+ssl3_problem place offered session_id h selected there old =
+    let test : eqb h.version 0x0300 ≡ true = grind only old in
+    chosen_is place offered session_id h selected there
+      ∙ ap (λ b. cond b (Some AlertDescription.ProtocolVersion) (current_problem place offered session_id h selected.now)) test
+
 pub ssl3-refused : (offered : Offered) (body : List ℕ) (h : HelloFields) (selected : Slice) → hello body ≡ Some h
     → found h.extensions 43 ≡ Some selected → h.version ≡ 0x0300
     → server_hello offered body ≡ Err AlertDescription.ProtocolVersion
 ssl3-refused offered body h selected read there old =
-    let test : eqb h.version 0x0300 ≡ true = grind only old in
-    refused offered body h AlertDescription.ProtocolVersion read (λ place.
-      chosen_is place offered.extensions.now offered.session_id.now h selected there
-        ∙ ap (λ b. cond b (Some AlertDescription.ProtocolVersion)
-              (current_problem place offered.extensions.now offered.session_id.now h selected.now)) test)
+    refused offered body h AlertDescription.ProtocolVersion read
+      (λ place. ssl3_problem place offered.extensions.now offered.session_id.now h selected there old)
+
+pub ssl3-refused-after_retry : (offered : Offered) (retry : RetryRequest) (body : List ℕ) (h : HelloFields) (selected : Slice)
+    → hello body ≡ Some h → is_retry h ≡ false → found h.extensions 43 ≡ Some selected → h.version ≡ 0x0300
+    → server_hello_after_retry offered retry body ≡ Err AlertDescription.ProtocolVersion
+ssl3-refused-after_retry offered retry body h selected read other there old =
+    refused_after offered retry body h AlertDescription.ProtocolVersion read other
+      (ssl3_problem Place.InServerHello offered.extensions.now offered.session_id.now h selected there old)
+
+-- "If the "supported_versions" extension contains a version prior to TLS 1.3, the client MUST abort the handshake with an
+-- "illegal_parameter" alert" (section 4.2.1), and so for any version that the client didn't offer. What isn't 2 bytes can't be
+-- read. The other two reasons for a refusal that come before these are excluded: 0x0300, and an extension that comes twice.
+problem_of_version : (place : Place) (offered session_id : List ℕ) (h : HelloFields) (selected : Slice) (alert : AlertDescription)
+    → found h.extensions 43 ≡ Some selected → h.version ≢ 0x0300 → has_duplicate h.extensions ≡ false
+    → version_problem selected.now ≡ Some alert → hello_problem place offered session_id h ≡ Some alert
+problem_of_version place offered session_id h selected alert there this single wrong =
+    let test : eqb h.version 0x0300 ≡ false = grind only this in
+    chosen_is place offered session_id h selected there
+      ∙ ap (λ b. cond b (Some AlertDescription.ProtocolVersion) (current_problem place offered session_id h selected.now)) test
+      ∙ ap (λ b. cond b (Some AlertDescription.IllegalParameter) (after (version_problem selected.now))) single ∙ ap after wrong
+  where
+    after : Option AlertDescription → Option AlertDescription
+    after o =
+      elim o [
+          Some alert ↦ Some alert
+        | None ↦
+          elim (extensions_problem place offered h.extensions) [
+              Some alert ↦ Some alert
+            | None ↦
+              cond (same_bytes h.session_id.now session_id)
+                (cond (eqb h.compression 0) None (Some AlertDescription.IllegalParameter))
+                (Some AlertDescription.IllegalParameter)
+          ]
+      ]
+
+other_version : (selected : List ℕ) → length selected ≡ 2 → selected ≢ [ 3, 4 ]
+    → version_problem selected ≡ Some AlertDescription.IllegalParameter
+other_version selected two other = go (same_bytes selected [ 3, 4 ]) refl
+  where
+    go : (same : Bool) → same_bytes selected [ 3, 4 ] ≡ same → version_problem selected ≡ Some AlertDescription.IllegalParameter
+    go true is = absurd (other (same_bytes_is selected [ 3, 4 ] is))
+    go false is =
+        let size : eqb (length selected) 2 ≡ true = grind only two in
+        (λ i. cond (size i) (cond (is i) None (Some AlertDescription.IllegalParameter)) (Some AlertDescription.DecodeError))
+
+other_size : (selected : List ℕ) → length selected ≢ 2 → version_problem selected ≡ Some AlertDescription.DecodeError
+other_size selected other =
+    let size : eqb (length selected) 2 ≡ false = grind only other in
+    ap (λ b. cond b (cond (same_bytes selected [ 3, 4 ]) None (Some AlertDescription.IllegalParameter)) (Some AlertDescription.DecodeError)) size
+
+pub version-refused : (offered : Offered) (body : List ℕ) (h : HelloFields) (selected : Slice) → hello body ≡ Some h
+    → found h.extensions 43 ≡ Some selected → h.version ≢ 0x0300 → has_duplicate h.extensions ≡ false
+    → length selected.now ≡ 2 → selected.now ≢ [ 3, 4 ] → server_hello offered body ≡ Err AlertDescription.IllegalParameter
+version-refused offered body h selected read there this single two other =
+    refused offered body h AlertDescription.IllegalParameter read (λ place.
+      problem_of_version place offered.extensions.now offered.session_id.now h selected AlertDescription.IllegalParameter there this
+        single (other_version selected.now two other))
+
+pub version-refused-after_retry : (offered : Offered) (retry : RetryRequest) (body : List ℕ) (h : HelloFields) (selected : Slice)
+    → hello body ≡ Some h → is_retry h ≡ false → found h.extensions 43 ≡ Some selected → h.version ≢ 0x0300
+    → has_duplicate h.extensions ≡ false → length selected.now ≡ 2 → selected.now ≢ [ 3, 4 ]
+    → server_hello_after_retry offered retry body ≡ Err AlertDescription.IllegalParameter
+version-refused-after_retry offered retry body h selected read first there this single two other =
+    refused_after offered retry body h AlertDescription.IllegalParameter read first
+      (problem_of_version Place.InServerHello offered.extensions.now offered.session_id.now h selected
+        AlertDescription.IllegalParameter there this single (other_version selected.now two other))
+
+pub version-unreadable : (offered : Offered) (body : List ℕ) (h : HelloFields) (selected : Slice) → hello body ≡ Some h
+    → found h.extensions 43 ≡ Some selected → h.version ≢ 0x0300 → has_duplicate h.extensions ≡ false
+    → length selected.now ≢ 2 → server_hello offered body ≡ Err AlertDescription.DecodeError
+version-unreadable offered body h selected read there this single other =
+    refused offered body h AlertDescription.DecodeError read (λ place.
+      problem_of_version place offered.extensions.now offered.session_id.now h selected AlertDescription.DecodeError there this
+        single (other_size selected.now other))
+
+pub version-unreadable-after_retry : (offered : Offered) (retry : RetryRequest) (body : List ℕ) (h : HelloFields)
+    (selected : Slice) → hello body ≡ Some h → is_retry h ≡ false → found h.extensions 43 ≡ Some selected → h.version ≢ 0x0300
+    → has_duplicate h.extensions ≡ false → length selected.now ≢ 2
+    → server_hello_after_retry offered retry body ≡ Err AlertDescription.DecodeError
+version-unreadable-after_retry offered retry body h selected read first there this single other =
+    refused_after offered retry body h AlertDescription.DecodeError read first
+      (problem_of_version Place.InServerHello offered.extensions.now offered.session_id.now h selected AlertDescription.DecodeError
+        there this single (other_size selected.now other))
 
 -- The same fields with another legacy_version and another random value.
 abbrev pub with_legacy : (version : ℕ) (random : Slice) → HelloFields → HelloFields
 with_legacy version random h = fields_of version random h.session_id h.suite h.compression h.extended h.extensions
 
--- "If this extension is present, clients MUST ignore the ServerHello.legacy_version value". So any other version than
--- 0x0300 gives the same answer. And so does any random value, with the end that says "downgrade" or without it.
+-- "If this extension is present, clients MUST ignore the ServerHello.legacy_version value". So for any other version than
+-- 0x0300, and for any random value, `hello_problem` finds the same thing wrong with the fields, or nothing. This is about
+-- `hello_problem` only. The random value still tells a HelloRetryRequest from a ServerHello (`is_retry`), so with another one the
+-- whole answer can be another.
 pub legacy-ignored : (place : Place) (offered session_id : List ℕ) (h : HelloFields) (selected random : Slice) (version : ℕ)
     → found h.extensions 43 ≡ Some selected → h.version ≢ 0x0300 → version ≢ 0x0300
     → hello_problem place offered session_id (with_legacy version random h) ≡ hello_problem place offered session_id h

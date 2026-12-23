@@ -1,0 +1,366 @@
+-- What one step of the machine can be. There is one case for each thing that can happen, with what is known then.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.handshake.specs.Exchange use
+    agreed, answered_first, answered_second, asked_again, handshake_keys, handshake_secret_of, log_after_retry, master_of, offered_with, on_first_hello,
+    on_second_hello, request_of, retried, second_hello_message, settled_on, shared
+from Rattle.handshake.specs.Flight use
+    application_keys, chain_of, completed, finished_problem_of, heard_message, on_certificate, on_finished, on_settings,
+    on_signature, opened, or_internal, own_finished, signature_holds, with_entries, with_settings, with_signature
+from Rattle.handshake.specs.Late use answer_of, later, on_asked, on_key_update, on_ticket, reply, updated
+from Rattle.handshake.specs.Look use if_fits, on_message
+from Rattle.handshake.specs.Wire use Connection, hashed, keyed, plain_flight, rotated, sealed
+from Rattle.handshake.types use Asked, Counts, Half, LeafKey, Retried, Scalars, Stage, Step, Turn
+from Rattle.tls13.specs.ClientHello use offers_after_retry
+from Rattle.tls13.specs.Hello use server_hello, server_hello_after_retry
+from Rattle.tls13.specs.Messages use certificate, certificate_verify, encrypted_extensions, key_update, ticket_problem
+from Rattle.tls13.specs.Reading use then, unless
+from Rattle.tls13.specs.Schedule use c_hs_traffic, derived, held, s_hs_traffic
+from Rattle.tls13.types use
+    AlertDescription, Answer, ContentType, Entry, Handshake, KeyShare, Message, RetryRequest, Secret, ServerSettings, Signed,
+    Suite
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Handshake messages
+
+-- The turn after a HelloRetryRequest.
+abbrev pub retry_turn : Connection → Asked → RetryRequest → (whole second bytes : List ℕ) → Turn
+retry_turn now asked request whole second bytes = record {
+  stage = Stage.SecondHello asked.session_id asked.scalars (record { suite = request.suite; group = request.group });
+  counts = now.counts;
+  offers = Some (offers_after_retry request);
+  log = Some (log_after_retry request.suite now.log whole second);
+  read = None;
+  write = None;
+  step = Some (Step.Send bytes);
+}
+
+abbrev pub agreed_turn : Connection → (whole : List ℕ) → (master theirs ours : Secret) → Turn
+agreed_turn now whole master theirs ours = record {
+  stage = Stage.Settings master;
+  counts = now.counts;
+  offers = None;
+  log = Some (now.log ++ whole);
+  read = Some (keyed theirs);
+  write = Some (keyed ours);
+  step = None;
+}
+
+abbrev pub is_hello : Stage → Type 0
+is_hello (Stage.FirstHello _) = ⊤
+is_hello (Stage.SecondHello _ _ _) = ⊤
+is_hello _ = ⊥
+
+pub data Turned (now : Connection) (message : Message) : Turn → Type 0 where
+  asks_again : (asked : Asked) (request : RetryRequest) (second bytes : List ℕ) → now.stage ≡ Stage.FirstHello asked
+      → plain_flight (length second) 0x0303 second ≡ Some bytes
+      → Turned now message (retry_turn now asked request message.whole.now second bytes)
+  agrees : (suite : Suite) (shared : List ℕ) (master theirs ours : Secret) → is_hello now.stage
+      → handshake_keys suite shared (now.log ++ message.whole.now) ≡ Some (master, keyed theirs, keyed ours)
+      → Turned now message (agreed_turn now message.whole.now master theirs ours)
+  settles : (master : Secret) (http1 : Bool) → now.stage ≡ Stage.Settings master
+      → Turned now message (heard_message now (Stage.Certificates master http1) message.whole.now None)
+  shows : (master : Secret) (http1 : Bool) (entries : List Entry) → now.stage ≡ Stage.Certificates master http1
+      → Turned now message
+          (heard_message now (Stage.Judging master http1) message.whole.now (Some (Step.Judge (chain_of message.body.now entries))))
+  proves : (master : Secret) (http1 : Bool) (key : LeafKey) (it : Signed) → now.stage ≡ Stage.Signature master http1 key
+      → certificate_verify message.body.now ≡ Ok it → signature_holds master key now.log it ≡ true
+      → Turned now message (heard_message now (Stage.Finish master http1) message.whole.now None)
+  finishes : (master : Secret) (http1 : Bool) (mine bytes : List ℕ) (keys : Half × Half) → now.stage ≡ Stage.Finish master http1
+      → finished_problem_of now.read now.log master message.body.now ≡ None
+      → own_finished now.write master (now.log ++ message.whole.now) ≡ Some mine
+      → sealed now.write ContentType.Handshake mine ≡ Some bytes
+      → application_keys master (now.log ++ message.whole.now) ≡ Some keys
+      → Turned now message (opened now.counts http1 ((now.log ++ message.whole.now) ++ mine) bytes keys)
+  ticket : (counts : Counts) → now.stage ≡ Stage.Open → Turned now message (later counts None None None)
+  rekeys : (counts : Counts) (read : Half) → now.stage ≡ Stage.Open → rotated now.read ≡ Some read
+      → Turned now message (later counts (Some read) None None)
+  answers : (counts : Counts) (read write : Half) (bytes : List ℕ) → now.stage ≡ Stage.Open → rotated now.read ≡ Some read
+      → updated now.write false ≡ Some (write, bytes)
+      → Turned now message (later counts (Some read) (Some write) (Some (Step.Send bytes)))
+
+abbrev AllTurned : Connection → Message → Result Turn AlertDescription → Type 0
+AllTurned now message (Err _) = ⊤
+AllTurned now message (Ok turn) = Turned now message turn
+
+-- ---- ServerHello
+
+two_keys : (master : Secret) (theirs ours : Option Secret) (it : Secret × Half × Half)
+    → then theirs (λ t. then ours (λ o. Some (master, keyed t, keyed o))) ≡ Some it
+    → (theirs ours : Secret) × (it ≡ (it.0, keyed theirs, keyed ours))
+two_keys master None ours it is = absurd (cc only is)
+two_keys master (Some t) None it is = absurd (cc only is)
+two_keys master (Some t) (Some o) it is =
+  let same : (master, keyed t, keyed o) ≡ it = cc only is in
+  (t, o, subst (λ (p : Secret × Half × Half). p ≡ (p.0, keyed t, keyed o)) same refl)
+
+keys_are : (suite : Suite) (secret log : List ℕ) (it : Secret × Half × Half) → handshake_keys suite secret log ≡ Some it
+    → (theirs ours : Secret) × (it ≡ (it.0, keyed theirs, keyed ours))
+unfolding handshake_keys
+keys_are suite secret log it is =
+  let from = held suite (handshake_secret_of suite secret) in
+  two_keys (master_of suite secret) (derived from s_hs_traffic (hashed suite log)) (derived from c_hs_traffic (hashed suite log)) it is
+
+agreed-turned : (now : Connection) (message : Message) (scalars : Scalars) (suite : Suite) (share : KeyShare)
+    → is_hello now.stage → AllTurned now message (agreed now.counts scalars suite share (now.log ++ message.whole.now))
+unfolding agreed
+agreed-turned now message scalars suite share stage = go (shared scalars share)
+  where
+    keys : (secret : List ℕ) (found : Option (Secret × Half × Half))
+        → handshake_keys suite secret (now.log ++ message.whole.now) ≡ found
+        → AllTurned now message (settled_on now.counts (now.log ++ message.whole.now) found)
+    keys secret None is = _
+    keys secret (Some it) is =
+      let (theirs, ours, same) = keys_are suite secret (now.log ++ message.whole.now) it is in
+      subst (λ (k : Secret × Half × Half). AllTurned now message (settled_on now.counts (now.log ++ message.whole.now) (Some k)))
+        (sym same) (agrees suite secret it.0 theirs ours stage (is ∙ ap Some same))
+    go : (found : Option (List ℕ))
+        → AllTurned now message (elim found [
+              None ↦ Err AlertDescription.IllegalParameter
+            | Some secret ↦
+              settled_on now.counts (now.log ++ message.whole.now)
+                (handshake_keys suite secret (now.log ++ message.whole.now))
+          ])
+    go None = _
+    go (Some secret) = keys secret (handshake_keys suite secret (now.log ++ message.whole.now)) refl
+
+retried-turned : (now : Connection) (asked : Asked) (message : Message) (request : RetryRequest)
+    → now.stage ≡ Stage.FirstHello asked → AllTurned now message (retried now.counts asked request now.log message.whole.now)
+unfolding retried
+retried-turned now asked message request stage = go (second_hello_message asked request)
+  where
+    more : (second : List ℕ) (found : Option (List ℕ)) → plain_flight (length second) 0x0303 second ≡ found
+        → AllTurned now message (asked_again now.counts asked request now.log message.whole.now second found)
+    more second None is = _
+    more second (Some bytes) is = asks_again asked request second bytes stage is
+    go : (found : Option (List ℕ))
+        → AllTurned now message (elim found [
+              None ↦ Err AlertDescription.InternalError
+            | Some hello ↦
+              asked_again now.counts asked request now.log message.whole.now hello (plain_flight (length hello) 0x0303 hello)
+          ])
+    go None = _
+    go (Some second) = more second (plain_flight (length second) 0x0303 second) refl
+
+first-turned : (now : Connection) (asked : Asked) (message : Message) → now.stage ≡ Stage.FirstHello asked
+    → AllTurned now message (on_first_hello now asked message)
+unfolding on_first_hello
+first-turned now asked message stage = go (server_hello (offered_with now.offers asked.session_id) message.body.now)
+  where
+    go : (found : Result Answer AlertDescription) → AllTurned now message (answered_first now asked message found)
+    go (Err alert) = _
+    go (Ok (Answer.Chosen suite share)) =
+      agreed-turned now message asked.scalars suite share (subst is_hello (sym stage) _)
+    go (Ok (Answer.Retry request)) = retried-turned now asked message request stage
+
+second-turned : (now : Connection) (session_id : List ℕ) (scalars : Scalars) (before : Retried) (message : Message)
+    → now.stage ≡ Stage.SecondHello session_id scalars before
+    → AllTurned now message (on_second_hello now session_id scalars before message)
+unfolding on_second_hello
+second-turned now session_id scalars before message stage =
+    go (server_hello_after_retry (offered_with now.offers session_id) (request_of before) message.body.now)
+  where
+    go : (found : Result (Suite × KeyShare) AlertDescription) → AllTurned now message (answered_second now scalars message found)
+    go (Err alert) = _
+    go (Ok (suite, share)) = agreed-turned now message scalars suite share (subst is_hello (sym stage) _)
+
+-- ---- EncryptedExtensions to Finished
+
+settings-turned : (now : Connection) (master : Secret) (message : Message) → now.stage ≡ Stage.Settings master
+    → AllTurned now message (on_settings now master message)
+unfolding on_settings
+settings-turned now master message stage = go (encrypted_extensions now.offers message.body.now)
+  where
+    go : (found : Result ServerSettings AlertDescription) → AllTurned now message (with_settings now master message found)
+    go (Err alert) = _
+    go (Ok settings) = settles master settings.http1 stage
+
+certificate-turned : (now : Connection) (master : Secret) (http1 : Bool) (message : Message)
+    → now.stage ≡ Stage.Certificates master http1 → AllTurned now message (on_certificate now master http1 message)
+unfolding on_certificate
+certificate-turned now master http1 message stage =
+    go (leb (length message.body.now) 131072) (certificate now.offers message.body.now)
+  where
+    go : (short : Bool) (found : Result (List Entry) AlertDescription)
+        → AllTurned now message (cond short (with_entries now master http1 message found) (Err AlertDescription.InternalError))
+    go false found = _
+    go true (Err alert) = _
+    go true (Ok entries) = shows master http1 entries stage
+
+signature-turned : (now : Connection) (master : Secret) (http1 : Bool) (key : LeafKey) (message : Message)
+    → now.stage ≡ Stage.Signature master http1 key → AllTurned now message (on_signature now master http1 key message)
+unfolding on_signature
+signature-turned now master http1 key message stage = go (certificate_verify message.body.now) refl
+  where
+    more : (it : Signed) (good : Bool) → certificate_verify message.body.now ≡ Ok it
+        → signature_holds master key now.log it ≡ good
+        → AllTurned now message
+            (cond good (Ok (heard_message now (Stage.Finish master http1) message.whole.now None)) (Err AlertDescription.DecryptError))
+    more it false read holds = _
+    more it true read holds = proves master http1 key it stage read holds
+    go : (found : Result Signed AlertDescription) → certificate_verify message.body.now ≡ found
+        → AllTurned now message (with_signature now master http1 key message found)
+    go (Err alert) is = _
+    go (Ok it) is = more it (signature_holds master key now.log it) is refl
+
+completed-turned : (now : Connection) (master : Secret) (http1 : Bool) (message : Message)
+    → now.stage ≡ Stage.Finish master http1 → finished_problem_of now.read now.log master message.body.now ≡ None
+    → AllTurned now message (completed now.counts now.write master http1 (now.log ++ message.whole.now))
+unfolding completed
+completed-turned now master http1 message stage good = go (own_finished now.write master before) refl
+  where
+    before : List ℕ
+    before = now.log ++ message.whole.now
+    third : (mine bytes : List ℕ) (found : Option (Half × Half)) → own_finished now.write master (now.log ++ message.whole.now) ≡ Some mine
+        → sealed now.write ContentType.Handshake mine ≡ Some bytes
+        → application_keys master (now.log ++ message.whole.now) ≡ found
+        → AllTurned now message
+            (or_internal (then found (λ keys. Some (opened now.counts http1 ((now.log ++ message.whole.now) ++ mine) bytes keys))))
+    third mine bytes None own made is = _
+    third mine bytes (Some keys) own made is = finishes master http1 mine bytes keys stage good own made is
+    second : (mine : List ℕ) (found : Option (List ℕ)) → own_finished now.write master (now.log ++ message.whole.now) ≡ Some mine
+        → sealed now.write ContentType.Handshake mine ≡ found
+        → AllTurned now message
+            (or_internal
+              (then found (λ bytes.
+                then (application_keys master (now.log ++ message.whole.now)) (λ keys.
+                  Some (opened now.counts http1 ((now.log ++ message.whole.now) ++ mine) bytes keys)))))
+    second mine None own is = _
+    second mine (Some bytes) own is =
+      third mine bytes (application_keys master (now.log ++ message.whole.now)) own is refl
+    go : (found : Option (List ℕ)) → own_finished now.write master (now.log ++ message.whole.now) ≡ found
+        → AllTurned now message
+            (or_internal
+              (then found (λ mine.
+                then (sealed now.write ContentType.Handshake mine) (λ bytes.
+                  then (application_keys master (now.log ++ message.whole.now)) (λ keys.
+                    Some (opened now.counts http1 ((now.log ++ message.whole.now) ++ mine) bytes keys))))))
+    go None is = _
+    go (Some mine) is = second mine (sealed now.write ContentType.Handshake mine) is refl
+
+finished-turned : (now : Connection) (master : Secret) (http1 : Bool) (message : Message)
+    → now.stage ≡ Stage.Finish master http1 → AllTurned now message (on_finished now master http1 message)
+unfolding on_finished
+finished-turned now master http1 message stage =
+    go (finished_problem_of now.read now.log master message.body.now) refl
+  where
+    go : (found : Option AlertDescription) → finished_problem_of now.read now.log master message.body.now ≡ found
+        → AllTurned now message (elim found [
+              Some alert ↦ Err alert
+            | None ↦ completed now.counts now.write master http1 (now.log ++ message.whole.now)
+          ])
+    go (Some alert) is = _
+    go None is = completed-turned now master http1 message stage is
+
+-- ---- After the handshake
+
+ticket-turned : (now : Connection) (message : Message) → now.stage ≡ Stage.Open → AllTurned now message (on_ticket now message)
+unfolding on_ticket
+ticket-turned now message stage = go (ltb now.counts.tickets now.limits.tickets) (ticket_problem message.body.now)
+  where
+    go : (more : Bool) (problem : Option AlertDescription)
+        → AllTurned now message
+            (cond more
+              (unless problem (Ok (later (record now.counts { tickets = now.counts.tickets + 1 }) None None None)))
+              (Err AlertDescription.UnexpectedMessage))
+    go false problem = _
+    go true (Some alert) = _
+    go true None = ticket (record now.counts { tickets = now.counts.tickets + 1 }) stage
+
+abbrev counted : Connection → Counts
+counted now = record now.counts { key_updates = now.counts.key_updates + 1 }
+
+abbrev with_reply : Connection → Half → Option (Option Half × Option Step) → Result Turn AlertDescription
+with_reply now read found = or_internal (then found (λ it. Some (later (counted now) (Some read) it.0 it.1)))
+
+answered-turned : (now : Connection) (message : Message) (read : Half) (made : Option (Half × List ℕ))
+    → now.stage ≡ Stage.Open → rotated now.read ≡ Some read → updated now.write false ≡ made
+    → AllTurned now message (with_reply now read (answer_of made))
+answered-turned now message read None stage turned is = _
+answered-turned now message read (Some (write, bytes)) stage turned is =
+    answers (counted now) read write bytes stage turned is
+
+reply-turned : (now : Connection) (message : Message) (read write : Half) (asked : Bool) → now.stage ≡ Stage.Open
+    → rotated now.read ≡ Some read → now.write ≡ write → AllTurned now message (with_reply now read (reply write asked))
+unfolding reply
+reply-turned now message read write false stage turned same = rekeys (counted now) read stage turned
+reply-turned now message read Half.Shut true stage turned same = rekeys (counted now) read stage turned
+reply-turned now message read Half.Plain true stage turned same =
+    answered-turned now message read (updated Half.Plain false) stage turned (ap (λ w. updated w false) same)
+reply-turned now message read (Half.Keyed secret keys sequence) true stage turned same =
+    answered-turned now message read (updated (Half.Keyed secret keys sequence) false) stage turned
+      (ap (λ w. updated w false) same)
+
+key_update-turned : (now : Connection) (message : Message) → now.stage ≡ Stage.Open
+    → AllTurned now message (on_key_update now message)
+unfolding on_key_update
+key_update-turned now message stage = go (ltb now.counts.key_updates now.limits.key_updates) (key_update message.body.now)
+  where
+    turn : (asked : Bool) (read : Option Half) → rotated now.read ≡ read
+        → AllTurned now message (or_internal (then read (λ read.
+            then (reply now.write asked) (λ it. Some (later (counted now) (Some read) it.0 it.1)))))
+    turn asked None is = _
+    turn asked (Some read) is = reply-turned now message read now.write asked stage is refl
+    go : (more : Bool) (asked : Result Bool AlertDescription)
+        → AllTurned now message (cond more (on_asked now asked) (Err AlertDescription.UnexpectedMessage))
+    go false asked = _
+    go true (Err alert) = _
+    go true (Ok asked) = turn asked (rotated now.read) refl
+
+-- ---- The table
+
+fitted : (now : Connection) (message : Message) (fits : Bool) (turn : Result Turn AlertDescription)
+    → AllTurned now message turn → AllTurned now message (if_fits fits turn)
+fitted now message true turn good = good
+fitted now message false turn good = _
+
+pub message-turned : (now : Connection) (message : Message) (last : Bool) → AllTurned now message (on_message now message last)
+unfolding on_message
+message-turned now message last = go now.stage refl
+  where
+    late : (ticket : Bool) → now.stage ≡ Stage.Open
+        → AllTurned now message
+            (cond ticket (on_ticket now message) (if_fits (eqb message.kind 24 && last) (on_key_update now message)))
+    late true is = ticket-turned now message is
+    late false is =
+      fitted now message (eqb message.kind 24 && last) (on_key_update now message) (key_update-turned now message is)
+    go : (stage : Stage) → now.stage ≡ stage
+        → AllTurned now message (elim stage [
+              Stage.FirstHello asked ↦ if_fits (eqb message.kind 2 && last) (on_first_hello now asked message)
+            | Stage.SecondHello session_id scalars before ↦
+              if_fits (eqb message.kind 2 && last) (on_second_hello now session_id scalars before message)
+            | Stage.Settings master ↦ if_fits (eqb message.kind 8) (on_settings now master message)
+            | Stage.Certificates master http1 ↦ if_fits (eqb message.kind 11) (on_certificate now master http1 message)
+            | Stage.Judging _ _ ↦ Err AlertDescription.UnexpectedMessage
+            | Stage.Signature master http1 key ↦ if_fits (eqb message.kind 15) (on_signature now master http1 key message)
+            | Stage.Finish master http1 ↦ if_fits (eqb message.kind 20 && last) (on_finished now master http1 message)
+            | Stage.Open ↦
+              cond (eqb message.kind 4) (on_ticket now message)
+                (if_fits (eqb message.kind 24 && last) (on_key_update now message))
+            | Stage.Drained ↦ Err AlertDescription.UnexpectedMessage
+            | Stage.Ended _ ↦ Err AlertDescription.UnexpectedMessage
+          ])
+    go (Stage.FirstHello asked) is =
+      fitted now message (eqb message.kind 2 && last) (on_first_hello now asked message) (first-turned now asked message is)
+    go (Stage.SecondHello session_id scalars before) is =
+      fitted now message (eqb message.kind 2 && last) (on_second_hello now session_id scalars before message)
+        (second-turned now session_id scalars before message is)
+    go (Stage.Settings master) is =
+      fitted now message (eqb message.kind 8) (on_settings now master message) (settings-turned now master message is)
+    go (Stage.Certificates master http1) is =
+      fitted now message (eqb message.kind 11) (on_certificate now master http1 message)
+        (certificate-turned now master http1 message is)
+    go (Stage.Judging master http1) is = _
+    go (Stage.Signature master http1 key) is =
+      fitted now message (eqb message.kind 15) (on_signature now master http1 key message)
+        (signature-turned now master http1 key message is)
+    go (Stage.Finish master http1) is =
+      fitted now message (eqb message.kind 20 && last) (on_finished now master http1 message)
+        (finished-turned now master http1 message is)
+    go Stage.Open is = late (eqb message.kind 4) is
+    go Stage.Drained is = _
+    go (Stage.Ended ending) is = _

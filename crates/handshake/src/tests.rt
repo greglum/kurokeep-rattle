@@ -1,0 +1,180 @@
+//! Each file here says where its values come from. This one holds what they share.
+
+mod flights;
+mod keys;
+mod names;
+mod refused_flights;
+mod refused_records;
+mod rfc8448_retry;
+mod rfc8448_simple;
+mod session;
+mod states;
+
+use super::*;
+
+/// The bytes that hexadecimal text stands for.
+fn bytes(text: &[u8]) -> Vec<u8> {
+    hex::decode(text).unwrap()
+}
+
+/// `count` bytes: `first`, `first` + 1, and so on.
+fn counting(first: u8) -> [u8; 32] {
+    let mut out = [0; 32];
+    let mut next = first;
+    for i in 0..32 {
+        out[i] = next;
+        next = next.wrapping_add(1);
+    }
+    out
+}
+
+/// A connection to server.example with these limits, and its first record. The random bytes are made up.
+fn begun(session_id: &[u8], limits: Limits) -> (Client, Vec<u8>) {
+    let (random, x25519, p256) = (counting(0), counting(32), counting(64));
+    let opening =
+        Opening { name: b"server.example", random: &random, session_id, x25519: &x25519, p256: &p256 };
+    start(&opening, limits).ok().unwrap()
+}
+
+/// Gives the client what came, `piece` bytes at a time, until it says something. Returns what is left of it as well.
+fn heard<'a>(now: Client, input: &'a [u8], piece: usize) -> (Client, Step, &'a [u8]) {
+    let (mut now, mut step) = receive(now, &[]);
+    let mut rest = input;
+    while rest.len() > 0 {
+        match step {
+            Step::NeedMore => {}
+            other => return (now, other, rest),
+        }
+        let count = if piece < rest.len() { piece } else { rest.len() };
+        let (next, said) = receive(now, &rest[..count]);
+        now = next;
+        step = said;
+        rest = &rest[count..];
+    }
+    (now, step, rest)
+}
+
+/// The state after all of this came and the caller was asked for nothing.
+fn quiet(now: Client, input: &[u8]) -> Client {
+    let (now, step, rest) = heard(now, input, 1000);
+    let Step::NeedMore = step else { panic!() };
+    assert!(rest.len() == 0);
+    now
+}
+
+fn is_send(step: &Step, expect: &[u8]) -> bool {
+    match step {
+        Step::Send(made) => *made == bytes(expect),
+        _ => false,
+    }
+}
+
+fn is_content(step: &Step, expect: &[u8]) -> bool {
+    match step {
+        Step::Content(made) => made[..] == *expect,
+        _ => false,
+    }
+}
+
+fn is_complete(step: &Step, expect: &[u8], http1: bool) -> bool {
+    match step {
+        Step::Complete(made, chosen) => *made == bytes(expect) && *chosen == http1,
+        _ => false,
+    }
+}
+
+fn is_misplaced(step: &Step) -> bool {
+    match step {
+        Step::Misplaced => true,
+        _ => false,
+    }
+}
+
+/// Whether the connection is over in this way, and these bytes are to be sent.
+fn is_fatal(step: &Step, ending: Ending, sent: &[u8]) -> bool {
+    match step {
+        Step::Fatal(found, made) => *found == ending && *made == bytes(sent),
+        _ => false,
+    }
+}
+
+/// Whether every call says that the connection is over in this way, and sends nothing.
+fn stays_over(now: Client, ending: Ending) -> bool {
+    let (now, one) = receive(now, b"\x15\x03\x03\x00\x02\x02\x28");
+    let (now, two) = receive(now, &[]);
+    let (now, three) = judge(now, Verdict::Refused(ChainFault::Bad));
+    let (now, four) = send(now, b"more");
+    let (now, five) = update_keys(now, true);
+    let (now, six) = close(now);
+    let (_, seven) = end_of_stream(now);
+    is_fatal(&one, ending, b"")
+        && is_fatal(&two, ending, b"")
+        && is_fatal(&three, ending, b"")
+        && is_fatal(&four, ending, b"")
+        && is_fatal(&five, ending, b"")
+        && is_fatal(&six, ending, b"")
+        && is_fatal(&seven, ending, b"")
+}
+
+/// Whether the client ends the connection with this alert when this comes, sends this record, and stays that way.
+fn refuses(now: Client, input: &[u8], alert: AlertDescription, record: &[u8]) -> bool {
+    let (now, step, _) = heard(now, &bytes(input), 1000);
+    is_fatal(&step, Ending::Ours(alert), record) && stays_over(now, Ending::Ours(alert))
+}
+
+/// The records of one good handshake: ServerHello, EncryptedExtensions, Certificate, CertificateVerify and Finished.
+fn flight(which: usize) -> Vec<u8> {
+    match which {
+        0 => bytes(
+            b"160303005a020000560303a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf00130100002e002b0002030400330024001d0020675dd574ed7789310b3d2e7681f3790b466c773b1521fecf36577958371ea52f",
+        ),
+        1 => bytes(b"1703030026d884ca07a96dbb3ae25b864343c4150284c5feb40e4eadd2817dcc4e517e9f95b90a2b00b0e2"),
+        2 => bytes(
+            b"1703030035eb4d9735f2a256d0706f997c0b7d8ea60df542d8e84015bb3b386ac6376041261704ae3f5b9815b3984d0d187e4147339470d47ff9",
+        ),
+        3 => bytes(
+            b"170303005f628e44837771c5d5ee38ca3f5ba0c63289f4a73f082a8628599c9df4df63c52b1751c0196d7d7c71d7fa5e35ab113afdf4c5a760edf79e7ec6ae510880166fde0f41a4c6d4bd881c0a4ad1de0df48f4b230d64b3e573b3ed646e684daa3f0a",
+        ),
+        _ => bytes(
+            b"170303003512d7a546c4fe120cd6b916140db392328331b6b61c48e7821c34ee6de34bfa701666338aef8fa8b694534984c367f47058f108e14e",
+        ),
+    }
+}
+
+/// The state while the caller judges the certificates of that handshake.
+fn judging() -> Client {
+    let now = quiet(quiet(begun(b"", standard_limits()).0, &flight(0)), &flight(1));
+    let (now, step) = receive(now, &flight(2));
+    let Step::Judge(_) = step else { panic!() };
+    now
+}
+
+/// The state after the first `count` records of that handshake. After the Certificate its key is accepted.
+fn at(count: usize) -> Client {
+    if count < 3 {
+        let mut now = begun(b"", standard_limits()).0;
+        for i in 0..count {
+            now = quiet(now, &flight(i));
+        }
+        return now;
+    }
+    let key = LeafKey::P256(bytes(
+        b"04fca064bdeb06cf8095a1a03f06aabb82b8daf49979810fbaab40bcd45c50d23ed86b1b60c53d0e3c8d0db6cb82b050330d4fc64de59fecec942fd0a6d75dcccb",
+    ));
+    let (now, step) = judge(judging(), Verdict::Accepted(key));
+    let Step::NeedMore = step else { panic!() };
+    if count == 3 {
+        return now;
+    }
+    let now = quiet(now, &flight(3));
+    if count == 4 {
+        return now;
+    }
+    let (now, step) = receive(now, &flight(4));
+    assert!(is_complete(
+        &step,
+        b"1703030035fbedfcd0cfe91636fe1c69019a33854cb2b5e1ae2254b95a6c159088d3b3b27bf2fa7ec8204ba7947ea8c3cd684ccaab57a3e74c42",
+        true,
+    ));
+    now
+}

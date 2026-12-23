@@ -1,0 +1,119 @@
+//! The protection of one direction: keys, sequence numbers and records (RFC 8446, sections 5 and 7.3), and the transcript hash
+//! (section 4.4.1).
+
+use crate::Half;
+use crate::buffer::{append, front, past};
+use tls13::{ContentType, Digest, PlainType, Secret, Suite, Transcript};
+
+/// Transcript-Hash of these messages.
+#[total]
+pub fn hashed(suite: Suite, log: &[u8]) -> Digest
+    ensures { result ≡ specs.hashed suite log.now }
+{
+    let mut transcript = Transcript::new(suite);
+    transcript.add(log);
+    transcript.current()
+}
+
+#[total]
+pub fn same_secret(secret: &Secret) -> Secret
+    ensures { result ≡ secret.now }
+{
+    match secret {
+        Secret::Aes128(bytes) => Secret::Aes128(*bytes),
+        Secret::Aes256(bytes) => Secret::Aes256(*bytes),
+        Secret::ChaCha20(bytes) => Secret::ChaCha20(*bytes),
+    }
+}
+
+/// The keys of a traffic secret, from the sequence number 0 on.
+#[total]
+pub fn keyed(secret: Secret) -> Half
+    ensures { result ≡ specs.keyed secret }
+{
+    let keys = tls13::traffic_keys(&secret);
+    Half::Keyed(secret, keys, 0)
+}
+
+/// Section 7.2: the next keys of this direction.
+#[total]
+pub fn rotated(half: &Half) -> Option<Half>
+    ensures { result ≡ specs.rotated half.now }
+{
+    match half {
+        Half::Keyed(secret, _, _) => Some(keyed(tls13::next_traffic_secret(secret))),
+        _ => None,
+    }
+}
+
+/// The same keys with the next sequence number.
+#[total]
+pub fn stepped(half: Half) -> Half
+    ensures { result ≡ specs.stepped half }
+{
+    match half {
+        Half::Plain => Half::Plain,
+        Half::Shut => Half::Shut,
+        Half::Keyed(secret, keys, sequence) => match tls13::next_sequence(sequence) {
+            Some(next) => Half::Keyed(secret, keys, next),
+            None => Half::Shut,
+        },
+    }
+}
+
+/// Before there are keys, only alerts and handshake messages may be sent.
+#[total]
+fn plain_type(content_type: ContentType) -> Option<PlainType>
+    ensures { result ≡ specs.plain_type content_type }
+{
+    match content_type {
+        ContentType::Alert => Some(PlainType::Alert),
+        ContentType::Handshake => Some(PlainType::Handshake),
+        ContentType::ApplicationData => None,
+    }
+}
+
+/// One record. `None` if the keys have protected as many records as they should, if the content is too long, or if nothing may
+/// be sent.
+#[total]
+pub fn sealed(half: &Half, content_type: ContentType, content: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.sealed half.now content_type content.now }
+{
+    match half {
+        Half::Plain => {
+            let Some(plain) = plain_type(content_type) else { return None };
+            return tls13::plaintext_record(plain, 0x0303, content);
+        }
+        Half::Keyed(_, keys, sequence) => {
+            if *sequence >= tls13::usage_limit(keys) {
+                return None;
+            }
+            match tls13::protect(keys, *sequence, content_type, content) {
+                Ok(bytes) => return Some(bytes),
+                Err(_) => return None,
+            }
+        }
+        Half::Shut => return None,
+    }
+}
+
+/// Section 5.1: a handshake message in records without protection, with at most 2^14 bytes in each.
+#[total]
+pub fn plain_flight(version: u16, message: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.plain_flight (length message.now) version message.now }
+{
+    let mut out = Vec::new();
+    let mut rest = message;
+    let mut left = message.len();
+    while left > 0 {
+        left -= 1;
+        if rest.len() == 0 {
+            return Some(out);
+        }
+        let piece = front(rest, 16384);
+        let Some(bytes) = tls13::plaintext_record(PlainType::Handshake, version, piece) else { return None };
+        append(&mut out, &bytes);
+        rest = past(rest, 16384);
+    }
+    Some(out)
+}

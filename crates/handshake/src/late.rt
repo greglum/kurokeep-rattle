@@ -1,0 +1,74 @@
+//! The messages after the handshake: NewSessionTicket and KeyUpdate (RFC 8446, sections 4.6.1 and 4.6.3).
+
+use crate::wire::{rotated, sealed};
+use crate::{Client, Counts, Half, Stage, Step, Turn};
+use tls13::{AlertDescription, ContentType, Message};
+
+/// A ticket is read and dropped.
+#[total]
+pub fn on_ticket(now: &Client, message: &Message) -> Result<Turn, AlertDescription>
+    ensures { result ≡ specs.on_ticket now.now message.now }
+{
+    if now.counts.tickets >= now.limits.tickets {
+        return Err(AlertDescription::UnexpectedMessage);
+    }
+    if let Some(alert) = tls13::ticket_problem(message.body) {
+        return Err(alert);
+    }
+    Ok(Turn {
+        stage: Stage::Open,
+        counts: Counts { tickets: now.counts.tickets + 1, ..now.counts },
+        offers: None,
+        log: None,
+        read: None,
+        write: None,
+        step: None,
+    })
+}
+
+/// "The receiver MUST send a KeyUpdate of its own with request_update set to "update_not_requested" prior to sending its next
+/// Application Data record." It goes out at once, with the old keys. After `close` there is nothing to send any more.
+#[total]
+fn reply(write: &Half, asked: bool) -> Option<(Option<Half>, Option<Step>)>
+    ensures { result ≡ specs.reply write.now asked }
+{
+    if !asked {
+        return Some((None, None));
+    }
+    match write {
+        Half::Shut => return Some((None, None)),
+        _ => {
+            let Some(bytes) = sealed(write, ContentType::Handshake, &tls13::key_update_message(false)) else {
+                return None;
+            };
+            let Some(next) = rotated(write) else { return None };
+            return Some((Some(next), Some(Step::Send(bytes))));
+        }
+    }
+}
+
+/// The server's next records have its next keys.
+#[total]
+pub fn on_key_update(now: &Client, message: &Message) -> Result<Turn, AlertDescription>
+    ensures { result ≡ specs.on_key_update now.now message.now }
+{
+    if now.counts.key_updates >= now.limits.key_updates {
+        return Err(AlertDescription::UnexpectedMessage);
+    }
+    match tls13::key_update(message.body) {
+        Err(alert) => return Err(alert),
+        Ok(asked) => {
+            let Some(read) = rotated(&now.read) else { return Err(AlertDescription::InternalError) };
+            let Some((write, step)) = reply(&now.write, asked) else { return Err(AlertDescription::InternalError) };
+            return Ok(Turn {
+                stage: Stage::Open,
+                counts: Counts { key_updates: now.counts.key_updates + 1, ..now.counts },
+                offers: None,
+                log: None,
+                read: Some(read),
+                write,
+                step,
+            });
+        }
+    }
+}

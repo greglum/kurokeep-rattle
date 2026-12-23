@@ -1,0 +1,303 @@
+-- Notes that are taken at every step of the machine, and what holds through any call.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.handshake.specs.Late use updated
+from Rattle.handshake.specs.Lemmas.History use Event, after, call
+from Rattle.handshake.specs.Look use look
+from Rattle.handshake.specs.Machine use
+    advance, end_of_stream, fault_alert, given, go_on, is_reading, judge, judged, misplaced, misplaced_step, over, receive,
+    settle, settle_in, truncated, work
+from Rattle.handshake.specs.Outgoing use
+    canceled, changed, close, closing, is_done, may_send, pieces, send, sent, update_keys
+from Rattle.handshake.specs.Wire use Connection
+from Rattle.handshake.types use Ending, Half, LeafKey, Look, Stage, Step, Verdict
+from Rattle.tls13.types use AlertDescription, Secret
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Notes
+
+-- What is noted when `look` finds this. The newest note comes first.
+abbrev pub Noting : Type 0 → Type 0
+Noting A = Connection → Look → List A
+
+abbrev pub noted : {A : Type 0} → Noting A → Connection → List A → List A
+noted note now notes = note now (look now) ++ notes
+
+abbrev pub on_quiet : {A : Type 0} → (Connection → List A) → List A → Connection × Option Step → List A
+on_quiet more notes (next, None) = more next
+on_quiet more notes (next, Some _) = notes
+
+-- The notes of `settle_in`, step by step.
+abbrev pub settle_notes : {A : Type 0} → Noting A → (fuel : ℕ) → Connection → List A → List A
+settle_notes note zero now notes = notes
+settle_notes note (suc fuel) now notes =
+  on_quiet (λ next. settle_notes note fuel next (noted note now notes)) (noted note now notes) (advance now)
+
+abbrev pub notes_of : {A : Type 0} → Noting A → Connection → List A → List A
+notes_of note now notes = settle_notes note (suc (work now)) now notes
+
+abbrev pub accepted_notes : {A : Type 0} → Noting A → Connection → LeafKey → Stage → List A → List A
+accepted_notes note now key (Stage.Judging master http1) notes =
+  notes_of note (record now { stage = Stage.Signature master http1 key }) notes
+accepted_notes note now key _ notes = notes
+
+abbrev pub call_notes : {A : Type 0} → Noting A → Connection → Event → List A → List A
+call_notes note now (Event.Received bytes) notes = notes_of note (given now bytes) notes
+call_notes note now (Event.Judged (Verdict.Accepted key)) notes = accepted_notes note now key now.stage notes
+call_notes note now (Event.Judged (Verdict.Refused _)) notes = notes
+call_notes note now (Event.Sending _) notes = notes
+call_notes note now (Event.Updating _) notes = notes
+call_notes note now Event.Closing notes = notes
+call_notes note now Event.StreamEnded notes = notes
+
+-- The notes of all calls.
+abbrev pub notes_in : {A : Type 0} → Noting A → (first : Connection) → List Event → List A
+notes_in note first [] = []
+notes_in note first (event ∷ before) = call_notes note (after first before) event (notes_in note first before)
+
+-- ---- What holds through a call
+
+-- The steps that hand over something to rely on. They come from one step of the machine, and what held before it is known.
+abbrev pub Last : {A : Type 0} → (List A → Connection → Type 0) → Connection × Step → Type 0
+Last {A} Holds (next, Step.Judge chain) =
+  (near : Connection) × (notes : List A) × Holds notes near × (advance near ≡ (next, Some (Step.Judge chain)))
+Last {A} Holds (next, Step.Complete bytes http1) =
+  (near : Connection) × (notes : List A) × Holds notes near × (advance near ≡ (next, Some (Step.Complete bytes http1)))
+Last {A} Holds (next, Step.Content content) =
+  (near : Connection) × (notes : List A) × Holds notes near × (advance near ≡ (next, Some (Step.Content content)))
+Last Holds (next, Step.NeedMore) = ⊤
+Last Holds (next, Step.Send _) = ⊤
+Last Holds (next, Step.NeedVerdict) = ⊤
+Last Holds (next, Step.Closed) = ⊤
+Last Holds (next, Step.Misplaced) = ⊤
+Last Holds (next, Step.Fatal _ _) = ⊤
+
+last-of : {A : Type 0} (Holds : List A → Connection → Type 0) (near next : Connection) (step : Step) (notes : List A)
+    → Holds notes near → advance near ≡ (next, Some step) → Last Holds (next, step)
+last-of Holds near next (Step.Judge _) notes holds is = (near, notes, holds, is)
+last-of Holds near next (Step.Complete _ _) notes holds is = (near, notes, holds, is)
+last-of Holds near next (Step.Content _) notes holds is = (near, notes, holds, is)
+last-of Holds near next Step.NeedMore notes holds is = _
+last-of Holds near next (Step.Send _) notes holds is = _
+last-of Holds near next Step.NeedVerdict notes holds is = _
+last-of Holds near next Step.Closed notes holds is = _
+last-of Holds near next Step.Misplaced notes holds is = _
+last-of Holds near next (Step.Fatal _ _) notes holds is = _
+
+abbrev pub Quiet : {A : Type 0} → Noting A → (List A → Connection → Type 0) → Type 0
+Quiet {A} note Holds =
+  (notes : List A) (now next : Connection) → advance now ≡ (next, None) → Holds notes now → Holds (noted note now notes) next
+
+-- `told` is what the call returns in the end.
+abbrev pub Loud : {A : Type 0} → Noting A → (List A → Connection → Type 0) → (told : Step) → Type 0
+Loud {A} note Holds told =
+  (notes : List A) (now next : Connection) (step : Step) → advance now ≡ (next, Some step) → told ≡ step → Holds notes now
+    → Holds (noted note now notes) next
+
+settle-keeps : {A : Type 0} (note : Noting A) (Holds : List A → Connection → Type 0) (told : Step) → Quiet note Holds
+    → Loud note Holds told → (fuel : ℕ) (now : Connection) (notes : List A) → Holds notes now
+    → told ≡ (settle_in fuel now).1
+    → Holds (settle_notes note fuel now notes) (settle_in fuel now).0 × Last Holds (settle_in fuel now)
+settle-keeps note Holds told quiet loud zero now notes holds same = (holds, _)
+settle-keeps {A} note Holds told quiet loud (suc fuel) now notes holds same =
+    go (advance now) refl (λ next. settle-keeps note Holds told quiet loud fuel next (noted note now notes)) same
+  where
+    go : (found : Connection × Option Step) → advance now ≡ found
+        → ((next : Connection) → Holds (noted note now notes) next → told ≡ (settle_in fuel next).1
+            → Holds (settle_notes note fuel next (noted note now notes)) (settle_in fuel next).0
+                × Last Holds (settle_in fuel next))
+        → told ≡ (go_on (settle_in fuel) found).1
+        → Holds (on_quiet (λ next. settle_notes note fuel next (noted note now notes)) (noted note now notes) found)
+              (go_on (settle_in fuel) found).0
+            × Last Holds (go_on (settle_in fuel) found)
+    go (next, None) is more e = more next (quiet notes now next is holds) e
+    go (next, Some step) is more e = (loud notes now next step is e holds, last-of Holds now next step notes holds is)
+
+abbrev pub Kept : {A : Type 0} → Noting A → (List A → Connection → Type 0) → List A → Connection → Event → Type 0
+Kept note Holds notes now event =
+  Holds (call_notes note now event notes) (call now event).0 × Last Holds (call now event)
+
+judge-is : (now : Connection) (master : Secret) (http1 : Bool) (verdict : Verdict) → now.stage ≡ Stage.Judging master http1
+    → judge now verdict ≡ judged now master http1 verdict
+unfolding judge
+judge-is now master http1 verdict is = rw is
+
+abbrev pub is_judging : Stage → Bool
+is_judging (Stage.FirstHello _) = false
+is_judging (Stage.SecondHello _ _ _) = false
+is_judging (Stage.Settings _) = false
+is_judging (Stage.Certificates _ _) = false
+is_judging (Stage.Judging _ _) = true
+is_judging (Stage.Signature _ _ _) = false
+is_judging (Stage.Finish _ _) = false
+is_judging Stage.Open = false
+is_judging Stage.Drained = false
+is_judging (Stage.Ended _) = false
+
+judge-out : (now : Connection) (verdict : Verdict) → is_judging now.stage ≡ false → judge now verdict ≡ misplaced now
+unfolding judge
+judge-out now verdict is = go now.stage is
+  where
+    go : (stage : Stage) → is_judging stage ≡ false
+        → elim stage [
+              Stage.Judging master http1 ↦ judged now master http1 verdict
+            | Stage.FirstHello _ ↦ misplaced now
+            | Stage.SecondHello _ _ _ ↦ misplaced now
+            | Stage.Settings _ ↦ misplaced now
+            | Stage.Certificates _ _ ↦ misplaced now
+            | Stage.Signature _ _ _ ↦ misplaced now
+            | Stage.Finish _ _ ↦ misplaced now
+            | Stage.Open ↦ misplaced now
+            | Stage.Drained ↦ misplaced now
+            | Stage.Ended _ ↦ misplaced now
+          ] ≡ misplaced now
+    go (Stage.FirstHello _) is = refl
+    go (Stage.SecondHello _ _ _) is = refl
+    go (Stage.Settings _) is = refl
+    go (Stage.Certificates _ _) is = refl
+    go (Stage.Judging _ _) is = absurd (cc only is)
+    go (Stage.Signature _ _ _) is = refl
+    go (Stage.Finish _ _) is = refl
+    go Stage.Open is = refl
+    go Stage.Drained is = refl
+    go (Stage.Ended _) is = refl
+
+accepted-out : {A : Type 0} (note : Noting A) (now : Connection) (key : LeafKey) (stage : Stage) (notes : List A)
+    → is_judging stage ≡ false → accepted_notes note now key stage notes ≡ notes
+accepted-out note now key (Stage.FirstHello _) notes is = refl
+accepted-out note now key (Stage.SecondHello _ _ _) notes is = refl
+accepted-out note now key (Stage.Settings _) notes is = refl
+accepted-out note now key (Stage.Certificates _ _) notes is = refl
+accepted-out note now key (Stage.Judging _ _) notes is = absurd (cc only is)
+accepted-out note now key (Stage.Signature _ _ _) notes is = refl
+accepted-out note now key (Stage.Finish _ _) notes is = refl
+accepted-out note now key Stage.Open notes is = refl
+accepted-out note now key Stage.Drained notes is = refl
+accepted-out note now key (Stage.Ended _) notes is = refl
+
+is-judging : (stage : Stage) → is_judging stage ≡ true → (master : Secret) × (http1 : Bool) × (stage ≡ Stage.Judging master http1)
+is-judging (Stage.FirstHello _) is = absurd (cc only is)
+is-judging (Stage.SecondHello _ _ _) is = absurd (cc only is)
+is-judging (Stage.Settings _) is = absurd (cc only is)
+is-judging (Stage.Certificates _ _) is = absurd (cc only is)
+is-judging (Stage.Judging master http1) is = (master, http1, refl)
+is-judging (Stage.Signature _ _ _) is = absurd (cc only is)
+is-judging (Stage.Finish _ _) is = absurd (cc only is)
+is-judging Stage.Open is = absurd (cc only is)
+is-judging Stage.Drained is = absurd (cc only is)
+is-judging (Stage.Ended _) is = absurd (cc only is)
+
+-- What holds before a call holds after it, if every step of the machine keeps it, and also what a call does besides: more bytes in
+-- the inbox, another direction for writing, the end of the connection, and the verdict.
+pub call-keeps : {A : Type 0} (note : Noting A) (Holds : List A → Connection → Type 0) (now : Connection) (event : Event)
+    → Quiet note Holds → Loud note Holds (call now event).1
+    → ((notes : List A) (now : Connection) (bytes : List ℕ) → Holds notes now → Holds notes (record now { inbox = bytes }))
+    → ((notes : List A) (now : Connection) (write : Half) → Holds notes now → Holds notes (record now { write = write }))
+    → ((notes : List A) (now : Connection) (ending : Ending) → Holds notes now → Holds notes (over now ending))
+    → ((notes : List A) (master : Secret) (http1 : Bool) (key : LeafKey) → event ≡ Event.Judged (Verdict.Accepted key)
+        → now.stage ≡ Stage.Judging master http1 → Holds notes now
+        → Holds notes (record now { stage = Stage.Signature master http1 key }))
+    → (notes : List A) → Holds notes now → Kept note Holds notes now event
+unfolding receive send update_keys close end_of_stream settle
+call-keeps {A} note Holds now event quiet loud inbox write ends accepts notes holds = go event refl
+  where
+    settled : (from : Connection) → Holds notes from → (call now event).1 ≡ (settle from).1
+        → Holds (notes_of note from notes) (settle from).0 × Last Holds (settle from)
+    settled from has same = settle-keeps note Holds (call now event).1 quiet loud (suc (work from)) from notes has same
+    Same : Connection × Step → Type 0
+    Same it = Holds notes it.0 × Last Holds it
+    out : Same (misplaced now)
+    out = (holds, nothing now.stage)
+      where
+        nothing : (stage : Stage) → Last Holds (now, misplaced_step stage)
+        nothing (Stage.FirstHello _) = _
+        nothing (Stage.SecondHello _ _ _) = _
+        nothing (Stage.Settings _) = _
+        nothing (Stage.Certificates _ _) = _
+        nothing (Stage.Judging _ _) = _
+        nothing (Stage.Signature _ _ _) = _
+        nothing (Stage.Finish _ _) = _
+        nothing Stage.Open = _
+        nothing Stage.Drained = _
+        nothing (Stage.Ended _) = _
+    either : (choice : Bool) (one other : Connection × Step) → Same one → Same other → Same (cond choice one other)
+    either true one other first second = first
+    either false one other first second = second
+    has-given : (bytes : List ℕ) (reading : Bool)
+        → Holds notes (cond reading (record now { inbox = now.inbox ++ bytes }) now)
+    has-given bytes true = inbox notes now (now.inbox ++ bytes) holds
+    has-given bytes false = holds
+    go-sent : (made : Option (Half × List ℕ)) → Same (sent now made)
+    go-sent None = (ends notes (record now { write = Half.Shut }) (Ending.Ours AlertDescription.InternalError)
+      (write notes now Half.Shut holds), _)
+    go-sent (Some (next, bytes)) = (write notes now next holds, _)
+    go-changed : (made : Option (Half × List ℕ)) → Same (changed now made)
+    go-changed None = (ends notes now (Ending.Ours AlertDescription.InternalError) holds, _)
+    go-changed (Some (next, bytes)) = (write notes now next holds, _)
+    cut : Same (truncated now)
+    cut = (ends notes now Ending.Truncated holds, _)
+    go : (it : Event) → event ≡ it → Kept note Holds notes now it
+    go (Event.Received bytes) is = settled (given now bytes) (has-given bytes (is_reading now.stage)) (ap (λ e. (call now e).1) is)
+    go (Event.Judged (Verdict.Accepted key)) is = by (is_judging now.stage) refl
+      where
+        All : List A × (Connection × Step) → Type 0
+        All it = Holds it.0 it.1.0 × Last Holds it.1
+        by : (judging : Bool) → is_judging now.stage ≡ judging
+            → All (accepted_notes note now key now.stage notes, judge now (Verdict.Accepted key))
+        by false outside =
+          subst (λ n. All (n, judge now (Verdict.Accepted key))) (sym (accepted-out note now key now.stage notes outside))
+            (subst (λ it. All (notes, it)) (sym (judge-out now (Verdict.Accepted key) outside)) out)
+        by true yes_judging =
+          let (master, http1, stage) = is-judging now.stage yes_judging in
+          let from : Connection = record now { stage = Stage.Signature master http1 key } in
+          let answer = judge-is now master http1 (Verdict.Accepted key) stage in
+          subst (λ s. All (accepted_notes note now key s notes, judge now (Verdict.Accepted key))) (sym stage)
+            (subst (λ it. All (notes_of note from notes, it)) (sym answer)
+              (settled from (accepts notes master http1 key is stage holds)
+                (ap (λ e. (call now e).1) is ∙ ap (λ (it : Connection × Step). it.1) answer)))
+    go (Event.Judged (Verdict.Refused fault)) is = by (is_judging now.stage) refl
+      where
+        by : (judging : Bool) → is_judging now.stage ≡ judging → Same (judge now (Verdict.Refused fault))
+        by false outside = subst Same (sym (judge-out now (Verdict.Refused fault) outside)) out
+        by true yes_judging =
+          let (master, http1, stage) = is-judging now.stage yes_judging in
+          subst Same (sym (judge-is now master http1 (Verdict.Refused fault) stage))
+            (ends notes now (Ending.Ours (fault_alert fault)) holds, _)
+    go (Event.Sending content) is =
+      either (may_send now) (sent now (pieces (length content) now.write content)) (misplaced now)
+        (go-sent (pieces (length content) now.write content)) out
+    go (Event.Updating ask) is =
+      either (may_send now) (changed now (updated now.write ask)) (misplaced now) (go-changed (updated now.write ask)) out
+    go Event.Closing is =
+      either (may_send now) (closing now) (cond (is_done now.stage) (misplaced now) (canceled now))
+        (write notes now Half.Shut holds, _)
+        (either (is_done now.stage) (misplaced now) (canceled now) out (ends notes now Ending.Canceled holds, _))
+    go Event.StreamEnded is = ended now.stage
+      where
+        ended : (stage : Stage)
+            → Same (elim stage [
+                  Stage.Ended _ ↦ misplaced now
+                | Stage.Drained ↦ (now, Step.Closed)
+                | Stage.Judging _ _ ↦ truncated now
+                | Stage.FirstHello _ ↦ truncated now
+                | Stage.SecondHello _ _ _ ↦ truncated now
+                | Stage.Settings _ ↦ truncated now
+                | Stage.Certificates _ _ ↦ truncated now
+                | Stage.Signature _ _ _ ↦ truncated now
+                | Stage.Finish _ _ ↦ truncated now
+                | Stage.Open ↦ truncated now
+              ])
+        ended (Stage.FirstHello _) = cut
+        ended (Stage.SecondHello _ _ _) = cut
+        ended (Stage.Settings _) = cut
+        ended (Stage.Certificates _ _) = cut
+        ended (Stage.Judging _ _) = cut
+        ended (Stage.Signature _ _ _) = cut
+        ended (Stage.Finish _ _) = cut
+        ended Stage.Open = cut
+        ended Stage.Drained = (holds, _)
+        ended (Stage.Ended _) = out

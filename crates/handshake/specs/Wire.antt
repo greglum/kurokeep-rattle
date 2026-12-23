@@ -1,0 +1,69 @@
+-- The protection of one direction: RFC 8446, sections 5 and 7. And the transcript hash of section 4.4.1.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.handshake.types use Client, Half
+from Rattle.tls13.specs.Reading use then
+from Rattle.tls13.specs.Records use next_sequence, plaintext_record, protect, usage_limit
+from Rattle.tls13.specs.Schedule use digest, digest_for, expanded, keys_for, suite_hash, traffic_upd
+from Rattle.tls13.types use ContentType, Digest, Keys, PlainType, Refused, Secret, Suite
+
+-- The state. Of what waits only the bytes count.
+abbrev pub Connection : Type 0
+Connection = Client (List ℕ)
+
+-- Transcript-Hash(M1, M2, ... Mn) = Hash(M1 || M2 || ... || Mn). `log` has the messages, one after the other.
+abbrev pub hashed : Suite → (log : List ℕ) → Digest
+hashed suite log = digest_for (suite_hash suite) (digest (suite_hash suite) log)
+
+-- "Each sequence number is set to zero at the beginning of a connection and whenever the key is changed".
+abbrev pub keyed : Secret → Half
+keyed secret = Half.Keyed secret (keys_for secret) 0
+
+-- application_traffic_secret_N+1 = HKDF-Expand-Label(application_traffic_secret_N, "traffic upd", "", Hash.length)
+abbrev pub rotated : Half → Option Half
+rotated Half.Plain = None
+rotated Half.Shut = None
+rotated (Half.Keyed secret _ _) = Some (keyed (expanded secret traffic_upd []))
+
+-- The next sequence number. After the last one that `tls13` uses there is no record any more.
+abbrev pub numbered_half : Secret → Keys → Option ℕ → Half
+numbered_half secret keys None = Half.Shut
+numbered_half secret keys (Some next) = Half.Keyed secret keys next
+
+abbrev pub stepped : Half → Half
+stepped Half.Plain = Half.Plain
+stepped Half.Shut = Half.Shut
+stepped (Half.Keyed secret keys sequence) = numbered_half secret keys (next_sequence sequence)
+
+abbrev pub plain_type : ContentType → Option PlainType
+plain_type ContentType.Alert = Some PlainType.Alert
+plain_type ContentType.Handshake = Some PlainType.Handshake
+plain_type ContentType.ApplicationData = None
+
+abbrev pub made : Result (List ℕ) Refused → Option (List ℕ)
+made (Ok bytes) = Some bytes
+made (Err _) = None
+
+-- One record. Every record that is sent is made here, but for the ClientHellos. With keys it has the next sequence number, and
+-- there is none once the keys have protected as many records as section 5.5 allows.
+unfoldable pub sealed : Half → ContentType → (content : List ℕ) → Option (List ℕ)
+sealed Half.Shut type content = None
+sealed Half.Plain type content = then (plain_type type) (λ plain. plaintext_record plain 0x0303 content)
+sealed (Half.Keyed _ keys sequence) type content =
+  cond (leb (usage_limit keys) sequence) None (made (protect keys sequence type content))
+
+-- Section 5.1: "Handshake messages MAY be [..] fragmented across several records", of at most 2^14 bytes each. `fuel` is how
+-- many records there may be.
+abbrev pub with_record : (one rest : Option (List ℕ)) → Option (List ℕ)
+with_record one rest = then one (λ bytes. then rest (λ more. Some (bytes ++ more)))
+
+abbrev pub plain_flight : (fuel version : ℕ) (message : List ℕ) → Option (List ℕ)
+plain_flight zero version message = Some []
+plain_flight (suc fuel) version [] = Some []
+plain_flight (suc fuel) version (x ∷ xs) =
+  with_record (plaintext_record PlainType.Handshake version (take 16384 (x ∷ xs)))
+    (plain_flight fuel version (drop 16384 (x ∷ xs)))

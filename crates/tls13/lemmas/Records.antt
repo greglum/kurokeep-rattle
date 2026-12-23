@@ -17,9 +17,9 @@ from Rattle.chacha20poly1305.specs.Lemmas.Streams use length-xor_stream
 from Rattle.core.specs.Numbers.Bits use big_endian
 from Rattle.tls13.specs.Lemmas.Padding use without_padding-inner, without_padding-sound
 from Rattle.tls13.specs.Records use
-    aead_seal, aead_unseal, aes_gcm_records, content_number, header_problem, inner_plaintext, is_empty, is_sendable,
-    iv_of, max_encrypted, max_fragment, max_inner, nonce, number16, protect, protected_record, read_inner, read_opened,
-    record_header, sequence_end, typed, typed_content, unprotect, without_padding
+    aead_seal, aead_unseal, aes_gcm_records, content_number, header_problem, header_with, inner_plaintext, is_empty,
+    is_sendable, iv_of, max_encrypted, max_fragment, max_inner, nonce, number16, protect, protected_record, read_inner,
+    read_opened, record_with, sequence_end, typed, typed_content, unprotect, without_padding
 from Rattle.tls13.types use AlertDescription, ContentType, Keys, Refused
 from native.List use drop_left, get_elem?, get_or, length-append, length-replicate, replicate, take-append-drop, take_left
 from std.List use append-nil, append_assoc
@@ -73,9 +73,10 @@ header_fits received good = grind
 number16-big_endian : (n : ℕ) → n < 65536 → number16 (n / 256 % 256) (n % 256) ≡ n
 number16-big_endian n small = omega
 
-pub header_good : (body : List ℕ) → length body ≤ max_encrypted → header_problem (record_header (length body) ++ body) ≡ None
+pub header_good : (major minor : ℕ) (body : List ℕ) → length body ≤ max_encrypted
+    → header_problem (header_with major minor (length body) ++ body) ≡ None
 unfolding header_problem
-header_good body small =
+header_good major minor body small =
     let size = number16-big_endian (length body) omega in
     grind
 
@@ -106,16 +107,16 @@ read_inner-inner type content padding fits small =
       ∙ typed_number type content fits
 
 -- Reading a whole record, step by step.
-unprotect_steps : (keys : Keys) (sequence : ℕ) (inner : List ℕ) → sequence < sequence_end → length inner ≤ max_inner
-    → unprotect keys sequence (protected_record keys sequence inner) ≡ read_inner inner
+unprotect_steps : (major minor : ℕ) (keys : Keys) (sequence : ℕ) (inner : List ℕ) → sequence < sequence_end
+    → length inner ≤ max_inner → unprotect keys sequence (record_with major minor keys sequence inner) ≡ read_inner inner
 unfolding unprotect
-unprotect_steps keys sequence inner early small =
+unprotect_steps major minor keys sequence inner early small =
     let iv = nonce (iv_of keys) sequence in
-    let header = record_header (length inner + 16) in
+    let header = header_with major minor (length inner + 16) in
     let body = aead_seal keys iv header inner in
     let size : length body ≡ length inner + 16 = length-aead_seal keys iv header inner in
     let good : header_problem (header ++ body) ≡ None =
-        ap (λ n. header_problem (record_header n ++ body)) (sym size) ∙ header_good body omega in
+        ap (λ n. header_problem (header_with major minor n ++ body)) (sym size) ∙ header_good major minor body omega in
     let started : leb sequence_end sequence ≡ false = grind only early in
     ap (λ b. cond b (Err AlertDescription.InternalError) (elim (header_problem (header ++ body)) [
           Some alert ↦ Err alert
@@ -128,15 +129,23 @@ unprotect_steps keys sequence inner early small =
       ∙ (λ i. read_opened (aead_unseal keys iv (take_left header body i) (drop_left header body i)))
       ∙ ap read_opened (aead_unseal-seal keys iv header inner)
 
--- A record with any padding that fits is read back: the type and the content, without the padding.
+-- A record with any padding that fits is read back, whatever version its header has: the type and the content, without the
+-- padding.
+pub unprotect-any_version : (major minor : ℕ) (keys : Keys) (sequence : ℕ) (type : ContentType) (content : List ℕ) (padding : ℕ)
+    → sequence < sequence_end → is_sendable type content ≡ true → length content + 1 + padding ≤ max_inner
+    → unprotect keys sequence (record_with major minor keys sequence (inner_plaintext content (content_number type) padding))
+      ≡ Ok (type, content)
+unprotect-any_version major minor keys sequence type content padding early fits small =
+    let size = inner_length content (content_number type) padding in
+    unprotect_steps major minor keys sequence (inner_plaintext content (content_number type) padding) early omega
+      ∙ read_inner-inner type content padding fits small
+
+-- The same with the version 0x0303, which every record has that is sent.
 pub unprotect-protected : (keys : Keys) (sequence : ℕ) (type : ContentType) (content : List ℕ) (padding : ℕ)
     → sequence < sequence_end → is_sendable type content ≡ true → length content + 1 + padding ≤ max_inner
     → unprotect keys sequence (protected_record keys sequence (inner_plaintext content (content_number type) padding))
       ≡ Ok (type, content)
-unprotect-protected keys sequence type content padding early fits small =
-    let size = inner_length content (content_number type) padding in
-    unprotect_steps keys sequence (inner_plaintext content (content_number type) padding) early omega
-      ∙ read_inner-inner type content padding fits small
+unprotect-protected = unprotect-any_version 3 3
 
 -- What `protect` made is read back by `unprotect` with the same keys and sequence number.
 pub unprotect-protect : (keys : Keys) (sequence : ℕ) (type : ContentType) (content made : List ℕ)

@@ -1,0 +1,244 @@
+-- How long the parts of an input can be.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.handshake.specs.Flight use entries_written
+from Rattle.handshake.specs.Look use arrival
+from Rattle.tls13.specs.Lemmas.Records use aead_unseal-sealed, length-aead_seal
+from Rattle.tls13.specs.Lemmas.Refusals use read_inner-sound
+from Rattle.tls13.specs.Lemmas.Steps use and_then_ok, cond_none, cond_not_ok, cond_ok, cond_some, cond_true, decode_ok, then_some, unless_ok
+from Rattle.tls13.specs.Messages use
+    certificate, certificate_parts, entries_problem, entry, entry_list, entry_of, max_message, message_start, next_message
+from Rattle.tls13.specs.Reading use Slice, many, number, or_decode_error, ref, split, vector, vector_of
+from Rattle.tls13.specs.Records use
+    aead_unseal, content_number, header_problem, is_empty, iv_of, nonce, read_header, read_opened, sequence_end, unprotect
+from Rattle.tls13.types use AlertDescription, ContentType, Entry, Keys, Message, RecordType
+from native.List use drop-drop, drop-take, length-append, length-drop, length-take, replicate
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Vectors
+
+split-sizes : (size : ℕ) (input : List ℕ) (it : Slice × Slice) → split size input ≡ Some it
+    → (length it.0.now ≡ size) × (length it.1.now + size ≡ length input)
+split-sizes size input it is =
+    let (enough, same) = cond_some (leb size (length input)) _ it is in
+    let fits : size ≤ length input = grind only enough in
+    let front : length it.0.now ≡ size =
+        sym (ap (λ (p : Slice × Slice). length p.0.now) same) ∙ length-take size input ∙ omega only fits in
+    let back : length it.1.now ≡ length input - size =
+        sym (ap (λ (p : Slice × Slice). length p.1.now) same) ∙ length-drop size input in
+    (front, omega only (back, fits))
+
+number-sizes : (count : ℕ) (input : List ℕ) (it : ℕ × Slice) → number count input ≡ Some it
+    → length it.1.now + count ≡ length input
+number-sizes count input it is =
+    let (enough, same) = cond_some (leb count (length input)) _ it is in
+    let fits : count ≤ length input = grind only enough in
+    let back : length it.1.now ≡ length input - count =
+        sym (ap (λ (p : ℕ × Slice). length p.1.now) same) ∙ length-drop count input in
+    omega only (back, fits)
+
+pub vector-sizes : (count : ℕ) (input : List ℕ) (it : Slice × Slice) → vector count input ≡ Some it
+    → count + length it.0.now + length it.1.now ≡ length input
+unfolding vector
+vector-sizes count input it is =
+    let (size, first, second) = then_some (number count input) _ it is in
+    let one = number-sizes count input size first in
+    let two = split-sizes size.0 size.1.now it second in
+    omega only (one, two.0, two.1)
+
+-- ---- Certificates
+
+big_endian-length : (count n : ℕ) → length (big_endian count n) ≡ count
+big_endian-length zero n = refl
+big_endian-length (suc count) n = ap suc (big_endian-length count n)
+
+pub entry-size : (one : Entry) → length (entry_of one) ≡ 5 + length one.certificate.now + length one.extensions.now
+entry-size one =
+    omega (length-append (vector_of 3 one.certificate.now) (vector_of 2 one.extensions.now),
+      length-append (big_endian 3 (length one.certificate.now)) one.certificate.now,
+      length-append (big_endian 2 (length one.extensions.now)) one.extensions.now)
+
+entry-sizes : (input : List ℕ) (it : Entry × Slice) → entry input ≡ Some it
+    → length (entry_of it.0) + length it.1.now ≡ length input
+unfolding entry
+entry-sizes input it is =
+    let (certificate, first, rest) = then_some (vector 3 input) _ it is in
+    let one = vector-sizes 3 input certificate first in
+    let (_, inside) = cond_none (is_empty certificate.0.now) _ it rest in
+    let (list, second, last) = then_some (vector 2 certificate.1.now) _ it inside in
+    let two = vector-sizes 2 certificate.1.now list second in
+    let certificates : length it.0.certificate.now ≡ length certificate.0.now = cc only last in
+    let extensions : length it.0.extensions.now ≡ length list.0.now = cc only last in
+    let left : length it.1.now ≡ length list.1.now = cc only last in
+    omega only (one, two, certificates, extensions, left, entry-size it.0)
+
+entries-sizes : (fuel : ℕ) (input : List ℕ) (list : List Entry) → many entry input fuel ≡ Some list
+    → length (entries_written list) ≤ length input
+entries-sizes fuel [] list is =
+    let none : [] ≡ list = cc only is in
+    subst (λ (l : List Entry). length (entries_written l) ≤ 0) none omega
+entries-sizes zero (x ∷ xs) list is = absurd (cc only is)
+entries-sizes (suc fuel) (x ∷ xs) list is =
+    let (it, first, rest) = then_some (entry (x ∷ xs)) _ list is in
+    let (more, second, last) = then_some (many entry it.1.now fuel) _ list rest in
+    let whole : it.0 ∷ more ≡ list = cc only last in
+    let one = entry-sizes (x ∷ xs) it first in
+    let two = entries-sizes fuel it.1.now more second in
+    let size = length-append (entry_of it.0) (entries_written more) in
+    subst (λ (l : List Entry). length (entries_written l) ≤ suc (length xs)) whole (omega only (one, two, size))
+
+pub certificate-sizes : (offered body : List ℕ) (entries : List Entry) → certificate offered body ≡ Ok entries
+    → 4 + length (entries_written entries) ≤ length body
+unfolding certificate certificate_parts entry_list
+certificate-sizes offered body entries is =
+    let (it, got, e0) = and_then_ok (or_decode_error (certificate_parts body)) _ entries is in
+    let (_, e1) = cond_ok (is_empty it.0.now) _ _ entries e0 in
+    let (_, e2) = cond_not_ok (eqb (length it.1) 0) _ _ entries e1 in
+    let (_, e3) = unless_ok (entries_problem offered it.1) _ entries e2 in
+    let same : it.1 ≡ entries = cc only e3 in
+    let (context, first, p0) = then_some (vector 1 body) _ it (decode_ok (certificate_parts body) it got) in
+    let (list, second, p1) = then_some (vector 3 context.1.now) _ it p0 in
+    let (_, p2) = cond_true (is_empty list.1.now) _ it p1 in
+    let (found, third, p3) = then_some (many entry list.0.now (length list.0.now)) _ it p2 in
+    let founds : found ≡ it.1 = cc only p3 in
+    let one = vector-sizes 1 body context first in
+    let two = vector-sizes 3 context.1.now list second in
+    let three = entries-sizes (length list.0.now) list.0.now found third in
+    subst (λ (l : List Entry). 4 + length (entries_written l) ≤ length body) (founds ∙ same) (omega only (one, two, three))
+
+-- ---- Handshake messages
+
+abbrev pub Taken : (input : List ℕ) → Message × Slice → Type 0
+Taken input it =
+    (it.0.whole.now ≡ take (4 + length it.0.body.now) input) × (it.1.now ≡ drop (4 + length it.0.body.now) input)
+      × (4 + length it.0.body.now ≤ length input) × (length it.0.body.now ≤ max_message)
+      × (drop 4 it.0.whole.now ≡ it.0.body.now)
+
+abbrev pub Framed : Type 0
+Framed = Result (Option (Message × Slice)) AlertDescription
+
+abbrev parted : (input : List ℕ) (kind size : ℕ) → Option (Slice × Slice) → Framed
+parted input kind size None = Ok None
+parted input kind size (Some (body, after)) =
+  Ok (Some (record { kind = kind; body = body; whole = ref (take (4 + size) input) }, after))
+
+abbrev framed : (input : List ℕ) → Option (ℕ × ℕ × Slice) → Framed
+framed input None = Ok None
+framed input (Some (kind, size, rest)) =
+  cond (ltb max_message size) (Err AlertDescription.InternalError) (parted input kind size (split size rest.now))
+
+none_first : (it : Message × Slice) (none : Framed) → none ≡ Ok None → none ≢ Ok (Some it)
+none_first it none first is = (let no : false ≡ true = sym (ap found first) ∙ ap found is in absurd (cc only no))
+  where
+    found : Framed → Bool
+    found (Err _) = false
+    found (Ok None) = false
+    found (Ok (Some _)) = true
+
+pub started : (input : List ℕ) (kind size : ℕ) (rest : Slice) → message_start input ≡ Some (kind, size, rest)
+    → (rest.now ≡ drop 4 input) × (4 ≤ length input)
+started input kind size rest is =
+    let (first, one, more) = then_some (number 1 input) _ (kind, size, rest) is in
+    let (second, two, last) = then_some (number 3 first.1.now) _ (kind, size, rest) more in
+    let left : second.1 ≡ rest = cc only last in
+    let (enough, a) = cond_some (leb 1 (length input)) _ first one in
+    let (enough_too, b) = cond_some (leb 3 (length first.1.now)) _ second two in
+    let after_one : drop 1 input ≡ first.1.now = ap (λ (p : ℕ × Slice). p.1.now) a in
+    let after_two : drop 3 first.1.now ≡ second.1.now = ap (λ (p : ℕ × Slice). p.1.now) b in
+    let sizes = number-sizes 1 input first one in
+    let more_sizes = number-sizes 3 first.1.now second two in
+    (sym (sym (drop-drop 3 1 input) ∙ ap (drop 3) after_one ∙ after_two ∙ ap (λ (s : Slice). s.now) left),
+      omega only (sizes, more_sizes))
+
+framed-taken : (input : List ℕ) (start : Option (ℕ × ℕ × Slice)) (it : Message × Slice) → message_start input ≡ start
+    → framed input start ≡ Ok (Some it) → Taken input it
+framed-taken input None it same h = absurd (none_first it (Ok None) refl h)
+framed-taken input (Some (kind, size, rest)) it same h =
+    go (split size rest.now) refl (cond_not_ok (ltb max_message size) _ _ (Some it) h).1
+  where
+    small : size ≤ max_message
+    small = grind only ((cond_not_ok (ltb max_message size) _ _ (Some it) h).0)
+    go : (found : Option (Slice × Slice)) → split size rest.now ≡ found → parted input kind size found ≡ Ok (Some it) → Taken input it
+    go None _ e = absurd (none_first it (Ok None) refl e)
+    go (Some (body, after)) is e =
+      let made : (record { kind = kind; body = body; whole = ref (take (4 + size) input) }, after) ≡ it = cc only e in
+      let (from, enough) = started input kind size rest same in
+      let (long, more) = split-sizes size rest.now (body, after) is in
+      let (_, halves) = cond_some (leb size (length rest.now)) _ (body, after) is in
+      let tail : drop size rest.now ≡ after.now = ap (λ (p : Slice × Slice). p.1.now) halves in
+      let head : take size rest.now ≡ body.now = ap (λ (p : Slice × Slice). p.0.now) halves in
+      let inner : drop 4 (take (4 + size) input) ≡ body.now =
+          drop-take 4 (4 + size) input ∙ ap (λ n. take n (drop 4 input)) (let same : 4 + size - 4 ≡ size = omega in same)
+            ∙ ap (take size) (sym from) ∙ head in
+      let back : after.now ≡ drop (4 + size) input = sym tail ∙ ap (drop size) from ∙ drop-drop size 4 input in
+      let total : length rest.now + 4 ≡ length input = omega only (ap length from ∙ length-drop 4 input, enough) in
+      let inside : Taken input (record { kind = kind; body = body; whole = ref (take (4 + size) input) }, after) =
+          (ap (λ n. take (4 + n) input) (sym long), back ∙ ap (λ n. drop (4 + n) input) (sym long),
+            omega only (long, more, total), omega only (long, small), inner) in
+      subst (Taken input) made inside
+
+-- A message that is found is the front of the input, and `it.1` is the rest.
+pub message-taken : (input : List ℕ) (it : Message × Slice) → next_message input ≡ Ok (Some it) → Taken input it
+unfolding next_message
+message-taken input it is = framed-taken input (message_start input) it refl is
+
+pub whole-size : (input : List ℕ) (it : Message × Slice) → Taken input it → length it.0.whole.now ≡ 4 + length it.0.body.now
+whole-size input it (whole, _, fits, _, _) =
+    ap length whole ∙ length-take (4 + length it.0.body.now) input ∙ omega only fits
+
+-- ---- Records
+
+opened-size : (keys : Keys) (iv aad received : List ℕ) (type : ContentType) (content : List ℕ) (opened : Option (List ℕ))
+    → aead_unseal keys iv aad (drop 5 received) ≡ opened → read_opened opened ≡ Ok (type, content)
+    → length content ≤ length received
+opened-size keys iv aad received type content None is read = absurd (cc only read)
+opened-size keys iv aad received type content (Some inner) is read =
+    let (padding, whole, _, _) = read_inner-sound inner type content read in
+    let sealed = aead_unseal-sealed keys iv aad (drop 5 received) inner is in
+    let size : length (drop 5 received) ≡ length inner + 16 = ap length sealed ∙ length-aead_seal keys iv aad inner in
+    let last = replicate padding 0 in
+    let front : length content ≤ length inner =
+        omega (length-append (content ++ [ content_number type ]) last, length-append content [ content_number type ],
+          ap length whole) in
+    omega only (front, size, length-drop 5 received)
+
+pub content-size : (keys : Keys) (sequence : ℕ) (received : List ℕ) (type : ContentType) (content : List ℕ)
+    → unprotect keys sequence received ≡ Ok (type, content) → length content ≤ length received
+unfolding unprotect
+content-size keys sequence received type content is =
+    let (early, more) = cond_not_ok (leb sequence_end sequence) _ _ (type, content) is in
+    go (header_problem received) more
+  where
+    go : (problem : Option AlertDescription)
+        → elim problem [
+              Some alert ↦ Err alert
+            | None ↦ read_opened (aead_unseal keys (nonce (iv_of keys) sequence) (take 5 received) (drop 5 received))
+          ] ≡ Ok (type, content)
+        → length content ≤ length received
+    go (Some alert) e = absurd (cc only e)
+    go None e = opened-size keys (nonce (iv_of keys) sequence) (take 5 received) received type content _ refl e
+
+cond_not_found : (t : Bool) (r : Result (Option (RecordType × ℕ)) AlertDescription) (a : RecordType × ℕ)
+    → cond t (Ok None) r ≡ Ok (Some a) → (t ≡ false) × (r ≡ Ok (Some a))
+cond_not_found false r a h = (refl, h)
+cond_not_found true r a h = (let no : false ≡ true = ap found h in absurd (cc only no))
+  where
+    found : Result (Option (RecordType × ℕ)) AlertDescription → Bool
+    found (Err _) = false
+    found (Ok None) = false
+    found (Ok (Some _)) = true
+
+pub arrival-inside : (inbox : List ℕ) (kind : RecordType) (size : ℕ) → arrival inbox ≡ Ok (Some (kind, size))
+    → (5 ≤ size) × (size ≤ length inbox)
+unfolding arrival
+arrival-inside inbox kind size is =
+    let (enough, found) = cond_not_found (ltb (length inbox) 5) _ (kind, size) is in
+    let (header, _, more) = and_then_ok (read_header (take 5 inbox)) _ (Some (kind, size)) found in
+    let (fits, same) = cond_not_found (ltb (length inbox) (5 + header.size)) _ (kind, size) more in
+    let sizes : 5 + header.size ≡ size = cc only same in
+    (omega only sizes, grind only (fits, sizes))

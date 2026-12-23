@@ -1,0 +1,331 @@
+-- Application data and application keys come only after the server proved who it is, in this connection.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.handshake.specs.Exchange use handshake_keys
+from Rattle.handshake.specs.Flight use application_keys, finished_problem_of, signature_holds
+from Rattle.handshake.specs.Lemmas.Account use regroup
+from Rattle.handshake.specs.Lemmas.History use Event, after, call
+from Rattle.handshake.specs.Lemmas.Moves use Turned
+from Rattle.handshake.specs.Lemmas.Notes use Last, Noting, call-keeps
+from Rattle.handshake.specs.Lemmas.Seen use Seen, Took, look-seen
+from Rattle.handshake.specs.Lemmas.Sent use start-is
+from Rattle.handshake.specs.Lemmas.Sizes use message-taken
+from Rattle.handshake.specs.Look use look
+from Rattle.handshake.specs.Machine use act, advance, over
+from Rattle.handshake.specs.Outgoing use has_keys, is_sending, may_send
+from Rattle.handshake.specs.Start use start
+from Rattle.handshake.specs.Wire use Connection, hashed, keyed, numbered_half, stepped
+from Rattle.handshake.types use Chain, Effect, Half, LeafKey, Limits, Look, Opening, Stage, Step, Turn, Verdict
+from Rattle.tls13.specs.Messages use finished_problem
+from Rattle.tls13.specs.Messages use certificate_verify
+from Rattle.tls13.specs.Records use next_sequence
+from Rattle.tls13.specs.Schedule use suite_of
+from Rattle.tls13.types use Message, Secret, Signed, Suite
+from std.List use append-nil
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The evidence
+
+-- The caller accepted the server's certificates, with this key, when the transcript was `log`.
+pub data Accepted (first : Connection) : List Event → Secret → LeafKey → (log : List ℕ) → Type 0 where
+  this : (before : List Event) (master : Secret) (http1 : Bool) (key : LeafKey)
+      → (after first before).stage ≡ Stage.Judging master http1
+      → Accepted first (Event.Judged (Verdict.Accepted key) ∷ before) master key (after first before).log
+  earlier : (event : Event) (before : List Event) (master : Secret) (key : LeafKey) (log : List ℕ)
+      → Accepted first before master key log → Accepted first (event ∷ before) master key log
+
+-- `verify` is a CertificateVerify, and its signature is good under the key of the verdict, over the transcript `upto`: the one of
+-- that verdict.
+abbrev pub Signed_by : (first : Connection) → List Event → (master : Secret) (upto verify : List ℕ) → Type 0
+Signed_by first events master upto verify =
+  (key : LeafKey) × (it : Signed) × Accepted first events master key upto × (certificate_verify (drop 4 verify) ≡ Ok it)
+    × (signature_holds master key upto it ≡ true)
+
+-- The keys of the handshake come from the transcript `hello`, the first part of `log`: ClientHello...ServerHello.
+abbrev pub KeysFrom : (master theirs : Secret) (log : List ℕ) → Type 0
+KeysFrom master theirs log =
+  (suite : Suite) × (shared hello more : List ℕ) × (ours : Secret)
+    × (handshake_keys suite shared hello ≡ Some (master, keyed theirs, keyed ours)) × (log ≡ hello ++ more)
+
+-- The server's Finished is right for this transcript, under the server's traffic secret of this handshake.
+abbrev pub Authentic : (first : Connection) → List Event → (master : Secret) (upto verify finished : List ℕ) → Type 0
+Authentic first events master upto verify finished =
+  (theirs : Secret) × Signed_by first events master upto verify × KeysFrom master theirs (upto ++ verify)
+    × (finished_problem theirs (hashed (suite_of master) (upto ++ verify)) (drop 4 finished) ≡ None)
+
+-- The same, for a connection with this transcript. `own` is the client's Finished.
+abbrev pub Proved : (first : Connection) → List Event → (log : List ℕ) → Type 0
+Proved first events log =
+  (master : Secret) × (upto verify finished own : List ℕ) × Authentic first events master upto verify finished
+    × (log ≡ ((upto ++ verify) ++ finished) ++ own)
+
+-- ---- By the stage
+
+abbrev Under : Secret → Half → Type 0
+Under secret Half.Plain = ⊥
+Under secret Half.Shut = ⊤
+Under secret (Half.Keyed traffic _ _) = traffic ≡ secret
+
+abbrev Keyed_by : Secret → (log : List ℕ) → Half → Type 0
+Keyed_by master log read = (theirs : Secret) × KeysFrom master theirs log × Under theirs read
+
+abbrev Proof : (first : Connection) → List Event → Stage → (log : List ℕ) → Half → Type 0
+Proof first events (Stage.FirstHello _) log read = ⊤
+Proof first events (Stage.SecondHello _ _ _) log read = ⊤
+Proof first events (Stage.Settings master) log read = Keyed_by master log read
+Proof first events (Stage.Certificates master _) log read = Keyed_by master log read
+Proof first events (Stage.Judging master _) log read = Keyed_by master log read
+Proof first events (Stage.Signature master _ key) log read = Keyed_by master log read × Accepted first events master key log
+Proof first events (Stage.Finish master _) log read =
+  Keyed_by master log read
+    × ((upto : List ℕ) × (verify : List ℕ) × Signed_by first events master upto verify × (log ≡ upto ++ verify))
+Proof first events Stage.Open log read = Proved first events log
+Proof first events Stage.Drained log read = Proved first events log
+Proof first events (Stage.Ended _) log read = ⊤
+
+-- What a step that hands something over comes with.
+abbrev pub Shows : (first : Connection) → List Event → Connection × Option Step → Type 0
+Shows first events (next, None) = ⊤
+Shows first events (next, Some (Step.Judge chain)) =
+  (front whole : List ℕ) × (next.log ≡ front ++ whole) × (drop 4 whole ≡ chain.body)
+Shows first events (next, Some (Step.Complete bytes http1)) =
+  (master : Secret) × (upto verify finished own : List ℕ) × Authentic first events master upto verify finished
+    × (next.log ≡ ((upto ++ verify) ++ finished) ++ own)
+    × (application_keys master ((upto ++ verify) ++ finished) ≡ Some (next.read, next.write))
+Shows first events (next, Some (Step.Content content)) = Proved first events next.log
+Shows first events (next, Some Step.NeedMore) = ⊤
+Shows first events (next, Some (Step.Send _)) = ⊤
+Shows first events (next, Some Step.NeedVerdict) = ⊤
+Shows first events (next, Some Step.Closed) = ⊤
+Shows first events (next, Some Step.Misplaced) = ⊤
+Shows first events (next, Some (Step.Fatal _ _)) = ⊤
+
+abbrev Holds : (first : Connection) → List Event → List ⊤ → Connection → Type 0
+Holds first events notes now = Proof first events now.stage now.log now.read
+
+abbrev Goes : (first : Connection) → List Event → Connection × Option Step → Type 0
+Goes first events it = Holds first events [] it.0 × Shows first events it
+
+-- ---- One step
+
+step-under : (secret : Secret) (read : Half) → Under secret read → Under secret (stepped read)
+step-under secret Half.Plain under = under
+step-under secret Half.Shut under = under
+step-under secret (Half.Keyed traffic keys sequence) under = go (next_sequence sequence)
+  where
+    go : (next : Option ℕ) → Under secret (numbered_half traffic keys next)
+    go None = _
+    go (Some _) = under
+
+stepped-proof : (first : Connection) (events : List Event) (stage : Stage) (log : List ℕ) (read : Half)
+    → Proof first events stage log read → Proof first events stage log (stepped read)
+stepped-proof first events (Stage.FirstHello _) log read proof = _
+stepped-proof first events (Stage.SecondHello _ _ _) log read proof = _
+stepped-proof first events (Stage.Settings _) log read (theirs, from, under) = (theirs, from, step-under theirs read under)
+stepped-proof first events (Stage.Certificates _ _) log read (theirs, from, under) = (theirs, from, step-under theirs read under)
+stepped-proof first events (Stage.Judging _ _) log read (theirs, from, under) = (theirs, from, step-under theirs read under)
+stepped-proof first events (Stage.Signature _ _ _) log read ((theirs, from, under), accepted) =
+    ((theirs, from, step-under theirs read under), accepted)
+stepped-proof first events (Stage.Finish _ _) log read ((theirs, from, under), more) =
+    ((theirs, from, step-under theirs read under), more)
+stepped-proof first events Stage.Open log read proof = proof
+stepped-proof first events Stage.Drained log read proof = proof
+stepped-proof first events (Stage.Ended _) log read proof = _
+
+longer-from : (master theirs : Secret) (log whole : List ℕ) → KeysFrom master theirs log → KeysFrom master theirs (log ++ whole)
+longer-from master theirs log whole (suite, shared, hello, more, ours, keys, same) =
+    (suite, shared, hello, more ++ whole, ours, keys, ap (λ l. l ++ whole) same ∙ regroup hello more whole)
+
+longer-keyed : (master : Secret) (log whole : List ℕ) (read : Half) → Keyed_by master log read → Keyed_by master (log ++ whole) read
+longer-keyed master log whole read (theirs, from, under) = (theirs, longer-from master theirs log whole from, under)
+
+finished-under : (read : Half) (theirs master : Secret) (log body : List ℕ) → Under theirs read
+    → finished_problem_of read log master body ≡ None
+    → finished_problem theirs (hashed (suite_of master) log) body ≡ None
+finished-under Half.Plain theirs master log body under good = absurd under
+finished-under Half.Shut theirs master log body under good = absurd (cc only good)
+finished-under (Half.Keyed traffic _ _) theirs master log body under good =
+    subst (λ s. finished_problem s (hashed (suite_of master) log) body ≡ None) under good
+
+turn-goes : (first : Connection) (events : List Event) (now : Connection) (message : Message) (size : ℕ) (turn : Turn)
+    → Turned now message turn → drop 4 message.whole.now ≡ message.body.now → Holds first events [] now
+    → Goes first events (act now (Look.Message size turn))
+turn-goes first events now message size turn turned inner proof = go turn turned
+  where
+    whole : List ℕ
+    whole = message.whole.now
+    at : (stage : Stage) → now.stage ≡ stage → Proof first events stage now.log now.read
+    at stage is = subst (λ s. Proof first events s now.log now.read) is proof
+    go : (turn : Turn) → Turned now message turn → Goes first events (act now (Look.Message size turn))
+    go turn (Turned.asks_again _ _ _ _ _ _) = (_, _)
+    go turn (Turned.agrees suite secret master theirs ours is keys) =
+      ((theirs, (suite, secret, now.log ++ whole, [], ours, keys, sym (append-nil (now.log ++ whole))), refl), _)
+    go turn (Turned.settles master http1 is) = (longer-keyed master now.log whole now.read (at (Stage.Settings master) is), _)
+    go turn (Turned.shows master http1 entries is) =
+      (longer-keyed master now.log whole now.read (at (Stage.Certificates master http1) is), (now.log, whole, refl, inner))
+    go turn (Turned.proves master http1 key it is read holds) =
+      let (keyed_now, accepted) = at (Stage.Signature master http1 key) is in
+      ((longer-keyed master now.log whole now.read keyed_now,
+        (now.log, whole, (key, it, accepted, ap certificate_verify inner ∙ read, holds), refl)), _)
+    go turn (Turned.finishes master http1 mine bytes keys is good own made new) =
+      let ((theirs, from, under), (upto, verify, signed, same)) = at (Stage.Finish master http1) is in
+      let right : finished_problem theirs (hashed (suite_of master) (upto ++ verify)) (drop 4 whole) ≡ None =
+          ap (λ b. finished_problem theirs (hashed (suite_of master) (upto ++ verify)) b) inner
+            ∙ subst (λ l. finished_problem theirs (hashed (suite_of master) l) message.body.now ≡ None) same
+                (finished-under now.read theirs master now.log message.body.now under good) in
+      let authentic : Authentic first events master upto verify whole =
+          (theirs, signed, subst (KeysFrom master theirs) same from, right) in
+      let log_is : (now.log ++ whole) ++ mine ≡ ((upto ++ verify) ++ whole) ++ mine = ap (λ l. (l ++ whole) ++ mine) same in
+      ((master, upto, verify, whole, mine, authentic, log_is),
+        (master, upto, verify, whole, mine, authentic, log_is, ap (λ l. application_keys master (l ++ whole)) (sym same) ∙ new))
+    go turn (Turned.ticket _ is) = (at Stage.Open is, _)
+    go turn (Turned.rekeys _ _ is _) = (at Stage.Open is, _)
+    go turn (Turned.answers _ _ _ _ is _ _) = (at Stage.Open is, _)
+
+took-goes : (first : Connection) (events : List Event) (now : Connection) (size : ℕ) (effect : Effect) → Took now effect
+    → Holds first events [] now → Goes first events (act now (Look.Record size effect))
+took-goes first events now size effect took proof = go effect took
+  where
+    next : Proof first events now.stage now.log (stepped now.read)
+    next = stepped-proof first events now.stage now.log now.read proof
+    go : (effect : Effect) → Took now effect → Goes first events (act now (Look.Record size effect))
+    go effect (Took.skips _) = (proof, _)
+    go effect (Took.idles _ _) = (next, _)
+    go effect (Took.gathers _ _) = (next, _)
+    go effect (Took.delivers _ is _) = (next, subst (λ s. Proof first events s now.log now.read) is proof)
+    go effect (Took.drains is _) = (subst (λ s. Proof first events s now.log now.read) is proof, _)
+    go effect (Took.stops _ _) = (_, _)
+
+look-goes : (first : Connection) (events : List Event) (now : Connection) (found : Look) → Seen now found
+    → Holds first events [] now → Goes first events (act now found)
+look-goes first events now found (Seen.waits _ _) proof = (proof, _)
+look-goes first events now found (Seen.asks _ _ _) proof = (proof, _)
+look-goes first events now found (Seen.drained _) proof = (proof, _)
+look-goes first events now found (Seen.ended _ _) proof = (proof, _)
+look-goes first events now found (Seen.refuses _) proof = (_, _)
+look-goes first events now found (Seen.hears message rest turn is turned) proof =
+    turn-goes first events now message (length message.whole.now) turn turned (message-taken now.pending (message, rest) is).4 proof
+look-goes first events now found (Seen.takes size effect took) proof = took-goes first events now size effect took proof
+
+step-goes : (first : Connection) (events : List Event) (now next : Connection) (told : Option Step) → advance now ≡ (next, told)
+    → Holds first events [] now → Goes first events (next, told)
+unfolding advance
+step-goes first events now next told is proof =
+    subst (Goes first events) is (look-goes first events now (look now) (look-seen now) proof)
+
+-- ---- Any calls
+
+signed-later : (first : Connection) (event : Event) (events : List Event) (master : Secret) (upto verify : List ℕ)
+    → Signed_by first events master upto verify → Signed_by first (event ∷ events) master upto verify
+signed-later first event events master upto verify (key, it, accepted, read, holds) =
+    (key, it, Accepted.earlier event events master key upto accepted, read, holds)
+
+proved-later : (first : Connection) (event : Event) (events : List Event) (log : List ℕ) → Proved first events log
+    → Proved first (event ∷ events) log
+proved-later first event events log (master, upto, verify, finished, own, (theirs, signed, from, good), same) =
+    (master, upto, verify, finished, own, (theirs, signed-later first event events master upto verify signed, from, good), same)
+
+proof-later : (first : Connection) (event : Event) (events : List Event) (stage : Stage) (log : List ℕ) (read : Half)
+    → Proof first events stage log read → Proof first (event ∷ events) stage log read
+proof-later first event events (Stage.FirstHello _) log read proof = _
+proof-later first event events (Stage.SecondHello _ _ _) log read proof = _
+proof-later first event events (Stage.Settings _) log read proof = proof
+proof-later first event events (Stage.Certificates _ _) log read proof = proof
+proof-later first event events (Stage.Judging _ _) log read proof = proof
+proof-later first event events (Stage.Signature master _ key) log read (keyed_now, accepted) =
+    (keyed_now, Accepted.earlier event events master key log accepted)
+proof-later first event events (Stage.Finish master _) log read (keyed_now, (upto, verify, signed, same)) =
+    (keyed_now, (upto, verify, signed-later first event events master upto verify signed, same))
+proof-later first event events Stage.Open log read proof = proved-later first event events log proof
+proof-later first event events Stage.Drained log read proof = proved-later first event events log proof
+proof-later first event events (Stage.Ended _) log read proof = _
+
+-- Nothing is noted here.
+abbrev nothing : Noting ⊤
+nothing now found = []
+
+call-proof : (first : Connection) (before : List Event) (event : Event) → Holds first before [] (after first before)
+    → Holds first (event ∷ before) [] (after first (event ∷ before))
+        × Last (Holds first (event ∷ before)) (call (after first before) event)
+call-proof first before event proof =
+  let now = after first before in
+  call-keeps nothing (Holds first (event ∷ before)) now event
+    (λ _ near next is had. (step-goes first (event ∷ before) near next None is had).0)
+    (λ _ near next step is _ had. (step-goes first (event ∷ before) near next (Some step) is had).0)
+    (λ _ _ _ had. had) (λ _ _ _ had. had) (λ _ _ _ _. _)
+    (λ _ master http1 key verdict stage had.
+      (subst (λ s. Proof first (event ∷ before) s now.log now.read) stage had,
+        subst (λ e. Accepted first (e ∷ before) master key now.log) (sym verdict) (Accepted.this before master http1 key stage)))
+    [] (proof-later first event before now.stage now.log now.read proof)
+
+events-proof : (opening : Opening) (limits : Limits) (first : Connection) (bytes : List ℕ)
+    → start opening limits ≡ Ok (first, bytes) → (events : List Event) → Holds first events [] (after first events)
+events-proof opening limits first bytes is [] =
+  let (asked, hello, same, _) = start-is opening limits first bytes is in
+  subst (λ (c : Connection). Proof first [] c.stage c.log c.read) (sym same) _
+events-proof opening limits first bytes is (event ∷ before) =
+    (call-proof first before event (events-proof opening limits first bytes is before)).0
+
+shown : (opening : Opening) (limits : Limits) (first : Connection) (bytes : List ℕ) → start opening limits ≡ Ok (first, bytes)
+    → (before : List Event) (event : Event) (step : Step) → (call (after first before) event).1 ≡ step
+    → Last (Holds first (event ∷ before)) (after first (event ∷ before), step)
+shown opening limits first bytes is before event step told =
+    subst (λ s. Last (Holds first (event ∷ before)) ((call (after first before) event).0, s)) told
+      (call-proof first before event (events-proof opening limits first bytes is before)).1
+
+-- ---- The theorems. `first` is a connection from `start`, and `before` any calls.
+
+-- A call gives application data only if the caller had accepted the certificates, the server's CertificateVerify was good under
+-- the key of that verdict, and the server's Finished was right, all for the transcript of this connection.
+pub content-proved : (opening : Opening) (limits : Limits) (first : Connection) (bytes : List ℕ)
+    → start opening limits ≡ Ok (first, bytes) → (before : List Event) (event : Event) (content : List ℕ)
+    → (call (after first before) event).1 ≡ Step.Content content
+    → Proved first (event ∷ before) (after first (event ∷ before)).log
+content-proved opening limits first bytes is before event content told =
+  let (near, notes, holds, last) = shown opening limits first bytes is before event (Step.Content content) told in
+  (step-goes first (event ∷ before) near (after first (event ∷ before)) (Some (Step.Content content)) last holds).1
+
+-- The same for the step that completes the handshake. The keys that are set by it are the application keys for the transcript up to
+-- the server's Finished.
+pub complete-proved : (opening : Opening) (limits : Limits) (first : Connection) (bytes : List ℕ)
+    → start opening limits ≡ Ok (first, bytes) → (before : List Event) (event : Event) (mine : List ℕ) (http1 : Bool)
+    → (call (after first before) event).1 ≡ Step.Complete mine http1
+    → Shows first (event ∷ before) (after first (event ∷ before), Some (Step.Complete mine http1))
+complete-proved opening limits first bytes is before event mine http1 told =
+  let (near, notes, holds, last) = shown opening limits first bytes is before event (Step.Complete mine http1) told in
+  (step-goes first (event ∷ before) near (after first (event ∷ before)) (Some (Step.Complete mine http1)) last holds).1
+
+-- The certificates that the caller is asked to judge are the last message in the transcript.
+pub judge-shows : (opening : Opening) (limits : Limits) (first : Connection) (bytes : List ℕ)
+    → start opening limits ≡ Ok (first, bytes) → (before : List Event) (event : Event) (chain : Chain)
+    → (call (after first before) event).1 ≡ Step.Judge chain
+    → Shows first (event ∷ before) (after first (event ∷ before), Some (Step.Judge chain))
+judge-shows opening limits first bytes is before event chain told =
+  let (near, notes, holds, last) = shown opening limits first bytes is before event (Step.Judge chain) told in
+  (step-goes first (event ∷ before) near (after first (event ∷ before)) (Some (Step.Judge chain)) last holds).1
+
+-- `send` and `update_keys` do nothing unless `may_send`, and then the server has proved who it is.
+pub sending-proved : (opening : Opening) (limits : Limits) (first : Connection) (bytes : List ℕ)
+    → start opening limits ≡ Ok (first, bytes) → (events : List Event) → may_send (after first events) ≡ true
+    → Proved first events (after first events).log
+sending-proved opening limits first bytes is events may =
+    go now.stage (has_keys now.write) may (events-proof opening limits first bytes is events)
+  where
+    now : Connection
+    now = after first events
+    go : (stage : Stage) (keys : Bool) → (is_sending stage && keys) ≡ true → Proof first events stage now.log now.read
+        → Proved first events now.log
+    go (Stage.FirstHello _) keys may proof = absurd (cc only may)
+    go (Stage.SecondHello _ _ _) keys may proof = absurd (cc only may)
+    go (Stage.Settings _) keys may proof = absurd (cc only may)
+    go (Stage.Certificates _ _) keys may proof = absurd (cc only may)
+    go (Stage.Judging _ _) keys may proof = absurd (cc only may)
+    go (Stage.Signature _ _ _) keys may proof = absurd (cc only may)
+    go (Stage.Finish _ _) keys may proof = absurd (cc only may)
+    go Stage.Open keys may proof = proof
+    go Stage.Drained keys may proof = proof
+    go (Stage.Ended _) keys may proof = absurd (cc only may)

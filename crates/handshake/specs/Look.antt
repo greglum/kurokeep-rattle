@@ -1,0 +1,185 @@
+-- What there is to do next: RFC 8446, sections 4, 5 and 6.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.handshake.specs.Exchange use on_first_hello, on_second_hello
+from Rattle.handshake.specs.Flight use on_certificate, on_finished, on_settings, on_signature
+from Rattle.handshake.specs.Late use on_key_update, on_ticket
+from Rattle.handshake.specs.Wire use Connection
+from Rattle.handshake.types use Arrived, Counts, Effect, Half, Limits, Look, Stage, Step, Turn
+from Rattle.tls13.specs.Alerts use read_alert
+from Rattle.tls13.specs.Messages use next_message
+from Rattle.tls13.specs.Reading use Slice, and_then, same_bytes
+from Rattle.tls13.specs.Records use is_empty, read_header, unprotect, usage_limit
+from Rattle.tls13.types use AlertDescription, ContentType, Header, Keys, Message, RecordType
+
+-- ---- The table of the handshake
+
+abbrev pub if_fits : (fits : Bool) → Result Turn AlertDescription → Result Turn AlertDescription
+if_fits fits turn = cond fits turn (Err AlertDescription.UnexpectedMessage)
+
+-- Which message may come at which stage. The numbers are those of HandshakeType in section 4: server_hello(2),
+-- new_session_ticket(4), encrypted_extensions(8), certificate(11), certificate_verify(15), finished(20), key_update(24).
+-- Everything else is "unexpected_message", also certificate_request(13).
+--
+-- `last` says that nothing follows the message in what came. "Handshake messages MUST NOT span key changes. Implementations
+-- MUST verify that all messages immediately preceding a key change align with a record boundary" (section 5.1).
+unfoldable pub on_message : Connection → Message → (last : Bool) → Result Turn AlertDescription
+on_message now message last =
+  elim now.stage [
+      Stage.FirstHello asked ↦ if_fits (eqb message.kind 2 && last) (on_first_hello now asked message)
+    | Stage.SecondHello session_id scalars before ↦
+      if_fits (eqb message.kind 2 && last) (on_second_hello now session_id scalars before message)
+    | Stage.Settings master ↦ if_fits (eqb message.kind 8) (on_settings now master message)
+    | Stage.Certificates master http1 ↦ if_fits (eqb message.kind 11) (on_certificate now master http1 message)
+    | Stage.Judging _ _ ↦ Err AlertDescription.UnexpectedMessage
+    | Stage.Signature master http1 key ↦ if_fits (eqb message.kind 15) (on_signature now master http1 key message)
+    | Stage.Finish master http1 ↦ if_fits (eqb message.kind 20 && last) (on_finished now master http1 message)
+    | Stage.Open ↦
+      cond (eqb message.kind 4) (on_ticket now message) (if_fits (eqb message.kind 24 && last) (on_key_update now message))
+    | Stage.Drained ↦ Err AlertDescription.UnexpectedMessage
+    | Stage.Ended _ ↦ Err AlertDescription.UnexpectedMessage
+  ]
+
+-- ---- The next record
+
+-- The type of the first record and its size with its header. `Ok None` if some of it is missing.
+unfoldable pub arrival : (inbox : List ℕ) → Result (Option (RecordType × ℕ)) AlertDescription
+arrival inbox =
+  cond (ltb (length inbox) 5) (Ok None)
+    (and_then (read_header (take 5 inbox)) (λ header.
+      cond (ltb (length inbox) (5 + header.size)) (Ok None) (Ok (Some (header.record_type, 5 + header.size)))))
+
+-- "a record of type change_cipher_spec consisting of the single byte value 0x01"
+abbrev pub change_cipher_spec : (body : List ℕ) → Result Arrived AlertDescription
+change_cipher_spec body = cond (same_bytes body [ 1 ]) (Ok Arrived.ChangeCipherSpec) (Err AlertDescription.UnexpectedMessage)
+
+-- "Application Data records MUST NOT be written to the wire unprotected."
+abbrev pub unsealed : RecordType → (body : List ℕ) → Result Arrived AlertDescription
+unsealed RecordType.ChangeCipherSpec body = change_cipher_spec body
+unsealed RecordType.Alert body = Ok (Arrived.Alert body)
+unsealed RecordType.Handshake body = Ok (Arrived.Handshake body)
+unsealed RecordType.ApplicationData body = Err AlertDescription.UnexpectedMessage
+
+abbrev pub by_type : ContentType × List ℕ → Arrived
+by_type (ContentType.Alert, content) = Arrived.Alert content
+by_type (ContentType.Handshake, content) = Arrived.Handshake content
+by_type (ContentType.ApplicationData, content) = Arrived.Content content
+
+unfoldable pub unprotected : Keys → (sequence : ℕ) (bytes : List ℕ) → Result Arrived AlertDescription
+unprotected keys sequence bytes =
+  cond (leb (usage_limit keys) sequence) (Err AlertDescription.InternalError)
+    (and_then (unprotect keys sequence bytes) (λ it. Ok (by_type it)))
+
+abbrev pub is_change : RecordType → Bool
+is_change RecordType.ChangeCipherSpec = true
+is_change RecordType.Alert = false
+is_change RecordType.Handshake = false
+is_change RecordType.ApplicationData = false
+
+-- Once there are keys, only a change_cipher_spec comes without protection. `unprotect` refuses all outer types but 23.
+unfoldable pub arrived : (read : Half) → RecordType → (bytes : List ℕ) → Result Arrived AlertDescription
+arrived Half.Plain kind bytes = unsealed kind (drop 5 bytes)
+arrived Half.Shut kind bytes = Err AlertDescription.InternalError
+arrived (Half.Keyed _ keys sequence) kind bytes =
+  cond (is_change kind) (change_cipher_spec (drop 5 bytes)) (unprotected keys sequence bytes)
+
+-- ---- What it comes to
+
+abbrev pub idled : Limits → Counts → Result Effect AlertDescription
+idled limits counts =
+  cond (ltb counts.idle_records limits.idle_records)
+    (Ok (Effect.Idle (record counts { idle_records = counts.idle_records + 1 }))) (Err AlertDescription.UnexpectedMessage)
+
+-- "at any time after the first ClientHello message has been sent [..] and before the peer's Finished message has been
+-- received". The server's Finished opens the connection.
+abbrev pub skipped : Limits → Counts → (is_open : Bool) → Result Effect AlertDescription
+skipped limits counts is_open =
+  cond (not is_open && ltb counts.change_cipher_specs limits.change_cipher_specs)
+    (Ok (Effect.Skip (record counts { change_cipher_specs = counts.change_cipher_specs + 1 })))
+    (Err AlertDescription.UnexpectedMessage)
+
+-- close_notify(0), user_canceled(90)
+abbrev pub on_number : Limits → Counts → (is_open : Bool) (number : ℕ) → Result Effect AlertDescription
+on_number limits counts is_open number =
+  cond (eqb number 90) (idled limits counts)
+    (cond (eqb number 0 && is_open) (Ok Effect.Drain) (Ok (Effect.Stop number)))
+
+unfoldable pub on_alert : Limits → Counts → (is_open : Bool) (content : List ℕ) → Result Effect AlertDescription
+on_alert limits counts is_open content = and_then (read_alert content) (λ it. on_number limits counts is_open it.0)
+
+-- Application data comes only after the server's Finished.
+abbrev pub on_content : Limits → Counts → (is_open : Bool) (content : List ℕ) → Result Effect AlertDescription
+on_content limits counts is_open content =
+  cond is_open (cond (is_empty content) (idled limits counts) (Ok (Effect.Deliver content)))
+    (Err AlertDescription.UnexpectedMessage)
+
+-- "Handshake messages MUST NOT be interleaved with other record types. That is, if a handshake message is split over two or
+-- more records, there MUST NOT be any other records between them." `clean` says that no part of a message waits.
+unfoldable pub effect_of : Limits → Counts → (is_open clean : Bool) → Arrived → Result Effect AlertDescription
+effect_of limits counts is_open clean (Arrived.Handshake content) = Ok (Effect.Fragment content)
+effect_of limits counts is_open clean Arrived.ChangeCipherSpec =
+  cond clean (skipped limits counts is_open) (Err AlertDescription.UnexpectedMessage)
+effect_of limits counts is_open clean (Arrived.Alert content) =
+  cond clean (on_alert limits counts is_open content) (Err AlertDescription.UnexpectedMessage)
+effect_of limits counts is_open clean (Arrived.Content content) =
+  cond clean (on_content limits counts is_open content) (Err AlertDescription.UnexpectedMessage)
+
+abbrev pub is_open : Stage → Bool
+is_open (Stage.FirstHello _) = false
+is_open (Stage.SecondHello _ _ _) = false
+is_open (Stage.Settings _) = false
+is_open (Stage.Certificates _ _) = false
+is_open (Stage.Judging _ _) = false
+is_open (Stage.Signature _ _ _) = false
+is_open (Stage.Finish _ _) = false
+is_open Stage.Open = true
+is_open Stage.Drained = false
+is_open (Stage.Ended _) = false
+
+abbrev pub looked : (size : ℕ) → Result Effect AlertDescription → Look
+looked size (Err alert) = Look.Refuse alert
+looked size (Ok effect) = Look.Record size effect
+
+unfoldable pub on_record : Connection → Look
+on_record now =
+  elim (arrival now.inbox) [
+      Err alert ↦ Look.Refuse alert
+    | Ok None ↦ Look.Rest Step.NeedMore
+    | Ok (Some (kind, size)) ↦
+      looked size
+        (and_then (arrived now.read kind (take size now.inbox))
+          (effect_of now.limits now.counts (is_open now.stage) (is_empty now.pending)))
+  ]
+
+-- ---- A message or a record
+
+abbrev pub looked_at : (size : ℕ) → Result Turn AlertDescription → Look
+looked_at size (Err alert) = Look.Refuse alert
+looked_at size (Ok turn) = Look.Message size turn
+
+unfoldable pub on_input : Connection → Look
+on_input now =
+  elim (next_message now.pending) [
+      Err alert ↦ Look.Refuse alert
+    | Ok None ↦ on_record now
+    | Ok (Some (message, rest)) ↦ looked_at (length message.whole.now) (on_message now message (is_empty rest.now))
+  ]
+
+unfoldable pub look : Connection → Look
+look now =
+  elim now.stage [
+      Stage.FirstHello _ ↦ on_input now
+    | Stage.SecondHello _ _ _ ↦ on_input now
+    | Stage.Settings _ ↦ on_input now
+    | Stage.Certificates _ _ ↦ on_input now
+    | Stage.Judging _ _ ↦ Look.Rest Step.NeedVerdict
+    | Stage.Signature _ _ _ ↦ on_input now
+    | Stage.Finish _ _ ↦ on_input now
+    | Stage.Open ↦ on_input now
+    | Stage.Drained ↦ Look.Rest Step.Closed
+    | Stage.Ended ending ↦ Look.Rest (Step.Fatal ending [])
+  ]

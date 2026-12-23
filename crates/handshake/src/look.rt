@@ -1,0 +1,303 @@
+//! What there is to do next: with the first handshake message that is whole, or with the next record (RFC 8446, sections 4, 5
+//! and 6).
+
+use crate::buffer::copied;
+use crate::exchange::{on_first_hello, on_second_hello};
+use crate::flight::{on_certificate, on_finished, on_settings, on_signature};
+use crate::late::{on_key_update, on_ticket};
+use crate::{Arrived, Client, Counts, Effect, Half, Limits, Look, Stage, Step, Turn};
+use tls13::{AlertDescription, ContentType, Message, RecordType};
+
+ghost { from Rattle.tls13.types use RecordType };
+
+/// The table of the handshake: which message may come at which stage. `last` says that nothing follows it in the bytes that
+/// came: a message after which the keys change has to end its record (section 5.1).
+#[total]
+fn on_message(now: &Client, message: &Message, last: bool) -> Result<Turn, AlertDescription>
+    ensures { result ≡ specs.on_message now.now message.now last }
+{
+    match &now.stage {
+        Stage::FirstHello(asked) => {
+            if message.kind == 2 && last {
+                return on_first_hello(now, asked, message);
+            }
+            return Err(AlertDescription::UnexpectedMessage);
+        }
+        Stage::SecondHello(session_id, scalars, before) => {
+            if message.kind == 2 && last {
+                return on_second_hello(now, session_id, scalars, *before, message);
+            }
+            return Err(AlertDescription::UnexpectedMessage);
+        }
+        Stage::Settings(master) => {
+            if message.kind == 8 {
+                return on_settings(now, master, message);
+            }
+            return Err(AlertDescription::UnexpectedMessage);
+        }
+        Stage::Certificates(master, http1) => {
+            if message.kind == 11 {
+                return on_certificate(now, master, *http1, message);
+            }
+            return Err(AlertDescription::UnexpectedMessage);
+        }
+        Stage::Signature(master, http1, key) => {
+            if message.kind == 15 {
+                return on_signature(now, master, *http1, key, message);
+            }
+            return Err(AlertDescription::UnexpectedMessage);
+        }
+        Stage::Finish(master, http1) => {
+            if message.kind == 20 && last {
+                return on_finished(now, master, *http1, message);
+            }
+            return Err(AlertDescription::UnexpectedMessage);
+        }
+        Stage::Open => {
+            if message.kind == 4 {
+                return on_ticket(now, message);
+            }
+            if message.kind == 24 && last {
+                return on_key_update(now, message);
+            }
+            return Err(AlertDescription::UnexpectedMessage);
+        }
+        _ => return Err(AlertDescription::UnexpectedMessage),
+    }
+}
+
+/// The type of the first record, and how many bytes it has with its header. `Ok(None)` if some of it is missing.
+#[total]
+fn arrival(inbox: &[u8]) -> Result<Option<(RecordType, usize)>, AlertDescription>
+    ensures { result ≡ specs.arrival inbox.now }
+    ensures inside { (kind : RecordType) (size : ℕ) → result ≡ Ok (Some (kind, size)) → (5 ≤ size) × (size ≤ length inbox.now) }
+{
+    if inbox.len() < 5 {
+        return Ok(None);
+    }
+    match tls13::parse_header(inbox[..5].as_array().unwrap()) {
+        Err(alert) => return Err(alert),
+        Ok(header) => {
+            if inbox.len() - 5 < header.size {
+                return Ok(None);
+            }
+            return Ok(Some((header.record_type, 5 + header.size)));
+        }
+    }
+}
+
+/// Section 5: "An implementation may receive an unencrypted record of type change_cipher_spec consisting of the single byte
+/// value 0x01 [..] and MUST simply drop it without further processing."
+#[total]
+fn change_cipher_spec(body: &[u8]) -> Result<Arrived, AlertDescription>
+    ensures { result ≡ specs.change_cipher_spec body.now }
+{
+    if body.len() != 1 {
+        return Err(AlertDescription::UnexpectedMessage);
+    }
+    if body[0] != 1 {
+        return Err(AlertDescription::UnexpectedMessage);
+    }
+    Ok(Arrived::ChangeCipherSpec)
+}
+
+/// A record without protection.
+#[total]
+fn unsealed(kind: RecordType, body: &[u8]) -> Result<Arrived, AlertDescription>
+    ensures { result ≡ specs.unsealed kind body.now }
+{
+    match kind {
+        RecordType::ChangeCipherSpec => return change_cipher_spec(body),
+        RecordType::Alert => return Ok(Arrived::Alert(copied(body))),
+        RecordType::Handshake => return Ok(Arrived::Handshake(copied(body))),
+        RecordType::ApplicationData => return Err(AlertDescription::UnexpectedMessage),
+    }
+}
+
+/// A record with protection. `unprotect` refuses the outer types that aren't 23.
+#[total]
+fn unprotected(keys: &tls13::Keys, sequence: u64, record: &[u8]) -> Result<Arrived, AlertDescription>
+    ensures { result ≡ specs.unprotected keys.now sequence record.now }
+{
+    if sequence >= tls13::usage_limit(keys) {
+        return Err(AlertDescription::InternalError);
+    }
+    match tls13::unprotect(keys, sequence, record) {
+        Err(alert) => return Err(alert),
+        Ok((ContentType::Alert, content)) => return Ok(Arrived::Alert(content)),
+        Ok((ContentType::Handshake, content)) => return Ok(Arrived::Handshake(content)),
+        Ok((ContentType::ApplicationData, content)) => return Ok(Arrived::Content(content)),
+    }
+}
+
+#[total]
+fn is_change(kind: RecordType) -> bool
+    ensures { result ≡ specs.is_change kind }
+{
+    match kind {
+        RecordType::ChangeCipherSpec => return true,
+        _ => return false,
+    }
+}
+
+/// What is in a record. A change_cipher_spec is never protected.
+#[total]
+fn arrived(read: &Half, kind: RecordType, record: &[u8]) -> Result<Arrived, AlertDescription>
+    requires { 5 ≤ length record.now }
+    ensures { result ≡ specs.arrived read.now kind record.now }
+{
+    match read {
+        Half::Plain => return unsealed(kind, &record[5..]),
+        Half::Keyed(_, keys, sequence) => {
+            if is_change(kind) {
+                return change_cipher_spec(&record[5..]);
+            }
+            return unprotected(keys, *sequence, record);
+        }
+        Half::Shut => return Err(AlertDescription::InternalError),
+    }
+}
+
+/// One idle record more.
+#[total]
+fn idled(limits: Limits, counts: Counts) -> Result<Effect, AlertDescription>
+    ensures { result ≡ specs.idled limits counts }
+{
+    if counts.idle_records >= limits.idle_records {
+        return Err(AlertDescription::UnexpectedMessage);
+    }
+    Ok(Effect::Idle(Counts { idle_records: counts.idle_records + 1, ..counts }))
+}
+
+#[total]
+fn skipped(limits: Limits, counts: Counts, opened: bool) -> Result<Effect, AlertDescription>
+    ensures { result ≡ specs.skipped limits counts opened }
+{
+    if opened {
+        return Err(AlertDescription::UnexpectedMessage);
+    }
+    if counts.change_cipher_specs >= limits.change_cipher_specs {
+        return Err(AlertDescription::UnexpectedMessage);
+    }
+    Ok(Effect::Skip(Counts { change_cipher_specs: counts.change_cipher_specs + 1, ..counts }))
+}
+
+/// Section 6: every alert but close_notify and user_canceled ends the connection. So does a close_notify before the handshake
+/// is complete. After user_canceled a close_notify should follow, and until then it is ignored.
+#[total]
+fn on_alert(limits: Limits, counts: Counts, opened: bool, content: &[u8]) -> Result<Effect, AlertDescription>
+    ensures { result ≡ specs.on_alert limits counts opened content.now }
+{
+    match tls13::read_alert(content) {
+        Err(alert) => return Err(alert),
+        Ok((number, _)) => {
+            if number == 90 {
+                return idled(limits, counts);
+            }
+            if number == 0 && opened {
+                return Ok(Effect::Drain);
+            }
+            return Ok(Effect::Stop(number));
+        }
+    }
+}
+
+#[total]
+fn on_content(limits: Limits, counts: Counts, opened: bool, content: Vec<u8>) -> Result<Effect, AlertDescription>
+    ensures { result ≡ specs.on_content limits counts opened content }
+{
+    if !opened {
+        return Err(AlertDescription::UnexpectedMessage);
+    }
+    if content.len() == 0 {
+        return idled(limits, counts);
+    }
+    Ok(Effect::Deliver(content))
+}
+
+/// What a record comes to. `clean` says that no part of a handshake message waits. "Handshake messages MUST NOT be interleaved
+/// with other record types" (section 5.1).
+#[total]
+fn effect_of(
+    limits: Limits,
+    counts: Counts,
+    opened: bool,
+    clean: bool,
+    arrived: Arrived,
+) -> Result<Effect, AlertDescription>
+    ensures { result ≡ specs.effect_of limits counts opened clean arrived }
+{
+    match arrived {
+        Arrived::Handshake(content) => return Ok(Effect::Fragment(content)),
+        other => {
+            if !clean {
+                return Err(AlertDescription::UnexpectedMessage);
+            }
+            match other {
+                Arrived::ChangeCipherSpec => return skipped(limits, counts, opened),
+                Arrived::Alert(content) => return on_alert(limits, counts, opened, &content),
+                Arrived::Content(content) => return on_content(limits, counts, opened, content),
+                Arrived::Handshake(content) => return Ok(Effect::Fragment(content)),
+            }
+        }
+    }
+}
+
+#[total]
+fn is_open(stage: &Stage) -> bool
+    ensures { result ≡ specs.is_open stage.now }
+{
+    match stage {
+        Stage::Open => return true,
+        _ => return false,
+    }
+}
+
+/// What the next record comes to.
+#[total]
+fn on_record(now: &Client) -> Look
+    ensures { result ≡ specs.on_record now.now }
+{
+    let inbox = now.inbox.waiting();
+    match arrival(inbox) {
+        Err(alert) => return Look::Refuse(alert),
+        Ok(None) => return Look::Rest(Step::NeedMore),
+        Ok(Some((kind, size))) => match arrived(&now.read, kind, &inbox[..size]) {
+            Err(alert) => return Look::Refuse(alert),
+            Ok(arrived) => {
+                let clean = now.pending.waiting().len() == 0;
+                match effect_of(now.limits, now.counts, is_open(&now.stage), clean, arrived) {
+                    Err(alert) => return Look::Refuse(alert),
+                    Ok(effect) => return Look::Record(size, effect),
+                }
+            }
+        },
+    }
+}
+
+/// The first handshake message that is whole, or the next record.
+#[total]
+fn on_input(now: &Client) -> Look
+    ensures { result ≡ specs.on_input now.now }
+{
+    match tls13::next_message(now.pending.waiting()) {
+        Err(alert) => return Look::Refuse(alert),
+        Ok(None) => return on_record(now),
+        Ok(Some((message, rest))) => match on_message(now, &message, rest.len() == 0) {
+            Err(alert) => return Look::Refuse(alert),
+            Ok(turn) => return Look::Message(message.whole.len(), turn),
+        },
+    }
+}
+
+#[total]
+pub fn look(now: &Client) -> Look
+    ensures { result ≡ specs.look now.now }
+{
+    match &now.stage {
+        Stage::Ended(ending) => return Look::Rest(Step::Fatal(*ending, Vec::new())),
+        Stage::Drained => return Look::Rest(Step::Closed),
+        Stage::Judging(_, _) => return Look::Rest(Step::NeedVerdict),
+        _ => return on_input(now),
+    }
+}

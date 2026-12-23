@@ -1,0 +1,114 @@
+-- One direction of a connection, from its first key to its last: which numbers were used under which keys.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.handshake.specs.Wire use keyed, numbered_half, stepped
+from Rattle.handshake.types use Half
+from Rattle.tls13.specs.Records use sequence_end, usage_limit
+from Rattle.tls13.types use Keys, Secret
+from std.Path use ◌∙◌
+
+-- A record that was protected or opened: how many times the keys had been set by then, its sequence number, and the limit of
+-- section 5.5 for these keys.
+abbrev pub Use : Type 0
+Use = ℕ × ℕ × ℕ
+
+-- The newest record comes first. The keys change only at `changes`, which counts, and starts again from number 0.
+pub data Walk : Half → (epoch : ℕ) → List Use → Type 0 where
+  begins : Walk Half.Plain 0 []
+  uses : (secret : Secret) (keys : Keys) (sequence epoch : ℕ) (earlier : List Use) → sequence < usage_limit keys
+      → Walk (Half.Keyed secret keys sequence) epoch earlier
+      → Walk (stepped (Half.Keyed secret keys sequence)) epoch ((epoch, sequence, usage_limit keys) ∷ earlier)
+  changes : (half : Half) (secret : Secret) (epoch : ℕ) (earlier : List Use) → Walk half epoch earlier
+      → Walk (keyed secret) (suc epoch) earlier
+  stops : (half : Half) (epoch : ℕ) (earlier : List Use) → Walk half epoch earlier → Walk Half.Shut epoch earlier
+
+-- `newer` has later keys than `one`, or the same keys and a greater number.
+abbrev pub Later : Use → (one : Use) → Type 0
+Later newer one = (one.0 < newer.0) ⊎ ((one.0 ≡ newer.0) × (one.1 < newer.1))
+
+abbrev pub LaterThanAll : Use → List Use → Type 0
+LaterThanAll newer [] = ⊤
+LaterThanAll newer (one ∷ earlier) = Later newer one × LaterThanAll newer earlier
+
+-- Every number is below the limit, and no two records have the same keys and the same number.
+abbrev pub Once : List Use → Type 0
+Once [] = ⊤
+Once (newer ∷ earlier) = (newer.1 < newer.2) × LaterThanAll newer earlier × Once earlier
+
+abbrev Within : (epoch : ℕ) → List Use → Type 0
+Within epoch [] = ⊤
+Within epoch (one ∷ earlier) = (one.0 ≤ epoch) × Within epoch earlier
+
+abbrev Room : Half → (epoch : ℕ) → List Use → Type 0
+Room Half.Plain epoch earlier = (epoch ≡ 0) × Within epoch earlier
+Room Half.Shut epoch earlier = Within epoch earlier
+Room (Half.Keyed _ _ sequence) epoch earlier = LaterThanAll (epoch, sequence, 0) earlier
+
+later-within : (epoch sequence : ℕ) (earlier : List Use) → LaterThanAll (epoch, sequence, 0) earlier → Within epoch earlier
+later-within epoch sequence [] _ = _
+later-within epoch sequence (one ∷ earlier) (inl less, rest) = (omega only less, later-within epoch sequence earlier rest)
+later-within epoch sequence (one ∷ earlier) (inr (same, _), rest) =
+    (omega only same, later-within epoch sequence earlier rest)
+
+within-later : (epoch : ℕ) (earlier : List Use) → Within epoch earlier → LaterThanAll (suc epoch, 0, 0) earlier
+within-later epoch [] _ = _
+within-later epoch (one ∷ earlier) (less, rest) = (inl (omega only less), within-later epoch earlier rest)
+
+next-later : (epoch sequence : ℕ) (earlier : List Use) → LaterThanAll (epoch, sequence, 0) earlier
+    → LaterThanAll (epoch, sequence + 1, 0) earlier
+next-later epoch sequence [] _ = _
+next-later epoch sequence (one ∷ earlier) (inl less, rest) = (inl less, next-later epoch sequence earlier rest)
+next-later epoch sequence (one ∷ earlier) (inr (same, less), rest) =
+    (inr (same, omega only less), next-later epoch sequence earlier rest)
+
+any-limit : (epoch sequence limit : ℕ) (earlier : List Use) → LaterThanAll (epoch, sequence, 0) earlier
+    → LaterThanAll (epoch, sequence, limit) earlier
+any-limit epoch sequence limit [] _ = _
+any-limit epoch sequence limit (one ∷ earlier) (first, rest) = (first, any-limit epoch sequence limit earlier rest)
+
+room : (half : Half) (epoch : ℕ) (earlier : List Use) → Room half epoch earlier → Within epoch earlier
+room Half.Plain epoch earlier (_, has) = has
+room Half.Shut epoch earlier has = has
+room (Half.Keyed _ _ sequence) epoch earlier has = later-within epoch sequence earlier has
+
+stepped-room : (secret : Secret) (keys : Keys) (sequence epoch limit : ℕ) (earlier : List Use)
+    → LaterThanAll (epoch, sequence, 0) earlier
+    → Room (stepped (Half.Keyed secret keys sequence)) epoch ((epoch, sequence, limit) ∷ earlier)
+stepped-room secret keys sequence epoch limit earlier has = go (ltb (sequence + 1) sequence_end)
+  where
+    go : (more : Bool)
+        → Room (numbered_half secret keys (cond more (Some (sequence + 1)) None)) epoch ((epoch, sequence, limit) ∷ earlier)
+    go true = (inr (refl, omega), next-later epoch sequence earlier has)
+    go false = (omega, later-within epoch sequence earlier has)
+
+walk-both : (half : Half) (epoch : ℕ) (earlier : List Use) → Walk half epoch earlier → Room half epoch earlier × Once earlier
+walk-both half epoch earlier Walk.begins = ((refl, _), _)
+walk-both half epoch all (Walk.uses secret keys sequence _ earlier less before) =
+    let (has, once) = walk-both (Half.Keyed secret keys sequence) epoch earlier before in
+    (stepped-room secret keys sequence epoch (usage_limit keys) earlier has,
+      (less, any-limit epoch sequence (usage_limit keys) earlier has, once))
+walk-both half epoch earlier (Walk.changes old secret last _ before) =
+    let (has, once) = walk-both old last earlier before in (within-later last earlier (room old last earlier has), once)
+walk-both half epoch earlier (Walk.stops old _ _ before) =
+    let (has, once) = walk-both old epoch earlier before in (room old epoch earlier has, once)
+
+pub walk-once : (half : Half) (epoch : ℕ) (earlier : List Use) → Walk half epoch earlier → Once earlier
+walk-once half epoch earlier walk = (walk-both half epoch earlier walk).1
+
+-- Without keys the keys were never set: once there are some, no record goes without them.
+abbrev pub Bare : Half → (epoch : ℕ) → Type 0
+Bare Half.Plain epoch = epoch ≡ 0
+Bare Half.Shut epoch = ⊤
+Bare (Half.Keyed _ _ _) epoch = ⊤
+
+pub walk-bare : (half : Half) (epoch : ℕ) (earlier : List Use) → Walk half epoch earlier → Bare half epoch
+walk-bare half epoch earlier walk = go half (walk-both half epoch earlier walk).0
+  where
+    go : (half : Half) → Room half epoch earlier → Bare half epoch
+    go Half.Plain (none, _) = none
+    go Half.Shut _ = _
+    go (Half.Keyed _ _ _) _ = _

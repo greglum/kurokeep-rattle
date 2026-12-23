@@ -1,0 +1,224 @@
+-- What `look` finds is in the buffers.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.handshake.specs.Look use
+    arrival, arrived, by_type, change_cipher_spec, effect_of, idled, is_change, is_open, look, looked, looked_at, on_alert,
+    on_content, on_input, on_message, on_number, on_record, skipped, unprotected, unsealed
+from Rattle.handshake.specs.Wire use Connection
+from Rattle.handshake.types use Arrived, Counts, Effect, Half, Limits, Look, Stage, Step, Turn
+from Rattle.tls13.specs.Alerts use read_alert
+from Rattle.tls13.specs.Messages use next_message
+from Rattle.tls13.specs.Reading use and_then, number, same_bytes
+from Rattle.tls13.specs.Records use is_empty, unprotect, usage_limit
+from Rattle.tls13.types use AlertDescription, ContentType, Keys, RecordType
+from native.List use length-drop, length-take
+from std.Path use subst, ◌∙◌
+from Rattle.handshake.specs.Lemmas.Sizes use Framed, arrival-inside, content-size, message-taken, whole-size
+
+-- ---- What was looked at
+
+abbrev Held : Arrived → (size : ℕ) → Type 0
+Held Arrived.ChangeCipherSpec size = ⊤
+Held (Arrived.Alert content) size = ⊤
+Held (Arrived.Handshake content) size = length content ≤ size
+Held (Arrived.Content content) size = ⊤
+
+abbrev Holds : Result Arrived AlertDescription → (size : ℕ) → Type 0
+Holds (Err _) size = ⊤
+Holds (Ok it) size = Held it size
+
+change-holds : (body : List ℕ) (size : ℕ) → Holds (change_cipher_spec body) size
+change-holds body size = go (same_bytes body [ 1 ])
+  where
+    go : (one : Bool) → Holds (cond one (Ok Arrived.ChangeCipherSpec) (Err AlertDescription.UnexpectedMessage)) size
+    go true = _
+    go false = _
+
+unsealed-holds : (kind : RecordType) (body : List ℕ) (size : ℕ) → length body ≤ size → Holds (unsealed kind body) size
+unsealed-holds RecordType.ChangeCipherSpec body size less = change-holds body size
+unsealed-holds RecordType.Alert body size less = _
+unsealed-holds RecordType.Handshake body size less = less
+unsealed-holds RecordType.ApplicationData body size less = _
+
+unprotected-holds : (keys : Keys) (sequence : ℕ) (bytes : List ℕ) → Holds (unprotected keys sequence bytes) (length bytes)
+unfolding unprotected
+unprotected-holds keys sequence bytes = go (leb (usage_limit keys) sequence) (unprotect keys sequence bytes) refl
+  where
+    go : (late : Bool) (opened : Result (ContentType × List ℕ) AlertDescription) → unprotect keys sequence bytes ≡ opened
+        → Holds (cond late (Err AlertDescription.InternalError) (and_then opened (λ it. Ok (by_type it)))) (length bytes)
+    go true opened is = _
+    go false (Err alert) is = _
+    go false (Ok (ContentType.Alert, content)) is = _
+    go false (Ok (ContentType.Handshake, content)) is = content-size keys sequence bytes ContentType.Handshake content is
+    go false (Ok (ContentType.ApplicationData, content)) is = _
+
+arrived-holds : (read : Half) (kind : RecordType) (bytes : List ℕ) → Holds (arrived read kind bytes) (length bytes)
+unfolding arrived
+arrived-holds Half.Plain kind bytes = unsealed-holds kind (drop 5 bytes) (length bytes) (omega (length-drop 5 bytes))
+arrived-holds Half.Shut kind bytes = _
+arrived-holds (Half.Keyed secret keys sequence) kind bytes = go (is_change kind)
+  where
+    go : (change : Bool)
+        → Holds (cond change (change_cipher_spec (drop 5 bytes)) (unprotected keys sequence bytes)) (length bytes)
+    go true = change-holds (drop 5 bytes) (length bytes)
+    go false = unprotected-holds keys sequence bytes
+
+abbrev pub Small : Effect → (size : ℕ) → Type 0
+Small (Effect.Fragment content) size = length content ≤ size
+Small (Effect.Skip _) size = ⊤
+Small (Effect.Idle _) size = ⊤
+Small (Effect.Deliver _) size = ⊤
+Small Effect.Drain size = ⊤
+Small (Effect.Stop _) size = ⊤
+
+abbrev AllSmall : Result Effect AlertDescription → (size : ℕ) → Type 0
+AllSmall (Err _) size = ⊤
+AllSmall (Ok effect) size = Small effect size
+
+idled-small : (limits : Limits) (counts : Counts) (size : ℕ) → AllSmall (idled limits counts) size
+idled-small limits counts size = go (ltb counts.idle_records limits.idle_records)
+  where
+    go : (more : Bool)
+        → AllSmall (cond more (Ok (Effect.Idle (record counts { idle_records = counts.idle_records + 1 })))
+            (Err AlertDescription.UnexpectedMessage)) size
+    go true = _
+    go false = _
+
+number-small : (limits : Limits) (counts : Counts) (is_open : Bool) (number size : ℕ)
+    → AllSmall (on_number limits counts is_open number) size
+number-small limits counts is_open number size = go (eqb number 90) (eqb number 0 && is_open)
+  where
+    go : (canceled closed : Bool)
+        → AllSmall (cond canceled (idled limits counts) (cond closed (Ok Effect.Drain) (Ok (Effect.Stop number)))) size
+    go true closed = idled-small limits counts size
+    go false true = _
+    go false false = _
+
+alert-small : (limits : Limits) (counts : Counts) (is_open : Bool) (content : List ℕ) (size : ℕ)
+    → AllSmall (on_alert limits counts is_open content) size
+unfolding on_alert
+alert-small limits counts is_open content size = go (read_alert content)
+  where
+    go : (read : Result (ℕ × Bool) AlertDescription) → AllSmall (and_then read (λ it. on_number limits counts is_open it.0)) size
+    go (Err alert) = _
+    go (Ok it) = number-small limits counts is_open it.0 size
+
+content-small : (limits : Limits) (counts : Counts) (is_open : Bool) (content : List ℕ) (size : ℕ)
+    → AllSmall (on_content limits counts is_open content) size
+content-small limits counts false content size = _
+content-small limits counts true content size = go (is_empty content)
+  where
+    go : (none : Bool) → AllSmall (cond none (idled limits counts) (Ok (Effect.Deliver content))) size
+    go true = idled-small limits counts size
+    go false = _
+
+skipped-small : (limits : Limits) (counts : Counts) (is_open : Bool) (size : ℕ) → AllSmall (skipped limits counts is_open) size
+skipped-small limits counts is_open size = go (not is_open && ltb counts.change_cipher_specs limits.change_cipher_specs)
+  where
+    go : (more : Bool)
+        → AllSmall (cond more (Ok (Effect.Skip (record counts { change_cipher_specs = counts.change_cipher_specs + 1 })))
+            (Err AlertDescription.UnexpectedMessage)) size
+    go true = _
+    go false = _
+
+effect-small : (limits : Limits) (counts : Counts) (is_open clean : Bool) (it : Arrived) (size : ℕ) → Held it size
+    → AllSmall (effect_of limits counts is_open clean it) size
+unfolding effect_of
+effect-small limits counts is_open clean (Arrived.Handshake content) size less = less
+effect-small limits counts is_open true Arrived.ChangeCipherSpec size _ = skipped-small limits counts is_open size
+effect-small limits counts is_open false Arrived.ChangeCipherSpec size _ = _
+effect-small limits counts is_open true (Arrived.Alert content) size _ = alert-small limits counts is_open content size
+effect-small limits counts is_open false (Arrived.Alert content) size _ = _
+effect-small limits counts is_open true (Arrived.Content content) size _ = content-small limits counts is_open content size
+effect-small limits counts is_open false (Arrived.Content content) size _ = _
+
+-- What `look` found is in the buffers, and has at least one byte.
+abbrev pub Fits : Connection → Look → Type 0
+Fits now (Look.Rest _) = ⊤
+Fits now (Look.Refuse _) = ⊤
+Fits now (Look.Message size _) = (1 ≤ size) × (size ≤ length now.pending)
+Fits now (Look.Record size effect) = (5 ≤ size) × (size ≤ length now.inbox) × Small effect size
+
+record-fits : (now : Connection) → Fits now (on_record now)
+unfolding on_record
+record-fits now = go (arrival now.inbox) refl
+  where
+    effects : (size : ℕ) (it : Result Arrived AlertDescription) → Holds it size → (5 ≤ size) × (size ≤ length now.inbox)
+        → Fits now (looked size (and_then it (effect_of now.limits now.counts (is_open now.stage) (is_empty now.pending))))
+    effects size (Err alert) less inside = _
+    effects size (Ok it) less inside =
+        go2 (effect_of now.limits now.counts (is_open now.stage) (is_empty now.pending) it)
+          (effect-small now.limits now.counts (is_open now.stage) (is_empty now.pending) it size less)
+      where
+        go2 : (made : Result Effect AlertDescription) → AllSmall made size → Fits now (looked size made)
+        go2 (Err alert) _ = _
+        go2 (Ok effect) small = (inside.0, inside.1, small)
+    go : (found : Result (Option (RecordType × ℕ)) AlertDescription) → arrival now.inbox ≡ found
+        → Fits now (elim found [
+              Err alert ↦ Look.Refuse alert
+            | Ok None ↦ Look.Rest Step.NeedMore
+            | Ok (Some (kind, size)) ↦
+              looked size
+                (and_then (arrived now.read kind (take size now.inbox))
+                  (effect_of now.limits now.counts (is_open now.stage) (is_empty now.pending)))
+          ])
+    go (Err alert) is = _
+    go (Ok None) is = _
+    go (Ok (Some (kind, size))) is =
+      let inside = arrival-inside now.inbox kind size is in
+      let long : length (take size now.inbox) ≡ size = length-take size now.inbox ∙ omega only inside in
+      effects size (arrived now.read kind (take size now.inbox))
+        (subst (Holds (arrived now.read kind (take size now.inbox))) long (arrived-holds now.read kind (take size now.inbox)))
+        inside
+
+input-fits : (now : Connection) → Fits now (on_input now)
+unfolding on_input
+input-fits now = go (next_message now.pending) refl
+  where
+    turns : (size : ℕ) (turn : Result Turn AlertDescription) → (1 ≤ size) × (size ≤ length now.pending) → Fits now (looked_at size turn)
+    turns size (Err alert) inside = _
+    turns size (Ok turn) inside = inside
+    go : (found : Framed) → next_message now.pending ≡ found
+        → Fits now (elim found [
+              Err alert ↦ Look.Refuse alert
+            | Ok None ↦ on_record now
+            | Ok (Some (message, rest)) ↦ looked_at (length message.whole.now) (on_message now message (is_empty rest.now))
+          ])
+    go (Err alert) is = _
+    go (Ok None) is = record-fits now
+    go (Ok (Some (message, rest))) is =
+      let taken = message-taken now.pending (message, rest) is in
+      let size = whole-size now.pending (message, rest) taken in
+      let inside : 4 + length message.body.now ≤ length now.pending = taken.2 in
+      turns (length message.whole.now) (on_message now message (is_empty rest.now)) (omega only size, omega only (size, inside))
+
+pub look-fits : (now : Connection) → Fits now (look now)
+unfolding look
+look-fits now = go now.stage
+  where
+    go : (stage : Stage) → Fits now (elim stage [
+          Stage.FirstHello _ ↦ on_input now
+        | Stage.SecondHello _ _ _ ↦ on_input now
+        | Stage.Settings _ ↦ on_input now
+        | Stage.Certificates _ _ ↦ on_input now
+        | Stage.Judging _ _ ↦ Look.Rest Step.NeedVerdict
+        | Stage.Signature _ _ _ ↦ on_input now
+        | Stage.Finish _ _ ↦ on_input now
+        | Stage.Open ↦ on_input now
+        | Stage.Drained ↦ Look.Rest Step.Closed
+        | Stage.Ended ending ↦ Look.Rest (Step.Fatal ending [])
+      ])
+    go (Stage.FirstHello _) = input-fits now
+    go (Stage.SecondHello _ _ _) = input-fits now
+    go (Stage.Settings _) = input-fits now
+    go (Stage.Certificates _ _) = input-fits now
+    go (Stage.Judging _ _) = _
+    go (Stage.Signature _ _ _) = input-fits now
+    go (Stage.Finish _ _) = input-fits now
+    go Stage.Open = input-fits now
+    go Stage.Drained = _
+    go (Stage.Ended _) = _

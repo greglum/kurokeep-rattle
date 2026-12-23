@@ -1,0 +1,379 @@
+-- The transcript is the handshake messages that were sent and that came, in order, with the replacement after a
+-- HelloRetryRequest.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.handshake.specs.Exchange use log_after_retry
+from Rattle.handshake.specs.Lemmas.Account use regroup
+from Rattle.handshake.specs.Lemmas.History use Event, after, call, sent_by
+from Rattle.handshake.specs.Lemmas.Moves use Turned, is_hello
+from Rattle.handshake.specs.Lemmas.Notes use Noting, call-keeps, noted, notes_in
+from Rattle.handshake.specs.Lemmas.Seen use Seen, Took, look-seen
+from Rattle.handshake.specs.Lemmas.Sending use own-finished
+from Rattle.handshake.specs.Lemmas.Sent use start-is
+from Rattle.handshake.specs.Lemmas.Sizes use message-taken, whole-size
+from Rattle.handshake.specs.Look use look
+from Rattle.handshake.specs.Machine use act, advance
+from Rattle.handshake.specs.Start use start
+from Rattle.handshake.specs.Wire use Connection, plain_flight, sealed
+from Rattle.handshake.types use Effect, Ending, Half, Limits, Look, Opening, Stage, Step, Turn
+from Rattle.tls13.specs.Messages use message_of, next_message
+from Rattle.tls13.specs.Reading use Slice
+from Rattle.tls13.types use ContentType, Message, Suite
+from std.List use append-nil
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- What came
+
+-- The content of every handshake record, after it was opened. The newest comes first, here and in every list below.
+abbrev pub fragment : Noting (List ℕ)
+fragment now (Look.Rest _) = []
+fragment now (Look.Refuse _) = []
+fragment now (Look.Message _ _) = []
+fragment now (Look.Record _ (Effect.Fragment content)) = content ∷ []
+fragment now (Look.Record _ (Effect.Skip _)) = []
+fragment now (Look.Record _ (Effect.Idle _)) = []
+fragment now (Look.Record _ (Effect.Deliver _)) = []
+fragment now (Look.Record _ Effect.Drain) = []
+fragment now (Look.Record _ (Effect.Stop _)) = []
+
+-- The pieces one after the other, the oldest first.
+abbrev pub joined : List (List ℕ) → List ℕ
+joined [] = []
+joined (newest ∷ before) = joined before ++ newest
+
+-- Exactly one handshake message, with its type and length.
+abbrev pub IsMessage : (whole : List ℕ) → Type 0
+IsMessage whole =
+  (message : Message) × (rest : Slice) × (tail : List ℕ) × (next_message (whole ++ tail) ≡ Ok (Some (message, rest)))
+    × (message.whole.now ≡ whole)
+
+abbrev pub AllMessages : List (List ℕ) → Type 0
+AllMessages [] = ⊤
+AllMessages (one ∷ before) = IsMessage one × AllMessages before
+
+-- ---- What was sent
+
+-- One of the calls asked to send these bytes.
+pub data Sends (first : Connection) : List Event → (bytes : List ℕ) → Type 0 where
+  this : (event : Event) (before : List Event) (bytes : List ℕ) → sent_by (call (after first before) event).1 ≡ bytes
+      → Sends first (event ∷ before) bytes
+  earlier : (event : Event) (before : List Event) (bytes : List ℕ) → Sends first before bytes → Sends first (event ∷ before) bytes
+
+-- How the transcript begins, and what came for it: with the first ClientHello alone; or, after a HelloRetryRequest, with
+-- message_hash of the first ClientHello, the request, and the second ClientHello, which a call sent.
+pub data Front (first : Connection) (hello : List ℕ) (events : List Event) : (front taken : List ℕ) → Type 0 where
+  direct : Front first hello events hello []
+  again : (suite : Suite) (request second bytes : List ℕ) → IsMessage request
+      → plain_flight (length second) 0x0303 second ≡ Some bytes → Sends first events bytes
+      → Front first hello events (log_after_retry suite hello request second) request
+
+-- The client's Finished(20), which a call sent.
+abbrev pub Own : (first : Connection) → List Event → (own : List ℕ) → Type 0
+Own first events own =
+  (write : Half) × (body bytes : List ℕ) × (own ≡ message_of 20 body) × (sealed write ContentType.Handshake own ≡ Some bytes)
+    × Sends first events bytes
+
+-- ---- What the transcript is
+
+-- Before the client's Finished. `stream` is all that came, and `pending` is what of it was not read yet.
+abbrev pub Running : (first : Connection) (hello : List ℕ) → List Event → (log pending stream : List ℕ) → Type 0
+Running first hello events log pending stream =
+  (front taken : List ℕ) × (heard : List (List ℕ)) × Front first hello events front taken × AllMessages heard
+    × (log ≡ front ++ joined heard) × (stream ≡ taken ++ (joined heard ++ pending))
+
+-- After it: the messages of the handshake, `heard`, are in the transcript, with the client's Finished after them. Later ones
+-- are not.
+abbrev pub Finished : (first : Connection) (hello : List ℕ) → List Event → (log pending stream : List ℕ) → Type 0
+Finished first hello events log pending stream =
+  (front taken : List ℕ) × (heard late : List (List ℕ)) × (own : List ℕ) × Front first hello events front taken
+    × AllMessages heard × AllMessages late × Own first events own × (log ≡ (front ++ joined heard) ++ own)
+    × (stream ≡ taken ++ (joined heard ++ (joined late ++ pending)))
+
+abbrev pub Told : (first : Connection) (hello : List ℕ) → List Event → Stage → (log pending stream : List ℕ) → Type 0
+Told first hello events (Stage.FirstHello _) log pending stream = (log ≡ hello) × (stream ≡ pending)
+Told first hello events (Stage.SecondHello _ _ _) log pending stream =
+  (taken : List ℕ) × Front first hello events log taken × (stream ≡ taken ++ pending)
+Told first hello events (Stage.Settings _) log pending stream = Running first hello events log pending stream
+Told first hello events (Stage.Certificates _ _) log pending stream = Running first hello events log pending stream
+Told first hello events (Stage.Judging _ _) log pending stream = Running first hello events log pending stream
+Told first hello events (Stage.Signature _ _ _) log pending stream = Running first hello events log pending stream
+Told first hello events (Stage.Finish _ _) log pending stream = Running first hello events log pending stream
+Told first hello events Stage.Open log pending stream = Finished first hello events log pending stream
+Told first hello events Stage.Drained log pending stream = Finished first hello events log pending stream
+Told first hello events (Stage.Ended _) log pending stream =
+  (rest : List ℕ) × (Running first hello events log rest stream ⊎ Finished first hello events log rest stream)
+
+-- ---- Lists
+
+take-and-drop : (size : ℕ) (bytes : List ℕ) → take size bytes ++ drop size bytes ≡ bytes
+take-and-drop zero bytes = refl
+take-and-drop (suc size) [] = refl
+take-and-drop (suc size) (x ∷ bytes) = ap (λ l. x ∷ l) (take-and-drop size bytes)
+
+longer : (front rest more stream : List ℕ) → stream ≡ front ++ rest → stream ++ more ≡ front ++ (rest ++ more)
+longer front rest more stream is = ap (λ l. l ++ more) is ∙ regroup front rest more
+
+split-front : (pending : List ℕ) (message : Message) (rest : Slice) → next_message pending ≡ Ok (Some (message, rest))
+    → (pending ≡ message.whole.now ++ drop (length message.whole.now) pending) × IsMessage message.whole.now
+split-front pending message rest is =
+  let taken = message-taken pending (message, rest) is in
+  let size = whole-size pending (message, rest) taken in
+  let whole : message.whole.now ≡ take (length message.whole.now) pending =
+      taken.0 ∙ ap (λ n. take n pending) (sym size) in
+  let parts : pending ≡ message.whole.now ++ drop (length message.whole.now) pending =
+      sym (take-and-drop (length message.whole.now) pending) ∙ ap (λ l. l ++ drop (length message.whole.now) pending) (sym whole) in
+  (parts, (message, rest, drop (length message.whole.now) pending,
+    ap next_message (sym parts) ∙ is, refl))
+
+-- ---- One step
+
+hear : (first : Connection) (hello : List ℕ) (events : List Event) (log pending stream whole rest : List ℕ) → IsMessage whole
+    → pending ≡ whole ++ rest → Running first hello events log pending stream
+    → Running first hello events (log ++ whole) rest stream
+hear first hello events log pending stream whole rest message parts (front, taken, heard, begins, all, same, came) =
+    (front, taken, whole ∷ heard, begins, (message, all), longer front (joined heard) whole log same,
+      came ∙ ap (λ l. taken ++ (joined heard ++ l)) parts ∙ ap (λ l. taken ++ l) (sym (regroup (joined heard) whole rest)))
+
+hear-late : (first : Connection) (hello : List ℕ) (events : List Event) (log pending stream whole rest : List ℕ) → IsMessage whole
+    → pending ≡ whole ++ rest → Finished first hello events log pending stream → Finished first hello events log rest stream
+hear-late first hello events log pending stream whole rest message parts
+  (front, taken, heard, late, own, begins, all, all_late, mine, same, came) =
+    (front, taken, heard, whole ∷ late, own, begins, all, (message, all_late), mine, same,
+      came ∙ ap (λ l. taken ++ (joined heard ++ (joined late ++ l))) parts
+        ∙ ap (λ l. taken ++ (joined heard ++ l)) (sym (regroup (joined late) whole rest)))
+
+grow : (first : Connection) (hello : List ℕ) (events : List Event) (stage : Stage) (log pending stream more : List ℕ)
+    → Told first hello events stage log pending stream → Told first hello events stage log (pending ++ more) (stream ++ more)
+grow first hello events stage log pending stream more = go stage
+  where
+    runs : (pending : List ℕ) → Running first hello events log pending stream
+        → Running first hello events log (pending ++ more) (stream ++ more)
+    runs pending (front, taken, heard, begins, all, same, came) =
+      (front, taken, heard, begins, all, same,
+        longer taken (joined heard ++ pending) more stream came ∙ ap (λ l. taken ++ l) (regroup (joined heard) pending more))
+    ends : (pending : List ℕ) → Finished first hello events log pending stream
+        → Finished first hello events log (pending ++ more) (stream ++ more)
+    ends pending (front, taken, heard, late, own, begins, all, all_late, mine, same, came) =
+      (front, taken, heard, late, own, begins, all, all_late, mine, same,
+        longer taken (joined heard ++ (joined late ++ pending)) more stream came
+          ∙ ap (λ l. taken ++ l) (regroup (joined heard) (joined late ++ pending) more
+            ∙ ap (λ l. joined heard ++ l) (regroup (joined late) pending more)))
+    go : (stage : Stage) → Told first hello events stage log pending stream
+        → Told first hello events stage log (pending ++ more) (stream ++ more)
+    go (Stage.FirstHello _) (same, came) = (same, ap (λ l. l ++ more) came)
+    go (Stage.SecondHello _ _ _) (taken, begins, came) = (taken, begins, longer taken pending more stream came)
+    go (Stage.Settings _) told = runs pending told
+    go (Stage.Certificates _ _) told = runs pending told
+    go (Stage.Judging _ _) told = runs pending told
+    go (Stage.Signature _ _ _) told = runs pending told
+    go (Stage.Finish _ _) told = runs pending told
+    go Stage.Open told = ends pending told
+    go Stage.Drained told = ends pending told
+    go (Stage.Ended _) (rest, inl told) = (rest ++ more, inl (runs rest told))
+    go (Stage.Ended _) (rest, inr told) = (rest ++ more, inr (ends rest told))
+
+-- Before the first message that is heard under keys.
+begin : (first : Connection) (hello : List ℕ) (events : List Event) (stage : Stage) (log pending stream : List ℕ) → is_hello stage
+    → Told first hello events stage log pending stream → Running first hello events log pending stream
+begin first hello events (Stage.FirstHello _) log pending stream _ (same, came) =
+    (hello, [], [], Front.direct, _, same ∙ sym (append-nil hello), came)
+begin first hello events (Stage.SecondHello _ _ _) log pending stream _ (taken, begins, came) =
+    (log, taken, [], begins, _, sym (append-nil log), came)
+begin first hello events (Stage.Settings _) log pending stream none told = absurd none
+begin first hello events (Stage.Certificates _ _) log pending stream none told = absurd none
+begin first hello events (Stage.Judging _ _) log pending stream none told = absurd none
+begin first hello events (Stage.Signature _ _ _) log pending stream none told = absurd none
+begin first hello events (Stage.Finish _ _) log pending stream none told = absurd none
+begin first hello events Stage.Open log pending stream none told = absurd none
+begin first hello events Stage.Drained log pending stream none told = absurd none
+begin first hello events (Stage.Ended _) log pending stream none told = absurd none
+
+ended : (first : Connection) (hello : List ℕ) (events : List Event) (stage : Stage) (ending : Ending) (log pending stream : List ℕ)
+    → Told first hello events stage log pending stream → Told first hello events (Stage.Ended ending) log [] stream
+ended first hello events (Stage.FirstHello asked) ending log pending stream told =
+    (pending, inl (begin first hello events (Stage.FirstHello asked) log pending stream _ told))
+ended first hello events (Stage.SecondHello id scalars before) ending log pending stream told =
+    (pending, inl (begin first hello events (Stage.SecondHello id scalars before) log pending stream _ told))
+ended first hello events (Stage.Settings _) ending log pending stream told = (pending, inl told)
+ended first hello events (Stage.Certificates _ _) ending log pending stream told = (pending, inl told)
+ended first hello events (Stage.Judging _ _) ending log pending stream told = (pending, inl told)
+ended first hello events (Stage.Signature _ _ _) ending log pending stream told = (pending, inl told)
+ended first hello events (Stage.Finish _ _) ending log pending stream told = (pending, inl told)
+ended first hello events Stage.Open ending log pending stream told = (pending, inr told)
+ended first hello events Stage.Drained ending log pending stream told = (pending, inr told)
+ended first hello events (Stage.Ended _) ending log pending stream told = told
+
+-- What a step sends is what the call sends.
+abbrev Passes : (first : Connection) → List Event → Option Step → Type 0
+Passes first events None = ⊤
+Passes first events (Some step) = Sends first events (sent_by step)
+
+abbrev Holds : (first : Connection) (hello : List ℕ) → List Event → (stream : List ℕ) → Connection → Type 0
+Holds first hello events stream now = Told first hello events now.stage now.log now.pending stream
+
+turn-told : (first : Connection) (hello : List ℕ) (events : List Event) (stream : List ℕ) (now : Connection) (message : Message)
+    (turn : Turn) → Turned now message turn → IsMessage message.whole.now
+    → now.pending ≡ message.whole.now ++ drop (length message.whole.now) now.pending → Passes first events turn.step
+    → Holds first hello events stream now
+    → Holds first hello events stream (act now (Look.Message (length message.whole.now) turn)).0
+turn-told first hello events stream now message turn turned is_message parts passes told = go turn turned passes
+  where
+    whole : List ℕ
+    whole = message.whole.now
+    rest : List ℕ
+    rest = drop (length message.whole.now) now.pending
+    at : (stage : Stage) → now.stage ≡ stage → Told first hello events stage now.log now.pending stream
+    at stage is = subst (λ s. Told first hello events s now.log now.pending stream) is told
+    runs : Running first hello events now.log now.pending stream → Running first hello events (now.log ++ whole) rest stream
+    runs = hear first hello events now.log now.pending stream whole rest is_message parts
+    lates : Finished first hello events now.log now.pending stream → Finished first hello events now.log rest stream
+    lates = hear-late first hello events now.log now.pending stream whole rest is_message parts
+    go : (turn : Turn) → Turned now message turn → Passes first events turn.step
+        → Holds first hello events stream (act now (Look.Message (length message.whole.now) turn)).0
+    go turn (Turned.asks_again asked request second bytes is made) passes =
+      let (same, came) = at (Stage.FirstHello asked) is in
+      (whole,
+        subst (λ (l : List ℕ). Front first hello events (log_after_retry request.suite l whole second) whole) (sym same)
+          (Front.again request.suite whole second bytes is_message made passes),
+        came ∙ parts)
+    go turn (Turned.agrees suite secret master theirs ours is keys) passes =
+      runs (begin first hello events now.stage now.log now.pending stream is told)
+    go turn (Turned.settles master http1 is) passes = runs (at (Stage.Settings master) is)
+    go turn (Turned.shows master http1 entries is) passes = runs (at (Stage.Certificates master http1) is)
+    go turn (Turned.proves master http1 key it is read holds) passes = runs (at (Stage.Signature master http1 key) is)
+    go turn (Turned.finishes master http1 mine bytes keys is good own made new) passes =
+      let (front, taken, heard, begins, all, same, came) = runs (at (Stage.Finish master http1) is) in
+      let (body, finished) = own-finished now.write master (now.log ++ whole) mine own in
+      (front, taken, heard, [], mine, begins, all, _, (now.write, body, bytes, finished, made, passes),
+        ap (λ l. l ++ mine) same, came)
+    go turn (Turned.ticket counts is) passes = lates (at Stage.Open is)
+    go turn (Turned.rekeys counts read is turned) passes = lates (at Stage.Open is)
+    go turn (Turned.answers counts read write bytes is turned made) passes = lates (at Stage.Open is)
+
+took-told : (first : Connection) (hello : List ℕ) (events : List Event) (notes : List (List ℕ)) (now : Connection) (size : ℕ)
+    (effect : Effect) → Took now effect → Holds first hello events (joined notes) now
+    → Holds first hello events (joined (fragment now (Look.Record size effect) ++ notes)) (act now (Look.Record size effect)).0
+took-told first hello events notes now size effect (Took.skips _) told = told
+took-told first hello events notes now size effect (Took.idles _ _) told = told
+took-told first hello events notes now size effect (Took.gathers content _) told =
+    grow first hello events now.stage now.log now.pending (joined notes) content told
+took-told first hello events notes now size effect (Took.delivers _ _ _) told = told
+took-told first hello events notes now size effect (Took.drains is _) told =
+    subst (λ s. Told first hello events s now.log now.pending (joined notes)) is told
+took-told first hello events notes now size effect (Took.stops number _) told =
+    ended first hello events now.stage (Ending.Theirs number) now.log now.pending (joined notes) told
+
+look-told : (first : Connection) (hello : List ℕ) (events : List Event) (notes : List (List ℕ)) (now : Connection) (found : Look)
+    → Seen now found → Passes first events (act now found).1 → Holds first hello events (joined notes) now
+    → Holds first hello events (joined (fragment now found ++ notes)) (act now found).0
+look-told first hello events notes now found (Seen.waits _ _) passes told = told
+look-told first hello events notes now found (Seen.asks _ _ _) passes told = told
+look-told first hello events notes now found (Seen.drained _) passes told = told
+look-told first hello events notes now found (Seen.ended _ _) passes told = told
+look-told first hello events notes now found (Seen.refuses alert) passes told =
+    ended first hello events now.stage (Ending.Ours alert) now.log now.pending (joined notes) told
+look-told first hello events notes now found (Seen.hears message rest turn is turned) passes told =
+    let (parts, one) = split-front now.pending message rest is in
+    turn-told first hello events (joined notes) now message turn turned one parts passes told
+look-told first hello events notes now found (Seen.takes size effect took) passes told =
+    took-told first hello events notes now size effect took told
+
+step-told : (first : Connection) (hello : List ℕ) (events : List Event) (notes : List (List ℕ)) (now next : Connection)
+    (step : Option Step) → advance now ≡ (next, step) → Passes first events step → Holds first hello events (joined notes) now
+    → Holds first hello events (joined (noted fragment now notes)) next
+unfolding advance
+step-told first hello events notes now next step is passes told =
+    subst (λ (it : Connection × Option Step). Holds first hello events (joined (noted fragment now notes)) it.0) is
+      (look-told first hello events notes now (look now) (look-seen now)
+        (subst (λ (it : Connection × Option Step). Passes first events it.1) (sym is) passes) told)
+
+-- ---- Any calls
+
+front-later : (first : Connection) (hello : List ℕ) (event : Event) (events : List Event) (front taken : List ℕ)
+    → Front first hello events front taken → Front first hello (event ∷ events) front taken
+front-later first hello event events front taken Front.direct = Front.direct
+front-later first hello event events front taken (Front.again suite request second bytes one made sends) =
+    Front.again suite request second bytes one made (Sends.earlier event events bytes sends)
+
+running-later : (first : Connection) (hello : List ℕ) (event : Event) (events : List Event) (log pending stream : List ℕ)
+    → Running first hello events log pending stream → Running first hello (event ∷ events) log pending stream
+running-later first hello event events log pending stream (front, taken, heard, begins, all, same, came) =
+    (front, taken, heard, front-later first hello event events front taken begins, all, same, came)
+
+finished-later : (first : Connection) (hello : List ℕ) (event : Event) (events : List Event) (log pending stream : List ℕ)
+    → Finished first hello events log pending stream → Finished first hello (event ∷ events) log pending stream
+finished-later first hello event events log pending stream
+  (front, taken, heard, late, own, begins, all, all_late, (write, body, bytes, is, made, sends), same, came) =
+    (front, taken, heard, late, own, front-later first hello event events front taken begins, all, all_late,
+      (write, body, bytes, is, made, Sends.earlier event events bytes sends), same, came)
+
+told-later : (first : Connection) (hello : List ℕ) (event : Event) (events : List Event) (stage : Stage)
+    (log pending stream : List ℕ) → Told first hello events stage log pending stream
+    → Told first hello (event ∷ events) stage log pending stream
+told-later first hello event events (Stage.FirstHello _) log pending stream told = told
+told-later first hello event events (Stage.SecondHello _ _ _) log pending stream (taken, begins, came) =
+    (taken, front-later first hello event events log taken begins, came)
+told-later first hello event events (Stage.Settings _) log pending stream told =
+    running-later first hello event events log pending stream told
+told-later first hello event events (Stage.Certificates _ _) log pending stream told =
+    running-later first hello event events log pending stream told
+told-later first hello event events (Stage.Judging _ _) log pending stream told =
+    running-later first hello event events log pending stream told
+told-later first hello event events (Stage.Signature _ _ _) log pending stream told =
+    running-later first hello event events log pending stream told
+told-later first hello event events (Stage.Finish _ _) log pending stream told =
+    running-later first hello event events log pending stream told
+told-later first hello event events Stage.Open log pending stream told =
+    finished-later first hello event events log pending stream told
+told-later first hello event events Stage.Drained log pending stream told =
+    finished-later first hello event events log pending stream told
+told-later first hello event events (Stage.Ended _) log pending stream (rest, inl told) =
+    (rest, inl (running-later first hello event events log rest stream told))
+told-later first hello event events (Stage.Ended _) log pending stream (rest, inr told) =
+    (rest, inr (finished-later first hello event events log rest stream told))
+
+events-told : (first : Connection) (hello : List ℕ) → Told first hello [] first.stage first.log first.pending []
+    → (events : List Event)
+    → Holds first hello events (joined (notes_in fragment first events)) (after first events)
+events-told first hello starts [] = starts
+events-told first hello starts (event ∷ before) =
+  let now = after first before in
+  (call-keeps fragment (λ (notes : List (List ℕ)) (now : Connection). Holds first hello (event ∷ before) (joined notes) now) now event
+    (λ notes near next is told. step-told first hello (event ∷ before) notes near next None is _ told)
+    (λ notes near next step is same told.
+      step-told first hello (event ∷ before) notes near next (Some step) is
+        (Sends.this event before (sent_by step) (ap sent_by same)) told)
+    (λ _ _ _ told. told) (λ _ _ _ told. told)
+    (λ notes near ending told.
+      ended first hello (event ∷ before) near.stage ending near.log near.pending (joined notes) told)
+    (λ notes master http1 key _ is told.
+      subst (λ s. Told first hello (event ∷ before) s now.log now.pending (joined notes)) is told)
+    (notes_in fragment first before)
+    (told-later first hello event before now.stage now.log now.pending (joined (notes_in fragment first before))
+      (events-told first hello starts before))).0
+
+-- `hello` is the first ClientHello, whose records `start` gave. After any calls the transcript, `log`, is what `Told` says for
+-- the stage. In short, with `heard` for all messages of the server in the handshake, each of them whole and in order:
+--
+--   log ≡ hello ++ heard ++ the client's Finished
+--
+-- and after a HelloRetryRequest
+--
+--   log ≡ message_hash (hello) ++ the request ++ the second ClientHello ++ heard ++ the client's Finished
+--
+-- where the content of all handshake records that came, `joined (notes_in fragment first events)`, is the request, if there was
+-- one, then `heard`, then the messages after the handshake, and then what is still waiting.
+pub transcript-is : (opening : Opening) (limits : Limits) (first : Connection) (bytes : List ℕ)
+    → start opening limits ≡ Ok (first, bytes) → (events : List Event)
+    → (hello : List ℕ) × (plain_flight (length hello) 0x0301 hello ≡ Some bytes)
+        × Told first hello events (after first events).stage (after first events).log (after first events).pending
+            (joined (notes_in fragment first events))
+transcript-is opening limits first bytes is events =
+  let (asked, hello, same, made) = start-is opening limits first bytes is in
+  (hello, made,
+    events-told first hello
+      (subst (λ (c : Connection). Told c hello [] c.stage c.log c.pending []) (sym same) (refl, refl)) events)

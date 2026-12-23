@@ -1,0 +1,73 @@
+-- The first ClientHello: RFC 8446, section 4.1.2.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.handshake.specs.Names use is_host_name
+from Rattle.handshake.specs.Wire use Connection, plain_flight
+from Rattle.handshake.types use Asked, Counts, Half, Limits, Opening, Stage, StartFault
+from Rattle.p256.specs.Signing use public_key
+from Rattle.tls13.specs.ClientHello use client_hello, client_offers
+from Rattle.tls13.specs.Hello use is_absent
+from Rattle.tls13.specs.Reading use ref
+from Rattle.tls13.types use ClientFields, KeyShare
+from Rattle.x25519.specs.Rfc7748 use base_point, x25519
+
+abbrev pub standard_limits : Limits
+standard_limits = record { change_cipher_specs = 4; tickets = 32; key_updates = 8; idle_records = 32 }
+
+abbrev pub fields_of : Asked → ClientFields
+fields_of asked = record {
+  random = ref asked.random;
+  session_id = ref asked.session_id;
+  name = ref asked.name;
+  share = KeyShare.X25519 (x25519 asked.scalars.x25519 base_point);
+}
+
+abbrev pub asked_with : Opening → Asked
+asked_with opening = record {
+  random = opening.random.now;
+  session_id = opening.session_id.now;
+  name = opening.name.now;
+  scalars = record { x25519 = opening.x25519.now; p256 = opening.p256.now };
+}
+
+abbrev pub no_counts : Counts
+no_counts = record { change_cipher_specs = 0; tickets = 0; key_updates = 0; idle_records = 0 }
+
+-- After a ClientHello was sent: it is the transcript, there are no keys, and the server's answer is waited for.
+abbrev pub waiting_with : Limits → Asked → (offers hello : List ℕ) → Connection
+waiting_with limits asked offers hello = record {
+  limits = limits;
+  counts = no_counts;
+  offers = offers;
+  inbox = [];
+  pending = [];
+  log = hello;
+  read = Half.Plain;
+  write = Half.Plain;
+  stage = Stage.FirstHello asked;
+}
+
+abbrev pub first_offers : List ℕ
+first_offers = client_offers
+
+-- "The legacy_record_version [..] MUST be set to 0x0303 [..] other than an initial ClientHello, where it MAY also be 0x0301".
+abbrev pub started : Limits → Asked → Option (List ℕ) → Result (Connection × List ℕ) StartFault
+started limits asked None = Err StartFault.BadName
+started limits asked (Some hello) =
+  elim (plain_flight (length hello) 0x0301 hello) [
+      None ↦ Err StartFault.BadName
+    | Some bytes ↦ Ok (waiting_with limits asked first_offers hello, bytes)
+  ]
+
+unfoldable pub start : Opening → Limits → Result (Connection × List ℕ) StartFault
+start opening limits =
+  cond (is_host_name opening.name.now)
+    (cond (leb (length opening.session_id.now) 32)
+      (cond (is_absent (public_key opening.p256.now)) (Err StartFault.BadKey)
+        (started limits (asked_with opening) (client_hello (fields_of (asked_with opening)))))
+      (Err StartFault.BadSessionId))
+    (Err StartFault.BadName)

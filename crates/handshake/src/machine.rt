@@ -1,0 +1,246 @@
+//! The steps of the machine: what `look` found is done, until there is something to tell the caller.
+
+use crate::buffer::Buffer;
+use crate::look::look;
+use crate::wire::{same_secret, sealed, stepped};
+use crate::{ChainFault, Client, Counts, Effect, Ending, Half, Look, Stage, Step, Turn, Verdict};
+use tls13::{AlertDescription, ContentType};
+
+/// The connection is over. Its keys are dropped, and nothing is sent or read any more.
+#[total]
+pub fn over(now: Client, ending: Ending) -> Client
+    ensures { result ≡ specs.over now ending }
+{
+    let Client { limits, counts, offers, log, .. } = now;
+    Client {
+        limits,
+        counts,
+        offers,
+        inbox: Buffer::new(),
+        pending: Buffer::new(),
+        log,
+        read: Half::Shut,
+        write: Half::Shut,
+        stage: Stage::Ended(ending),
+    }
+}
+
+/// The record for an alert, or nothing if none may be sent any more.
+#[total]
+pub fn alert_record(write: &Half, alert: AlertDescription) -> Vec<u8>
+    ensures { result ≡ specs.alert_record write.now alert }
+{
+    match sealed(write, ContentType::Alert, &tls13::alert(alert)) {
+        Some(bytes) => return bytes,
+        None => return Vec::new(),
+    }
+}
+
+/// Ends the connection with an alert.
+#[total]
+pub fn fail(now: Client, alert: AlertDescription) -> (Client, Step)
+    ensures { result ≡ specs.fail now alert }
+{
+    let bytes = alert_record(&now.write, alert);
+    (over(now, Ending::Ours(alert)), Step::Fatal(Ending::Ours(alert), bytes))
+}
+
+#[total]
+fn kept<T: Drop>(new: Option<T>, old: T) -> T
+    ensures { result ≡ specs.kept new old }
+{
+    match new {
+        Some(value) => return value,
+        None => return old,
+    }
+}
+
+/// A handshake message is done.
+#[total]
+fn turned(now: Client, size: usize, turn: Turn) -> (Client, Option<Step>)
+    ensures { result ≡ specs.turned now size turn }
+{
+    let Client { limits, offers, inbox, mut pending, log, read, write, .. } = now;
+    pending.take(size);
+    let next = Client {
+        limits,
+        counts: turn.counts,
+        offers: kept(turn.offers, offers),
+        inbox,
+        pending,
+        log: kept(turn.log, log),
+        read: kept(turn.read, read),
+        write: kept(turn.write, write),
+        stage: turn.stage,
+    };
+    (next, turn.step)
+}
+
+/// The record at the front of the inbox is used.
+#[total]
+fn used(now: Client, size: usize, counts: Counts) -> Client
+    ensures { result ≡ specs.used now size counts }
+{
+    let mut now = now;
+    now.inbox.take(size);
+    now.counts = counts;
+    now
+}
+
+/// The record at the front of the inbox is used, and the next one has the next sequence number.
+#[total]
+fn numbered(now: Client, size: usize, counts: Counts) -> Client
+    ensures { result ≡ specs.numbered now size counts }
+{
+    let Client { limits, offers, inbox, pending, log, read, write, stage, .. } = used(now, size, counts);
+    Client { limits, counts, offers, inbox, pending, log, read: stepped(read), write, stage }
+}
+
+/// A record is done.
+#[total]
+fn recorded(now: Client, size: usize, effect: Effect) -> (Client, Option<Step>)
+    ensures { result ≡ specs.recorded now size effect }
+{
+    let counts = now.counts;
+    match effect {
+        Effect::Skip(counts) => return (used(now, size, counts), None),
+        Effect::Idle(counts) => return (numbered(now, size, counts), None),
+        Effect::Fragment(content) => {
+            let mut now = numbered(now, size, counts);
+            now.pending.put(&content);
+            return (now, None);
+        }
+        Effect::Deliver(content) => {
+            let counts = Counts { key_updates: 0, idle_records: 0, ..counts };
+            return (numbered(now, size, counts), Some(Step::Content(content)));
+        }
+        Effect::Drain => {
+            let mut now = numbered(now, size, counts);
+            now.inbox = Buffer::new();
+            now.stage = Stage::Drained;
+            return (now, Some(Step::Closed));
+        }
+        Effect::Stop(number) => {
+            let ending = Ending::Theirs(number);
+            return (over(now, ending), Some(Step::Fatal(ending, Vec::new())));
+        }
+    }
+}
+
+/// One step. `None` if there is nothing to tell the caller, and the next step can follow.
+#[total]
+pub fn advance(now: Client) -> (Client, Option<Step>)
+    ensures { result ≡ specs.advance now }
+{
+    match look(&now) {
+        Look::Rest(step) => return (now, Some(step)),
+        Look::Refuse(alert) => {
+            let (now, step) = fail(now, alert);
+            return (now, Some(step));
+        }
+        Look::Message(size, turn) => return turned(now, size, turn),
+        Look::Record(size, effect) => return recorded(now, size, effect),
+    }
+}
+
+/// Steps until there is something to tell the caller.
+#[total]
+fn settle(start: Client) -> (Client, Step)
+    ensures { result ≡ specs.settle start }
+{
+    let mut now = start;
+    'steps: loop {
+        let (next, step) = advance(now);
+        now = next;
+        if let Some(step) = step {
+            return (now, step);
+        }
+    }
+}
+
+/// Whether more bytes from the server can still mean something.
+#[total]
+fn is_reading(stage: &Stage) -> bool
+    ensures { result ≡ specs.is_reading stage.now }
+{
+    match stage {
+        Stage::Ended(_) => return false,
+        Stage::Drained => return false,
+        _ => return true,
+    }
+}
+
+/// Takes bytes from the server, in pieces of any size, and says what to do next.
+///
+/// One call returns one step. What came after it is kept, so call this again, with no bytes, until it returns
+/// `Step::NeedMore`. Read from the server only then: so no more is kept than one record and one message.
+#[total]
+pub fn receive(now: Client, bytes: &[u8]) -> (Client, Step)
+    ensures { result ≡ specs.receive now bytes.now }
+{
+    let mut now = now;
+    if is_reading(&now.stage) {
+        now.inbox.put(bytes);
+    }
+    settle(now)
+}
+
+/// A call that doesn't fit changes nothing. If the connection is over, it says so again.
+#[total]
+pub fn misplaced(now: Client) -> (Client, Step)
+    ensures { result ≡ specs.misplaced now }
+{
+    if let Stage::Ended(ending) = &now.stage {
+        let ending = *ending;
+        return (now, Step::Fatal(ending, Vec::new()));
+    }
+    (now, Step::Misplaced)
+}
+
+#[total]
+fn fault_alert(fault: ChainFault) -> AlertDescription
+    ensures { result ≡ specs.fault_alert fault }
+{
+    match fault {
+        ChainFault::Bad => return AlertDescription::BadCertificate,
+        ChainFault::Unsupported => return AlertDescription::UnsupportedCertificate,
+        ChainFault::Revoked => return AlertDescription::CertificateRevoked,
+        ChainFault::Expired => return AlertDescription::CertificateExpired,
+        ChainFault::Unknown => return AlertDescription::CertificateUnknown,
+        ChainFault::UnknownCa => return AlertDescription::UnknownCa,
+    }
+}
+
+/// The caller's answer to `Step::Judge`. The step after it can be any that `receive` returns.
+///
+/// Accept only a chain that leads to a trusted certificate, for this server name and this time, whose first certificate may be
+/// used for signatures. Give the public key of that first certificate.
+#[total]
+pub fn judge(now: Client, verdict: Verdict) -> (Client, Step)
+    ensures { result ≡ specs.judge now verdict }
+{
+    let (master, http1) = match &now.stage {
+        Stage::Judging(master, http1) => (same_secret(master), *http1),
+        _ => return misplaced(now),
+    };
+    match verdict {
+        Verdict::Refused(fault) => return fail(now, fault_alert(fault)),
+        Verdict::Accepted(key) => {
+            let mut now = now;
+            now.stage = Stage::Signature(master, http1, key);
+            return settle(now);
+        }
+    }
+}
+
+/// The stream from the server ended. Without a close_notify before it, something may be missing (section 6.1).
+#[total]
+pub fn end_of_stream(now: Client) -> (Client, Step)
+    ensures { result ≡ specs.end_of_stream now }
+{
+    match &now.stage {
+        Stage::Ended(_) => return misplaced(now),
+        Stage::Drained => return (now, Step::Closed),
+        _ => return (over(now, Ending::Truncated), Step::Fatal(Ending::Truncated, Vec::new())),
+    }
+}

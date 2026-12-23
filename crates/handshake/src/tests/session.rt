@@ -1,0 +1,82 @@
+//! What the tests with the traces of RFC 8448 share.
+
+use super::bytes;
+use crate::buffer::append;
+use crate::start::waiting_with;
+use crate::*;
+
+fn array(text: &[u8]) -> [u8; 32] {
+    *bytes(text)[..].as_array().unwrap()
+}
+
+/// The state after the ClientHello of a trace was sent. `x25519` and `p256` are its private keys, and `offers` the numbers of
+/// its extensions.
+pub fn sent_hello(random: &[u8], x25519: &[u8], p256: &[u8], offers: &[u16], hello: &[u8]) -> Client {
+    let asked = Asked {
+        random: array(random),
+        session_id: Vec::new(),
+        name: b"server".to_vec(),
+        scalars: Scalars { x25519: array(x25519), p256: array(p256) },
+    };
+    waiting_with(standard_limits(), asked, numbers(offers), bytes(hello))
+}
+
+pub fn numbers(list: &[u16]) -> Vec<u16> {
+    let mut out = Vec::new();
+    for &number in list {
+        out.push(number);
+    }
+    out
+}
+
+/// The state after CertificateVerify, without a look at its signature: the message goes into the transcript.
+///
+/// The key in the traces is RSA with 1024 bits. The crate `rsa` takes no key below 2048 bits, so `judge` can't go on here.
+pub fn past_signature(now: Client) -> Client {
+    let mut now = now;
+    let (master, http1) = match now.stage {
+        Stage::Judging(master, http1) => (master, http1),
+        _ => panic!(),
+    };
+    let waiting = now.pending.waiting().to_vec();
+    if waiting.len() < 4 {
+        panic!();
+    }
+    assert!(waiting[0] == 15);
+    let size = 4 + 256 * waiting[2] as usize + waiting[3] as usize;
+    if waiting.len() < size {
+        panic!();
+    }
+    append(&mut now.log, &waiting[..size]);
+    now.pending.take(size);
+    now.stage = Stage::Finish(master, http1);
+    now
+}
+
+/// Whether these are the keys of this traffic secret, before the first record.
+pub fn is_fresh(half: &Half, secret: &[u8], key: &[u8], iv: &[u8]) -> bool {
+    match half {
+        Half::Keyed(Secret::Aes128(found), Keys::Aes128Gcm(one, two), 0) => {
+            found.to_vec() == bytes(secret) && one.to_vec() == bytes(key) && two.to_vec() == bytes(iv)
+        }
+        _ => false,
+    }
+}
+
+/// The only certificate of the server, in DER, and nothing else.
+pub fn is_certificate(step: &Step, expect: &[u8]) -> bool {
+    match step {
+        Step::Judge(chain) => {
+            if chain.entries.len() != 1 {
+                return false;
+            }
+            let span = chain.entries[0].certificate;
+            let body = &chain.body;
+            if span.start > body.len() || span.size > body.len() - span.start {
+                return false;
+            }
+            body[span.start..][..span.size] == bytes(expect)[..]
+        }
+        _ => false,
+    }
+}

@@ -1,0 +1,94 @@
+//! The first ClientHello (RFC 8446, section 4.1.2).
+
+use crate::buffer::{Buffer, copied};
+use crate::name::is_host_name;
+use crate::wire::plain_flight;
+use crate::{Asked, Client, Counts, Half, Limits, Opening, Scalars, Stage, StartFault};
+use tls13::{ClientFields, KeyShare};
+
+/// Limits for a client that has no reason to choose others: 4 change_cipher_spec records, 32 tickets, and between two pieces of
+/// application data 8 KeyUpdates and 32 idle records.
+#[total]
+pub fn standard_limits() -> Limits
+    ensures { result ≡ specs.standard_limits }
+{
+    Limits { change_cipher_specs: 4, tickets: 32, key_updates: 8, idle_records: 32 }
+}
+
+/// The fields of both ClientHellos. The key is the one for x25519.
+#[total]
+pub fn fields_of<'a>(asked: &'a Asked) -> ClientFields<'a>
+    ensures { result ≡ specs.fields_of asked.now }
+{
+    ClientFields {
+        random: &asked.random,
+        session_id: &asked.session_id,
+        name: &asked.name,
+        share: KeyShare::X25519(x25519::public_key(&asked.scalars.x25519)),
+    }
+}
+
+#[total]
+fn asked_with(opening: &Opening) -> Asked
+    ensures { result ≡ specs.asked_with opening.now }
+{
+    Asked {
+        random: *opening.random,
+        session_id: copied(opening.session_id),
+        name: copied(opening.name),
+        scalars: Scalars { x25519: *opening.x25519, p256: *opening.p256 },
+    }
+}
+
+/// The state after a ClientHello with these bytes and these extensions was sent.
+#[total]
+pub fn waiting_with(limits: Limits, asked: Asked, offers: Vec<u16>, hello: Vec<u8>) -> Client
+    ensures { result ≡ specs.waiting_with limits asked offers hello }
+{
+    Client {
+        limits,
+        counts: Counts { change_cipher_specs: 0, tickets: 0, key_updates: 0, idle_records: 0 },
+        offers,
+        inbox: Buffer::new(),
+        pending: Buffer::new(),
+        log: hello,
+        read: Half::Plain,
+        write: Half::Plain,
+        stage: Stage::FirstHello(asked),
+    }
+}
+
+#[total]
+fn first_offers() -> Vec<u16>
+    ensures { result ≡ specs.first_offers }
+{
+    let mut out = Vec::new();
+    for &number in tls13::client_offers().iter() {
+        out.push(number);
+    }
+    out
+}
+
+/// Starts a connection: its state, and the first record to send. It has a ClientHello with the suites
+/// TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384 and TLS_CHACHA20_POLY1305_SHA256, the groups x25519 and secp256r1 with a key
+/// for x25519, and "http/1.1".
+///
+/// The random bytes in `opening` must be fresh for each connection and known to nobody else. Nothing here can check that.
+#[total]
+pub fn start(opening: &Opening, limits: Limits) -> Result<(Client, Vec<u8>), StartFault>
+    ensures { result ≡ specs.start opening.now limits }
+{
+    if !is_host_name(opening.name) {
+        return Err(StartFault::BadName);
+    }
+    if opening.session_id.len() > 32 {
+        return Err(StartFault::BadSessionId);
+    }
+    if p256::public_key(opening.p256).is_none() {
+        return Err(StartFault::BadKey);
+    }
+    let asked = asked_with(opening);
+    let Some(hello) = tls13::client_hello(&fields_of(&asked)) else { return Err(StartFault::BadName) };
+    let Some(bytes) = plain_flight(0x0301, &hello) else { return Err(StartFault::BadName) };
+    Ok((waiting_with(limits, asked, first_offers(), hello), bytes))
+}

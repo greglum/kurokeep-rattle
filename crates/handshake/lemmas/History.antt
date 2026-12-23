@@ -1,0 +1,69 @@
+-- Any sequence of calls. What the theorems say, they say about every one of them.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.handshake.specs.Machine use advance, end_of_stream, go_on, judge, receive, settle, settle_in, work
+from Rattle.handshake.specs.Outgoing use close, send, update_keys
+from Rattle.handshake.specs.Wire use Connection
+from Rattle.handshake.types use Step, Verdict
+from std.Path use ◌∙◌
+
+-- What the caller can do with a connection: every function of the crate that takes one and gives one back.
+pub data Event : Type 0 where
+  Received : (bytes : List ℕ) → Event
+  Judged : (verdict : Verdict) → Event
+  Sending : (content : List ℕ) → Event
+  Updating : (ask : Bool) → Event
+  Closing : Event
+  StreamEnded : Event
+
+abbrev pub call : Connection → Event → Connection × Step
+call now (Received bytes) = receive now bytes
+call now (Judged verdict) = judge now verdict
+call now (Sending content) = send now content
+call now (Updating ask) = update_keys now ask
+call now Closing = close now
+call now StreamEnded = end_of_stream now
+
+-- The connection after these calls. The newest call comes first in the list, here and in everything below.
+abbrev pub after : (first : Connection) → List Event → Connection
+after first [] = first
+after first (event ∷ before) = (call (after first before) event).0
+
+-- The bytes that a step asks the caller to send.
+abbrev pub sent_by : Step → List ℕ
+sent_by Step.NeedMore = []
+sent_by (Step.Send bytes) = bytes
+sent_by (Step.Judge _) = []
+sent_by Step.NeedVerdict = []
+sent_by (Step.Complete bytes _) = bytes
+sent_by (Step.Content _) = []
+sent_by Step.Closed = []
+sent_by (Step.Fatal _ bytes) = bytes
+sent_by Step.Misplaced = []
+
+-- All bytes that the calls asked to send, in order.
+abbrev pub sent_in : (first : Connection) → List Event → List ℕ
+sent_in first [] = []
+sent_in first (event ∷ before) = sent_in first before ++ sent_by (call (after first before) event).1
+
+-- What holds before and after every quiet step, and what follows from it for the step that ends them, holds for `settle`.
+pub settle-ends : (Before : Connection → Type 0) (After : Connection × Step → Type 0)
+    → ((now next : Connection) → advance now ≡ (next, None) → Before now → Before next)
+    → ((now next : Connection) (step : Step) → advance now ≡ (next, Some step) → Before now → After (next, step))
+    → ((now : Connection) → Before now → After (now, Step.NeedMore))
+    → (now : Connection) → Before now → After (settle now)
+unfolding settle
+settle-ends Before After quiet loud out now before = all (suc (work now)) now before
+  where
+    all : (fuel : ℕ) (now : Connection) → Before now → After (settle_in fuel now)
+    all zero now before = out now before
+    all (suc fuel) now before = go (advance now) refl (λ next. all fuel next)
+      where
+        go : (found : Connection × Option Step) → advance now ≡ found
+            → ((next : Connection) → Before next → After (settle_in fuel next)) → After (go_on (settle_in fuel) found)
+        go (next, None) is more = more next (quiet now next is before)
+        go (next, Some step) is more = loud now next step is before

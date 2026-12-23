@@ -1,0 +1,148 @@
+-- The numbers of the records that are opened, from the start and through any calls.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.handshake.specs.Lemmas.Account use rotated-is
+from Rattle.handshake.specs.Lemmas.History use Event, after
+from Rattle.handshake.specs.Lemmas.Moves use Turned
+from Rattle.handshake.specs.Lemmas.Notes use Noting, call-keeps, noted, notes_in
+from Rattle.handshake.specs.Lemmas.Sending use own-keys
+from Rattle.handshake.specs.Lemmas.Seen use Openable, Seen, Took, look-seen
+from Rattle.handshake.specs.Lemmas.Walk use Once, Use, Walk, walk-once
+from Rattle.handshake.specs.Look use look
+from Rattle.handshake.specs.Machine use act, advance
+from Rattle.handshake.specs.Wire use Connection, keyed, stepped
+from Rattle.handshake.types use Effect, Half, Look, Step, Turn
+from Rattle.tls13.specs.Records use usage_limit
+from Rattle.tls13.types use Message, Secret
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub data Mark : Type 0 where
+  -- A record was opened under this number. The limit is that of its keys.
+  Opened : (sequence limit : ℕ) → Mark
+  -- The keys for reading were set.
+  NewKeys : Mark
+
+abbrev pub opened_with : Half → List Mark
+opened_with Half.Plain = []
+opened_with Half.Shut = []
+opened_with (Half.Keyed _ keys sequence) = Mark.Opened sequence (usage_limit keys) ∷ []
+
+abbrev pub keys_mark : Option Half → List Mark
+keys_mark None = []
+keys_mark (Some _) = Mark.NewKeys ∷ []
+
+abbrev pub effect_mark : Half → Effect → List Mark
+effect_mark read (Effect.Skip _) = []
+effect_mark read (Effect.Idle _) = opened_with read
+effect_mark read (Effect.Fragment _) = opened_with read
+effect_mark read (Effect.Deliver _) = opened_with read
+effect_mark read Effect.Drain = opened_with read
+effect_mark read (Effect.Stop _) = opened_with read
+
+-- Every record but an ignored change_cipher_spec is opened with the keys for reading, if there are any.
+abbrev pub mark : Noting Mark
+mark now (Look.Rest _) = []
+mark now (Look.Refuse _) = []
+mark now (Look.Message _ turn) = keys_mark turn.read
+mark now (Look.Record _ effect) = effect_mark now.read effect
+
+abbrev pub epoch_of : List Mark → ℕ
+epoch_of [] = 0
+epoch_of (Mark.Opened _ _ ∷ before) = epoch_of before
+epoch_of (Mark.NewKeys ∷ before) = suc (epoch_of before)
+
+abbrev pub uses_of : List Mark → List Use
+uses_of [] = []
+uses_of (Mark.Opened sequence limit ∷ before) = (epoch_of before, sequence, limit) ∷ uses_of before
+uses_of (Mark.NewKeys ∷ before) = uses_of before
+
+abbrev Walks : List Mark → Half → Type 0
+Walks marks read = Walk read (epoch_of marks) (uses_of marks)
+
+abbrev Holds : List Mark → Connection → Type 0
+Holds marks now = Walks marks now.read
+
+-- ---- One step
+
+opened-walks : (read : Half) (marks : List Mark) → Openable read → Walks marks read → Walks (opened_with read ++ marks) (stepped read)
+opened-walks Half.Plain marks may walk = walk
+opened-walks Half.Shut marks may walk = walk
+opened-walks (Half.Keyed secret keys sequence) marks may walk =
+    Walk.uses secret keys sequence (epoch_of marks) (uses_of marks) may walk
+
+shut : (read : Half) (marks : List Mark) → Walks marks read → Walks marks Half.Shut
+shut read marks walk = Walk.stops read (epoch_of marks) (uses_of marks) walk
+
+keys-walk : (read : Half) (secret : Secret) (marks : List Mark) → Walks marks read → Walks (Mark.NewKeys ∷ marks) (keyed secret)
+keys-walk read secret marks walk = Walk.changes read secret (epoch_of marks) (uses_of marks) walk
+
+turn-walks : (now : Connection) (message : Message) (size : ℕ) (turn : Turn) (marks : List Mark) → Turned now message turn
+    → Holds marks now → Holds (keys_mark turn.read ++ marks) (act now (Look.Message size turn)).0
+turn-walks now message size turn marks (Turned.asks_again _ _ _ _ _ _) walk = walk
+turn-walks now message size turn marks (Turned.agrees _ _ _ theirs _ _ _) walk = keys-walk now.read theirs marks walk
+turn-walks now message size turn marks (Turned.settles _ _ _) walk = walk
+turn-walks now message size turn marks (Turned.shows _ _ _ _) walk = walk
+turn-walks now message size turn marks (Turned.proves _ _ _ _ _ _ _) walk = walk
+turn-walks now message size turn marks (Turned.finishes master http1 mine bytes keys is good own made new) walk =
+    let (theirs, ours, same) = own-keys master (now.log ++ message.whole.now) keys new in
+    subst (Walks (Mark.NewKeys ∷ marks)) (sym (ap (λ (k : Half × Half). k.0) same)) (keys-walk now.read theirs marks walk)
+turn-walks now message size turn marks (Turned.ticket _ _) walk = walk
+turn-walks now message size turn marks (Turned.rekeys _ read _ turned) walk =
+    let (secret, same) = rotated-is now.read read turned in
+    subst (Walks (Mark.NewKeys ∷ marks)) (sym same) (keys-walk now.read secret marks walk)
+turn-walks now message size turn marks (Turned.answers _ read _ _ _ turned _) walk =
+    let (secret, same) = rotated-is now.read read turned in
+    subst (Walks (Mark.NewKeys ∷ marks)) (sym same) (keys-walk now.read secret marks walk)
+
+took-walks : (now : Connection) (size : ℕ) (effect : Effect) (marks : List Mark) → Took now effect → Holds marks now
+    → Holds (effect_mark now.read effect ++ marks) (act now (Look.Record size effect)).0
+took-walks now size effect marks (Took.skips _) walk = walk
+took-walks now size effect marks (Took.idles _ may) walk = opened-walks now.read marks may walk
+took-walks now size effect marks (Took.gathers _ may) walk = opened-walks now.read marks may walk
+took-walks now size effect marks (Took.delivers _ _ may) walk = opened-walks now.read marks may walk
+took-walks now size effect marks (Took.drains _ may) walk = opened-walks now.read marks may walk
+took-walks now size effect marks (Took.stops _ may) walk =
+    shut (stepped now.read) (opened_with now.read ++ marks) (opened-walks now.read marks may walk)
+
+look-walks : (now : Connection) (found : Look) (marks : List Mark) → Seen now found → Holds marks now
+    → Holds (mark now found ++ marks) (act now found).0
+look-walks now found marks (Seen.waits _ _) walk = walk
+look-walks now found marks (Seen.asks _ _ _) walk = walk
+look-walks now found marks (Seen.drained _) walk = walk
+look-walks now found marks (Seen.ended _ _) walk = walk
+look-walks now found marks (Seen.refuses _) walk = shut now.read marks walk
+look-walks now found marks (Seen.hears message _ turn _ turned) walk =
+    turn-walks now message (length message.whole.now) turn marks turned walk
+look-walks now found marks (Seen.takes size effect took) walk = took-walks now size effect marks took walk
+
+step-walks : (marks : List Mark) (now next : Connection) (told : Option Step) → advance now ≡ (next, told) → Holds marks now
+    → Holds (noted mark now marks) next
+unfolding advance
+step-walks marks now next told is walk =
+    subst (λ (it : Connection × Option Step). Holds (noted mark now marks) it.0) is
+      (look-walks now (look now) marks (look-seen now) walk)
+
+-- ---- Any calls
+
+events-walk : (first : Connection) → first.read ≡ Half.Plain → (events : List Event)
+    → Holds (notes_in mark first events) (after first events)
+events-walk first plain [] = subst (Walks []) (sym plain) Walk.begins
+events-walk first plain (event ∷ before) =
+    (call-keeps mark Holds (after first before) event
+      (λ marks now next is walk. step-walks marks now next None is walk)
+      (λ marks now next step is _ walk. step-walks marks now next (Some step) is walk)
+      (λ _ _ _ walk. walk) (λ _ _ _ walk. walk) (λ marks now _ walk. shut now.read marks walk) (λ _ _ _ _ _ _ walk. walk)
+      (notes_in mark first before) (events-walk first plain before)).0
+
+-- `notes_in mark` has a mark for each record that was opened and for each time the keys were set. Every record was opened with a
+-- number below the limit of its keys, and no two with the same keys had the same number.
+pub all-read : (first : Connection) → first.read ≡ Half.Plain → (events : List Event)
+    → Walk (after first events).read (epoch_of (notes_in mark first events)) (uses_of (notes_in mark first events))
+        × Once (uses_of (notes_in mark first events))
+all-read first plain events =
+  let walk = events-walk first plain events in
+  (walk, walk-once (after first events).read (epoch_of (notes_in mark first events)) (uses_of (notes_in mark first events)) walk)

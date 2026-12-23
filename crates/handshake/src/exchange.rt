@@ -1,0 +1,173 @@
+//! ServerHello and HelloRetryRequest: the key exchange, the first keys, and the second ClientHello (RFC 8446, sections 4.1.2 to
+//! 4.1.4, 7.1 and 7.4).
+
+use crate::buffer::{append, copied, joined};
+use crate::start::fields_of;
+use crate::wire::{hashed, keyed, plain_flight};
+use crate::{Asked, Client, Counts, Half, Retried, Scalars, Stage, Step, Turn};
+use tls13::{AlertDescription, Answer, Digest, Group, KeyShare, Message, Offered, RetryRequest, Secret, Suite};
+
+/// Section 7.4: the shared secret. `None` if it is all zeros for x25519, or if the point isn't one of P-256.
+#[total]
+fn shared(scalars: &Scalars, share: &KeyShare) -> Option<[u8; 32]>
+    ensures { result ≡ specs.shared scalars.now share.now }
+{
+    match share {
+        KeyShare::X25519(key) => return x25519::shared_secret(&scalars.x25519, key),
+        KeyShare::Secp256r1(key) => return p256::ecdh(&scalars.p256, key),
+    }
+}
+
+/// The master secret and the keys of the handshake. `log` ends with the ServerHello.
+#[total]
+fn handshake_keys(suite: Suite, shared: &[u8; 32], log: &[u8]) -> Option<(Secret, Half, Half)>
+    ensures { result ≡ specs.handshake_keys suite shared.now log.now }
+{
+    let secret = tls13::handshake_secret(&tls13::early_secret(suite), shared);
+    let heard = hashed(suite, log);
+    let Some(theirs) = tls13::server_handshake_traffic_secret(&secret, &heard) else { return None };
+    let Some(ours) = tls13::client_handshake_traffic_secret(&secret, &heard) else { return None };
+    Some((tls13::master_secret(&secret), keyed(theirs), keyed(ours)))
+}
+
+/// The server has chosen a suite and sent its public key.
+#[total]
+fn agreed(
+    counts: Counts,
+    scalars: &Scalars,
+    suite: Suite,
+    share: &KeyShare,
+    log: Vec<u8>,
+) -> Result<Turn, AlertDescription>
+    ensures { result ≡ specs.agreed counts scalars.now suite share.now log }
+{
+    let Some(shared) = shared(scalars, share) else { return Err(AlertDescription::IllegalParameter) };
+    let Some((master, read, write)) = handshake_keys(suite, &shared, &log) else {
+        return Err(AlertDescription::InternalError);
+    };
+    Ok(Turn {
+        stage: Stage::Settings(master),
+        counts,
+        offers: None,
+        log: Some(log),
+        read: Some(read),
+        write: Some(write),
+        step: None,
+    })
+}
+
+/// Section 4.4.1: what stands for the first ClientHello after a HelloRetryRequest.
+#[total]
+fn message_hash(suite: Suite, hello: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.message_hash_of suite hello.now }
+{
+    match hashed(suite, hello) {
+        Digest::Sha256(digest) => return joined(&[254, 0, 0, 32], &digest),
+        Digest::Sha384(digest) => return joined(&[254, 0, 0, 48], &digest),
+    }
+}
+
+/// A public key for the group that the server asked for.
+#[total]
+fn share_for(scalars: &Scalars, group: Group) -> Option<KeyShare>
+    ensures { result ≡ specs.share_for scalars.now group }
+{
+    match group {
+        Group::X25519 => return Some(KeyShare::X25519(x25519::public_key(&scalars.x25519))),
+        Group::Secp256r1 => {
+            let Some(key) = p256::public_key(&scalars.p256) else { return None };
+            return Some(KeyShare::Secp256r1(key));
+        }
+    }
+}
+
+/// The second ClientHello.
+#[total]
+fn second_hello_message(asked: &Asked, request: &RetryRequest) -> Option<Vec<u8>>
+    ensures { result ≡ specs.second_hello_message asked.now request.now }
+{
+    match request.group {
+        None => return tls13::second_client_hello(&fields_of(asked), request, None),
+        Some(group) => {
+            let Some(share) = share_for(&asked.scalars, group) else { return None };
+            return tls13::second_client_hello(&fields_of(asked), request, Some(share));
+        }
+    }
+}
+
+/// Section 4.1.4: the answer to a HelloRetryRequest.
+#[total]
+fn retried(
+    counts: Counts,
+    asked: &Asked,
+    request: &RetryRequest,
+    first: &[u8],
+    whole: &[u8],
+) -> Result<Turn, AlertDescription>
+    ensures { result ≡ specs.retried counts asked.now request.now first.now whole.now }
+{
+    let Some(hello) = second_hello_message(asked, request) else { return Err(AlertDescription::InternalError) };
+    let Some(bytes) = plain_flight(0x0303, &hello) else { return Err(AlertDescription::InternalError) };
+    let mut log = message_hash(request.suite, first);
+    append(&mut log, whole);
+    append(&mut log, &hello);
+    Ok(Turn {
+        stage: Stage::SecondHello(
+            copied(&asked.session_id),
+            asked.scalars,
+            Retried { suite: request.suite, group: request.group },
+        ),
+        counts,
+        offers: Some(tls13::offers_after_retry(request)),
+        log: Some(log),
+        read: None,
+        write: None,
+        step: Some(Step::Send(bytes)),
+    })
+}
+
+/// The answer to the first ClientHello.
+#[total]
+pub fn on_first_hello(now: &Client, asked: &Asked, message: &Message) -> Result<Turn, AlertDescription>
+    ensures { result ≡ specs.on_first_hello now.now asked.now message.now }
+{
+    let offered = Offered {
+        extensions: &now.offers,
+        session_id: &asked.session_id,
+        groups: &tls13::client_groups(),
+        shares: &[Group::X25519],
+    };
+    match tls13::server_hello(&offered, message.body) {
+        Err(alert) => return Err(alert),
+        Ok(Answer::Chosen(suite, share)) => {
+            return agreed(now.counts, &asked.scalars, suite, &share, joined(&now.log, message.whole));
+        }
+        Ok(Answer::Retry(request)) => return retried(now.counts, asked, &request, &now.log, message.whole),
+    }
+}
+
+/// The ServerHello after a HelloRetryRequest. Another HelloRetryRequest is `unexpected_message`.
+#[total]
+pub fn on_second_hello(
+    now: &Client,
+    session_id: &[u8],
+    scalars: &Scalars,
+    before: Retried,
+    message: &Message,
+) -> Result<Turn, AlertDescription>
+    ensures { result ≡ specs.on_second_hello now.now session_id.now scalars.now before message.now }
+{
+    let offered = Offered {
+        extensions: &now.offers,
+        session_id,
+        groups: &tls13::client_groups(),
+        shares: &[Group::X25519],
+    };
+    let request = RetryRequest { suite: before.suite, group: before.group, cookie: None };
+    match tls13::server_hello_after_retry(&offered, &request, message.body) {
+        Err(alert) => return Err(alert),
+        Ok((suite, share)) => {
+            return agreed(now.counts, scalars, suite, &share, joined(&now.log, message.whole));
+        }
+    }
+}

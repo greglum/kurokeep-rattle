@@ -1,0 +1,275 @@
+-- All that a client sends, as a list of what it did: a function from such a list to the bytes, and what a list looks like.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.handshake.specs.Lemmas.Walk use Use, Walk
+from Rattle.handshake.specs.Wire use keyed, made, plain_flight, sealed, stepped
+from Rattle.handshake.types use Half
+from Rattle.tls13.specs.Alerts use alert_of
+from Rattle.tls13.specs.Reading use then
+from Rattle.tls13.specs.Messages use message_of
+from Rattle.tls13.specs.Records use protect, usage_limit
+from Rattle.tls13.types use AlertDescription, ContentType, Secret
+from std.Path use subst, sym, ◌∙◌
+
+pub data Item : Type 0 where
+  -- A ClientHello in records without protection, with this version in their headers.
+  Hello : (version : ℕ) (message : List ℕ) → Item
+  -- One record of application data.
+  Data : (content : List ℕ) → Item
+  -- One record with this alert. Nothing is sent after it.
+  Alert : AlertDescription → Item
+  -- The first keys, those of the handshake.
+  First : Secret → Item
+  -- One record with this handshake message under the keys that there are, and then new keys.
+  Last : (message : List ℕ) → Secret → Item
+  -- Nothing is sent from here on.
+  Stop : Item
+
+-- The direction, the bytes so far, how many times the keys were set, and the numbers that were used, the newest first.
+abbrev pub Written : Type 0
+Written = Half × List ℕ × ℕ × List Use
+
+-- The number that a record takes, if there are keys.
+abbrev pub used_with : Half → (epoch : ℕ) → List Use → List Use
+used_with Half.Plain epoch earlier = earlier
+used_with Half.Shut epoch earlier = earlier
+used_with (Half.Keyed _ keys sequence) epoch earlier = (epoch, sequence, usage_limit keys) ∷ earlier
+
+abbrev pub hello_put : Written → (version : ℕ) (message : List ℕ) → Option Written
+hello_put (Half.Plain, sent, epoch, earlier) version message =
+  then (plain_flight (length message) version message) (λ more. Some (Half.Plain, sent ++ more, epoch, earlier))
+hello_put (Half.Shut, _, _, _) version message = None
+hello_put (Half.Keyed _ _ _, _, _, _) version message = None
+
+abbrev pub first_keys : Written → Secret → Option Written
+first_keys (Half.Plain, sent, epoch, earlier) secret = Some (keyed secret, sent, suc epoch, earlier)
+first_keys (Half.Shut, _, _, _) secret = None
+first_keys (Half.Keyed _ _ _, _, _, _) secret = None
+
+abbrev pub last_put : Written → (message : List ℕ) → Secret → Option Written
+last_put (Half.Plain, _, _, _) message secret = None
+last_put (Half.Shut, _, _, _) message secret = None
+last_put (Half.Keyed old keys sequence, sent, epoch, earlier) message secret =
+  then (sealed (Half.Keyed old keys sequence) ContentType.Handshake message) (λ more.
+    Some (keyed secret, sent ++ more, suc epoch, (epoch, sequence, usage_limit keys) ∷ earlier))
+
+-- `sealed` gives nothing for application data without keys.
+abbrev pub put : Written → Item → Option Written
+put it (Item.Hello version message) = hello_put it version message
+put it (Item.Data content) =
+  then (sealed it.0 ContentType.ApplicationData content) (λ more. Some (stepped it.0, it.1 ++ more, it.2, used_with it.0 it.2 it.3))
+put it (Item.Alert alert) =
+  then (sealed it.0 ContentType.Alert (alert_of alert)) (λ more.
+    Some (Half.Shut, it.1 ++ more, it.2, used_with it.0 it.2 it.3))
+put it (Item.First secret) = first_keys it secret
+put it (Item.Last message secret) = last_put it message secret
+put it Item.Stop = Some (Half.Shut, it.1, it.2, it.3)
+
+-- The newest item comes first.
+abbrev pub write_all : List Item → Option Written
+write_all [] = Some (Half.Plain, [], 0, [])
+write_all (item ∷ before) = then (write_all before) (λ it. put it item)
+
+-- What was sent, in order: hellos and alerts, then one Finished(20), and only after it anything else. `finished` says whether
+-- the Finished is there.
+pub data Orderly : (finished : Bool) → List Item → Type 0 where
+  nothing_yet : Orderly false []
+  a_hello : (version : ℕ) (message : List ℕ) (before : List Item) → Orderly false before
+      → Orderly false (Item.Hello version message ∷ before)
+  the_keys : (secret : Secret) (before : List Item) → Orderly false before → Orderly false (Item.First secret ∷ before)
+  the_finished : (body : List ℕ) (secret : Secret) (before : List Item) → Orderly false before
+      → Orderly true (Item.Last (message_of 20 body) secret ∷ before)
+  some_data : (content : List ℕ) (before : List Item) → Orderly true before → Orderly true (Item.Data content ∷ before)
+  an_update : (message : List ℕ) (secret : Secret) (before : List Item) → Orderly true before
+      → Orderly true (Item.Last message secret ∷ before)
+  an_alert : (finished : Bool) (alert : AlertDescription) (before : List Item) → Orderly finished before
+      → Orderly finished (Item.Alert alert ∷ before)
+  a_stop : (finished : Bool) (before : List Item) → Orderly finished before → Orderly finished (Item.Stop ∷ before)
+
+-- ---- The numbers
+
+used-walks : (half : Half) (type : ContentType) (content more : List ℕ) (epoch : ℕ) (earlier : List Use)
+    → sealed half type content ≡ Some more → Walk half epoch earlier → Walk (stepped half) epoch (used_with half epoch earlier)
+unfolding sealed
+used-walks Half.Plain type content more epoch earlier makes walk = walk
+used-walks Half.Shut type content more epoch earlier makes walk = absurd (cc only makes)
+used-walks (Half.Keyed secret keys sequence) type content more epoch earlier makes walk =
+    go (leb (usage_limit keys) sequence) refl makes
+  where
+    go : (worn : Bool) → leb (usage_limit keys) sequence ≡ worn
+        → cond worn None (made (protect keys sequence type content)) ≡ Some more
+        → Walk (stepped (Half.Keyed secret keys sequence)) epoch ((epoch, sequence, usage_limit keys) ∷ earlier)
+    go true is e = absurd (cc only e)
+    go false is e = Walk.uses secret keys sequence epoch earlier (grind only is) walk
+
+put-walks : (it next : Written) (item : Item) → put it item ≡ Some next → Walk it.0 it.2 it.3 → Walk next.0 next.2 next.3
+put-walks (Half.Plain, sent, epoch, earlier) next (Item.Hello version message) is walk =
+    go (plain_flight (length message) version message) is
+  where
+    go : (found : Option (List ℕ))
+        → then found (λ more. Some (Half.Plain, sent ++ more, epoch, earlier)) ≡ Some next → Walk next.0 next.2 next.3
+    go None e = absurd (cc only e)
+    go (Some more) e =
+      let same : (Half.Plain, sent ++ more, epoch, earlier) ≡ next = cc only e in
+      subst (λ (n : Written). Walk n.0 n.2 n.3) same walk
+put-walks (Half.Shut, sent, epoch, earlier) next (Item.Hello version message) is walk = absurd (cc only is)
+put-walks (Half.Keyed _ _ _, sent, epoch, earlier) next (Item.Hello version message) is walk = absurd (cc only is)
+put-walks it next (Item.Data content) is walk = go (sealed it.0 ContentType.ApplicationData content) refl is
+  where
+    go : (found : Option (List ℕ)) → sealed it.0 ContentType.ApplicationData content ≡ found
+        → then found (λ more. Some (stepped it.0, it.1 ++ more, it.2, used_with it.0 it.2 it.3)) ≡ Some next
+        → Walk next.0 next.2 next.3
+    go None made e = absurd (cc only e)
+    go (Some more) made e =
+      let same : (stepped it.0, it.1 ++ more, it.2, used_with it.0 it.2 it.3) ≡ next = cc only e in
+      subst (λ (n : Written). Walk n.0 n.2 n.3) same (used-walks it.0 ContentType.ApplicationData content more it.2 it.3 made walk)
+put-walks it next (Item.Alert alert) is walk = go (sealed it.0 ContentType.Alert (alert_of alert)) refl is
+  where
+    go : (found : Option (List ℕ)) → sealed it.0 ContentType.Alert (alert_of alert) ≡ found
+        → then found (λ more. Some (Half.Shut, it.1 ++ more, it.2, used_with it.0 it.2 it.3)) ≡ Some next
+        → Walk next.0 next.2 next.3
+    go None made e = absurd (cc only e)
+    go (Some more) made e =
+      let same : (Half.Shut, it.1 ++ more, it.2, used_with it.0 it.2 it.3) ≡ next = cc only e in
+      subst (λ (n : Written). Walk n.0 n.2 n.3) same
+        (Walk.stops (stepped it.0) it.2 (used_with it.0 it.2 it.3)
+          (used-walks it.0 ContentType.Alert (alert_of alert) more it.2 it.3 made walk))
+put-walks (Half.Plain, sent, epoch, earlier) next (Item.First secret) is walk =
+    let same : (keyed secret, sent, suc epoch, earlier) ≡ next = cc only is in
+    subst (λ (n : Written). Walk n.0 n.2 n.3) same (Walk.changes Half.Plain secret epoch earlier walk)
+put-walks (Half.Shut, sent, epoch, earlier) next (Item.First secret) is walk = absurd (cc only is)
+put-walks (Half.Keyed _ _ _, sent, epoch, earlier) next (Item.First secret) is walk = absurd (cc only is)
+put-walks (Half.Plain, sent, epoch, earlier) next (Item.Last message secret) is walk = absurd (cc only is)
+put-walks (Half.Shut, sent, epoch, earlier) next (Item.Last message secret) is walk = absurd (cc only is)
+put-walks (Half.Keyed old keys sequence, sent, epoch, earlier) next (Item.Last message secret) is walk =
+    go (sealed (Half.Keyed old keys sequence) ContentType.Handshake message) refl is
+  where
+    go : (found : Option (List ℕ)) → sealed (Half.Keyed old keys sequence) ContentType.Handshake message ≡ found
+        → then found (λ more.
+            Some (keyed secret, sent ++ more, suc epoch, (epoch, sequence, usage_limit keys) ∷ earlier)) ≡ Some next
+        → Walk next.0 next.2 next.3
+    go None made e = absurd (cc only e)
+    go (Some more) made e =
+      let same : (keyed secret, sent ++ more, suc epoch, (epoch, sequence, usage_limit keys) ∷ earlier) ≡ next = cc only e in
+      subst (λ (n : Written). Walk n.0 n.2 n.3) same
+        (Walk.changes (stepped (Half.Keyed old keys sequence)) secret epoch ((epoch, sequence, usage_limit keys) ∷ earlier)
+          (used-walks (Half.Keyed old keys sequence) ContentType.Handshake message more epoch earlier made walk))
+put-walks it next Item.Stop is walk =
+    let same : (Half.Shut, it.1, it.2, it.3) ≡ next = cc only is in
+    subst (λ (n : Written). Walk n.0 n.2 n.3) same (Walk.stops it.0 it.2 it.3 walk)
+
+pub written-walks : (items : List Item) (it : Written) → write_all items ≡ Some it → Walk it.0 it.2 it.3
+written-walks [] it is =
+    let same : (Half.Plain, [], 0, []) ≡ it = cc only is in subst (λ (n : Written). Walk n.0 n.2 n.3) same Walk.begins
+written-walks (item ∷ before) it is = go (write_all before) (written-walks before) is
+  where
+    go : (found : Option Written) → ((it : Written) → found ≡ Some it → Walk it.0 it.2 it.3)
+        → then found (λ it. put it item) ≡ Some it → Walk it.0 it.2 it.3
+    go None walks e = absurd (cc only e)
+    go (Some old) walks e = put-walks old it item e (walks old refl)
+
+-- ---- The alerts
+
+abbrev pub alerts : List Item → ℕ
+alerts [] = 0
+alerts (Item.Alert _ ∷ before) = suc (alerts before)
+alerts (Item.Hello _ _ ∷ before) = alerts before
+alerts (Item.Data _ ∷ before) = alerts before
+alerts (Item.First _ ∷ before) = alerts before
+alerts (Item.Last _ _ ∷ before) = alerts before
+alerts (Item.Stop ∷ before) = alerts before
+
+abbrev is_shut : Half → Bool
+is_shut Half.Plain = false
+is_shut Half.Shut = true
+is_shut (Half.Keyed _ _ _) = false
+
+-- Before the direction is shut there was no alert, and then there is at most one.
+abbrev Quiet : Half → (count : ℕ) → Type 0
+Quiet Half.Shut count = count ≤ 1
+Quiet Half.Plain count = count ≡ 0
+Quiet (Half.Keyed _ _ _) count = count ≡ 0
+
+at-most : (half : Half) (count : ℕ) → Quiet half count → count ≤ 1
+at-most Half.Shut count quiet = quiet
+at-most Half.Plain count quiet = omega only quiet
+at-most (Half.Keyed _ _ _) count quiet = omega only quiet
+
+zero-quiet : (half : Half) → Quiet half 0
+zero-quiet Half.Shut = omega
+zero-quiet Half.Plain = refl
+zero-quiet (Half.Keyed _ _ _) = refl
+
+sealed-none : (half : Half) (type : ContentType) (content more : List ℕ) (count : ℕ) → sealed half type content ≡ Some more
+    → Quiet half count → count ≡ 0
+unfolding sealed
+sealed-none Half.Shut type content more count made quiet = absurd (cc only made)
+sealed-none Half.Plain type content more count made quiet = quiet
+sealed-none (Half.Keyed _ _ _) type content more count made quiet = quiet
+
+pub written-quiet : (items : List Item) (it : Written) → write_all items ≡ Some it → Quiet it.0 (alerts items)
+written-quiet [] it is =
+    let same : (Half.Plain, [], 0, []) ≡ it = cc only is in subst (λ (n : Written). Quiet n.0 0) same refl
+written-quiet (item ∷ before) it is = go item (write_all before) (written-quiet before) is
+  where
+    to : (made next : Written) (count : ℕ) → Some made ≡ Some next → Quiet made.0 count → Quiet next.0 count
+    to made next count e quiet =
+      let same : made ≡ next = cc only e in subst (λ (n : Written). Quiet n.0 count) same quiet
+    go : (item : Item) (found : Option Written) → ((it : Written) → found ≡ Some it → Quiet it.0 (alerts before))
+        → then found (λ it. put it item) ≡ Some it → Quiet it.0 (alerts (item ∷ before))
+    go item None quiet e = absurd (cc only e)
+    go (Item.Hello version message) (Some (Half.Plain, sent, epoch, earlier)) quiet e =
+      more (plain_flight (length message) version message) e
+      where
+        more : (found : Option (List ℕ))
+            → then found (λ more. Some (Half.Plain, sent ++ more, epoch, earlier)) ≡ Some it → Quiet it.0 (alerts before)
+        more None e = absurd (cc only e)
+        more (Some bytes) e =
+          to (Half.Plain, sent ++ bytes, epoch, earlier) it (alerts before) e (quiet (Half.Plain, sent, epoch, earlier) refl)
+    go (Item.Hello version message) (Some (Half.Shut, sent, epoch, earlier)) quiet e = absurd (cc only e)
+    go (Item.Hello version message) (Some (Half.Keyed _ _ _, sent, epoch, earlier)) quiet e = absurd (cc only e)
+    go (Item.Data content) (Some old) quiet e = more (sealed old.0 ContentType.ApplicationData content) refl e
+      where
+        more : (found : Option (List ℕ)) → sealed old.0 ContentType.ApplicationData content ≡ found
+            → then found (λ more. Some (stepped old.0, old.1 ++ more, old.2, used_with old.0 old.2 old.3)) ≡ Some it
+            → Quiet it.0 (alerts before)
+        more None made e = absurd (cc only e)
+        more (Some bytes) made e =
+          let none = sealed-none old.0 ContentType.ApplicationData content bytes (alerts before) made (quiet old refl) in
+          to (stepped old.0, old.1 ++ bytes, old.2, used_with old.0 old.2 old.3) it (alerts before) e
+            (subst (Quiet (stepped old.0)) (sym none) (zero-quiet (stepped old.0)))
+    go (Item.Alert alert) (Some old) quiet e = more (sealed old.0 ContentType.Alert (alert_of alert)) refl e
+      where
+        more : (found : Option (List ℕ)) → sealed old.0 ContentType.Alert (alert_of alert) ≡ found
+            → then found (λ more. Some (Half.Shut, old.1 ++ more, old.2, used_with old.0 old.2 old.3)) ≡ Some it
+            → Quiet it.0 (suc (alerts before))
+        more None made e = absurd (cc only e)
+        more (Some bytes) made e =
+          let none = sealed-none old.0 ContentType.Alert (alert_of alert) bytes (alerts before) made (quiet old refl) in
+          to (Half.Shut, old.1 ++ bytes, old.2, used_with old.0 old.2 old.3) it (suc (alerts before)) e (omega only none)
+    go (Item.First secret) (Some (Half.Plain, sent, epoch, earlier)) quiet e =
+      to (keyed secret, sent, suc epoch, earlier) it (alerts before) e (quiet (Half.Plain, sent, epoch, earlier) refl)
+    go (Item.First secret) (Some (Half.Shut, sent, epoch, earlier)) quiet e = absurd (cc only e)
+    go (Item.First secret) (Some (Half.Keyed _ _ _, sent, epoch, earlier)) quiet e = absurd (cc only e)
+    go (Item.Last message secret) (Some (Half.Plain, sent, epoch, earlier)) quiet e = absurd (cc only e)
+    go (Item.Last message secret) (Some (Half.Shut, sent, epoch, earlier)) quiet e = absurd (cc only e)
+    go (Item.Last message secret) (Some (Half.Keyed old keys sequence, sent, epoch, earlier)) quiet e =
+      more (sealed (Half.Keyed old keys sequence) ContentType.Handshake message) e
+      where
+        more : (found : Option (List ℕ))
+            → then found (λ more.
+                Some (keyed secret, sent ++ more, suc epoch, (epoch, sequence, usage_limit keys) ∷ earlier)) ≡ Some it
+            → Quiet it.0 (alerts before)
+        more None e = absurd (cc only e)
+        more (Some bytes) e =
+          to (keyed secret, sent ++ bytes, suc epoch, (epoch, sequence, usage_limit keys) ∷ earlier) it (alerts before) e
+            (quiet (Half.Keyed old keys sequence, sent, epoch, earlier) refl)
+    go Item.Stop (Some old) quiet e =
+      to (Half.Shut, old.1, old.2, old.3) it (alerts before) e (at-most old.0 (alerts before) (quiet old refl))
+
+pub one-alert : (items : List Item) (it : Written) → write_all items ≡ Some it → alerts items ≤ 1
+one-alert items it is = at-most it.0 (alerts items) (written-quiet items it is)

@@ -1,0 +1,136 @@
+-- ServerHello and HelloRetryRequest: RFC 8446, sections 4.1.2 to 4.1.4, 4.4.1, 7.1 and 7.4.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.handshake.specs.Start use fields_of
+from Rattle.handshake.specs.Wire use Connection, hashed, keyed, plain_flight
+from Rattle.handshake.types use Asked, Counts, Half, Retried, Scalars, Stage, Step, Turn
+from Rattle.p256.specs.Schemes use ecdh
+from Rattle.p256.specs.Signing use public_key
+from Rattle.tls13.specs.ClientHello use client_groups, offers_after_retry, second_client_hello
+from Rattle.tls13.specs.Hello use server_hello, server_hello_after_retry
+from Rattle.tls13.specs.Reading use ref, then
+from Rattle.tls13.specs.Schedule use
+    c_hs_traffic, derived, digest_bytes, early_secret, handshake_secret, hash_length, held, master_secret, s_hs_traffic,
+    suite_hash
+from Rattle.tls13.types use
+    AlertDescription, Answer, Group, KeyShare, Message, Offered, RetryRequest, Secret, Suite
+from Rattle.ct.specs use all_zero
+from Rattle.x25519.specs.Rfc7748 use base_point, x25519
+
+-- Section 7.4.2: "implementations MUST check whether the computed Diffie-Hellman shared secret is the all-zero value and abort
+-- if so". Section 4.2.8.2: "peers MUST validate each other's public Value Q by ensuring that the point is a valid point on the
+-- elliptic curve", which `ecdh` does.
+abbrev pub shared : Scalars → KeyShare → Option (List ℕ)
+shared scalars (KeyShare.X25519 key) = cond (all_zero (x25519 scalars.x25519 key)) None (Some (x25519 scalars.x25519 key))
+shared scalars (KeyShare.Secp256r1 key) = ecdh scalars.p256 key
+
+-- Section 7.1: the Handshake Secret and the Master Secret, with no pre-shared key.
+abbrev pub handshake_secret_of : Suite → (shared : List ℕ) → List ℕ
+handshake_secret_of suite shared = handshake_secret (suite_hash suite) (early_secret (suite_hash suite)) shared
+
+abbrev pub master_of : Suite → (shared : List ℕ) → Secret
+master_of suite shared = held suite (master_secret (suite_hash suite) (handshake_secret_of suite shared))
+
+-- The master secret, and the keys for reading and for writing. `log` is ClientHello...ServerHello.
+unfoldable pub handshake_keys : Suite → (shared log : List ℕ) → Option (Secret × Half × Half)
+handshake_keys suite shared log =
+  let secret = held suite (handshake_secret_of suite shared) in
+  then (derived secret s_hs_traffic (hashed suite log)) (λ theirs.
+    then (derived secret c_hs_traffic (hashed suite log)) (λ ours. Some (master_of suite shared, keyed theirs, keyed ours)))
+
+abbrev pub settled_on : Counts → (log : List ℕ) → Option (Secret × Half × Half) → Result Turn AlertDescription
+settled_on counts log None = Err AlertDescription.InternalError
+settled_on counts log (Some (master, read, write)) =
+  Ok (record {
+    stage = Stage.Settings master;
+    counts = counts;
+    offers = None;
+    log = Some log;
+    read = Some read;
+    write = Some write;
+    step = None;
+  })
+
+unfoldable pub agreed : Counts → Scalars → Suite → KeyShare → (log : List ℕ) → Result Turn AlertDescription
+agreed counts scalars suite share log =
+  elim (shared scalars share) [
+      None ↦ Err AlertDescription.IllegalParameter
+    | Some secret ↦ settled_on counts log (handshake_keys suite secret log)
+  ]
+
+-- Section 4.4.1: "the value of ClientHello1 is replaced with a special synthetic handshake message of handshake type
+-- "message_hash" containing Hash(ClientHello1)": the type 254, the length in 3 bytes, and the hash.
+abbrev pub message_hash_of : Suite → (hello : List ℕ) → List ℕ
+message_hash_of suite hello = [ 254, 0, 0, hash_length (suite_hash suite) ] ++ digest_bytes (hashed suite hello)
+
+abbrev pub share_for : Scalars → Group → Option KeyShare
+share_for scalars Group.X25519 = Some (KeyShare.X25519 (x25519 scalars.x25519 base_point))
+share_for scalars Group.Secp256r1 = then (public_key scalars.p256) (λ key. Some (KeyShare.Secp256r1 key))
+
+unfoldable pub second_hello_message : Asked → RetryRequest → Option (List ℕ)
+second_hello_message asked request =
+  elim request.group [
+      None ↦ second_client_hello (fields_of asked) request None
+    | Some group ↦
+      then (share_for asked.scalars group) (λ share. second_client_hello (fields_of asked) request (Some share))
+  ]
+
+-- The transcript after a HelloRetryRequest: message_hash, the request, and the second ClientHello.
+abbrev pub log_after_retry : Suite → (first request hello : List ℕ) → List ℕ
+log_after_retry suite first request hello = (message_hash_of suite first ++ request) ++ hello
+
+abbrev pub asked_again : Counts → Asked → RetryRequest → (first whole hello : List ℕ) → (bytes : Option (List ℕ))
+    → Result Turn AlertDescription
+asked_again counts asked request first whole hello None = Err AlertDescription.InternalError
+asked_again counts asked request first whole hello (Some bytes) =
+  Ok (record {
+    stage = Stage.SecondHello asked.session_id asked.scalars (record { suite = request.suite; group = request.group });
+    counts = counts;
+    offers = Some (offers_after_retry request);
+    log = Some (log_after_retry request.suite first whole hello);
+    read = None;
+    write = None;
+    step = Some (Step.Send bytes);
+  })
+
+unfoldable pub retried : Counts → Asked → RetryRequest → (first whole : List ℕ) → Result Turn AlertDescription
+retried counts asked request first whole =
+  elim (second_hello_message asked request) [
+      None ↦ Err AlertDescription.InternalError
+    | Some hello ↦ asked_again counts asked request first whole hello (plain_flight (length hello) 0x0303 hello)
+  ]
+
+-- What the ClientHellos offered. The first one has a key for x25519 only.
+abbrev pub offered_with : (offers session_id : List ℕ) → Offered
+offered_with offers session_id = record {
+  extensions = ref offers;
+  session_id = ref session_id;
+  groups = record { now = client_groups };
+  shares = record { now = [ Group.X25519 ] };
+}
+
+abbrev pub answered_first : Connection → Asked → Message → Result Answer AlertDescription → Result Turn AlertDescription
+answered_first now asked message (Err alert) = Err alert
+answered_first now asked message (Ok (Answer.Chosen suite share)) =
+  agreed now.counts asked.scalars suite share (now.log ++ message.whole.now)
+answered_first now asked message (Ok (Answer.Retry request)) = retried now.counts asked request now.log message.whole.now
+
+unfoldable pub on_first_hello : Connection → Asked → Message → Result Turn AlertDescription
+on_first_hello now asked message =
+  answered_first now asked message (server_hello (offered_with now.offers asked.session_id) message.body.now)
+
+abbrev pub request_of : Retried → RetryRequest
+request_of before = record { suite = before.suite; group = before.group; cookie = None }
+
+abbrev pub answered_second : Connection → Scalars → Message → Result (Suite × KeyShare) AlertDescription → Result Turn AlertDescription
+answered_second now scalars message (Err alert) = Err alert
+answered_second now scalars message (Ok (suite, share)) = agreed now.counts scalars suite share (now.log ++ message.whole.now)
+
+unfoldable pub on_second_hello : Connection → (session_id : List ℕ) → Scalars → Retried → Message → Result Turn AlertDescription
+on_second_hello now session_id scalars before message =
+  answered_second now scalars message
+    (server_hello_after_retry (offered_with now.offers session_id) (request_of before) message.body.now)

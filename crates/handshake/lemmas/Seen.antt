@@ -1,0 +1,270 @@
+-- What `look` can find, with what is known then. Messages are in Moves.antt.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.handshake.specs.Lemmas.Moves use Turned, message-turned
+from Rattle.handshake.specs.Look use
+    arrival, arrived, by_type, change_cipher_spec, effect_of, idled, is_change, is_open, look, looked, looked_at, on_alert,
+    on_content, on_input, on_message, on_number, on_record, skipped, unprotected, unsealed
+from Rattle.handshake.specs.Wire use Connection
+from Rattle.handshake.types use Arrived, Counts, Effect, Ending, Half, Look, Stage, Step, Turn
+from Rattle.tls13.specs.Alerts use read_alert
+from Rattle.tls13.specs.Messages use next_message
+from Rattle.tls13.specs.Reading use Slice, and_then, same_bytes
+from Rattle.tls13.specs.Records use is_empty, unprotect, usage_limit
+from Rattle.tls13.types use AlertDescription, ContentType, Keys, Message, RecordType, Secret
+from std.Path use ◌∙◌
+
+-- A record may be opened: without keys, or with the next number below the limit of section 5.5.
+abbrev pub Openable : Half → Type 0
+Openable Half.Plain = ⊤
+Openable Half.Shut = ⊥
+Openable (Half.Keyed secret keys sequence) = sequence < usage_limit keys
+
+pub data Took (now : Connection) : Effect → Type 0 where
+  skips : (counts : Counts) → Took now (Effect.Skip counts)
+  idles : (counts : Counts) → Openable now.read → Took now (Effect.Idle counts)
+  gathers : (content : List ℕ) → Openable now.read → Took now (Effect.Fragment content)
+  delivers : (content : List ℕ) → now.stage ≡ Stage.Open → Openable now.read → Took now (Effect.Deliver content)
+  drains : now.stage ≡ Stage.Open → Openable now.read → Took now Effect.Drain
+  stops : (number : ℕ) → Openable now.read → Took now (Effect.Stop number)
+
+pub data Seen (now : Connection) : Look → Type 0 where
+  waits : next_message now.pending ≡ Ok None → arrival now.inbox ≡ Ok None → Seen now (Look.Rest Step.NeedMore)
+  asks : (master : Secret) (http1 : Bool) → now.stage ≡ Stage.Judging master http1 → Seen now (Look.Rest Step.NeedVerdict)
+  drained : now.stage ≡ Stage.Drained → Seen now (Look.Rest Step.Closed)
+  ended : (ending : Ending) → now.stage ≡ Stage.Ended ending → Seen now (Look.Rest (Step.Fatal ending []))
+  refuses : (alert : AlertDescription) → Seen now (Look.Refuse alert)
+  hears : (message : Message) (rest : Slice) (turn : Turn) → next_message now.pending ≡ Ok (Some (message, rest))
+      → Turned now message turn → Seen now (Look.Message (length message.whole.now) turn)
+  takes : (size : ℕ) (effect : Effect) → Took now effect → Seen now (Look.Record size effect)
+
+-- ---- Records
+
+is-open : (stage : Stage) → is_open stage ≡ true → stage ≡ Stage.Open
+is-open (Stage.FirstHello _) is = absurd (cc only is)
+is-open (Stage.SecondHello _ _ _) is = absurd (cc only is)
+is-open (Stage.Settings _) is = absurd (cc only is)
+is-open (Stage.Certificates _ _) is = absurd (cc only is)
+is-open (Stage.Judging _ _) is = absurd (cc only is)
+is-open (Stage.Signature _ _ _) is = absurd (cc only is)
+is-open (Stage.Finish _ _) is = absurd (cc only is)
+is-open Stage.Open is = refl
+is-open Stage.Drained is = absurd (cc only is)
+is-open (Stage.Ended _) is = absurd (cc only is)
+
+abbrev AllTook : Connection → Result Effect AlertDescription → Type 0
+AllTook now (Err _) = ⊤
+AllTook now (Ok effect) = Took now effect
+
+-- Everything but a change_cipher_spec was opened with the keys, if there are any.
+abbrev Came : Half → Arrived → Type 0
+Came read Arrived.ChangeCipherSpec = ⊤
+Came read (Arrived.Alert _) = Openable read
+Came read (Arrived.Handshake _) = Openable read
+Came read (Arrived.Content _) = Openable read
+
+abbrev AllCame : Half → Result Arrived AlertDescription → Type 0
+AllCame read (Err _) = ⊤
+AllCame read (Ok it) = Came read it
+
+change-came : (read : Half) (body : List ℕ) → AllCame read (change_cipher_spec body)
+change-came read body = go (same_bytes body [ 1 ])
+  where
+    go : (same : Bool)
+        → AllCame read (cond same (Ok Arrived.ChangeCipherSpec) (Err AlertDescription.UnexpectedMessage))
+    go true = _
+    go false = _
+
+unsealed-came : (kind : RecordType) (body : List ℕ) → AllCame Half.Plain (unsealed kind body)
+unsealed-came RecordType.ChangeCipherSpec body = change-came Half.Plain body
+unsealed-came RecordType.Alert body = _
+unsealed-came RecordType.Handshake body = _
+unsealed-came RecordType.ApplicationData body = _
+
+unprotected-came : (secret : Secret) (keys : Keys) (sequence : ℕ) (bytes : List ℕ)
+    → AllCame (Half.Keyed secret keys sequence) (unprotected keys sequence bytes)
+unfolding unprotected
+unprotected-came secret keys sequence bytes = go (leb (usage_limit keys) sequence) refl (unprotect keys sequence bytes)
+  where
+    typed : (type : ContentType) (content : List ℕ) → sequence < usage_limit keys
+        → Came (Half.Keyed secret keys sequence) (by_type (type, content))
+    typed ContentType.Alert content less = less
+    typed ContentType.Handshake content less = less
+    typed ContentType.ApplicationData content less = less
+    go : (worn : Bool) → leb (usage_limit keys) sequence ≡ worn → (found : Result (ContentType × List ℕ) AlertDescription)
+        → AllCame (Half.Keyed secret keys sequence)
+            (cond worn (Err AlertDescription.InternalError) (and_then found (λ it. Ok (by_type it))))
+    go true is found = _
+    go false is (Err alert) = _
+    go false is (Ok (type, content)) = let less : sequence < usage_limit keys = grind only is in typed type content less
+
+arrived-came : (read : Half) (kind : RecordType) (bytes : List ℕ) → AllCame read (arrived read kind bytes)
+unfolding arrived
+arrived-came Half.Plain kind bytes = unsealed-came kind (drop 5 bytes)
+arrived-came Half.Shut kind bytes = _
+arrived-came (Half.Keyed secret keys sequence) kind bytes = go (is_change kind)
+  where
+    go : (change : Bool)
+        → AllCame (Half.Keyed secret keys sequence)
+            (cond change (change_cipher_spec (drop 5 bytes)) (unprotected keys sequence bytes))
+    go true = change-came (Half.Keyed secret keys sequence) (drop 5 bytes)
+    go false = unprotected-came secret keys sequence bytes
+
+idled-took : (now : Connection) → Openable now.read → AllTook now (idled now.limits now.counts)
+idled-took now may = go (ltb now.counts.idle_records now.limits.idle_records)
+  where
+    go : (more : Bool)
+        → AllTook now
+            (cond more (Ok (Effect.Idle (record now.counts { idle_records = now.counts.idle_records + 1 })))
+              (Err AlertDescription.UnexpectedMessage))
+    go true = idles (record now.counts { idle_records = now.counts.idle_records + 1 }) may
+    go false = _
+
+skipped-took : (now : Connection) (open_now : Bool) → AllTook now (skipped now.limits now.counts open_now)
+skipped-took now open_now = go (not open_now && ltb now.counts.change_cipher_specs now.limits.change_cipher_specs)
+  where
+    go : (more : Bool)
+        → AllTook now
+            (cond more
+              (Ok (Effect.Skip (record now.counts { change_cipher_specs = now.counts.change_cipher_specs + 1 })))
+              (Err AlertDescription.UnexpectedMessage))
+    go true = skips (record now.counts { change_cipher_specs = now.counts.change_cipher_specs + 1 })
+    go false = _
+
+number-took : (now : Connection) (open_now : Bool) → is_open now.stage ≡ open_now → Openable now.read → (number : ℕ)
+    → AllTook now (on_number now.limits now.counts open_now number)
+number-took now open_now is may number = go (eqb number 90) (eqb number 0) open_now is
+  where
+    go : (canceled zero_number open_now : Bool) → is_open now.stage ≡ open_now
+        → AllTook now
+            (cond canceled (idled now.limits now.counts)
+              (cond (zero_number && open_now) (Ok Effect.Drain) (Ok (Effect.Stop number))))
+    go true zero_number open_now is = idled-took now may
+    go false true true is = drains (is-open now.stage is) may
+    go false true false is = stops number may
+    go false false open_now is = stops number may
+
+alert-took : (now : Connection) → Openable now.read → (content : List ℕ)
+    → AllTook now (on_alert now.limits now.counts (is_open now.stage) content)
+unfolding on_alert
+alert-took now may content = go (read_alert content)
+  where
+    go : (found : Result (ℕ × Bool) AlertDescription)
+        → AllTook now (and_then found (λ it. on_number now.limits now.counts (is_open now.stage) it.0))
+    go (Err alert) = _
+    go (Ok it) = number-took now (is_open now.stage) refl may it.0
+
+content-took : (now : Connection) → Openable now.read → (content : List ℕ)
+    → AllTook now (on_content now.limits now.counts (is_open now.stage) content)
+content-took now may content = go (is_open now.stage) refl (is_empty content)
+  where
+    go : (open_now : Bool) → is_open now.stage ≡ open_now → (empty : Bool)
+        → AllTook now
+            (cond open_now (cond empty (idled now.limits now.counts) (Ok (Effect.Deliver content)))
+              (Err AlertDescription.UnexpectedMessage))
+    go false is empty = _
+    go true is true = idled-took now may
+    go true is false = delivers content (is-open now.stage is) may
+
+when-clean : (now : Connection) (clean : Bool) (found : Result Effect AlertDescription) → AllTook now found
+    → AllTook now (cond clean found (Err AlertDescription.UnexpectedMessage))
+when-clean now true found took = took
+when-clean now false found took = _
+
+effect-took : (now : Connection) (clean : Bool) (it : Arrived) → Came now.read it
+    → AllTook now (effect_of now.limits now.counts (is_open now.stage) clean it)
+unfolding effect_of
+effect-took now clean (Arrived.Handshake content) came = gathers content came
+effect-took now clean Arrived.ChangeCipherSpec came =
+    when-clean now clean (skipped now.limits now.counts (is_open now.stage)) (skipped-took now (is_open now.stage))
+effect-took now clean (Arrived.Alert content) came =
+    when-clean now clean (on_alert now.limits now.counts (is_open now.stage) content) (alert-took now came content)
+effect-took now clean (Arrived.Content content) came =
+    when-clean now clean (on_content now.limits now.counts (is_open now.stage) content) (content-took now came content)
+
+record-seen : (now : Connection) → next_message now.pending ≡ Ok None → Seen now (on_record now)
+unfolding on_record
+record-seen now none = go (arrival now.inbox) refl
+  where
+    all : (size : ℕ) (found : Result Effect AlertDescription) → AllTook now found → Seen now (looked size found)
+    all size (Err alert) took = refuses alert
+    all size (Ok effect) took = takes size effect took
+    more : (size : ℕ) (found : Result Arrived AlertDescription) → AllCame now.read found
+        → Seen now
+            (looked size (and_then found (effect_of now.limits now.counts (is_open now.stage) (is_empty now.pending))))
+    more size (Err alert) came = refuses alert
+    more size (Ok it) came =
+      all size (effect_of now.limits now.counts (is_open now.stage) (is_empty now.pending) it)
+        (effect-took now (is_empty now.pending) it came)
+    go : (found : Result (Option (RecordType × ℕ)) AlertDescription) → arrival now.inbox ≡ found
+        → Seen now (elim found [
+              Err alert ↦ Look.Refuse alert
+            | Ok None ↦ Look.Rest Step.NeedMore
+            | Ok (Some (kind, size)) ↦
+              looked size
+                (and_then (arrived now.read kind (take size now.inbox))
+                  (effect_of now.limits now.counts (is_open now.stage) (is_empty now.pending)))
+          ])
+    go (Err alert) is = refuses alert
+    go (Ok None) is = waits none is
+    go (Ok (Some (kind, size))) is =
+      more size (arrived now.read kind (take size now.inbox)) (arrived-came now.read kind (take size now.inbox))
+
+-- ---- Everything
+
+abbrev TurnOf : Connection → Message → Result Turn AlertDescription → Type 0
+TurnOf now message (Err _) = ⊤
+TurnOf now message (Ok turn) = Turned now message turn
+
+input-seen : (now : Connection) → Seen now (on_input now)
+unfolding on_input
+input-seen now = go (next_message now.pending) refl
+  where
+    all : (message : Message) (rest : Slice) (found : Result Turn AlertDescription)
+        → next_message now.pending ≡ Ok (Some (message, rest)) → TurnOf now message found
+        → Seen now (looked_at (length message.whole.now) found)
+    all message rest (Err alert) is turned = refuses alert
+    all message rest (Ok turn) is turned = hears message rest turn is turned
+    go : (found : Result (Option (Message × Slice)) AlertDescription) → next_message now.pending ≡ found
+        → Seen now (elim found [
+              Err alert ↦ Look.Refuse alert
+            | Ok None ↦ on_record now
+            | Ok (Some (message, rest)) ↦
+              looked_at (length message.whole.now) (on_message now message (is_empty rest.now))
+          ])
+    go (Err alert) is = refuses alert
+    go (Ok None) is = record-seen now is
+    go (Ok (Some (message, rest))) is =
+      all message rest (on_message now message (is_empty rest.now)) is (message-turned now message (is_empty rest.now))
+
+pub look-seen : (now : Connection) → Seen now (look now)
+unfolding look
+look-seen now = go now.stage refl
+  where
+    go : (stage : Stage) → now.stage ≡ stage
+        → Seen now (elim stage [
+              Stage.FirstHello _ ↦ on_input now
+            | Stage.SecondHello _ _ _ ↦ on_input now
+            | Stage.Settings _ ↦ on_input now
+            | Stage.Certificates _ _ ↦ on_input now
+            | Stage.Judging _ _ ↦ Look.Rest Step.NeedVerdict
+            | Stage.Signature _ _ _ ↦ on_input now
+            | Stage.Finish _ _ ↦ on_input now
+            | Stage.Open ↦ on_input now
+            | Stage.Drained ↦ Look.Rest Step.Closed
+            | Stage.Ended ending ↦ Look.Rest (Step.Fatal ending [])
+          ])
+    go (Stage.FirstHello _) is = input-seen now
+    go (Stage.SecondHello _ _ _) is = input-seen now
+    go (Stage.Settings _) is = input-seen now
+    go (Stage.Certificates _ _) is = input-seen now
+    go (Stage.Judging master http1) is = asks master http1 is
+    go (Stage.Signature _ _ _) is = input-seen now
+    go (Stage.Finish _ _) is = input-seen now
+    go Stage.Open is = input-seen now
+    go Stage.Drained is = drained is
+    go (Stage.Ended ending) is = ended ending is

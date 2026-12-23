@@ -1,0 +1,219 @@
+-- An orderly list of what was sent, and one more item: what each thing that the client sends adds to it.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.handshake.specs.Late use key_update_message, updated
+from Rattle.handshake.specs.Lemmas.Walk use Use
+from Rattle.handshake.specs.Lemmas.Writing use Item, Orderly, Written, put, used_with, write_all
+from Rattle.handshake.specs.Machine use alert_record, or_nothing
+from Rattle.handshake.specs.Outgoing use content_with, is_worn, more_pieces, one_piece, pieces
+from Rattle.handshake.specs.Wire use keyed, plain_flight, rotated, sealed, stepped
+from Rattle.handshake.types use Half
+from Rattle.tls13.specs.Alerts use alert_of
+from Rattle.tls13.specs.Messages use message_of
+from Rattle.tls13.specs.Reading use then
+from Rattle.tls13.specs.Records use usage_limit
+from Rattle.tls13.specs.Schedule use expanded, traffic_upd
+from Rattle.tls13.types use AlertDescription, ContentType, Secret
+from std.List use append-nil
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub regroup : (a b c : List ℕ) → (a ++ b) ++ c ≡ a ++ (b ++ c)
+regroup [] b c = refl
+regroup (x ∷ a) b c = ap (λ l. x ∷ l) (regroup a b c)
+
+-- ---- One more item
+
+-- There is an orderly list with these bytes, and it leaves the direction like this.
+abbrev pub Book : Half → (sent : List ℕ) → (finished : Bool) → Type 0
+Book write sent finished =
+  (items : List Item) × (epoch : ℕ) × (uses : List Use) × (write_all items ≡ Some (write, sent, epoch, uses))
+    × Orderly finished items
+
+one_more : (items : List Item) (old next : Written) (item : Item) → write_all items ≡ Some old → put old item ≡ Some next
+    → write_all (item ∷ items) ≡ Some next
+one_more items old next item is e = ap (λ found. then found (λ it. put it item)) is ∙ e
+
+pub book-hello : (version : ℕ) (message sent more : List ℕ) → plain_flight (length message) version message ≡ Some more
+    → Book Half.Plain sent false → Book Half.Plain (sent ++ more) false
+book-hello version message sent more made (items, epoch, uses, is, orderly) =
+    (Item.Hello version message ∷ items, epoch, uses,
+      one_more items (Half.Plain, sent, epoch, uses) (Half.Plain, sent ++ more, epoch, uses) (Item.Hello version message) is
+        (ap (λ found. then found (λ more. Some (Half.Plain, sent ++ more, epoch, uses))) made),
+      Orderly.a_hello version message items orderly)
+
+pub book-keys : (secret : Secret) (sent : List ℕ) → Book Half.Plain sent false → Book (keyed secret) sent false
+book-keys secret sent (items, epoch, uses, is, orderly) =
+    (Item.First secret ∷ items, suc epoch, uses,
+      one_more items (Half.Plain, sent, epoch, uses) (keyed secret, sent, suc epoch, uses) (Item.First secret) is refl,
+      Orderly.the_keys secret items orderly)
+
+book-data : (write : Half) (content sent more : List ℕ) → sealed write ContentType.ApplicationData content ≡ Some more
+    → Book write sent true → Book (stepped write) (sent ++ more) true
+book-data write content sent more made (items, epoch, uses, is, orderly) =
+    (Item.Data content ∷ items, epoch, used_with write epoch uses,
+      one_more items (write, sent, epoch, uses) (stepped write, sent ++ more, epoch, used_with write epoch uses)
+        (Item.Data content) is
+        (ap (λ found. then found (λ more. Some (stepped write, sent ++ more, epoch, used_with write epoch uses))) made),
+      Orderly.some_data content items orderly)
+
+abbrev pub HasKeys : Half → Type 0
+HasKeys Half.Plain = ⊥
+HasKeys Half.Shut = ⊥
+HasKeys (Half.Keyed _ _ _) = ⊤
+
+last-is : (items : List Item) (write : Half) (message sent more : List ℕ) (secret : Secret) (epoch : ℕ) (uses : List Use)
+    → HasKeys write → sealed write ContentType.Handshake message ≡ Some more
+    → write_all items ≡ Some (write, sent, epoch, uses)
+    → write_all (Item.Last message secret ∷ items) ≡ Some (keyed secret, sent ++ more, suc epoch, used_with write epoch uses)
+last-is items Half.Plain message sent more secret epoch uses none made is = absurd none
+last-is items Half.Shut message sent more secret epoch uses none made is = absurd none
+last-is items (Half.Keyed old keys sequence) message sent more secret epoch uses _ made is =
+    one_more items (Half.Keyed old keys sequence, sent, epoch, uses)
+      (keyed secret, sent ++ more, suc epoch, (epoch, sequence, usage_limit keys) ∷ uses) (Item.Last message secret) is
+      (ap (λ found. then found (λ more.
+        Some (keyed secret, sent ++ more, suc epoch, (epoch, sequence, usage_limit keys) ∷ uses))) made)
+
+pub book-finished : (write : Half) (body sent more : List ℕ) (secret : Secret) → HasKeys write
+    → sealed write ContentType.Handshake (message_of 20 body) ≡ Some more → Book write sent false
+    → Book (keyed secret) (sent ++ more) true
+book-finished write body sent more secret has made (items, epoch, uses, is, orderly) =
+    (Item.Last (message_of 20 body) secret ∷ items, suc epoch, used_with write epoch uses,
+      last-is items write (message_of 20 body) sent more secret epoch uses has made is,
+      Orderly.the_finished body secret items orderly)
+
+book-last : (write : Half) (message sent more : List ℕ) (secret : Secret) → HasKeys write
+    → sealed write ContentType.Handshake message ≡ Some more → Book write sent true → Book (keyed secret) (sent ++ more) true
+book-last write message sent more secret has made (items, epoch, uses, is, orderly) =
+    (Item.Last message secret ∷ items, suc epoch, used_with write epoch uses,
+      last-is items write message sent more secret epoch uses has made is, Orderly.an_update message secret items orderly)
+
+pub book-stop : (write : Half) (sent : List ℕ) (finished : Bool) → Book write sent finished → Book Half.Shut sent finished
+book-stop write sent finished (items, epoch, uses, is, orderly) =
+    (Item.Stop ∷ items, epoch, uses,
+      one_more items (write, sent, epoch, uses) (Half.Shut, sent, epoch, uses) Item.Stop is refl,
+      Orderly.a_stop finished items orderly)
+
+pub same-bytes : (write : Half) (sent other : List ℕ) (finished : Bool) → sent ≡ other → Book write sent finished
+    → Book write other finished
+same-bytes write sent other finished same book = subst (λ s. Book write s finished) same book
+
+-- The alert goes out, or, if there is no number for it, nothing does.
+pub book-alert : (write : Half) (alert : AlertDescription) (sent : List ℕ) (finished : Bool) → Book write sent finished
+    → Book Half.Shut (sent ++ alert_record write alert) finished
+book-alert write alert sent finished (items, epoch, uses, is, orderly) = go (sealed write ContentType.Alert (alert_of alert)) refl
+  where
+    go : (found : Option (List ℕ)) → sealed write ContentType.Alert (alert_of alert) ≡ found
+        → Book Half.Shut (sent ++ or_nothing found) finished
+    go None made =
+      same-bytes Half.Shut sent (sent ++ []) finished (sym (append-nil sent))
+        (book-stop write sent finished (items, epoch, uses, is, orderly))
+    go (Some more) made =
+      (Item.Alert alert ∷ items, epoch, used_with write epoch uses,
+        one_more items (write, sent, epoch, uses) (Half.Shut, sent ++ more, epoch, used_with write epoch uses)
+          (Item.Alert alert) is
+          (ap (λ found. then found (λ more. Some (Half.Shut, sent ++ more, epoch, used_with write epoch uses))) made),
+        Orderly.an_alert finished alert items orderly)
+
+-- ---- KeyUpdate and application data
+
+rotated-has : (write next : Half) → rotated write ≡ Some next → HasKeys write
+rotated-has Half.Plain next is = absurd (cc only is)
+rotated-has Half.Shut next is = absurd (cc only is)
+rotated-has (Half.Keyed _ _ _) next is = _
+
+pub rotated-is : (write next : Half) → rotated write ≡ Some next → (secret : Secret) × (next ≡ keyed secret)
+rotated-is Half.Plain next is = absurd (cc only is)
+rotated-is Half.Shut next is = absurd (cc only is)
+rotated-is (Half.Keyed secret _ _) next is = (expanded secret traffic_upd [], cc only is)
+
+pub book-update : (write next : Half) (ask : Bool) (sent more : List ℕ) → updated write ask ≡ Some (next, more)
+    → Book write sent true → Book next (sent ++ more) true
+book-update write next ask sent more is book =
+    go (sealed write ContentType.Handshake (key_update_message ask)) (rotated write) refl refl is
+  where
+    go : (made : Option (List ℕ)) (new : Option Half) → sealed write ContentType.Handshake (key_update_message ask) ≡ made
+        → rotated write ≡ new → then {B = Half × List ℕ} made (λ bytes. then new (λ next. Some (next, bytes))) ≡ Some (next, more)
+        → Book next (sent ++ more) true
+    go None new made turned e = absurd (cc only e)
+    go (Some bytes) None made turned e = absurd (cc only e)
+    go (Some bytes) (Some half) made turned e =
+      let (secret, same) = rotated-is write half turned in
+      let first : keyed secret ≡ next = sym same ∙ (cc only e) in
+      let second : bytes ≡ more = cc only e in
+      subst (λ h. Book h (sent ++ more) true) first
+        (book-last write (key_update_message ask) sent more secret (rotated-has write half turned) (made ∙ ap Some second) book)
+
+content-book : (write next : Half) (piece sent more : List ℕ) → content_with write piece ≡ Some (next, more)
+    → Book write sent true → Book next (sent ++ more) true
+content-book write next piece sent more is book = go (sealed write ContentType.ApplicationData piece) refl is
+  where
+    go : (made : Option (List ℕ)) → sealed write ContentType.ApplicationData piece ≡ made
+        → then {B = Half × List ℕ} made (λ bytes. Some (stepped write, bytes)) ≡ Some (next, more) → Book next (sent ++ more) true
+    go None made e = absurd (cc only e)
+    go (Some bytes) made e =
+      let first : stepped write ≡ next = cc only e in
+      let second : bytes ≡ more = cc only e in
+      subst (λ h. Book h (sent ++ more) true) first
+        (book-data write piece sent more (made ∙ ap Some second) book)
+
+piece-book : (write next : Half) (piece sent more : List ℕ) → one_piece write piece ≡ Some (next, more)
+    → Book write sent true → Book next (sent ++ more) true
+unfolding one_piece
+piece-book write next piece sent more is book = go (is_worn write) (updated write false) refl is
+  where
+    go : (worn : Bool) (new : Option (Half × List ℕ)) → updated write false ≡ new
+        → cond worn (then new (λ it. then (content_with it.0 piece) (λ then_it. Some (then_it.0, it.1 ++ then_it.1))))
+            (content_with write piece) ≡ Some (next, more)
+        → Book next (sent ++ more) true
+    go false new made e = content-book write next piece sent more e book
+    go true None made e = absurd (cc only e)
+    go true (Some (half, first)) made e = second (content_with half piece) refl e
+      where
+        second : (found : Option (Half × List ℕ)) → content_with half piece ≡ found
+            → then {B = Half × List ℕ} found (λ then_it. Some (then_it.0, first ++ then_it.1)) ≡ Some (next, more) → Book next (sent ++ more) true
+        second None is_made e = absurd (cc only e)
+        second (Some (last, rest)) is_made e =
+          let one : last ≡ next = cc only e in
+          let two : first ++ rest ≡ more = cc only e in
+          subst (λ h. Book h (sent ++ more) true) one
+            (same-bytes last ((sent ++ first) ++ rest) (sent ++ more) true
+              (regroup sent first rest ∙ ap (λ l. sent ++ l) two)
+              (content-book half last piece (sent ++ first) rest is_made (book-update write half false sent first made book)))
+
+pub book-pieces : (fuel : ℕ) (write next : Half) (content sent more : List ℕ) → pieces fuel write content ≡ Some (next, more)
+    → Book write sent true → Book next (sent ++ more) true
+book-pieces zero write next content sent more is book =
+    let one : write ≡ next = cc only is in
+    let two : [] ≡ more = cc only is in
+    subst (λ h. Book h (sent ++ more) true) one
+      (same-bytes write sent (sent ++ more) true (sym (append-nil sent) ∙ ap (λ l. sent ++ l) two) book)
+book-pieces (suc fuel) write next [] sent more is book =
+    let one : write ≡ next = cc only is in
+    let two : [] ≡ more = cc only is in
+    subst (λ h. Book h (sent ++ more) true) one
+      (same-bytes write sent (sent ++ more) true (sym (append-nil sent) ∙ ap (λ l. sent ++ l) two) book)
+book-pieces (suc fuel) write next (x ∷ xs) sent more is book =
+    go (one_piece write (take 16384 (x ∷ xs))) refl (λ half. book-pieces fuel half) is
+  where
+    go : (one : Option (Half × List ℕ)) → one_piece write (take 16384 (x ∷ xs)) ≡ one
+        → ((half next : Half) (content sent more : List ℕ) → pieces fuel half content ≡ Some (next, more)
+            → Book half sent true → Book next (sent ++ more) true)
+        → more_pieces (λ half. pieces fuel half (drop 16384 (x ∷ xs))) one ≡ Some (next, more) → Book next (sent ++ more) true
+    go None made rest_book e = absurd (cc only e)
+    go (Some (half, first)) made rest_book e = second (pieces fuel half (drop 16384 (x ∷ xs))) refl e
+      where
+        second : (found : Option (Half × List ℕ)) → pieces fuel half (drop 16384 (x ∷ xs)) ≡ found
+            → then {B = Half × List ℕ} found (λ rest. Some (rest.0, first ++ rest.1)) ≡ Some (next, more) → Book next (sent ++ more) true
+        second None is_made e = absurd (cc only e)
+        second (Some (last, rest)) is_made e =
+          let one : last ≡ next = cc only e in
+          let two : first ++ rest ≡ more = cc only e in
+          subst (λ h. Book h (sent ++ more) true) one
+            (same-bytes last ((sent ++ first) ++ rest) (sent ++ more) true
+              (regroup sent first rest ∙ ap (λ l. sent ++ l) two)
+              (rest_book half last (drop 16384 (x ∷ xs)) (sent ++ first) rest is_made
+                (piece-book write half (take 16384 (x ∷ xs)) sent first made book)))

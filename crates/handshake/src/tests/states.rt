@@ -1,0 +1,139 @@
+//! What the caller may do at each stage, and how a connection ends.
+//!
+//! COMPUTED values, not published ones. A server written in Python made them, which shares nothing with this crate. Its key
+//! schedule and records use the hash functions of Python and an AEAD of its own, and give the values of RFC 8448. Its keys and
+//! signatures are from the Python package cryptography 51.0.1. The keys were made for these tests only.
+
+use super::{at, bytes, heard, is_content, is_fatal, is_misplaced, is_send, judging, quiet, stays_over};
+use crate::*;
+
+/// Whether the server ends the connection with this alert.
+fn is_ended(now: Client, input: &[u8], number: u8) -> bool {
+    let (now, step) = receive(now, &bytes(input));
+    is_fatal(&step, Ending::Theirs(number), b"") && stays_over(now, Ending::Theirs(number))
+}
+
+// Section 6: there is no answer to an alert. A close_notify during the handshake isn't a clean end.
+#[test]
+fn alerts_of_the_server() {
+    assert!(is_ended(at(0), b"15030300020228", 40));
+    assert!(is_ended(at(0), b"15030300020100", 0));
+    assert!(is_ended(at(1), b"1703030013d2acdffc86cd4b8db65dc9ffef692345ae1c4d", 40));
+    assert!(is_ended(at(4), b"170303001307d7b0f25ec31c7b2bbe4b5ef5884db99e8fda", 0));
+    assert!(is_ended(at(5), b"1703030013d308a3f4dc44da4f93a49abaa56b7f1117f48c", 20));
+    // One that this client doesn't know, and one that says it is only a warning.
+    assert!(is_ended(at(5), b"1703030013d0d4a35c8651e0492393dab6eeed5fd231d6db", 200));
+}
+
+fn is_canceled(now: Client, record: &[u8]) -> bool {
+    let (now, step) = close(now);
+    is_fatal(&step, Ending::Canceled, record) && stays_over(now, Ending::Canceled)
+}
+
+#[test]
+fn close_during_the_handshake() {
+    assert!(is_canceled(at(0), b"15030300020100"));
+    assert!(is_canceled(at(1), b"1703030013eeede9fc677bd9dad364379683be1c2f294662"));
+    assert!(is_canceled(judging(), b"1703030013eeede9fc677bd9dad364379683be1c2f294662"));
+    assert!(is_canceled(at(4), b"1703030013eeede9fc677bd9dad364379683be1c2f294662"));
+}
+
+fn is_cut(now: Client) -> bool {
+    let (now, step) = end_of_stream(now);
+    is_fatal(&step, Ending::Truncated, b"") && stays_over(now, Ending::Truncated)
+}
+
+// Section 6.1: without a close_notify something may be missing.
+#[test]
+fn streams_that_are_cut() {
+    assert!(is_cut(at(0)));
+    assert!(is_cut(judging()));
+    assert!(is_cut(at(4)));
+    assert!(is_cut(at(5)));
+}
+
+// Calls that come at a wrong time change nothing.
+#[test]
+fn misplaced_calls() {
+    let (now, step) = send(at(4), b"early");
+    assert!(is_misplaced(&step));
+    let (now, step) = update_keys(now, true);
+    assert!(is_misplaced(&step));
+    let (now, step) = judge(now, Verdict::Refused(ChainFault::Bad));
+    assert!(is_misplaced(&step));
+    let (now, step) = receive(now, &bytes(b"170303003512d7a546c4fe120cd6b916140db392328331b6b61c48e7821c34ee6de34bfa701666338aef8fa8b694534984c367f47058f108e14e"));
+    let Step::Complete(_, _) = step else { panic!() };
+    let (_, step) = judge(now, Verdict::Refused(ChainFault::Bad));
+    assert!(is_misplaced(&step));
+    // What comes before the verdict is kept.
+    let (now, step) = receive(judging(), &bytes(b"170303005f628e44837771c5d5ee38ca3f5ba0c63289f4a73f082a8628599c9df4df63c52b1751c0196d7d7c71d7fa5e35ab113afdf4c5a760edf79e7ec6ae510880166fde0f41a4c6d4bd881c0a4ad1de0df48f4b230d64b3e573b3ed646e684daa3f0a"));
+    let Step::NeedVerdict = step else { panic!() };
+    let key = LeafKey::P256(bytes(b"04fca064bdeb06cf8095a1a03f06aabb82b8daf49979810fbaab40bcd45c50d23ed86b1b60c53d0e3c8d0db6cb82b050330d4fc64de59fecec942fd0a6d75dcccb"));
+    let now = quiet(judge(now, Verdict::Accepted(key)).0, &[]);
+    let Stage::Finish(_, _) = &now.stage else { panic!() };
+}
+
+// After `close` nothing is sent, not even the answer to a KeyUpdate, but the server may go on.
+#[test]
+fn reading_after_close() {
+    let (now, step) = close(at(5));
+    assert!(is_send(&step, b"1703030013a4a59465b3b2ca5259e54c0456116caa796e09"));
+    let input = bytes(b"1703030016c91cb62553f54795d983ea6703cfc2cf655ac04d7fc1170303001be1c959c021332eb1e85e43301ea088024f3a055abbc6c7ce7ba516");
+    let (now, step, _) = heard(now, &input, 1000);
+    assert!(is_content(&step, b"still here"));
+    let (_, step) = update_keys(now, false);
+    assert!(is_misplaced(&step));
+}
+
+/// The state after the handshake, when so many records were sent and read with its keys.
+fn after_records(sent: u64, read: u64) -> Client {
+    let mut now = at(5);
+    now.write = match now.write {
+        Half::Keyed(secret, keys, _) => Half::Keyed(secret, keys, sent),
+        _ => panic!(),
+    };
+    now.read = match now.read {
+        Half::Keyed(secret, keys, _) => Half::Keyed(secret, keys, read),
+        _ => panic!(),
+    };
+    now
+}
+
+// Section 5.5: AES-GCM keys protect 23726566 records. The last two are for a KeyUpdate and an alert.
+#[test]
+fn keys_that_are_worn() {
+    let (now, step) = send(after_records(23726563, 0), b"one");
+    assert!(is_send(&step, b"1703030014a50accf5880e1222ea92f4e56c94ee2c6bc27048"));
+    let (_, step) = send(now, b"two");
+    assert!(is_send(&step, b"170303001693eb13d198bbbc6d0051ecc0ed037b76ac1edb7d35161703030014a8086d9c20df6cb2b3947430136f0c8962369c22"));
+    let input = bytes(b"170303001537d7363f66b83dd39ad367664ac525b9a839b88fa8");
+    let (now, step) = receive(after_records(0, 23726565), &input);
+    assert!(is_content(&step, b"last"));
+    let (_, step) = receive(now, &input);
+    assert!(is_fatal(&step, Ending::Ours(AlertDescription::InternalError), b"1703030013a7f5945738cfd9e3ac7cc73ad3c2fd26610652"));
+}
+
+// 2^14 bytes go into one record, and the 2 after them into another. Nothing at all goes into none.
+#[test]
+fn long_content() {
+    let mut content = Vec::new();
+    for _ in 0..16384 {
+        content.push(b'a');
+    }
+    content.push(b'b');
+    content.push(b'c');
+    let (now, step) = send(at(5), &content);
+    let Step::Send(made) = step else { panic!() };
+    assert!(made.len() == 16430);
+    assert!(sha256::digest(&made).to_vec() == bytes(b"9f0d44589be5b00a7f67c9361fd395f129074a649a7ff78c635944ecc529c1eb"));
+    let (_, step) = send(now, b"");
+    assert!(is_send(&step, b""));
+}
+
+#[test]
+fn own_key_update() {
+    let (now, step) = update_keys(at(5), true);
+    assert!(is_send(&step, b"1703030016bda581f489365e1237293f09028d179671d90d0e0fb7"));
+    let (_, step) = send(now, b"new");
+    assert!(is_send(&step, b"1703030014b21a759c92cd63760b6715f201058616544d13c7"));
+}

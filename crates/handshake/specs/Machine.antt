@@ -1,0 +1,170 @@
+-- The steps of the machine: what `look` found is done, until there is something to tell the caller.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.handshake.specs.Look use look
+from Rattle.handshake.specs.Wire use Connection, sealed, stepped
+from Rattle.handshake.types use ChainFault, Counts, Effect, Ending, Half, Look, Stage, Step, Turn, Verdict
+from Rattle.tls13.specs.Alerts use alert_of
+from Rattle.tls13.types use AlertDescription, ContentType, Secret
+
+abbrev pub over : Connection → Ending → Connection
+over now ending =
+  record now { inbox = []; pending = []; read = Half.Shut; write = Half.Shut; stage = Stage.Ended ending }
+
+abbrev pub or_nothing : Option (List ℕ) → List ℕ
+or_nothing None = []
+or_nothing (Some bytes) = bytes
+
+abbrev pub alert_record : (write : Half) → AlertDescription → List ℕ
+alert_record write alert = or_nothing (sealed write ContentType.Alert (alert_of alert))
+
+abbrev pub fail : Connection → AlertDescription → Connection × Step
+fail now alert = (over now (Ending.Ours alert), Step.Fatal (Ending.Ours alert) (alert_record now.write alert))
+
+abbrev pub kept : {A : Type 0} → Option A → A → A
+kept None old = old
+kept (Some new) old = new
+
+abbrev pub turned : Connection → (size : ℕ) → Turn → Connection × Option Step
+turned now size turn =
+  (record {
+    limits = now.limits;
+    counts = turn.counts;
+    offers = kept turn.offers now.offers;
+    inbox = now.inbox;
+    pending = drop size now.pending;
+    log = kept turn.log now.log;
+    read = kept turn.read now.read;
+    write = kept turn.write now.write;
+    stage = turn.stage;
+  }, turn.step)
+
+abbrev pub used : Connection → (size : ℕ) → Counts → Connection
+used now size counts = record now { inbox = drop size now.inbox; counts = counts }
+
+abbrev pub numbered : Connection → (size : ℕ) → Counts → Connection
+numbered now size counts = record now { inbox = drop size now.inbox; counts = counts; read = stepped now.read }
+
+abbrev pub recorded : Connection → (size : ℕ) → Effect → Connection × Option Step
+recorded now size (Effect.Skip counts) = (used now size counts, None)
+recorded now size (Effect.Idle counts) = (numbered now size counts, None)
+recorded now size (Effect.Fragment content) =
+  (record (numbered now size now.counts) { pending = now.pending ++ content }, None)
+recorded now size (Effect.Deliver content) =
+  (numbered now size (record now.counts { key_updates = 0; idle_records = 0 }), Some (Step.Content content))
+recorded now size Effect.Drain =
+  (record (numbered now size now.counts) { inbox = []; stage = Stage.Drained }, Some Step.Closed)
+recorded now size (Effect.Stop number) =
+  (over now (Ending.Theirs number), Some (Step.Fatal (Ending.Theirs number) []))
+
+abbrev pub act : Connection → Look → Connection × Option Step
+act now (Look.Rest step) = (now, Some step)
+act now (Look.Refuse alert) = ((fail now alert).0, Some (fail now alert).1)
+act now (Look.Message size turn) = turned now size turn
+act now (Look.Record size effect) = recorded now size effect
+
+unfoldable pub advance : Connection → Connection × Option Step
+advance now = act now (look now)
+
+-- ---- Until there is something to tell
+
+abbrev pub go_on : (Connection → Connection × Step) → Connection × Option Step → Connection × Step
+go_on more (now, Some step) = (now, step)
+go_on more (now, None) = more now
+
+abbrev pub settle_in : (fuel : ℕ) → Connection → Connection × Step
+settle_in zero now = (now, Step.NeedMore)
+settle_in (suc fuel) now = go_on (settle_in fuel) (advance now)
+
+-- Each quiet step makes this smaller: a record of 5 + n bytes adds at most n bytes to `pending`, and a message leaves it. So
+-- there are never more steps than this, and `settle_in` stops by itself: `settle-enough` in lemmas/Settling.antt.
+abbrev pub work : Connection → ℕ
+work now = 2 * length now.inbox + length now.pending
+
+unfoldable pub settle : Connection → Connection × Step
+settle now = settle_in (suc (work now)) now
+
+-- ---- What the caller calls
+
+abbrev pub is_reading : Stage → Bool
+is_reading (Stage.FirstHello _) = true
+is_reading (Stage.SecondHello _ _ _) = true
+is_reading (Stage.Settings _) = true
+is_reading (Stage.Certificates _ _) = true
+is_reading (Stage.Judging _ _) = true
+is_reading (Stage.Signature _ _ _) = true
+is_reading (Stage.Finish _ _) = true
+is_reading Stage.Open = true
+is_reading Stage.Drained = false
+is_reading (Stage.Ended _) = false
+
+abbrev pub given : Connection → (bytes : List ℕ) → Connection
+given now bytes = cond (is_reading now.stage) (record now { inbox = now.inbox ++ bytes }) now
+
+unfoldable pub receive : Connection → (bytes : List ℕ) → Connection × Step
+receive now bytes = settle (given now bytes)
+
+-- A call that doesn't fit the state.
+abbrev pub misplaced_step : Stage → Step
+misplaced_step (Stage.FirstHello _) = Step.Misplaced
+misplaced_step (Stage.SecondHello _ _ _) = Step.Misplaced
+misplaced_step (Stage.Settings _) = Step.Misplaced
+misplaced_step (Stage.Certificates _ _) = Step.Misplaced
+misplaced_step (Stage.Judging _ _) = Step.Misplaced
+misplaced_step (Stage.Signature _ _ _) = Step.Misplaced
+misplaced_step (Stage.Finish _ _) = Step.Misplaced
+misplaced_step Stage.Open = Step.Misplaced
+misplaced_step Stage.Drained = Step.Misplaced
+misplaced_step (Stage.Ended ending) = Step.Fatal ending []
+
+abbrev pub misplaced : Connection → Connection × Step
+misplaced now = (now, misplaced_step now.stage)
+
+abbrev pub fault_alert : ChainFault → AlertDescription
+fault_alert ChainFault.Bad = AlertDescription.BadCertificate
+fault_alert ChainFault.Unsupported = AlertDescription.UnsupportedCertificate
+fault_alert ChainFault.Revoked = AlertDescription.CertificateRevoked
+fault_alert ChainFault.Expired = AlertDescription.CertificateExpired
+fault_alert ChainFault.Unknown = AlertDescription.CertificateUnknown
+fault_alert ChainFault.UnknownCa = AlertDescription.UnknownCa
+
+abbrev pub judged : Connection → Secret → (http1 : Bool) → Verdict → Connection × Step
+judged now master http1 (Verdict.Refused fault) = fail now (fault_alert fault)
+judged now master http1 (Verdict.Accepted key) = settle (record now { stage = Stage.Signature master http1 key })
+
+unfoldable pub judge : Connection → Verdict → Connection × Step
+judge now verdict =
+  elim now.stage [
+      Stage.Judging master http1 ↦ judged now master http1 verdict
+    | Stage.FirstHello _ ↦ misplaced now
+    | Stage.SecondHello _ _ _ ↦ misplaced now
+    | Stage.Settings _ ↦ misplaced now
+    | Stage.Certificates _ _ ↦ misplaced now
+    | Stage.Signature _ _ _ ↦ misplaced now
+    | Stage.Finish _ _ ↦ misplaced now
+    | Stage.Open ↦ misplaced now
+    | Stage.Drained ↦ misplaced now
+    | Stage.Ended _ ↦ misplaced now
+  ]
+
+abbrev pub truncated : Connection → Connection × Step
+truncated now = (over now Ending.Truncated, Step.Fatal Ending.Truncated [])
+
+unfoldable pub end_of_stream : Connection → Connection × Step
+end_of_stream now =
+  elim now.stage [
+      Stage.Ended _ ↦ misplaced now
+    | Stage.Drained ↦ (now, Step.Closed)
+    | Stage.Judging _ _ ↦ truncated now
+    | Stage.FirstHello _ ↦ truncated now
+    | Stage.SecondHello _ _ _ ↦ truncated now
+    | Stage.Settings _ ↦ truncated now
+    | Stage.Certificates _ _ ↦ truncated now
+    | Stage.Signature _ _ _ ↦ truncated now
+    | Stage.Finish _ _ ↦ truncated now
+    | Stage.Open ↦ truncated now
+  ]

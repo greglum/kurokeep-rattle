@@ -1,0 +1,96 @@
+-- What the client sends after the handshake: RFC 8446, sections 4.6.3, 5.5 and 6.1.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.handshake.specs.Late use updated
+from Rattle.handshake.specs.Machine use alert_record, fail, misplaced, over
+from Rattle.handshake.specs.Wire use Connection, sealed, stepped
+from Rattle.handshake.types use Ending, Half, Stage, Step
+from Rattle.tls13.specs.Reading use then
+from Rattle.tls13.specs.Records use usage_limit
+from Rattle.tls13.types use AlertDescription, ContentType
+
+-- Section 5.5: "Implementations SHOULD either close the connection or do a key update as described in Section 4.6.3 prior to
+-- reaching these limits." Two numbers are kept: one for the KeyUpdate, and one for an alert.
+abbrev pub is_worn : (write : Half) → Bool
+is_worn Half.Plain = false
+is_worn Half.Shut = false
+is_worn (Half.Keyed _ keys sequence) = leb (usage_limit keys - 2) sequence
+
+abbrev pub content_with : (write : Half) (piece : List ℕ) → Option (Half × List ℕ)
+content_with write piece = then (sealed write ContentType.ApplicationData piece) (λ bytes. Some (stepped write, bytes))
+
+unfoldable pub one_piece : (write : Half) (piece : List ℕ) → Option (Half × List ℕ)
+one_piece write piece =
+  cond (is_worn write)
+    (then (updated write false) (λ it. then (content_with it.0 piece) (λ then_it. Some (then_it.0, it.1 ++ then_it.1))))
+    (content_with write piece)
+
+abbrev pub more_pieces : (Half → Option (Half × List ℕ)) → Option (Half × List ℕ) → Option (Half × List ℕ)
+more_pieces more one = then one (λ it. then (more it.0) (λ rest. Some (rest.0, it.1 ++ rest.1)))
+
+-- The records for some content, with at most 2^14 bytes of it in each. `fuel` is how many there may be.
+abbrev pub pieces : (fuel : ℕ) (write : Half) (content : List ℕ) → Option (Half × List ℕ)
+pieces zero write content = Some (write, [])
+pieces (suc fuel) write [] = Some (write, [])
+pieces (suc fuel) write (x ∷ xs) =
+  more_pieces (λ next. pieces fuel next (drop 16384 (x ∷ xs))) (one_piece write (take 16384 (x ∷ xs)))
+
+abbrev pub is_sending : Stage → Bool
+is_sending (Stage.FirstHello _) = false
+is_sending (Stage.SecondHello _ _ _) = false
+is_sending (Stage.Settings _) = false
+is_sending (Stage.Certificates _ _) = false
+is_sending (Stage.Judging _ _) = false
+is_sending (Stage.Signature _ _ _) = false
+is_sending (Stage.Finish _ _) = false
+is_sending Stage.Open = true
+is_sending Stage.Drained = true
+is_sending (Stage.Ended _) = false
+
+abbrev pub has_keys : Half → Bool
+has_keys Half.Plain = false
+has_keys Half.Shut = false
+has_keys (Half.Keyed _ _ _) = true
+
+abbrev pub may_send : Connection → Bool
+may_send now = is_sending now.stage && has_keys now.write
+
+abbrev pub sent : Connection → Option (Half × List ℕ) → Connection × Step
+sent now None = fail (record now { write = Half.Shut }) AlertDescription.InternalError
+sent now (Some (write, bytes)) = (record now { write = write }, Step.Send bytes)
+
+unfoldable pub send : Connection → (content : List ℕ) → Connection × Step
+send now content = cond (may_send now) (sent now (pieces (length content) now.write content)) (misplaced now)
+
+abbrev pub changed : Connection → Option (Half × List ℕ) → Connection × Step
+changed now None = fail now AlertDescription.InternalError
+changed now (Some (write, bytes)) = (record now { write = write }, Step.Send bytes)
+
+unfoldable pub update_keys : Connection → (ask : Bool) → Connection × Step
+update_keys now ask = cond (may_send now) (changed now (updated now.write ask)) (misplaced now)
+
+-- "Each party MUST send a "close_notify" alert before closing its write side of the connection". After it nothing is sent.
+abbrev pub closing : Connection → Connection × Step
+closing now = (record now { write = Half.Shut }, Step.Send (alert_record now.write AlertDescription.CloseNotify))
+
+abbrev pub canceled : Connection → Connection × Step
+canceled now = (over now Ending.Canceled, Step.Fatal Ending.Canceled (alert_record now.write AlertDescription.CloseNotify))
+
+abbrev pub is_done : Stage → Bool
+is_done (Stage.FirstHello _) = false
+is_done (Stage.SecondHello _ _ _) = false
+is_done (Stage.Settings _) = false
+is_done (Stage.Certificates _ _) = false
+is_done (Stage.Judging _ _) = false
+is_done (Stage.Signature _ _ _) = false
+is_done (Stage.Finish _ _) = false
+is_done Stage.Open = true
+is_done Stage.Drained = true
+is_done (Stage.Ended _) = true
+
+unfoldable pub close : Connection → Connection × Step
+close now = cond (may_send now) (closing now) (cond (is_done now.stage) (misplaced now) (canceled now))

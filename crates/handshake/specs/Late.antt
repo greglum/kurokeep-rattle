@@ -1,0 +1,64 @@
+-- The messages after the handshake: RFC 8446, sections 4.6.1 and 4.6.3.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.handshake.specs.Flight use or_internal
+from Rattle.handshake.specs.Wire use Connection, rotated, sealed
+from Rattle.handshake.types use Counts, Half, Stage, Step, Turn
+from Rattle.tls13.specs.Messages use key_update, key_update_of, message_of, ticket_problem
+from Rattle.tls13.specs.Reading use then, unless
+from Rattle.tls13.types use AlertDescription, ContentType, Handshake, Message
+
+-- Nothing changes but the counts, the keys for reading if there are new ones, and those for writing.
+abbrev pub later : Counts → (read write : Option Half) → Option Step → Turn
+later counts read write step = record {
+  stage = Stage.Open;
+  counts = counts;
+  offers = None;
+  log = None;
+  read = read;
+  write = write;
+  step = step;
+}
+
+unfoldable pub on_ticket : Connection → Message → Result Turn AlertDescription
+on_ticket now message =
+  cond (ltb now.counts.tickets now.limits.tickets)
+    (unless (ticket_problem message.body.now)
+      (Ok (later (record now.counts { tickets = now.counts.tickets + 1 }) None None None)))
+    (Err AlertDescription.UnexpectedMessage)
+
+-- The message KeyUpdate, with its type and length.
+abbrev pub key_update_message : (ask : Bool) → List ℕ
+key_update_message ask = message_of 24 (key_update_of ask)
+
+-- "Both sender and receiver MUST encrypt their KeyUpdate messages with the old keys."
+abbrev pub updated : Half → (ask : Bool) → Option (Half × List ℕ)
+updated write ask =
+  then (sealed write ContentType.Handshake (key_update_message ask)) (λ bytes.
+    then (rotated write) (λ next. Some (next, bytes)))
+
+abbrev pub answer_of : Option (Half × List ℕ) → Option (Option Half × Option Step)
+answer_of it = then it (λ it. Some (Some it.0, Some (Step.Send it.1)))
+
+unfoldable pub reply : (write : Half) (asked : Bool) → Option (Option Half × Option Step)
+reply write false = Some (None, None)
+reply Half.Shut true = Some (None, None)
+reply Half.Plain true = answer_of (updated Half.Plain false)
+reply (Half.Keyed secret keys sequence) true = answer_of (updated (Half.Keyed secret keys sequence) false)
+
+abbrev pub on_asked : Connection → Result Bool AlertDescription → Result Turn AlertDescription
+on_asked now (Err alert) = Err alert
+on_asked now (Ok asked) =
+  or_internal
+    (then (rotated now.read) (λ read.
+      then (reply now.write asked) (λ it.
+        Some (later (record now.counts { key_updates = now.counts.key_updates + 1 }) (Some read) it.0 it.1))))
+
+unfoldable pub on_key_update : Connection → Message → Result Turn AlertDescription
+on_key_update now message =
+  cond (ltb now.counts.key_updates now.limits.key_updates) (on_asked now (key_update message.body.now))
+    (Err AlertDescription.UnexpectedMessage)

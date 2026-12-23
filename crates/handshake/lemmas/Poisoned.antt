@@ -1,0 +1,219 @@
+-- After a fatal step every call returns the same step, sends nothing and changes nothing.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.handshake.specs.Lemmas.History use Event, after, call, settle-ends
+from Rattle.handshake.specs.Lemmas.Moves use Turned
+from Rattle.handshake.specs.Lemmas.Seen use Seen, look-seen
+from Rattle.handshake.specs.Lemmas.Settling use settle-next
+from Rattle.handshake.specs.Look use look
+from Rattle.handshake.specs.Machine use
+    act, advance, end_of_stream, given, go_on, judge, judged, misplaced, misplaced_step, over, receive, settle, truncated
+from Rattle.handshake.specs.Outgoing use canceled, changed, close, closing, is_done, may_send, pieces, send, sent, update_keys
+from Rattle.handshake.specs.Late use updated
+from Rattle.handshake.specs.Wire use Connection
+from Rattle.handshake.types use Effect, Ending, Half, Look, Stage, Step, Turn, Verdict
+from Rattle.tls13.types use Message, Secret
+from std.Path use ap, subst, ◌∙◌
+
+-- ---- Once it is over, it stays so
+
+ended-looks : (now : Connection) (ending : Ending) → now.stage ≡ Stage.Ended ending → look now ≡ Look.Rest (Step.Fatal ending [])
+unfolding look
+ended-looks now ending is = rw is
+
+ended-settles : (now : Connection) (ending : Ending) → now.stage ≡ Stage.Ended ending → settle now ≡ (now, Step.Fatal ending [])
+unfolding advance
+ended-settles now ending is = settle-next now ∙ ap (λ found. go_on settle (act now found)) (ended-looks now ending is)
+
+ended-given : (now : Connection) (ending : Ending) (bytes : List ℕ) → now.stage ≡ Stage.Ended ending → given now bytes ≡ now
+ended-given now ending bytes is = rw is
+
+pub ended-stays : (now : Connection) (ending : Ending) (event : Event) → now.stage ≡ Stage.Ended ending
+    → call now event ≡ (now, Step.Fatal ending [])
+unfolding receive judge send update_keys close end_of_stream
+ended-stays now ending (Event.Received bytes) is = ap settle (ended-given now ending bytes is) ∙ ended-settles now ending is
+ended-stays now ending (Event.Judged verdict) is = rw is
+ended-stays now ending (Event.Sending content) is = rw is
+ended-stays now ending (Event.Updating ask) is = rw is
+ended-stays now ending Event.Closing is = rw is
+ended-stays now ending Event.StreamEnded is = rw is
+
+-- ---- A fatal step ends it
+
+-- If the step is a fatal one, then the connection is over, and in the way that the step says.
+abbrev pub Ends : Connection × Step → Type 0
+Ends (now, Step.NeedMore) = ⊤
+Ends (now, Step.Send _) = ⊤
+Ends (now, Step.Judge _) = ⊤
+Ends (now, Step.NeedVerdict) = ⊤
+Ends (now, Step.Complete _ _) = ⊤
+Ends (now, Step.Content _) = ⊤
+Ends (now, Step.Closed) = ⊤
+Ends (now, Step.Misplaced) = ⊤
+Ends (now, Step.Fatal ending _) = now.stage ≡ Stage.Ended ending
+
+abbrev EndsIf : Connection × Option Step → Type 0
+EndsIf (now, None) = ⊤
+EndsIf (now, Some step) = Ends (now, step)
+
+turn-ends : (now : Connection) (message : Message) (size : ℕ) (turn : Turn) → Turned now message turn
+    → EndsIf (act now (Look.Message size turn))
+turn-ends now message size turn (Turned.asks_again _ _ _ _ _ _) = _
+turn-ends now message size turn (Turned.agrees _ _ _ _ _ _ _) = _
+turn-ends now message size turn (Turned.settles _ _ _) = _
+turn-ends now message size turn (Turned.shows _ _ _ _) = _
+turn-ends now message size turn (Turned.proves _ _ _ _ _ _ _) = _
+turn-ends now message size turn (Turned.finishes _ _ _ _ _ _ _ _ _ _) = _
+turn-ends now message size turn (Turned.ticket _ _) = _
+turn-ends now message size turn (Turned.rekeys _ _ _ _) = _
+turn-ends now message size turn (Turned.answers _ _ _ _ _ _ _) = _
+
+effect-ends : (now : Connection) (size : ℕ) (effect : Effect) → EndsIf (act now (Look.Record size effect))
+effect-ends now size (Effect.Skip _) = _
+effect-ends now size (Effect.Idle _) = _
+effect-ends now size (Effect.Fragment _) = _
+effect-ends now size (Effect.Deliver _) = _
+effect-ends now size Effect.Drain = _
+effect-ends now size (Effect.Stop _) = refl
+
+look-ends : (now : Connection) (found : Look) → Seen now found → EndsIf (act now found)
+look-ends now found (Seen.waits _ _) = _
+look-ends now found (Seen.asks _ _ _) = _
+look-ends now found (Seen.drained _) = _
+look-ends now found (Seen.ended ending is) = is
+look-ends now found (Seen.refuses _) = refl
+look-ends now found (Seen.hears message _ turn _ turned) = turn-ends now message (length message.whole.now) turn turned
+look-ends now found (Seen.takes size effect _) = effect-ends now size effect
+
+settle-fatal : (now : Connection) → Ends (settle now)
+unfolding advance
+settle-fatal now =
+    settle-ends (λ _. ⊤) Ends (λ _ _ _ _. _)
+      (λ now next step is _. subst EndsIf is (look-ends now (look now) (look-seen now)))
+      (λ _ _. _) now _
+
+misplaced-ends : (now : Connection) → Ends (misplaced now)
+misplaced-ends now = go now.stage refl
+  where
+    go : (stage : Stage) → now.stage ≡ stage → Ends (now, misplaced_step stage)
+    go (Stage.FirstHello _) is = _
+    go (Stage.SecondHello _ _ _) is = _
+    go (Stage.Settings _) is = _
+    go (Stage.Certificates _ _) is = _
+    go (Stage.Judging _ _) is = _
+    go (Stage.Signature _ _ _) is = _
+    go (Stage.Finish _ _) is = _
+    go Stage.Open is = _
+    go Stage.Drained is = _
+    go (Stage.Ended ending) is = is
+
+cond-ends : (choice : Bool) (one other : Connection × Step) → Ends one → Ends other → Ends (cond choice one other)
+cond-ends true one other first second = first
+cond-ends false one other first second = second
+
+judge-ends : (now : Connection) (verdict : Verdict) → Ends (judge now verdict)
+unfolding judge
+judge-ends now verdict = go now.stage
+  where
+    answered : (master : Secret) (http1 : Bool) (verdict : Verdict) → Ends (judged now master http1 verdict)
+    answered master http1 (Verdict.Accepted key) = settle-fatal (record now { stage = Stage.Signature master http1 key })
+    answered master http1 (Verdict.Refused _) = refl
+    go : (stage : Stage)
+        → Ends (elim stage [
+              Stage.Judging master http1 ↦ judged now master http1 verdict
+            | Stage.FirstHello _ ↦ misplaced now
+            | Stage.SecondHello _ _ _ ↦ misplaced now
+            | Stage.Settings _ ↦ misplaced now
+            | Stage.Certificates _ _ ↦ misplaced now
+            | Stage.Signature _ _ _ ↦ misplaced now
+            | Stage.Finish _ _ ↦ misplaced now
+            | Stage.Open ↦ misplaced now
+            | Stage.Drained ↦ misplaced now
+            | Stage.Ended _ ↦ misplaced now
+          ])
+    go (Stage.FirstHello _) = misplaced-ends now
+    go (Stage.SecondHello _ _ _) = misplaced-ends now
+    go (Stage.Settings _) = misplaced-ends now
+    go (Stage.Certificates _ _) = misplaced-ends now
+    go (Stage.Judging master http1) = answered master http1 verdict
+    go (Stage.Signature _ _ _) = misplaced-ends now
+    go (Stage.Finish _ _) = misplaced-ends now
+    go Stage.Open = misplaced-ends now
+    go Stage.Drained = misplaced-ends now
+    go (Stage.Ended _) = misplaced-ends now
+
+stream-ends : (now : Connection) → Ends (end_of_stream now)
+unfolding end_of_stream
+stream-ends now = go now.stage
+  where
+    go : (stage : Stage)
+        → Ends (elim stage [
+              Stage.Ended _ ↦ misplaced now
+            | Stage.Drained ↦ (now, Step.Closed)
+            | Stage.Judging _ _ ↦ truncated now
+            | Stage.FirstHello _ ↦ truncated now
+            | Stage.SecondHello _ _ _ ↦ truncated now
+            | Stage.Settings _ ↦ truncated now
+            | Stage.Certificates _ _ ↦ truncated now
+            | Stage.Signature _ _ _ ↦ truncated now
+            | Stage.Finish _ _ ↦ truncated now
+            | Stage.Open ↦ truncated now
+          ])
+    go (Stage.FirstHello _) = refl
+    go (Stage.SecondHello _ _ _) = refl
+    go (Stage.Settings _) = refl
+    go (Stage.Certificates _ _) = refl
+    go (Stage.Judging _ _) = refl
+    go (Stage.Signature _ _ _) = refl
+    go (Stage.Finish _ _) = refl
+    go Stage.Open = refl
+    go Stage.Drained = _
+    go (Stage.Ended _) = misplaced-ends now
+
+sent-ends : (now : Connection) (made : Option (Half × List ℕ)) → Ends (sent now made)
+sent-ends now None = refl
+sent-ends now (Some _) = _
+
+changed-ends : (now : Connection) (made : Option (Half × List ℕ)) → Ends (changed now made)
+changed-ends now None = refl
+changed-ends now (Some _) = _
+
+pub fatal-ends : (now : Connection) (event : Event) → Ends (call now event)
+unfolding receive send update_keys close
+fatal-ends now (Event.Received bytes) = settle-fatal (given now bytes)
+fatal-ends now (Event.Judged verdict) = judge-ends now verdict
+fatal-ends now (Event.Sending content) =
+    cond-ends (may_send now) (sent now (pieces (length content) now.write content)) (misplaced now)
+      (sent-ends now (pieces (length content) now.write content)) (misplaced-ends now)
+fatal-ends now (Event.Updating ask) =
+    cond-ends (may_send now) (changed now (updated now.write ask)) (misplaced now)
+      (changed-ends now (updated now.write ask)) (misplaced-ends now)
+fatal-ends now Event.Closing =
+    cond-ends (may_send now) (closing now) (cond (is_done now.stage) (misplaced now) (canceled now)) _
+      (cond-ends (is_done now.stage) (misplaced now) (canceled now) (misplaced-ends now) refl)
+fatal-ends now Event.StreamEnded = stream-ends now
+
+-- ---- Any calls after a fatal step
+
+still-ended : (first : Connection) (before later : List Event) (ending : Ending) → (after first before).stage ≡ Stage.Ended ending
+    → after first (later ++ before) ≡ after first before
+still-ended first before [] ending is = refl
+still-ended first before (event ∷ later) ending is =
+    let same = still-ended first before later ending is in
+    ap (λ (now : Connection). (call now event).0) same
+      ∙ ap (λ (it : Connection × Step). it.0) (ended-stays (after first before) ending event is)
+
+-- `event` gave a fatal step. Whatever is called after it, `later`, and then once more, `next`: the step is the same, with
+-- nothing to send, and the connection is the one that `event` left.
+pub poisoned : (first : Connection) (before later : List Event) (event next : Event) (ending : Ending) (bytes : List ℕ)
+    → (call (after first before) event).1 ≡ Step.Fatal ending bytes
+    → call (after first (later ++ (event ∷ before))) next ≡ (after first (event ∷ before), Step.Fatal ending [])
+poisoned first before later event next ending bytes fatal =
+  let over_now : (after first (event ∷ before)).stage ≡ Stage.Ended ending =
+      subst (λ step. Ends ((call (after first before) event).0, step)) fatal (fatal-ends (after first before) event) in
+  ap (λ (now : Connection). call now next) (still-ended first (event ∷ before) later ending over_now)
+    ∙ ended-stays (after first (event ∷ before)) ending next over_now

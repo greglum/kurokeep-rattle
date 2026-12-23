@@ -36,8 +36,9 @@ path-validation suite, validation policies and limited trust anchors are done. R
 constraints, revocation, path building and a loader for a system trust store.
 
 **M4, TLS 1.3.** The key schedule, record layer, handshake messages and transcript hash are proved
-and committed in `tls13`, and reproduce the RFC 8448 values. Remaining: the handshake state
-machines, certificate checks, and interoperation tests.
+and committed in `tls13`, and reproduce the RFC 8448 values. The client handshake state
+machine is proved and committed in `handshake`, not yet reviewed. Remaining: joining it to `x509`,
+the socket shell, the server side, and interoperation tests.
 
 **M5, HTTP.** The `http1` parsers are proved, reviewed twice and committed. Remaining: server and
 client shells and SSE.

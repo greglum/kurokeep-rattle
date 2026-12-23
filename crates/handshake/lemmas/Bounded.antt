@@ -1,0 +1,193 @@
+-- What waits in the buffers when the machine asks for more: less than one record and less than one message.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.handshake.specs.Lemmas.Moves use Turned
+from Rattle.handshake.specs.Lemmas.Seen use Seen, look-seen
+from Rattle.handshake.specs.Lemmas.Settling use quiet-less, settle-next
+from Rattle.handshake.specs.Lemmas.Sizes use started
+from Rattle.handshake.specs.Look use arrival, look
+from Rattle.handshake.specs.Machine use act, advance, given, go_on, receive, settle, work
+from Rattle.handshake.specs.Wire use Connection
+from Rattle.handshake.types use Effect, Look, Step, Turn
+from Rattle.tls13.specs.Messages use max_message, message_start, next_message
+from Rattle.tls13.specs.Reading use Slice, and_then, number, ref, split, then, value
+from Rattle.tls13.specs.Records use header_of, max_encrypted, max_fragment, number16, read_header, record_type, sized
+from Rattle.tls13.types use AlertDescription, Header, Message, RecordType
+from native.List use get_or, length-drop
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Records
+
+abbrev AllSized : Result Header AlertDescription → Type 0
+AllSized (Err _) = ⊤
+AllSized (Ok header) = header.size ≤ max_encrypted
+
+encrypted-small : (version size : ℕ) (over : Bool) → ltb max_encrypted size ≡ over
+    → AllSized (cond over (Err AlertDescription.RecordOverflow) (Ok (header_of RecordType.ApplicationData version size)))
+encrypted-small version size true is = _
+encrypted-small version size false is = grind only is
+
+plain-small : (type : RecordType) (version size : ℕ) (over none : Bool) → ltb max_fragment size ≡ over
+    → AllSized (cond over (Err AlertDescription.RecordOverflow)
+        (cond none (Err AlertDescription.UnexpectedMessage) (Ok (header_of type version size))))
+plain-small type version size true none is = _
+plain-small type version size false true is = _
+plain-small type version size false false is = (let less : size ≤ 16384 = grind only is in omega only less)
+
+sized-small : (type : RecordType) (version size : ℕ) → AllSized (sized type version size)
+sized-small RecordType.ApplicationData version size = encrypted-small version size (ltb max_encrypted size) refl
+sized-small RecordType.ChangeCipherSpec version size =
+    plain-small RecordType.ChangeCipherSpec version size (ltb max_fragment size) (eqb size 0) refl
+sized-small RecordType.Alert version size = plain-small RecordType.Alert version size (ltb max_fragment size) (eqb size 0) refl
+sized-small RecordType.Handshake version size =
+    plain-small RecordType.Handshake version size (ltb max_fragment size) (eqb size 0) refl
+
+read-small : (bytes : List ℕ) → AllSized (read_header bytes)
+read-small bytes = go (record_type (get_or bytes 0 0))
+  where
+    go : (found : Option RecordType)
+        → AllSized (elim found [
+              None ↦ Err AlertDescription.UnexpectedMessage
+            | Some type ↦
+              sized type (number16 (get_or bytes 1 0) (get_or bytes 2 0)) (number16 (get_or bytes 3 0) (get_or bytes 4 0))
+          ])
+    go None = _
+    go (Some type) =
+      sized-small type (number16 (get_or bytes 1 0) (get_or bytes 2 0)) (number16 (get_or bytes 3 0) (get_or bytes 4 0))
+
+inbox-small : (inbox : List ℕ) → arrival inbox ≡ Ok None → length inbox < 5 + max_encrypted
+unfolding arrival
+inbox-small inbox is = go (ltb (length inbox) 5) refl (read_header (take 5 inbox)) (read-small (take 5 inbox)) is
+  where
+    more : (header : Header) (short : Bool) → ltb (length inbox) (5 + header.size) ≡ short → header.size ≤ max_encrypted
+        → cond {A = Result (Option (RecordType × ℕ)) AlertDescription} short (Ok None)
+            (Ok (Some (header.record_type, 5 + header.size))) ≡ Ok None
+        → length inbox < 5 + max_encrypted
+    more header true less small e = (let short : length inbox < 5 + header.size = grind only less in omega only (short, small))
+    more header false less small e = absurd (cc only e)
+    go : (few : Bool) → ltb (length inbox) 5 ≡ few → (found : Result Header AlertDescription) → AllSized found
+        → cond {A = Result (Option (RecordType × ℕ)) AlertDescription} few (Ok None)
+            (and_then found (λ header.
+              cond (ltb (length inbox) (5 + header.size)) (Ok None) (Ok (Some (header.record_type, 5 + header.size))))) ≡ Ok None
+        → length inbox < 5 + max_encrypted
+    go true less found small e = (let short : length inbox < 5 = grind only less in omega only short)
+    go false less (Err alert) small e = absurd (cc only e)
+    go false less (Ok header) small e = more header (ltb (length inbox) (5 + header.size)) refl small e
+
+-- ---- Messages
+
+start-none : (input : List ℕ) → message_start input ≡ None → length input < 4
+start-none input is = go (leb 1 (length input)) refl is
+  where
+    go : (one : Bool) → leb 1 (length input) ≡ one
+        → then {A = ℕ × Slice} {B = ℕ × ℕ × Slice} (cond one (Some (value 1 input, ref (drop 1 input))) None) (λ type.
+            then (number 3 type.1.now) (λ size. Some (type.0, size.0, size.1))) ≡ None
+        → length input < 4
+    go false less e = (let short : length input < 1 = grind only less in omega only short)
+    go true less e = last (leb 3 (length (drop 1 input))) refl e
+      where
+        last : (three : Bool) → leb 3 (length (drop 1 input)) ≡ three
+            → then {A = ℕ × Slice} {B = ℕ × ℕ × Slice} (cond three (Some (value 3 (drop 1 input), ref (drop 3 (drop 1 input)))) None) (λ size.
+                Some (value 1 input, size.0, size.1)) ≡ None
+            → length input < 4
+        last true also e = absurd (cc only e)
+        last false also e =
+          (let short : length (drop 1 input) < 3 = grind only also in omega only (short, length-drop 1 input))
+
+pending-small : (pending : List ℕ) → next_message pending ≡ Ok None → length pending < 4 + max_message
+unfolding next_message
+pending-small pending is = go (message_start pending) refl is
+  where
+    go : (found : Option (ℕ × ℕ × Slice)) → message_start pending ≡ found
+        → elim found [
+              None ↦ Ok None
+            | Some (type, size, rest) ↦
+              cond {A = Result (Option (Message × Slice)) AlertDescription} (ltb max_message size) (Err AlertDescription.InternalError)
+                (elim (split size rest.now) [
+                    None ↦ Ok None
+                  | Some (body, after) ↦
+                    Ok (Some (record { kind = type; body = body; whole = ref (take (4 + size) pending) }, after))
+                ])
+          ] ≡ Ok None
+        → length pending < 4 + max_message
+    go None start e = (let short = start-none pending start in omega only short)
+    go (Some (type, size, rest)) start e = last (ltb max_message size) refl (leb size (length rest.now)) refl e
+      where
+        last : (long : Bool) → ltb max_message size ≡ long → (enough : Bool) → leb size (length rest.now) ≡ enough
+            → cond {A = Result (Option (Message × Slice)) AlertDescription} long (Err AlertDescription.InternalError)
+                (elim (cond {A = Option (Slice × Slice)} enough (Some (ref (take size rest.now), ref (drop size rest.now))) None) [
+                    None ↦ Ok None
+                  | Some (body, after) ↦
+                    Ok (Some (record { kind = type; body = body; whole = ref (take (4 + size) pending) }, after))
+                ]) ≡ Ok None
+            → length pending < 4 + max_message
+        last true big enough all e = absurd (cc only e)
+        last false big true all e = absurd (cc only e)
+        last false big false all e =
+          let (from, _) = started pending type size rest start in
+          let small : size ≤ max_message = grind only big in
+          let short : length rest.now < size = grind only all in
+          omega only (small, short, ap length from, length-drop 4 pending)
+
+-- ---- The machine
+
+abbrev Small : Connection → Type 0
+Small now = (length now.inbox < 16645) × (length now.pending < 131076)
+
+abbrev SmallIf : Connection × Option Step → Type 0
+SmallIf (now, None) = ⊤
+SmallIf (now, Some step) = step ≡ Step.NeedMore → Small now
+
+turn-small : (now : Connection) (message : Message) (size : ℕ) (turn : Turn) → Turned now message turn
+    → SmallIf (act now (Look.Message size turn))
+turn-small now message size turn (Turned.asks_again _ _ _ _ _ _) = λ is. absurd (cc only is)
+turn-small now message size turn (Turned.agrees _ _ _ _ _ _ _) = _
+turn-small now message size turn (Turned.settles _ _ _) = _
+turn-small now message size turn (Turned.shows _ _ _ _) = λ is. absurd (cc only is)
+turn-small now message size turn (Turned.proves _ _ _ _ _ _ _) = _
+turn-small now message size turn (Turned.finishes _ _ _ _ _ _ _ _ _ _) = λ is. absurd (cc only is)
+turn-small now message size turn (Turned.ticket _ _) = _
+turn-small now message size turn (Turned.rekeys _ _ _ _) = _
+turn-small now message size turn (Turned.answers _ _ _ _ _ _ _) = λ is. absurd (cc only is)
+
+look-small : (now : Connection) (found : Look) → Seen now found → SmallIf (act now found)
+look-small now found (Seen.waits message one) = λ _. (inbox-small now.inbox one, pending-small now.pending message)
+look-small now found (Seen.asks _ _ _) = λ is. absurd (cc only is)
+look-small now found (Seen.drained _) = λ is. absurd (cc only is)
+look-small now found (Seen.ended _ _) = λ is. absurd (cc only is)
+look-small now found (Seen.refuses _) = λ is. absurd (cc only is)
+look-small now found (Seen.hears message _ turn _ turned) = turn-small now message (length message.whole.now) turn turned
+look-small now found (Seen.takes size effect _) = go effect
+  where
+    go : (effect : Effect) → SmallIf (act now (Look.Record size effect))
+    go (Effect.Skip _) = _
+    go (Effect.Idle _) = _
+    go (Effect.Fragment _) = _
+    go (Effect.Deliver _) = λ is. absurd (cc only is)
+    go Effect.Drain = λ is. absurd (cc only is)
+    go (Effect.Stop _) = λ is. absurd (cc only is)
+
+settle-small : (fuel : ℕ) (now : Connection) → work now < fuel → (settle now).1 ≡ Step.NeedMore → Small (settle now).0
+unfolding advance
+settle-small zero now less is = absurd omega
+settle-small (suc fuel) now less is =
+    subst (λ (it : Connection × Step). Small it.0) (sym (settle-next now))
+      (go (advance now) refl (look-small now (look now) (look-seen now)) (λ next. settle-small fuel next)
+        (sym (ap (λ (it : Connection × Step). it.1) (settle-next now)) ∙ is))
+  where
+    go : (found : Connection × Option Step) → advance now ≡ found → SmallIf found
+        → ((next : Connection) → work next < fuel → (settle next).1 ≡ Step.NeedMore → Small (settle next).0)
+        → (go_on settle found).1 ≡ Step.NeedMore → Small (go_on settle found).0
+    go (next, Some step) at small more e = small e
+    go (next, None) at small more e =
+      let fewer = quiet-less now next at in more next (omega only (less, fewer)) e
+
+-- When `receive` asks for more, less than a record of 5 + 16640 bytes waits, and less than a message of 4 + 131072.
+pub receive-small : (now : Connection) (bytes : List ℕ) → (receive now bytes).1 ≡ Step.NeedMore
+    → (length (receive now bytes).0.inbox < 16645) × (length (receive now bytes).0.pending < 131076)
+unfolding receive
+receive-small now bytes is = settle-small (suc (work (given now bytes))) (given now bytes) omega is

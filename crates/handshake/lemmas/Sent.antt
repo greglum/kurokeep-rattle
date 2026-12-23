@@ -1,0 +1,106 @@
+-- All that a client sends, from its start and through any calls: nothing but handshake messages and alerts before the client's
+-- Finished, no number twice under one key and none at the limit, and at most one alert.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.handshake.specs.Lemmas.Account use regroup
+from Rattle.handshake.specs.Lemmas.History use Event, after, call, sent_by, sent_in
+from Rattle.handshake.specs.Lemmas.Sending use Account, Phase, call-account
+from Rattle.handshake.specs.Lemmas.Walk use Bare, Once, Use, walk-bare, walk-once
+from Rattle.handshake.specs.Lemmas.Writing use Item, Orderly, Written, alerts, one-alert, put, write_all, written-walks
+from Rattle.handshake.specs.Names use is_host_name
+from Rattle.handshake.specs.Start use asked_with, fields_of, first_offers, start, started, waiting_with
+from Rattle.handshake.specs.Wire use Connection, plain_flight
+from Rattle.handshake.types use Asked, Half, Limits, Opening, StartFault
+from Rattle.p256.specs.Signing use public_key
+from Rattle.tls13.specs.ClientHello use client_hello
+from Rattle.tls13.specs.Hello use is_absent
+from Rattle.tls13.specs.Reading use then
+from std.List use append-nil
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev Opens : Limits → Result (Connection × List ℕ) StartFault → Type 0
+Opens limits (Err _) = ⊤
+Opens limits (Ok (first, bytes)) =
+  (asked : Asked) × (hello : List ℕ) × (first ≡ waiting_with limits asked first_offers hello)
+    × (plain_flight (length hello) 0x0301 hello ≡ Some bytes)
+
+start-opens : (opening : Opening) (limits : Limits) → Opens limits (start opening limits)
+unfolding start
+start-opens opening limits =
+    go (is_host_name opening.name.now) (leb (length opening.session_id.now) 32) (is_absent (public_key opening.p256.now))
+      (client_hello (fields_of (asked_with opening)))
+  where
+    asked : Asked
+    asked = asked_with opening
+    last : (hello : List ℕ) (made : Option (List ℕ)) → plain_flight (length hello) 0x0301 hello ≡ made
+        → Opens limits (elim made [
+              None ↦ Err StartFault.BadName
+            | Some bytes ↦ Ok (waiting_with limits (asked_with opening) first_offers hello, bytes)
+          ])
+    last hello None is = _
+    last hello (Some bytes) is = (asked_with opening, hello, refl, is)
+    go : (named short absent : Bool) (hello : Option (List ℕ))
+        → Opens limits
+            (cond named
+              (cond short (cond absent (Err StartFault.BadKey) (started limits (asked_with opening) hello))
+                (Err StartFault.BadSessionId))
+              (Err StartFault.BadName))
+    go false short absent hello = _
+    go true false absent hello = _
+    go true true true hello = _
+    go true true false None = _
+    go true true false (Some hello) = last hello (plain_flight (length hello) 0x0301 hello) refl
+
+-- The first connection waits for the answer to a ClientHello, `hello`, and `bytes` are its records.
+pub start-is : (opening : Opening) (limits : Limits) (first : Connection) (bytes : List ℕ)
+    → start opening limits ≡ Ok (first, bytes)
+    → (asked : Asked) × (hello : List ℕ) × (first ≡ waiting_with limits asked first_offers hello)
+        × (plain_flight (length hello) 0x0301 hello ≡ Some bytes)
+start-is opening limits first bytes is = subst (Opens limits) is (start-opens opening limits)
+
+first-account : (opening : Opening) (limits : Limits) (first : Connection) (bytes : List ℕ)
+    → start opening limits ≡ Ok (first, bytes) → Account first.stage first.write bytes
+first-account opening limits first bytes is =
+  let (asked, hello, same, made) = start-is opening limits first bytes is in
+  subst (λ (c : Connection). Account c.stage c.write bytes) (sym same)
+    (false,
+      (Item.Hello 0x0301 hello ∷ [], 0, [],
+        ap (λ found. then found (λ more. Some (Half.Plain, [] ++ more, 0, []))) made,
+        Orderly.a_hello 0x0301 hello [] Orderly.nothing_yet),
+      (refl, refl))
+
+events-account : (first : Connection) (bytes : List ℕ) → Account first.stage first.write bytes → (events : List Event)
+    → Account (after first events).stage (after first events).write (bytes ++ sent_in first events)
+events-account first bytes account [] = subst (Account first.stage first.write) (sym (append-nil bytes)) account
+events-account first bytes account (event ∷ before) =
+  let now = after first before in
+  subst (Account (call now event).0.stage (call now event).0.write)
+    (regroup bytes (sent_in first before) (sent_by (call now event).1))
+    (call-account now event (bytes ++ sent_in first before) (events-account first bytes account before))
+
+-- Whatever the calls and whatever came from the server: the bytes of `start` and of all the calls, one after the other, are
+-- those that `write_all` makes of a list of items, with these properties.
+--
+-- * `Orderly`: ClientHellos and alerts, then one Finished(20) under the keys of the handshake, and everything else after it.
+-- * `Phase`: while the handshake runs, the Finished was not sent; and once the connection is open, it was.
+-- * `Once`: every protected record had a number below the limit of its keys, and no two with the same keys the same number.
+-- * `Bare`: once keys were set, nothing goes out without keys.
+-- * There is at most one alert, and nothing after it (`put` makes nothing once the direction is shut).
+pub all-sent : (opening : Opening) (limits : Limits) (first : Connection) (bytes : List ℕ)
+    → start opening limits ≡ Ok (first, bytes) → (events : List Event)
+    → (items : List Item) × (finished : Bool) × (epoch : ℕ) × (uses : List Use)
+        × (write_all items ≡ Some ((after first events).write, bytes ++ sent_in first events, epoch, uses))
+        × Orderly finished items × Phase (after first events).stage (after first events).write finished
+        × Once uses × Bare (after first events).write epoch × (alerts items ≤ 1)
+all-sent opening limits first bytes is events =
+  let (finished, (items, epoch, uses, written, orderly), phase) =
+      events-account first bytes (first-account opening limits first bytes is) events in
+  let it : Written = ((after first events).write, bytes ++ sent_in first events, epoch, uses) in
+  let walk = written-walks items it written in
+  (items, finished, epoch, uses, written, orderly, phase,
+    walk-once (after first events).write epoch uses walk, walk-bare (after first events).write epoch uses walk,
+    one-alert items it written)

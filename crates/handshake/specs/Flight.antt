@@ -1,0 +1,140 @@
+-- The messages from EncryptedExtensions to Finished: RFC 8446, sections 4.3.1, 4.4 and 7.1.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.handshake.specs.Signatures use is_signed
+from Rattle.handshake.specs.Wire use Connection, hashed, keyed, sealed
+from Rattle.handshake.types use Chain, Counts, EntrySpan, Half, LeafKey, Stage, Step, Turn
+from Rattle.tls13.specs.Messages use
+    certificate, certificate_verify, encrypted_extensions, entry_of, finished_problem, message_of, signed_content
+from Rattle.tls13.specs.Reading use all_of, then
+from Rattle.tls13.specs.Schedule use c_ap_traffic, derived, digest_bytes, finished_digest, s_ap_traffic, suite_of
+from Rattle.tls13.types use AlertDescription, ContentType, Entry, Handshake, Message, Secret, ServerSettings, Signed
+
+abbrev pub heard_message : Connection → Stage → (whole : List ℕ) → Option Step → Turn
+heard_message now stage whole step = record {
+  stage = stage;
+  counts = now.counts;
+  offers = None;
+  log = Some (now.log ++ whole);
+  read = None;
+  write = None;
+  step = step;
+}
+
+-- ---- EncryptedExtensions
+
+abbrev pub with_settings : Connection → Secret → Message → Result ServerSettings AlertDescription → Result Turn AlertDescription
+with_settings now master message (Err alert) = Err alert
+with_settings now master message (Ok settings) =
+  Ok (heard_message now (Stage.Certificates master settings.http1) message.whole.now None)
+
+unfoldable pub on_settings : Connection → Secret → Message → Result Turn AlertDescription
+on_settings now master message = with_settings now master message (encrypted_extensions now.offers message.body.now)
+
+-- ---- Certificate
+
+abbrev pub entries_written : List Entry → List ℕ
+entries_written list = all_of entry_of list
+
+-- struct { opaque cert_data<1..2^24-1>; Extension extensions<0..2^16-1>; } CertificateEntry;
+abbrev pub span_at : (at : ℕ) → Entry → EntrySpan
+span_at at one = record {
+  certificate = record { start = at + 3; size = length one.certificate.now };
+  extensions = record { start = at + 3 + length one.certificate.now + 2; size = length one.extensions.now };
+}
+
+abbrev pub after_entry : (at : ℕ) → Entry → ℕ
+after_entry at one = at + 3 + length one.certificate.now + 2 + length one.extensions.now
+
+abbrev pub spans_from : (at : ℕ) → List Entry → List EntrySpan
+spans_from at [] = []
+spans_from at (one ∷ rest) = span_at at one ∷ spans_from (after_entry at one) rest
+
+-- The entries start after the context, which is one byte for a server, and the length of the list in 3 bytes.
+abbrev pub chain_of : (body : List ℕ) → List Entry → Chain
+chain_of body entries = record { body = body; entries = spans_from 4 entries }
+
+abbrev pub with_entries : Connection → Secret → Bool → Message → Result (List Entry) AlertDescription → Result Turn AlertDescription
+with_entries now master http1 message (Err alert) = Err alert
+with_entries now master http1 message (Ok entries) =
+  Ok (heard_message now (Stage.Judging master http1) message.whole.now (Some (Step.Judge (chain_of message.body.now entries))))
+
+unfoldable pub on_certificate : Connection → Secret → Bool → Message → Result Turn AlertDescription
+on_certificate now master http1 message =
+  cond (leb (length message.body.now) 131072)
+    (with_entries now master http1 message (certificate now.offers message.body.now)) (Err AlertDescription.InternalError)
+
+-- ---- CertificateVerify
+
+-- "The content that is covered under the signature is the hash output [..]: Transcript-Hash(Handshake Context, Certificate)".
+abbrev pub content_to_sign : Secret → (log : List ℕ) → List ℕ
+content_to_sign master log = signed_content (digest_bytes (hashed (suite_of master) log))
+
+abbrev pub signature_holds : Secret → LeafKey → (log : List ℕ) → Signed → Bool
+signature_holds master key log it = is_signed key it.scheme (content_to_sign master log) it.signature.now
+
+-- "If the verification fails, the receiver MUST terminate the handshake with a "decrypt_error" alert."
+abbrev pub with_signature : Connection → Secret → Bool → LeafKey → Message → Result Signed AlertDescription
+    → Result Turn AlertDescription
+with_signature now master http1 key message (Err alert) = Err alert
+with_signature now master http1 key message (Ok it) =
+  cond (signature_holds master key now.log it) (Ok (heard_message now (Stage.Finish master http1) message.whole.now None))
+    (Err AlertDescription.DecryptError)
+
+unfoldable pub on_signature : Connection → Secret → Bool → LeafKey → Message → Result Turn AlertDescription
+on_signature now master http1 key message = with_signature now master http1 key message (certificate_verify message.body.now)
+
+-- ---- Finished
+
+-- verify_data = HMAC(finished_key, Transcript-Hash(Handshake Context, Certificate*, CertificateVerify*)), with the traffic
+-- secret of the server.
+abbrev pub finished_problem_of : (read : Half) (log : List ℕ) → Secret → (body : List ℕ) → Option AlertDescription
+finished_problem_of (Half.Keyed traffic _ _) log master body = finished_problem traffic (hashed (suite_of master) log) body
+finished_problem_of Half.Plain log master body = Some AlertDescription.InternalError
+finished_problem_of Half.Shut log master body = Some AlertDescription.InternalError
+
+abbrev pub own_finished : (write : Half) → Secret → (log : List ℕ) → Option (List ℕ)
+own_finished (Half.Keyed traffic _ _) master log =
+  then (finished_digest traffic (hashed (suite_of master) log)) (λ it. Some (message_of 20 (digest_bytes it)))
+own_finished Half.Plain master log = None
+own_finished Half.Shut master log = None
+
+-- The keys for reading and for writing. `log` is ClientHello...server Finished.
+unfoldable pub application_keys : Secret → (log : List ℕ) → Option (Half × Half)
+application_keys master log =
+  then (derived master s_ap_traffic (hashed (suite_of master) log)) (λ theirs.
+    then (derived master c_ap_traffic (hashed (suite_of master) log)) (λ ours. Some (keyed theirs, keyed ours)))
+
+abbrev pub opened : Counts → (http1 : Bool) (log bytes : List ℕ) → Half × Half → Turn
+opened counts http1 log bytes keys = record {
+  stage = Stage.Open;
+  counts = counts;
+  offers = None;
+  log = Some log;
+  read = Some keys.0;
+  write = Some keys.1;
+  step = Some (Step.Complete bytes http1);
+}
+
+abbrev pub or_internal : {A : Type 0} → Option A → Result A AlertDescription
+or_internal None = Err AlertDescription.InternalError
+or_internal (Some a) = Ok a
+
+-- `before` ends with the server's Finished. The client's goes out with the keys of the handshake.
+unfoldable pub completed : Counts → (write : Half) → Secret → (http1 : Bool) (before : List ℕ) → Result Turn AlertDescription
+completed counts write master http1 before =
+  or_internal
+    (then (own_finished write master before) (λ mine.
+      then (sealed write ContentType.Handshake mine) (λ bytes.
+        then (application_keys master before) (λ keys. Some (opened counts http1 (before ++ mine) bytes keys)))))
+
+unfoldable pub on_finished : Connection → Secret → Bool → Message → Result Turn AlertDescription
+on_finished now master http1 message =
+  elim (finished_problem_of now.read now.log master message.body.now) [
+      Some alert ↦ Err alert
+    | None ↦ completed now.counts now.write master http1 (now.log ++ message.whole.now)
+  ]

@@ -45,15 +45,16 @@ ClientHello after a HelloRetryRequest.
   | --- | --- |
   | `internal_error` | the sequence number is 2^64 - 1 |
   | `unexpected_message` | the outer type isn't 23; the inner plaintext is all zeros; its type isn't 21, 22 or 23; or it is an empty alert or handshake message |
-  | `decode_error` | the version in the header isn't 0x0303, or the length isn't that of the input |
+  | `decode_error` | the length in the header isn't that of the input |
   | `record_overflow` | the length is over 2^14 + 256, or the inner plaintext has more than 2^14 + 1 bytes |
   | `bad_record_mac` | the AEAD refuses |
 
-  An error is only the alert. It comes with nothing of the plaintext.
+  An error is only the alert. It comes with nothing of the plaintext. The version in the header is ignored. All 5 bytes of
+  the header are the additional data, so a record whose version was changed on its way is `bad_record_mac`.
 - `parse_header(header)` reads the 5 bytes of any header, so that a reader knows how much to read next.
 - `plaintext_record(type, version, fragment)` makes a record without protection. Its type is a `PlainType`, which has no
-  application data: that is never sent without protection (section 5.1). It is `None` if the version is below 0x0300
-  (appendix D.5), or if the fragment is empty or has more than 2^14 bytes.
+  application data: that is never sent without protection (section 5.1). It is `None` if the version is neither 0x0301
+  (for the first ClientHello) nor 0x0303, or if the fragment is empty or has more than 2^14 bytes.
 - `next_sequence(sequence)` never wraps: it is `None` at the end.
 - `usage_limit(keys)` is the number of records that one key should protect at most (section 5.5): 23,726,566 for
   AES-GCM, which is 2^24.5 rounded down, and all sequence numbers for ChaCha20-Poly1305. Nothing here counts the
@@ -71,8 +72,8 @@ ClientHello after a HelloRetryRequest.
   numbers of its extensions, its `session_id`, its groups, and the groups that it had a key for.
 - `second_client_hello(first, retry, share)` is the ClientHello that answers a HelloRetryRequest (section 4.1.2). It is made
   from the same fields as the first one. If a group was asked for, `share` has to be a key for it, and replaces the first
-  one. If none was, `share` has to be `None`. A cookie is added at the end. Nothing else changes. It is `None` if `share`
-  doesn't fit, or if the cookie is so long that the extensions have more than 2^16 - 1 bytes. `offers_after_retry(retry)`
+  one. If none was, `share` has to be `None`. A cookie is added at the end. Nothing else changes. It is `None` if the
+  request asks for neither a group nor a cookie, which `server_hello` never returns, if `share` doesn't fit, or if the cookie is so long that the extensions have more than 2^16 - 1 bytes. `offers_after_retry(retry)`
   has the numbers of its extensions.
 - `server_hello_after_retry(offered, retry, body)` reads the ServerHello after that. Its suite and its group have to be
   those of the HelloRetryRequest.
@@ -94,8 +95,8 @@ ClientHello after a HelloRetryRequest.
 
 - **Check the shared secret of x25519.** If it is all zeros, end the handshake (section 7.4.2). `x25519::shared_secret`
   checks that and is `None` then. `handshake_secret` takes any bytes and doesn't look.
-- **Check the server's point for secp256r1.** `KeyShare::Secp256r1` is 65 bytes that nobody has looked at, not even the
-  first one, which has to be 4. Section 4.2.8.2 asks that the point is on the curve and not at infinity. `p256::ecdh` does
+- **Check the server's point for secp256r1.** `KeyShare::Secp256r1` from `server_hello` is 65 bytes, and the first one is 4.
+  Nobody has looked at the others. Section 4.2.8.2 asks that the point is on the curve and not at infinity. `p256::ecdh` does
   that and is `None` if it isn't so. Its result is the shared secret for `handshake_secret`: the x coordinate, 32 bytes
   (section 7.4.2). This crate depends on neither of the two.
 - **In both cases** `illegal_parameter` is a fitting alert. The RFC names none there.
@@ -119,7 +120,7 @@ Every decoder takes one whole body. If it ends too early, or something follows i
 | `supported_versions` that isn't 2 bytes | `decode_error` |
 | Another `legacy_session_id_echo` than the one sent, a compression method, a suite that wasn't offered | `illegal_parameter` |
 | No key share in a ServerHello | `missing_extension` |
-| A key share for a group that no key was sent for, or a key of the wrong length for its group | `illegal_parameter` |
+| A key share for a group that no key was sent for, a key of the wrong length for its group, or one for secp256r1 that doesn't start with the byte 4 | `illegal_parameter` |
 | A HelloRetryRequest that has neither a cookie nor a key share | `illegal_parameter` |
 | A HelloRetryRequest for a group that wasn't offered, or that a key was sent for already | `illegal_parameter` |
 | A HelloRetryRequest whose cookie is empty or has something after it, or whose key share isn't 2 bytes | `decode_error` |
@@ -129,7 +130,7 @@ Every decoder takes one whole body. If it ends too early, or something follows i
 | An extension that may not be in this message, by the table of section 4.2 | `illegal_parameter` |
 | The same extension twice in one list | `illegal_parameter` |
 | Another protocol than "http/1.1" in EncryptedExtensions | `illegal_parameter` |
-| In EncryptedExtensions: `server_name` that isn't empty, or `supported_groups` that isn't a list of at least one group | `decode_error` |
+| In EncryptedExtensions: `server_name` or `early_data` that isn't empty, or `supported_groups` that isn't a list of at least one group | `decode_error` |
 | A Certificate with a request context | `illegal_parameter` |
 | A Certificate with no certificate in it | `decode_error` |
 | A CertificateVerify with a scheme that wasn't offered for handshakes, such as `rsa_pkcs1_sha256` | `illegal_parameter` |
@@ -144,9 +145,17 @@ Every decoder takes one whole body. If it ends too early, or something follows i
 Some of these are choices, because the RFC names no alert or leaves it open:
 
 - An extension that comes twice is `illegal_parameter`. The RFC forbids it but names no alert.
-- The table of section 4.2 is taken with one more entry, `record_size_limit` (RFC 8449), in EncryptedExtensions. A
-  published trace has it there. `client_hello` doesn't send it, so for this client it is refused anyway. If a caller says
-  that it was offered, its data is handed on and not checked. In a NewSessionTicket it counts as unknown and is ignored.
+- The table of section 4.2 is taken with one more entry, `record_size_limit` (RFC 8449). It is recognized in
+  EncryptedExtensions only, because a published trace has it there. `client_hello` doesn't send it, so for this client it is
+  refused anyway. If a caller says that it was offered, its data is handed on and not checked. In a NewSessionTicket it counts
+  as unknown and is ignored.
+- In EncryptedExtensions the data of four extensions is checked: `server_name` and `early_data` are empty, `supported_groups`
+  is a list, and `application_layer_protocol_negotiation` has the one protocol. The data of any other extension that a caller
+  says was offered is handed on in `ServerSettings` and not checked. `client_hello` offers no other one that may be there.
+- A ServerHello with the version 0x0300, a downgrade sentinel and no `supported_versions` is `illegal_parameter`. Section 4.1.3
+  asks for that alert, and appendix D.5 for `protocol_version`. The sentinel is looked at first.
+- A NewSessionTicket with a lifetime over 604800 seconds is not refused, though section 4.6.1 says that a server must not send
+  one. Tickets are never stored here, so the lifetime is never used.
 - `supported_versions` is looked at before anything else in a ServerHello (section 4.2.1). Without it, only the random value
   decides between the two alerts, whatever else is wrong with the fields. With it, the sentinels are not looked at: a
   ServerHello for TLS 1.3 whose random value happens to end like that is accepted.
@@ -158,7 +167,8 @@ Some of these are choices, because the RFC names no alert or leaves it open:
 - The limit of 2^17 bytes for a message is one of this client. The RFC allows longer ones, so the server did nothing wrong
   and an alert that blames it, like `decode_error` or `illegal_parameter`, would mislead. Section 6.2 has `internal_error`
   for what is "unrelated to the peer or the correctness of the protocol".
-- `unprotect` refuses a protected record whose header doesn't have the version 0x0303.
+- `unprotect` ignores the version in the header of a protected record. Section 5.1 says that of the field, for records without
+  protection. Section 5.2 says that it is always 0x0303 and redundant, and names no alert for another value.
 
 ## Theorems for other crates
 
@@ -169,7 +179,7 @@ what every `&[u8]` is.
 
 | What | Theorems |
 | --- | --- |
-| A protected record, for all three suites and any padding | `unprotect-protect`, `unprotect-protected`, `unprotect-sound` in [Records](lemmas/Records.antt) and [Refusals](lemmas/Refusals.antt) |
+| A protected record, for all three suites, any padding and any version in the header | `unprotect-protect`, `unprotect-protected`, `unprotect-any_version`, `unprotect-sound` in [Records](lemmas/Records.antt) and [Refusals](lemmas/Refusals.antt) |
 | If the header is accepted and the sequence number isn't the last: `bad_record_mac` exactly if the AEAD refuses | `unprotect-mac` in [Refusals](lemmas/Refusals.antt) |
 | The padding scan: what it finds, and that it finds nothing exactly in a text of zeros | [Padding](lemmas/Padding.antt) |
 | The frame of a message | `message-written`, `message-sound` in [Frames](lemmas/Frames.antt) |
@@ -177,8 +187,10 @@ what every `&[u8]` is.
 | The fields of ServerHello and HelloRetryRequest, before they are judged, with a list of extensions or without one | `hello-written`, `hello-sound` in [Hello](lemmas/Hello.antt) |
 | What an accepted ServerHello or HelloRetryRequest must be: its bytes, the version 0x0304, its extensions and suite, and the key share, group and cookie | `hello-accepted` in [Answers](lemmas/Answers.antt) |
 | The same for the ServerHello after a HelloRetryRequest, with the same suite and group | `hello-accepted-after_retry`, `group-kept` in [Answers](lemmas/Answers.antt) |
-| A ServerHello without `supported_versions` is refused, also one that has no extensions at all, and which alert it is | `older-refused`, `downgrade-refused`, `downgrade-refused-after_retry`, `extensionless-refused` in [Downgrade](lemmas/Downgrade.antt) |
-| The version 0x0300 is refused. No other `legacy_version` and no random value makes a difference if `supported_versions` is there | `ssl3-refused`, `legacy-ignored` in [Downgrade](lemmas/Downgrade.antt) |
+| A ServerHello without `supported_versions` is refused, also one that has no extensions at all, and which alert it is | `older-refused`, `older-refused-after_retry`, `downgrade-refused`, `downgrade-refused-after_retry`, `extensionless-refused` in [Downgrade](lemmas/Downgrade.antt) |
+| The version 0x0300 is refused, also after a HelloRetryRequest | `ssl3-refused`, `ssl3-refused-after_retry` in [Downgrade](lemmas/Downgrade.antt) |
+| `supported_versions` with 2 bytes that aren't 0x0304 is `illegal_parameter`, and with another length `decode_error`. This is for a `legacy_version` that isn't 0x0300 and a list without a repeated extension, and holds after a HelloRetryRequest too | `version-refused`, `version-unreadable`, and both with `-after_retry`, in [Downgrade](lemmas/Downgrade.antt) |
+| If `supported_versions` is there, `hello_problem` finds the same thing wrong for every `legacy_version` but 0x0300 and for every random value. This is about that one step. The random value still decides whether the message is a HelloRetryRequest | `legacy-ignored` in [Downgrade](lemmas/Downgrade.antt) |
 | No list with a repeated extension passes | `duplicate-refused` in [Frames](lemmas/Frames.antt) |
 | The contents of single extensions (`-sound` only) | [Contents](lemmas/Contents.antt) |
 | What an accepted EncryptedExtensions must be, with the protocol. And KeyUpdate | `encrypted-accepted`, `key_update-written`, `key_update-sound` in [Whole](lemmas/Whole.antt) |
@@ -196,7 +208,7 @@ alone. It hands on the version and the size, whatever the version is. `read_aler
 ## Checked
 
 - `bazel build //crates/tls13:all` exits 0 with no axioms.
-- `bazel test //crates/tls13:tls13_test` runs 175 tests. Each file in `src/tests/` says where its values come from.
+- `bazel test //crates/tls13:tls13_test` runs 177 tests. Each file in `src/tests/` says where its values come from.
   - RFC 8448, section 3, byte for byte: every secret, key, IV and `verify_data`, every record opened and made again,
     and every message of the server. `vectors/tls13/rfc8448.json` has them.
   - RFC 8448, section 5: the transcript hash and the secrets after a HelloRetryRequest. The request is
@@ -224,7 +236,7 @@ alone. It hands on the version and the size, whatever the version is. `read_aler
 - Pre-shared keys, session resumption and 0-RTT. Tickets are read and ignored.
 - Client certificates. A CertificateRequest has no decoder.
 - The state machine: the order of messages, a change of keys only between messages, when `change_cipher_spec` may be
-  ignored, and one key update for each request.
+  ignored, and one key update for each request. The client's is in [handshake](../handshake).
 - Certificates: whether they are valid, for which name, and whether the signature is good.
 - Curve arithmetic: x25519 and P-256 are in other crates.
 - Putting together a handshake message from several records, and sending one that is too long for a record. A second
