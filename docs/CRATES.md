@@ -47,8 +47,8 @@ its 5 traces.
 | --- | --- |
 | Reviewed, fixes applied | `hex`, `utf8`, `base64`, `sha256`, `chacha20poly1305`, `ct`, `kdf`, `x25519`, `sha512`, `json` (second review clean) |
 | Second review found open items | `http1` |
-| Reviewed, fixes open | `ed25519` |
-| Not yet reviewed | `p256`, `vecrun` |
+| Reviewed, fixes open | `ed25519`, `p256` (no specification or contract findings; hardening and tests open) |
+| Not yet reviewed | `vecrun` |
 
 No review is recorded for `m0_echo`. A review is a second reading of the contracts and code. It is
 not a security audit, and Rattle itself is a research preview that is not security audited.
