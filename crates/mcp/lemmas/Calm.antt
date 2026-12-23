@@ -1,0 +1,133 @@
+-- No message is refused with "nested too deeply" after it has been read. So `plain` changes no
+-- reason that classification gives.
+
+from std.Path use subst
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, cond, false, length, ltb, not, ◌||◌, refl, true, ℕ, ℤ, ⊤, ◌≡◌
+from Rattle.json.specs.Rfc8259 use JsonValue, jarr, jbool, jnull, jnum, jobj, jstr
+from Rattle.mcp.specs.Classify use
+    answered, and_then, bounded, call, classify, envelope, error_id, failure, members, method_name,
+    called, code_of, is_integer_text, is_null, is_object, is_version, needed_id, optional_id, params_fit,
+    present, reply, request_id, some_id, string_of
+from Rattle.mcp.specs.Names use
+    code-text, error-text, id-text, jsonrpc-text, message-text, method-text, params-text, result-text
+from Rattle.json.specs.Rfc8259 use get
+from Rattle.json.specs.Keys use object_has_duplicate_keys
+from Rattle.mcp.specs.Message use plain
+from Rattle.mcp.types use
+    BadError, BadId, BadParams, BadResult, BadVersion, DuplicateMember, Id, IdTooLong, Kind, Limits,
+    MethodTooLong, MixedKinds, Number, Reason, Response, Text
+
+abbrev pub Calm : {A : Type 0} → Result A Reason → Type 0
+Calm (Ok _) = ⊤
+Calm (Err reason) = plain reason ≡ reason
+
+pub calm_cond : {A : Type 0} → (b : Bool) (yes no : Result A Reason)
+    → Calm yes → Calm no → Calm (cond b yes no)
+calm_cond true _ _ hy _ = hy
+calm_cond false _ _ _ hn = hn
+
+pub calm_then : {A B : Type 0} → (a : Result A Reason) (next : A → Result B Reason)
+    → Calm a → ((x : A) → Calm (next x)) → Calm (and_then a next)
+calm_then (Err _) _ ha _ = ha
+calm_then (Ok x) _ _ hn = hn x
+
+pub calm_bounded : (max : ℕ) (text : List ℕ) (make : List ℕ → Id) → Calm (bounded max text make)
+calm_bounded max text make =
+  calm_cond (ltb max (length text)) (Err IdTooLong) (Ok (make text)) refl tt
+
+pub calm_request_id : (limits : Limits) (value : JsonValue) → Calm (request_id limits value)
+calm_request_id limits (jstr text) = calm_bounded limits.max_id text Text
+calm_request_id limits (jnum text) = calm_cond (is_integer_text text) (bounded limits.max_id text Number) (Err BadId)
+    (calm_bounded limits.max_id text Number) refl
+calm_request_id _ jnull = refl
+calm_request_id _ (jbool _) = refl
+calm_request_id _ (jarr _) = refl
+calm_request_id _ (jobj _) = refl
+
+pub calm_some_id : (r : Result Id Reason) → Calm r → Calm (some_id r)
+calm_some_id (Err _) h = h
+calm_some_id (Ok _) _ = tt
+
+pub calm_method_name : (limits : Limits) (name : Option (List ℕ)) → Calm (method_name limits name)
+calm_method_name _ None = refl
+calm_method_name limits (Some name) =
+  calm_cond (ltb limits.max_method (length name)) (Err MethodTooLong) (Ok name) refl tt
+
+pub calm_optional_id : (limits : Limits) (id : Option JsonValue) → Calm (optional_id limits id)
+calm_optional_id _ None = tt
+calm_optional_id limits (Some value) =
+  calm_some_id (request_id limits value) (calm_request_id limits value)
+
+pub calm_needed_id : (limits : Limits) (id : Option JsonValue) → Calm (needed_id limits id)
+calm_needed_id _ None = refl
+calm_needed_id limits (Some value) = calm_request_id limits value
+
+pub calm_error_id : (limits : Limits) (id : Option JsonValue) → Calm (error_id limits id)
+calm_error_id _ None = refl
+calm_error_id limits (Some value) =
+  calm_cond (is_null value) (Ok None) (some_id (request_id limits value))
+    tt (calm_some_id (request_id limits value) (calm_request_id limits value))
+
+pub calm_call : (limits : Limits) (method : JsonValue) (id params : Option JsonValue)
+    → Calm (call limits method id params)
+calm_call limits method id params =
+  calm_then (method_name limits (string_of (Some method)))
+    (λ name. and_then (optional_id limits id) (λ found.
+      cond (params_fit params) (Ok (called name found)) (Err BadParams)))
+    (calm_method_name limits (string_of (Some method)))
+    (λ name. calm_then (optional_id limits id)
+      (λ found. cond (params_fit params) (Ok (called name found)) (Err BadParams))
+      (calm_optional_id limits id)
+      (λ found. calm_cond (params_fit params) (Ok (called name found)) (Err BadParams) tt refl))
+
+pub calm_failure : (id : Option Id) (code : Option ℤ) (message : Option (List ℕ))
+    → Calm (failure id code message)
+calm_failure _ None _ = refl
+calm_failure _ (Some _) None = refl
+calm_failure _ (Some _) (Some _) = tt
+
+pub calm_answered : (id : Id) (value : JsonValue) → Calm (answered id value)
+calm_answered id value = calm_cond (is_object value) (Ok (Response id)) (Err BadResult) tt refl
+
+pub calm_reply : (limits : Limits) (id success error : Option JsonValue)
+    → Calm (reply limits id success error)
+calm_reply _ _ None None = refl
+calm_reply _ _ (Some _) (Some _) = refl
+calm_reply limits id (Some success) None =
+  calm_then (needed_id limits id) (λ found. answered found success)
+    (calm_needed_id limits id) (λ found. calm_answered found success)
+calm_reply limits id None (Some error) =
+  calm_then (error_id limits id)
+    (λ found. failure found (code_of (get error code-text)) (string_of (get error message-text)))
+    (calm_error_id limits id)
+    (λ found. calm_failure found (code_of (get error code-text)) (string_of (get error message-text)))
+
+pub calm_envelope : (limits : Limits) (jsonrpc id method params success error : Option JsonValue)
+    → Calm (envelope limits jsonrpc id method params success error)
+calm_envelope limits jsonrpc id None params success error =
+  calm_cond (not (is_version (string_of jsonrpc))) (Err BadVersion) (reply limits id success error)
+    refl (calm_reply limits id success error)
+calm_envelope limits jsonrpc id (Some name) params success error =
+  calm_cond (not (is_version (string_of jsonrpc))) (Err BadVersion)
+    (cond (present success || present error) (Err MixedKinds) (call limits name id params))
+    refl
+    (calm_cond (present success || present error) (Err MixedKinds) (call limits name id params)
+      refl (calm_call limits name id params))
+
+pub calm_classify : (limits : Limits) (value : JsonValue) → Calm (classify limits value)
+calm_classify _ (jarr _) = refl
+calm_classify limits (jobj ms) =
+  calm_cond (object_has_duplicate_keys ms) (Err DuplicateMember) (members limits (jobj ms))
+    refl
+    (calm_envelope limits (get (jobj ms) jsonrpc-text) (get (jobj ms) id-text) (get (jobj ms) method-text)
+      (get (jobj ms) params-text) (get (jobj ms) result-text) (get (jobj ms) error-text))
+calm_classify _ jnull = refl
+calm_classify _ (jbool _) = refl
+calm_classify _ (jnum _) = refl
+calm_classify _ (jstr _) = refl
+
+pub refused_plain : (limits : Limits) (value : JsonValue) (reason : Reason)
+    → classify limits value ≡ Err reason → plain reason ≡ reason
+refused_plain limits value reason h =
+  subst (λ r. Calm r) h (calm_classify limits value)

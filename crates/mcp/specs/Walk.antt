@@ -1,0 +1,95 @@
+-- Where a value ends in a text that is JSON, and where the value of an object's member is.
+--
+-- This reads tokens and counts brackets. It does not check the grammar: the whole text has been read
+-- by the JSON parser before. `lemmas/Reach.antt` and `lemmas/Found.antt` prove that it stops where that
+-- parser stops.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, leb, length, ℕ, ◌-◌, ◌||◌, ◌∷◌
+from Rattle.json.specs.Rfc8259 use JsonValue, is_ws, parse_scalar, parse_string, skip_ws
+from Rattle.json.specs.Keys use same_bytes
+from Rattle.mcp.types use Span
+
+-- '[' and '{'
+abbrev pub is_open : ℕ → Bool
+is_open b = eqb b 0x5B || eqb b 0x7B
+
+-- ']' and '}'
+abbrev pub is_close : ℕ → Bool
+is_close b = eqb b 0x5D || eqb b 0x7D
+
+-- White space, ',' and ':'
+abbrev pub is_filler : ℕ → Bool
+is_filler b = is_ws b || eqb b 0x2C || eqb b 0x3A
+
+-- The bytes of the string, number or literal at the front.
+abbrev pub scalar_length : List ℕ → Option ℕ
+scalar_length text =
+  elim (parse_scalar text) [
+    None ↦ None
+  | Some read ↦ Some (length text - length read.1)
+  ]
+
+-- What follows the bracket that closes the container that is open `depth` deep. `skip` bytes at the
+-- front belong to a token that was already read.
+abbrev pub walk : (skip depth : ℕ) → List ℕ → Option (List ℕ)
+walk _ _ [] = None
+walk (suc skip) depth (_ ∷ rest) = walk skip depth rest
+walk zero depth (b ∷ rest) =
+  cond (is_open b) (walk zero (suc depth) rest)
+    (cond (is_close b) (cond (leb depth 1) (Some rest) (walk zero (depth - 1) rest))
+      (cond (is_filler b) (walk zero depth rest)
+        (elim (scalar_length (b ∷ rest)) [
+          None ↦ None
+        | Some n ↦ walk (n - 1) depth rest
+        ])))
+
+abbrev pub rest_of : Option (JsonValue × List ℕ) → Option (List ℕ)
+rest_of None = None
+rest_of (Some read) = Some read.1
+
+-- The text after a position.
+abbrev pub after : List ℕ → Option ℕ → Option (List ℕ)
+after _ None = None
+after text (Some pos) = Some (drop pos text)
+
+-- The text at the start and at the end of a range.
+abbrev pub slices : List ℕ → Option Span → Option (List ℕ × List ℕ)
+slices _ None = None
+slices text (Some span) = Some (drop span.start text, drop span.stop text)
+
+-- What follows the value at the front.
+abbrev pub value_end : List ℕ → Option (List ℕ)
+value_end [] = None
+value_end (b ∷ rest) = cond (is_open b) (walk zero 1 rest) (rest_of (parse_scalar (b ∷ rest)))
+
+-- The members of an object, from just after '{' or ','. The answer is the text from the start of the
+-- value of the first member with the key, and the text after that value.
+abbrev pub find_members : (fuel : ℕ) → (key text : List ℕ) → Option (List ℕ × List ℕ)
+find_members zero _ _ = None
+find_members (suc fuel) key text =
+  elim (parse_string (skip_ws text)) [
+    None ↦ None
+  | Some name ↦
+      elim (skip_ws name.1) [
+        [] ↦ None
+      | c ∷ after ↦
+          cond (eqb c 0x3A)
+            (elim (value_end (skip_ws after)) [
+              None ↦ None
+            | Some stop ↦
+                cond (same_bytes name.0 key) (Some (skip_ws after, stop))
+                  (elim (skip_ws stop) [
+                    [] ↦ None
+                  | d ∷ more ↦ cond (eqb d 0x2C) (find_members fuel key more) None
+                  ])
+            ])
+            None
+      ]
+  ]
+
+-- The same, from the '{' of the object.
+abbrev pub member_at : (key text : List ℕ) → Option (List ℕ × List ℕ)
+member_at _ [] = None
+member_at key (b ∷ rest) = cond (eqb b 0x7B) (find_members (length rest) key rest) None

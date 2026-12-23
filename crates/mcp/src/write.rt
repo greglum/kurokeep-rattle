@@ -1,0 +1,118 @@
+//! Writing messages. What is written is accepted by `read` under the same limits.
+
+use json::Value;
+
+use crate::classify::{classify, owned};
+use crate::{Id, Limits, Reason};
+
+/// The bytes of a value, if reading them again accepts them.
+#[total]
+fn seal(value: Value, limits: Limits) -> Result<Vec<u8>, Reason>
+    ensures { result ≡ specs.written limits value }
+{
+    if !json::is_valid(&value) {
+        return Err(Reason::Unwritable);
+    }
+    let mut out = Vec::new();
+    json::print(&value, &mut out);
+    if out.len() > limits.max_message {
+        return Err(Reason::TooLarge);
+    }
+    let bounds = json::Limits { max_depth: limits.max_depth, max_size: limits.max_message };
+    match json::parse(&out, bounds) {
+        Ok(_) => {}
+        Err(_) => return Err(Reason::TooDeep),
+    }
+    match classify(&value, limits) {
+        Ok(_) => Ok(out),
+        Err(e) => Err(e),
+    }
+}
+
+#[total]
+fn text_value(bytes: &[u8]) -> Value
+    ensures { result ≡ specs.jstr bytes.now }
+{
+    Value::String(owned(bytes))
+}
+
+#[total]
+fn id_value(id: Id) -> Value
+    ensures { result ≡ specs.id_value id }
+{
+    match id {
+        Id::Number(text) => return Value::Number(text),
+        Id::Text(text) => return Value::String(text),
+    }
+}
+
+#[total]
+fn null_or_id(id: Option<Id>) -> Value
+    ensures { result ≡ specs.id_or_null id }
+{
+    match id {
+        Some(id) => return id_value(id),
+        None => return Value::Null,
+    }
+}
+
+/// A request. `params` has to be an object with no repeated name, at any depth.
+#[total]
+pub fn encode_request(id: Id, method: &[u8], params: Option<Value>, limits: Limits) -> Result<Vec<u8>, Reason>
+    ensures { result ≡ specs.written limits (specs.request_value id method.now params) }
+{
+    let mut members = Vec::new();
+    members.push((owned(b"jsonrpc"), text_value(b"2.0")));
+    members.push((owned(b"id"), id_value(id)));
+    members.push((owned(b"method"), text_value(method)));
+    if let Some(params) = params {
+        members.push((owned(b"params"), params));
+    }
+    seal(Value::Object(members), limits)
+}
+
+#[total]
+pub fn encode_notification(method: &[u8], params: Option<Value>, limits: Limits) -> Result<Vec<u8>, Reason>
+    ensures { result ≡ specs.written limits (specs.notification_value method.now params) }
+{
+    let mut members = Vec::new();
+    members.push((owned(b"jsonrpc"), text_value(b"2.0")));
+    members.push((owned(b"method"), text_value(method)));
+    if let Some(params) = params {
+        members.push((owned(b"params"), params));
+    }
+    seal(Value::Object(members), limits)
+}
+
+/// A response with a result, which has to be an object.
+#[total]
+pub fn encode_response(id: Id, success: Value, limits: Limits) -> Result<Vec<u8>, Reason>
+    ensures { result ≡ specs.written limits (specs.response_value id success) }
+{
+    let mut members = Vec::new();
+    members.push((owned(b"jsonrpc"), text_value(b"2.0")));
+    members.push((owned(b"id"), id_value(id)));
+    members.push((owned(b"result"), success));
+    seal(Value::Object(members), limits)
+}
+
+/// An error response. `id` is `None` when the request's id could not be read, and is written as null.
+#[total]
+pub fn encode_failure(id: Option<Id>, code: i64, message: &[u8], detail: Option<Value>, limits: Limits) -> Result<Vec<u8>, Reason>
+    ensures {
+        (text : List ℕ) × (specs.parse_i64 text ≡ Some code)
+        × (result ≡ specs.written limits (specs.failure_value id text message.now detail))
+    }
+{
+    let mut error = Vec::new();
+    error.push((owned(b"code"), json::from_i64(code)));
+    error.push((owned(b"message"), text_value(message)));
+    if let Some(detail) = detail {
+        error.push((owned(b"data"), detail));
+    }
+    let mut members = Vec::new();
+    members.push((owned(b"jsonrpc"), text_value(b"2.0")));
+    members.push((owned(b"id"), null_or_id(id)));
+    members.push((owned(b"error"), Value::Object(error)));
+    seal(Value::Object(members), limits)
+}

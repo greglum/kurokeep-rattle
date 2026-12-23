@@ -1,0 +1,395 @@
+-- The skipper stops where the JSON parser stops, so the member search finds the bytes of the member
+-- that the parser read.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, refl, true, ℕ,
+    ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌++◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use lengths
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.json.specs.Rfc8259 use
+    JsonArray, JsonObject, JsonValue, is_ws, jcons, jnil, jobj, jocons, jonil, jstr, parse_literal,
+    parse_scalar, parse_string, skip_ws
+from Rattle.json.specs.Values use
+    parse_array_more_with, parse_array_with, parse_member_with, parse_object_more_with,
+    parse_object_with, parse_value_depth, prepend_mem, prepend_val
+from Rattle.json.specs.Keys use find_first, same_bytes
+from Rattle.json.specs.Lemmas.Lengths use parse_scalar_len_lt, parse_string_len_lt, skip_ws_len_le
+from Rattle.mcp.specs.Walk use
+    find_members, is_close, is_filler, is_open, member_at, scalar_length, value_end, walk
+from Rattle.mcp.specs.Lemmas.Skips use
+    after_comma, after_match, find_value, fuel_left, member_at_open, skip_ws_twice, value_end_open,
+    walk_close, walk_filler, walk_open, walk_scalar
+from Rattle.mcp.specs.Lemmas.Splits use drop_front, len_append, scalar_ends
+
+-- ---- One byte of the walk
+
+-- What follows the bracket that closes a container that is open `m + 1` deep.
+abbrev pub exit : ℕ → List ℕ → Option (List ℕ)
+exit zero rest = Some rest
+exit (suc m) rest = walk 0 (suc m) rest
+
+pub close : (m b : ℕ) (rest : List ℕ) → is_open b ≡ false → is_close b ≡ true
+    → walk 0 (suc m) (b ∷ rest) ≡ exit m rest
+close zero b rest opens closes = grind only (walk, exit, opens, closes)
+close (suc m) b rest opens closes =
+  let one : suc (suc m) - 1 ≡ suc m = omega in
+  let deeper : leb (suc (suc m)) 1 ≡ false = grind only leb in
+  walk_close (suc (suc m)) b rest opens closes deeper ∙ ap (λ (k : ℕ). walk 0 k rest) one
+
+pub opened : (n b : ℕ) (rest : List ℕ) → is_open b ≡ true → walk 0 (suc n) (b ∷ rest) ≡ walk 0 (suc (suc n)) rest
+opened n b rest opens =
+  let one : suc n + 1 ≡ suc (suc n) = omega in
+  walk_open (suc n) b rest opens ∙ ap (λ (k : ℕ). walk 0 k rest) one
+
+pub not_ws : (b k : ℕ) → is_ws k ≡ false → is_ws b ≡ true → (t : Bool) → eqb b k ≡ t → eqb b k ≡ false
+not_ws _ _ _ _ false e = e
+not_ws b k none space true e =
+  let same : b ≡ k = grind only e in
+  absurd (cc only (sym space, ap is_ws same, none))
+
+pub ws_filler : (depth b : ℕ) (rest : List ℕ) → is_ws b ≡ true → walk 0 depth (b ∷ rest) ≡ walk 0 depth rest
+ws_filler depth b rest ws =
+  let a : eqb b 0x5B ≡ false = not_ws b 0x5B refl ws (eqb b 0x5B) refl in
+  let c : eqb b 0x7B ≡ false = not_ws b 0x7B refl ws (eqb b 0x7B) refl in
+  let d : eqb b 0x5D ≡ false = not_ws b 0x5D refl ws (eqb b 0x5D) refl in
+  let e : eqb b 0x7D ≡ false = not_ws b 0x7D refl ws (eqb b 0x7D) refl in
+  let opens : is_open b ≡ false = ap (λ (t : Bool). t || eqb b 0x7B) a ∙ c in
+  let closes : is_close b ≡ false = ap (λ (t : Bool). t || eqb b 0x7D) d ∙ e in
+  let fills : is_filler b ≡ true = ap (λ (t : Bool). t || eqb b 0x2C || eqb b 0x3A) ws in
+  walk_filler depth b rest opens closes fills
+
+pub skip_walk : (depth : ℕ) (text : List ℕ) → walk 0 depth (skip_ws text) ≡ walk 0 depth text
+skip_walk _ [] = refl
+skip_walk depth (b ∷ rest) =
+  let ih = skip_walk depth rest in
+  go ih (is_ws b) refl
+  where
+    go : walk 0 depth (skip_ws rest) ≡ walk 0 depth rest → (w : Bool) → is_ws b ≡ w
+        → walk 0 depth (skip_ws (b ∷ rest)) ≡ walk 0 depth (b ∷ rest)
+    go ih true ws =
+      let same : skip_ws (b ∷ rest) ≡ skip_ws rest = grind only (skip_ws, ws) in
+      ap (walk 0 depth) same ∙ ih ∙ sym (ws_filler depth b rest ws)
+    go _ false other =
+      let same : skip_ws (b ∷ rest) ≡ b ∷ rest = grind only (skip_ws, other) in
+      ap (walk 0 depth) same
+
+pub nonempty_after_ws : (s rest : List ℕ) (b : ℕ) → skip_ws s ≡ b ∷ rest → suc (length rest) ≤ length s
+nonempty_after_ws s rest b e =
+  let short : length (b ∷ rest) ≤ length s = subst (λ t. length t ≤ length s) e (skip_ws_len_le s) in
+  grind only (lengths, short)
+
+-- ---- Scalars
+
+pub no_scalar : (b k : ℕ) (rest after : List ℕ) (value : JsonValue)
+    → parse_scalar (k ∷ rest) ≡ None → parse_scalar (b ∷ rest) ≡ Some (value, after)
+    → (t : Bool) → eqb b k ≡ t → eqb b k ≡ false
+no_scalar _ _ _ _ _ _ _ false e = e
+no_scalar b k rest after value none read true e =
+  let same : b ≡ k = grind only e in
+  absurd (cc only (sym read, ap (λ (c : ℕ). parse_scalar (c ∷ rest)) same, none))
+
+pub scalar_head : (b : ℕ) (rest after : List ℕ) (value : JsonValue)
+    → parse_scalar (b ∷ rest) ≡ Some (value, after)
+    → (is_open b ≡ false) × (is_close b ≡ false) × (is_filler b ≡ false)
+scalar_head b rest after value read =
+  let a : eqb b 0x5B ≡ false = no_scalar b 0x5B rest after value refl read (eqb b 0x5B) refl in
+  let c : eqb b 0x7B ≡ false = no_scalar b 0x7B rest after value refl read (eqb b 0x7B) refl in
+  let d : eqb b 0x5D ≡ false = no_scalar b 0x5D rest after value refl read (eqb b 0x5D) refl in
+  let e : eqb b 0x7D ≡ false = no_scalar b 0x7D rest after value refl read (eqb b 0x7D) refl in
+  let f : eqb b 0x20 ≡ false = no_scalar b 0x20 rest after value refl read (eqb b 0x20) refl in
+  let g : eqb b 0x09 ≡ false = no_scalar b 0x09 rest after value refl read (eqb b 0x09) refl in
+  let h : eqb b 0x0A ≡ false = no_scalar b 0x0A rest after value refl read (eqb b 0x0A) refl in
+  let i : eqb b 0x0D ≡ false = no_scalar b 0x0D rest after value refl read (eqb b 0x0D) refl in
+  let j : eqb b 0x2C ≡ false = no_scalar b 0x2C rest after value refl read (eqb b 0x2C) refl in
+  let k : eqb b 0x3A ≡ false = no_scalar b 0x3A rest after value refl read (eqb b 0x3A) refl in
+  let opens : is_open b ≡ false = ap (λ (t : Bool). t || eqb b 0x7B) a ∙ c in
+  let closes : is_close b ≡ false = ap (λ (t : Bool). t || eqb b 0x7D) d ∙ e in
+  let ws : is_ws b ≡ false = grind only (is_ws, f, g, h, i) in
+  let fills : is_filler b ≡ false = grind only (is_filler, ws, j, k) in
+  (opens, closes, fills)
+
+pub scalar_walk : (s : List ℕ) (v : JsonValue) (rest : List ℕ) → parse_scalar s ≡ Some (v, rest)
+    → (n : ℕ) → walk 0 (suc n) s ≡ walk 0 (suc n) rest
+scalar_walk [] v rest h n =
+  let shorter = parse_scalar_len_lt [] v rest h in
+  absurd (grind only (lengths, shorter))
+scalar_walk (b ∷ r) v rest h n =
+  let ends = scalar_ends (b ∷ r) v rest h in
+  parts ends.0 ends.1
+  where
+    parts : (front : List ℕ) → b ∷ r ≡ front ++ rest → walk 0 (suc n) (b ∷ r) ≡ walk 0 (suc n) rest
+    parts [] same =
+      let shorter = parse_scalar_len_lt (b ∷ r) v rest h in
+      let long : length (b ∷ r) ≡ length rest = ap length same in
+      absurd (omega (shorter, long))
+    parts (c ∷ front) same =
+      let tail : r ≡ front ++ rest = grind only same in
+      let dropped : drop (length front) r ≡ rest =
+          ap (drop (length front)) tail ∙ drop_front front rest in
+      let lens : length r ≡ length front + length rest = ap length tail ∙ len_append front rest in
+      let one : length (b ∷ r) ≡ suc (length r) = grind only lengths in
+      let taken : length (b ∷ r) - length rest ≡ suc (length front) = omega (one, lens) in
+      let long : scalar_length (b ∷ r) ≡ Some (suc (length front)) =
+          ap (λ (o : Option (JsonValue × List ℕ)).
+                elim o [ None ↦ None | Some read ↦ Some (length (b ∷ r) - length read.1) ]) h
+            ∙ ap Some taken in
+      let heads = scalar_head b r rest v h in
+      walk_scalar (suc n) b (length front) r heads.0 heads.1 heads.2 long ∙ ap (walk 0 (suc n)) dropped
+
+-- ---- Containers
+
+-- A value parser that the walk agrees with.
+abbrev pub Reads : (List ℕ → Option (JsonValue × List ℕ)) → Type 0
+Reads pv = (s : List ℕ) (v : JsonValue) (rest : List ℕ) → pv s ≡ Some (v, rest)
+    → (length rest ≤ length s) × ((n : ℕ) → walk 0 (suc n) s ≡ walk 0 (suc n) rest)
+
+pub val_prepended : (v : JsonValue) (r : Option (JsonArray × List ℕ)) (xs : JsonArray) (rest : List ℕ)
+    → prepend_val v r ≡ Some (xs, rest) → (tail : JsonArray) × (r ≡ Some (tail, rest))
+val_prepended _ None _ _ h = absurd (cc only h)
+val_prepended _ (Some pair) _ rest h =
+  let same : pair.1 ≡ rest = grind only (prepend_val, h) in
+  (pair.0, ap (λ x. Some (pair.0, x)) same)
+
+pub mem_prepended : (k : List ℕ) (v : JsonValue) (r : Option (JsonObject × List ℕ)) (ms : JsonObject)
+    (rest : List ℕ) → prepend_mem k v r ≡ Some (ms, rest)
+    → (tail : JsonObject) × (r ≡ Some (tail, rest)) × (ms ≡ jocons k v tail)
+mem_prepended _ _ None _ _ h = absurd (cc only h)
+mem_prepended k v (Some pair) ms rest h =
+  let same : pair.1 ≡ rest = grind only (prepend_mem, h) in
+  let members : ms ≡ jocons k v pair.0 = grind only (prepend_mem, h) in
+  (pair.0, ap (λ x. Some (pair.0, x)) same, members)
+
+-- A byte that closes: the end of an array or of an object.
+pub closed : (m b : ℕ) (s r rest : List ℕ) → is_open b ≡ false → is_close b ≡ true
+    → skip_ws s ≡ b ∷ r → r ≡ rest
+    → (length rest ≤ length s) × (walk 0 (suc m) s ≡ exit m rest)
+closed m b s r rest opens closes here same =
+  let room = nonempty_after_ws s r b here in
+  let lens : length r ≡ length rest = ap length same in
+  (omega (room, lens),
+    sym (skip_walk (suc m) s) ∙ ap (walk 0 (suc m)) here ∙ close m b r opens closes ∙ ap (exit m) same)
+
+-- A ',' between two items.
+pub comma_walk : (m b : ℕ) (s r : List ℕ) → skip_ws s ≡ b ∷ r → eqb b 0x2C ≡ true
+    → walk 0 (suc m) s ≡ walk 0 (suc m) r
+comma_walk m b s r here is =
+  let byte : b ≡ 0x2C = grind only is in
+  let opens : is_open b ≡ false = ap is_open byte in
+  let closes : is_close b ≡ false = ap is_close byte in
+  let fills : is_filler b ≡ true = ap is_filler byte in
+  sym (skip_walk (suc m) s) ∙ ap (walk 0 (suc m)) here ∙ walk_filler (suc m) b r opens closes fills
+
+pub array_more : (pv : List ℕ → Option (JsonValue × List ℕ)) → Reads pv → (fuel : ℕ) (s : List ℕ)
+    (xs : JsonArray) (rest : List ℕ) (m : ℕ) → parse_array_more_with pv fuel s ≡ Some (xs, rest)
+    → (length rest ≤ length s) × (walk 0 (suc m) s ≡ exit m rest)
+array_more pv reads zero _ _ _ _ h = absurd (cc only h)
+array_more pv reads (suc fuel) s xs rest m h =
+  let again : (s2 : List ℕ) (xs2 : JsonArray) → parse_array_more_with pv fuel s2 ≡ Some (xs2, rest)
+        → (length rest ≤ length s2) × (walk 0 (suc m) s2 ≡ exit m rest) =
+      λ s2 xs2 e. array_more pv reads fuel s2 xs2 rest m e in
+  head again (skip_ws s) refl
+  where
+    Again : Type 0
+    Again = (s2 : List ℕ) (xs2 : JsonArray) → parse_array_more_with pv fuel s2 ≡ Some (xs2, rest)
+        → (length rest ≤ length s2) × (walk 0 (suc m) s2 ≡ exit m rest)
+    Goal : Type 0
+    Goal = (length rest ≤ length s) × (walk 0 (suc m) s ≡ exit m rest)
+    item : Again → (b : ℕ) (r : List ℕ) → skip_ws s ≡ b ∷ r → eqb b 0x5D ≡ false → eqb b 0x2C ≡ true
+        → (o : Option (JsonValue × List ℕ)) → pv (skip_ws r) ≡ o → Goal
+    item _ b r e c k None p = absurd (grind only (parse_array_more_with, e, c, k, p, h))
+    item again b r e c k (Some pair) p =
+      let tail : prepend_val pair.0 (parse_array_more_with pv fuel pair.1) ≡ Some (xs, rest) =
+          grind only (parse_array_more_with, e, c, k, p, h) in
+      let next = val_prepended pair.0 (parse_array_more_with pv fuel pair.1) xs rest tail in
+      let value = reads (skip_ws r) pair.0 pair.1 p in
+      let more = again pair.1 next.0 next.1 in
+      let room = nonempty_after_ws s r b e in
+      (omega (more.0, value.0, skip_ws_len_le r, room),
+        comma_walk m b s r e k ∙ sym (skip_walk (suc m) r) ∙ value.1 m ∙ more.1)
+    comma : Again → (b : ℕ) (r : List ℕ) → skip_ws s ≡ b ∷ r → eqb b 0x5D ≡ false
+        → (k : Bool) → eqb b 0x2C ≡ k → Goal
+    comma _ b r e c false k = absurd (grind only (parse_array_more_with, e, c, k, h))
+    comma again b r e c true k = item again b r e c k (pv (skip_ws r)) refl
+    closing : Again → (b : ℕ) (r : List ℕ) → skip_ws s ≡ b ∷ r → (c : Bool) → eqb b 0x5D ≡ c → Goal
+    closing _ b r e true c =
+      let same : r ≡ rest = grind only (parse_array_more_with, e, c, h) in
+      let byte : b ≡ 0x5D = grind only c in
+      closed m b s r rest (ap is_open byte) (ap is_close byte) e same
+    closing again b r e false c = comma again b r e c (eqb b 0x2C) refl
+    head : Again → (t : List ℕ) → skip_ws s ≡ t → Goal
+    head _ [] e = absurd (grind only (parse_array_more_with, e, h))
+    head again (b ∷ r) e = closing again b r e (eqb b 0x5D) refl
+
+pub array_with : (pv : List ℕ → Option (JsonValue × List ℕ)) → Reads pv → (s : List ℕ) (xs : JsonArray)
+    (rest : List ℕ) (m : ℕ) → parse_array_with pv s ≡ Some (xs, rest)
+    → (length rest ≤ length s) × (walk 0 (suc m) s ≡ exit m rest)
+array_with pv reads s xs rest m h = head (skip_ws s) refl
+  where
+    Goal : Type 0
+    Goal = (length rest ≤ length s) × (walk 0 (suc m) s ≡ exit m rest)
+    item : (b : ℕ) (r : List ℕ) → skip_ws s ≡ b ∷ r → eqb b 0x5D ≡ false
+        → (o : Option (JsonValue × List ℕ)) → pv (b ∷ r) ≡ o → Goal
+    item b r e c None p = absurd (grind only (parse_array_with, e, c, p, h))
+    item b r e c (Some pair) p =
+      let tail : prepend_val pair.0 (parse_array_more_with pv (length pair.1) pair.1) ≡ Some (xs, rest) =
+          grind only (parse_array_with, e, c, p, h) in
+      let next = val_prepended pair.0 (parse_array_more_with pv (length pair.1) pair.1) xs rest tail in
+      let value = reads (b ∷ r) pair.0 pair.1 p in
+      let more = array_more pv reads (length pair.1) pair.1 next.0 rest m next.1 in
+      let room : length (b ∷ r) ≤ length s = subst (λ t. length t ≤ length s) e (skip_ws_len_le s) in
+      (omega (more.0, value.0, room),
+        sym (skip_walk (suc m) s) ∙ ap (walk 0 (suc m)) e ∙ value.1 m ∙ more.1)
+    closing : (b : ℕ) (r : List ℕ) → skip_ws s ≡ b ∷ r → (c : Bool) → eqb b 0x5D ≡ c → Goal
+    closing b r e true c =
+      let same : r ≡ rest = grind only (parse_array_with, e, c, h) in
+      let byte : b ≡ 0x5D = grind only c in
+      closed m b s r rest (ap is_open byte) (ap is_close byte) e same
+    closing b r e false c = item b r e c (pv (b ∷ r)) refl
+    head : (t : List ℕ) → skip_ws s ≡ t → Goal
+    head [] e = absurd (grind only (parse_array_with, e, h))
+    head (b ∷ r) e = closing b r e (eqb b 0x5D) refl
+
+-- ---- Members
+
+-- What the parser read for one member.
+abbrev pub Member : (List ℕ → Option (JsonValue × List ℕ)) → List ℕ → List ℕ → JsonValue → List ℕ → Type 0
+Member pv s key v rest = (after : List ℕ) × (tail : List ℕ)
+    × (parse_string (skip_ws s) ≡ Some (key, after))
+    × (skip_ws after ≡ 0x3A ∷ tail)
+    × (pv (skip_ws tail) ≡ Some (v, rest))
+
+pub member_parts : (pv : List ℕ → Option (JsonValue × List ℕ)) (s key : List ℕ) (v : JsonValue)
+    (rest : List ℕ) → parse_member_with pv s ≡ Some ((key, v), rest) → Member pv s key v rest
+member_parts pv s key v rest h = name (parse_string (skip_ws s)) refl
+  where
+    value : (k after : List ℕ) → parse_string (skip_ws s) ≡ Some (k, after)
+        → (c : ℕ) (tail : List ℕ) → skip_ws after ≡ c ∷ tail → eqb c 0x3A ≡ true
+        → (o : Option (JsonValue × List ℕ)) → pv (skip_ws tail) ≡ o → Member pv s key v rest
+    value k after p c tail e is None q = absurd (grind only (parse_member_with, p, e, is, q, h))
+    value k after p c tail e is (Some vp) q =
+      let names : k ≡ key = grind only (parse_member_with, p, e, is, q, h) in
+      let values : vp.0 ≡ v = grind only (parse_member_with, p, e, is, q, h) in
+      let ends : vp.1 ≡ rest = grind only (parse_member_with, p, e, is, q, h) in
+      let colons : c ≡ 0x3A = grind only is in
+      (after, tail,
+        subst (λ n. parse_string (skip_ws s) ≡ Some (n, after)) names p,
+        e ∙ ap (λ (d : ℕ). d ∷ tail) colons,
+        q ∙ ap (λ x. Some x) (λ i. (values i, ends i)))
+    byte : (k after : List ℕ) → parse_string (skip_ws s) ≡ Some (k, after)
+        → (c : ℕ) (tail : List ℕ) → skip_ws after ≡ c ∷ tail → (b : Bool) → eqb c 0x3A ≡ b
+        → Member pv s key v rest
+    byte k after p c tail e false other = absurd (grind only (parse_member_with, p, e, other, h))
+    byte k after p c tail e true is = value k after p c tail e is (pv (skip_ws tail)) refl
+    colon : (k after : List ℕ) → parse_string (skip_ws s) ≡ Some (k, after)
+        → (t : List ℕ) → skip_ws after ≡ t → Member pv s key v rest
+    colon k after p [] e = absurd (grind only (parse_member_with, p, e, h))
+    colon k after p (c ∷ tail) e = byte k after p c tail e (eqb c 0x3A) refl
+    name : (o : Option (List ℕ × List ℕ)) → parse_string (skip_ws s) ≡ o → Member pv s key v rest
+    name None p = absurd (grind only (parse_member_with, p, h))
+    name (Some kp) p = colon kp.0 kp.1 p (skip_ws kp.1) refl
+
+pub name_scalar : (s name after : List ℕ) → parse_string s ≡ Some (name, after)
+    → parse_scalar s ≡ Some (jstr name, after)
+name_scalar [] _ _ h = absurd (cc only h)
+name_scalar (b ∷ r) name after h = go (eqb b 0x22) refl
+  where
+    go : (q : Bool) → eqb b 0x22 ≡ q → parse_scalar (b ∷ r) ≡ Some (jstr name, after)
+    go false other = absurd (grind only (parse_string, other, h))
+    go true is =
+      let byte : b ≡ 0x22 = grind only is in
+      let no_literal : parse_literal (b ∷ r) ≡ None = ap (λ (c : ℕ). parse_literal (c ∷ r)) byte in
+      grind only (parse_scalar, no_literal, h)
+
+pub member_walk : (pv : List ℕ → Option (JsonValue × List ℕ)) → Reads pv → (s key : List ℕ)
+    (v : JsonValue) (rest : List ℕ) → parse_member_with pv s ≡ Some ((key, v), rest)
+    → (length rest < length s) × ((n : ℕ) → walk 0 (suc n) s ≡ walk 0 (suc n) rest)
+member_walk pv reads s key v rest h =
+  let parts = member_parts pv s key v rest h in
+  let after = parts.0 in
+  let tail = parts.1 in
+  let named = parts.2 in
+  let colon = parts.3 in
+  let valued = parts.4 in
+  let value = reads (skip_ws tail) v rest valued in
+  let room = nonempty_after_ws after tail 0x3A colon in
+  let shorter = parse_string_len_lt (skip_ws s) key after named in
+  let strict : length rest < length s =
+      omega (value.0, skip_ws_len_le tail, room, shorter, skip_ws_len_le s) in
+  (strict,
+    λ n. sym (skip_walk (suc n) s)
+      ∙ scalar_walk (skip_ws s) (jstr key) after (name_scalar (skip_ws s) key after named) n
+      ∙ sym (skip_walk (suc n) after)
+      ∙ ap (walk 0 (suc n)) colon
+      ∙ walk_filler (suc n) 0x3A tail refl refl refl
+      ∙ sym (skip_walk (suc n) tail)
+      ∙ value.1 n)
+
+pub object_more : (pv : List ℕ → Option (JsonValue × List ℕ)) → Reads pv → (fuel : ℕ) (s : List ℕ)
+    (ms : JsonObject) (rest : List ℕ) (m : ℕ) → parse_object_more_with pv fuel s ≡ Some (ms, rest)
+    → (length rest ≤ length s) × (walk 0 (suc m) s ≡ exit m rest)
+object_more pv reads zero _ _ _ _ h = absurd (cc only h)
+object_more pv reads (suc fuel) s ms rest m h =
+  let again : (s2 : List ℕ) (ms2 : JsonObject) → parse_object_more_with pv fuel s2 ≡ Some (ms2, rest)
+        → (length rest ≤ length s2) × (walk 0 (suc m) s2 ≡ exit m rest) =
+      λ s2 ms2 e. object_more pv reads fuel s2 ms2 rest m e in
+  head again (skip_ws s) refl
+  where
+    Again : Type 0
+    Again = (s2 : List ℕ) (ms2 : JsonObject) → parse_object_more_with pv fuel s2 ≡ Some (ms2, rest)
+        → (length rest ≤ length s2) × (walk 0 (suc m) s2 ≡ exit m rest)
+    Goal : Type 0
+    Goal = (length rest ≤ length s) × (walk 0 (suc m) s ≡ exit m rest)
+    item : Again → (b : ℕ) (r : List ℕ) → skip_ws s ≡ b ∷ r → eqb b 0x7D ≡ false → eqb b 0x2C ≡ true
+        → (o : Option ((List ℕ × JsonValue) × List ℕ)) → parse_member_with pv r ≡ o → Goal
+    item _ b r e c k None p = absurd (grind only (parse_object_more_with, e, c, k, p, h))
+    item again b r e c k (Some mp) p =
+      let tail : prepend_mem mp.0.0 mp.0.1 (parse_object_more_with pv fuel mp.1) ≡ Some (ms, rest) =
+          grind only (parse_object_more_with, e, c, k, p, h) in
+      let next = mem_prepended mp.0.0 mp.0.1 (parse_object_more_with pv fuel mp.1) ms rest tail in
+      let member = member_walk pv reads r mp.0.0 mp.0.1 mp.1 p in
+      let more = again mp.1 next.0 next.1 in
+      let room = nonempty_after_ws s r b e in
+      (omega (more.0, member.0, room), comma_walk m b s r e k ∙ member.1 m ∙ more.1)
+    comma : Again → (b : ℕ) (r : List ℕ) → skip_ws s ≡ b ∷ r → eqb b 0x7D ≡ false
+        → (k : Bool) → eqb b 0x2C ≡ k → Goal
+    comma _ b r e c false k = absurd (grind only (parse_object_more_with, e, c, k, h))
+    comma again b r e c true k = item again b r e c k (parse_member_with pv r) refl
+    closing : Again → (b : ℕ) (r : List ℕ) → skip_ws s ≡ b ∷ r → (c : Bool) → eqb b 0x7D ≡ c → Goal
+    closing _ b r e true c =
+      let same : r ≡ rest = grind only (parse_object_more_with, e, c, h) in
+      let byte : b ≡ 0x7D = grind only c in
+      closed m b s r rest (ap is_open byte) (ap is_close byte) e same
+    closing again b r e false c = comma again b r e c (eqb b 0x2C) refl
+    head : Again → (t : List ℕ) → skip_ws s ≡ t → Goal
+    head _ [] e = absurd (grind only (parse_object_more_with, e, h))
+    head again (b ∷ r) e = closing again b r e (eqb b 0x7D) refl
+
+pub object_with : (pv : List ℕ → Option (JsonValue × List ℕ)) → Reads pv → (s : List ℕ) (ms : JsonObject)
+    (rest : List ℕ) (m : ℕ) → parse_object_with pv s ≡ Some (ms, rest)
+    → (length rest ≤ length s) × (walk 0 (suc m) s ≡ exit m rest)
+object_with pv reads s ms rest m h = head (skip_ws s) refl
+  where
+    Goal : Type 0
+    Goal = (length rest ≤ length s) × (walk 0 (suc m) s ≡ exit m rest)
+    item : (b : ℕ) (r : List ℕ) → skip_ws s ≡ b ∷ r → eqb b 0x7D ≡ false
+        → (o : Option ((List ℕ × JsonValue) × List ℕ)) → parse_member_with pv (b ∷ r) ≡ o → Goal
+    item b r e c None p = absurd (grind only (parse_object_with, e, c, p, h))
+    item b r e c (Some mp) p =
+      let tail : prepend_mem mp.0.0 mp.0.1 (parse_object_more_with pv (length mp.1) mp.1) ≡ Some (ms, rest) =
+          grind only (parse_object_with, e, c, p, h) in
+      let next = mem_prepended mp.0.0 mp.0.1 (parse_object_more_with pv (length mp.1) mp.1) ms rest tail in
+      let member = member_walk pv reads (b ∷ r) mp.0.0 mp.0.1 mp.1 p in
+      let more = object_more pv reads (length mp.1) mp.1 next.0 rest m next.1 in
+      let room : length (b ∷ r) ≤ length s = subst (λ t. length t ≤ length s) e (skip_ws_len_le s) in
+      (omega (more.0, member.0, room),
+        sym (skip_walk (suc m) s) ∙ ap (walk 0 (suc m)) e ∙ member.1 m ∙ more.1)
+    closing : (b : ℕ) (r : List ℕ) → skip_ws s ≡ b ∷ r → (c : Bool) → eqb b 0x7D ≡ c → Goal
+    closing b r e true c =
+      let same : r ≡ rest = grind only (parse_object_with, e, c, h) in
+      let byte : b ≡ 0x7D = grind only c in
+      closed m b s r rest (ap is_open byte) (ap is_close byte) e same
+    closing b r e false c = item b r e c (parse_member_with pv (b ∷ r)) refl
+    head : (t : List ℕ) → skip_ws s ≡ t → Goal
+    head [] e = absurd (grind only (parse_object_with, e, h))
+    head (b ∷ r) e = closing b r e (eqb b 0x7D) refl

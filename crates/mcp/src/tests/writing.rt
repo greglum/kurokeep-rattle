@@ -1,0 +1,96 @@
+//! Writing messages. The expected bytes are written out by hand: the members in the order jsonrpc, id,
+//! method, params, result or error, with no white space.
+
+use super::*;
+
+fn number(text: &[u8]) -> Id {
+    Id::Number(text.to_vec())
+}
+
+fn text_id(text: &[u8]) -> Id {
+    Id::Text(text.to_vec())
+}
+
+fn empty() -> json::Value {
+    json::Value::Object(Vec::new())
+}
+
+fn written(result: Result<Vec<u8>, Reason>, expected: &[u8]) -> bool {
+    match result {
+        Ok(bytes) => equal(&bytes, expected),
+        Err(_) => false,
+    }
+}
+
+fn not_written(result: Result<Vec<u8>, Reason>) -> Option<Reason> {
+    match result {
+        Ok(_) => None,
+        Err(e) => Some(e),
+    }
+}
+
+#[test]
+fn the_four_writers() {
+    assert!(written(
+        encode_request(number(b"1"), b"ping", None, DEFAULT_LIMITS),
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+    ));
+    assert!(written(
+        encode_request(text_id(b"1"), b"tools/list", Some(empty()), DEFAULT_LIMITS),
+        b"{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"method\":\"tools/list\",\"params\":{}}"
+    ));
+    assert!(written(
+        encode_notification(b"notifications/initialized", None, DEFAULT_LIMITS),
+        b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+    ));
+    assert!(written(
+        encode_response(number(b"-7"), empty(), DEFAULT_LIMITS),
+        b"{\"jsonrpc\":\"2.0\",\"id\":-7,\"result\":{}}"
+    ));
+    assert!(written(
+        encode_failure(None, -32700, b"Parse error", None, DEFAULT_LIMITS),
+        b"{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}"
+    ));
+    assert!(written(
+        encode_failure(Some(text_id(b"a\"b")), 5, b"m", Some(empty()), DEFAULT_LIMITS),
+        b"{\"jsonrpc\":\"2.0\",\"id\":\"a\\\"b\",\"error\":{\"code\":5,\"message\":\"m\",\"data\":{}}}"
+    ));
+}
+
+#[test]
+fn what_is_not_written() {
+    assert!(not_written(encode_request(number(b"1.5"), b"ping", None, DEFAULT_LIMITS)) == Some(Reason::BadId));
+    assert!(not_written(encode_request(number(b"01"), b"ping", None, DEFAULT_LIMITS)) == Some(Reason::Unwritable));
+    assert!(not_written(encode_request(text_id(b"\xff"), b"ping", None, DEFAULT_LIMITS)) == Some(Reason::Unwritable));
+    assert!(not_written(encode_response(number(b"1"), json::Value::Null, DEFAULT_LIMITS)) == Some(Reason::BadResult));
+    assert!(not_written(encode_notification(b"a", Some(json::Value::Null), DEFAULT_LIMITS)) == Some(Reason::BadParams));
+    let small = Limits { max_message: 20, max_depth: 64, max_id: 8, max_method: 8 };
+    assert!(not_written(encode_notification(b"ping", None, small)) == Some(Reason::TooLarge));
+    let shallow = Limits { max_message: 100, max_depth: 1, max_id: 8, max_method: 8 };
+    assert!(not_written(encode_response(number(b"1"), empty(), shallow)) == Some(Reason::TooDeep));
+}
+
+#[test]
+fn a_written_id_comes_back() {
+    let Ok(bytes) = encode_response(text_id(b"12"), empty(), DEFAULT_LIMITS) else { panic!() };
+    match &message(&bytes).kind {
+        Kind::Response(id) => assert!(is_text(id, b"12")),
+        _ => panic!(),
+    }
+    let Ok(bytes) = encode_response(number(b"12"), empty(), DEFAULT_LIMITS) else { panic!() };
+    match &message(&bytes).kind {
+        Kind::Response(id) => assert!(is_number(id, b"12")),
+        _ => panic!(),
+    }
+}
+
+// JSON-RPC, section 5.1.
+#[test]
+fn error_codes() {
+    assert!(code(Reason::NotJson) == -32700);
+    assert!(code(Reason::Batch) == -32600);
+    assert!(code(Reason::BadParams) == -32602);
+    assert!(code(Reason::Unwritable) == -32603);
+    assert!(fault_code(Fault::UnknownMethod) == -32601);
+    assert!(echoes_id(Reason::BadVersion) && !echoes_id(Reason::NullId));
+}

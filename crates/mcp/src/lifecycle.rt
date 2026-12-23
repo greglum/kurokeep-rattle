@@ -1,0 +1,244 @@
+//! Method names, protocol versions and the lifecycle of both sides.
+
+use crate::span::same;
+use crate::{ClientState, Fault, Kind, Message, Method, Params, ServerState, Verdict, Version};
+
+/// The method that a name stands for.
+#[total]
+pub fn route(name: &[u8]) -> Method
+    ensures { result ≡ specs.route name.now }
+{
+    if same(name, b"initialize") {
+        return Method::Initialize;
+    }
+    if same(name, b"ping") {
+        return Method::Ping;
+    }
+    if same(name, b"tools/list") {
+        return Method::ToolsList;
+    }
+    if same(name, b"tools/call") {
+        return Method::ToolsCall;
+    }
+    if same(name, b"notifications/initialized") {
+        return Method::Initialized;
+    }
+    if same(name, b"notifications/cancelled") {
+        return Method::Cancelled;
+    }
+    if same(name, b"notifications/progress") {
+        return Method::Progress;
+    }
+    if same(name, b"notifications/tools/list_changed") {
+        return Method::ToolsListChanged;
+    }
+    Method::Unknown
+}
+
+#[total]
+fn server_request(state: ServerState, method: Method, readable: bool) -> (ServerState, Verdict)
+    ensures { result ≡ specs.server_request state method readable }
+{
+    match method {
+        Method::Ping => return (state, Verdict::Serve),
+        Method::Initialize => match state {
+            ServerState::New => {
+                if readable {
+                    return (ServerState::Answered, Verdict::Serve);
+                }
+                return (ServerState::New, Verdict::Refuse(Fault::InvalidParams));
+            }
+            _ => return (state, Verdict::Refuse(Fault::Reinitialized)),
+        },
+        Method::ToolsList => match state {
+            ServerState::Ready => return (state, Verdict::Serve),
+            _ => return (state, Verdict::Refuse(Fault::NotInitialized)),
+        },
+        Method::ToolsCall => match state {
+            ServerState::Ready => {
+                if readable {
+                    return (state, Verdict::Serve);
+                }
+                return (state, Verdict::Refuse(Fault::InvalidParams));
+            }
+            _ => return (state, Verdict::Refuse(Fault::NotInitialized)),
+        },
+        _ => return (state, Verdict::Refuse(Fault::UnknownMethod)),
+    }
+}
+
+#[total]
+fn server_notification(state: ServerState, method: Method) -> (ServerState, Verdict)
+    ensures { result ≡ specs.server_notification state method }
+{
+    match method {
+        Method::Initialized => match state {
+            ServerState::Answered => return (ServerState::Ready, Verdict::Ignore),
+            _ => return (state, Verdict::Ignore),
+        },
+        Method::Cancelled => match state {
+            ServerState::Ready => return (state, Verdict::Serve),
+            _ => return (state, Verdict::Ignore),
+        },
+        Method::Progress => match state {
+            ServerState::Ready => return (state, Verdict::Serve),
+            _ => return (state, Verdict::Ignore),
+        },
+        _ => return (state, Verdict::Ignore),
+    }
+}
+
+/// What a server does with a message from the client, and the state after it. A response changes
+/// nothing here: match its id with `complete`.
+#[total]
+pub fn serve(state: ServerState, message: &Message) -> (ServerState, Verdict)
+    ensures { result ≡ specs.serve state message.now }
+{
+    match &message.kind {
+        Kind::Request(_, method) => match &message.params {
+            Params::Invalid => return server_request(state, route(method), false),
+            _ => return server_request(state, route(method), true),
+        },
+        Kind::Notification(method) => return server_notification(state, route(method)),
+        _ => return (state, Verdict::Ignore),
+    }
+}
+
+/// Whether a client may send this method now, and the state after it.
+#[total]
+pub fn client_send(state: ClientState, method: Method) -> (ClientState, bool)
+    ensures { result ≡ (specs.after_send state method, specs.may_send state method) }
+{
+    match state {
+        ClientState::Idle => match method {
+            Method::Initialize => return (ClientState::Waiting, true),
+            Method::Ping => return (state, true),
+            _ => return (state, false),
+        },
+        ClientState::Waiting => match method {
+            Method::Ping => return (state, true),
+            _ => return (state, false),
+        },
+        ClientState::Accepted => match method {
+            Method::Initialized => return (ClientState::Open, true),
+            Method::Ping => return (state, true),
+            _ => return (state, false),
+        },
+        ClientState::Open => match method {
+            Method::Ping => return (state, true),
+            Method::ToolsList => return (state, true),
+            Method::ToolsCall => return (state, true),
+            Method::Cancelled => return (state, true),
+            Method::Progress => return (state, true),
+            _ => return (state, false),
+        },
+        ClientState::Closed => return (state, false),
+    }
+}
+
+#[total]
+fn is_usable(answered: Option<&[u8]>) -> bool
+    ensures { result ≡ specs.usable (specs.slice_of answered) }
+{
+    let Some(version) = answered else { return false };
+    client_version(version).is_some()
+}
+
+/// The answer to `initialize`: the "protocolVersion" of the result, or `None` for an error response
+/// or a result that does not read. The flag says to send `notifications/initialized` now: the state
+/// is `Accepted` until `client_send` allows it. In the state `Closed`, disconnect.
+#[total]
+pub fn client_answer(state: ClientState, answered: Option<&[u8]>) -> (ClientState, bool)
+    ensures { result ≡ specs.client_answered state (specs.usable (specs.slice_of answered)) }
+{
+    let usable = is_usable(answered);
+    match state {
+        ClientState::Waiting => {
+            if usable {
+                return (ClientState::Accepted, true);
+            }
+            return (ClientState::Closed, false);
+        }
+        _ => return (state, false),
+    }
+}
+
+#[total]
+fn ping_only(method: Method) -> Verdict
+    ensures { result ≡ specs.ping_only method }
+{
+    match method {
+        Method::Ping => Verdict::Serve,
+        _ => Verdict::Refuse(Fault::UnknownMethod),
+    }
+}
+
+#[total]
+fn client_notification(state: ClientState, method: Method) -> Verdict
+    ensures { result ≡ specs.client_notification state method }
+{
+    match state {
+        ClientState::Open => match method {
+            Method::Cancelled => return Verdict::Serve,
+            Method::Progress => return Verdict::Serve,
+            Method::ToolsListChanged => return Verdict::Serve,
+            _ => return Verdict::Ignore,
+        },
+        _ => return Verdict::Ignore,
+    }
+}
+
+/// What a client does with a request or a notification from the upstream. It changes no state.
+#[total]
+pub fn client_receive(state: ClientState, is_request: bool, method: Method) -> Verdict
+    ensures {
+        result ≡ cond is_request (specs.client_request state method) (specs.client_notification state method)
+    }
+{
+    if is_request {
+        match state {
+            ClientState::Closed => return Verdict::Ignore,
+            _ => return ping_only(method),
+        }
+    }
+    client_notification(state, method)
+}
+
+/// The text of a version, as "protocolVersion" carries it.
+#[total]
+pub fn version_text(version: Version) -> Vec<u8>
+    ensures { result ≡ specs.version_bytes version }
+{
+    match version {
+        Version::V20250618 => return crate::classify::owned(b"2025-06-18"),
+        Version::V20250326 => return crate::classify::owned(b"2025-03-26"),
+    }
+}
+
+/// The version a server answers: the one asked for if it has it, and else its latest.
+#[total]
+pub fn server_version(requested: &[u8]) -> Version
+    ensures { specs.version_bytes result ≡ specs.choose specs.supported requested.now }
+{
+    if same(b"2025-06-18", requested) {
+        return Version::V20250618;
+    }
+    if same(b"2025-03-26", requested) {
+        return Version::V20250326;
+    }
+    Version::V20250618
+}
+
+/// The version a server answered, if a client has it.
+#[total]
+pub fn client_version(answered: &[u8]) -> Option<Version>
+    ensures { specs.version_bytes_of result ≡ specs.accept specs.supported answered.now }
+{
+    if same(b"2025-06-18", answered) {
+        return Some(Version::V20250618);
+    }
+    if same(b"2025-03-26", answered) {
+        return Some(Version::V20250326);
+    }
+    None
+}

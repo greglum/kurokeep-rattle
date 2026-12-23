@@ -1,0 +1,216 @@
+-- One decoded JSON value is exactly one kind of message, or is refused for one reason.
+-- JSON-RPC 2.0, sections 4 and 5, and the Model Context Protocol, "Base protocol".
+
+from Rattle.json.specs.Rfc8259 use
+    JsonArray, JsonObject, JsonValue, get, is_valid_number, jarr, jbool, jnull, jnum, jobj, jstr, parse_i64
+from Rattle.json.specs.Keys use object_has_duplicate_keys, same_bytes
+from Rattle.mcp.specs.Names use
+    code-text, error-text, id-text, jsonrpc-text, message-text, method-text, params-text, result-text, two-text
+from Rattle.mcp.types use
+    BadError, BadId, BadMethod, BadParams, BadResult, BadVersion, Batch, BothResultAndError, DuplicateMember,
+    Failure, Fault, Id, IdTooLong, InvalidParams, Kind, Limits, MethodTooLong, MissingId, MixedKinds, NoKind,
+    NotInitialized, NotJson, NotObject, Notification, NullId, Number, Reason, Reinitialized, Request, Response,
+    Text, TooDeep, TooLarge, UnknownMethod, Unwritable
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, length, ltb, not, pos, true, ℕ, ℤ,
+    ◌&&◌, ◌-ℤ◌, ◌||◌, ◌∷◌
+
+-- One step after another: the first refusal is the answer.
+abbrev pub and_then : {A B : Type 0} → Result A Reason → (A → Result B Reason) → Result B Reason
+and_then (Err e) _ = Err e
+and_then (Ok a) next = next a
+
+abbrev pub string_of : Option JsonValue → Option (List ℕ)
+string_of None = None
+string_of (Some (jstr text)) = Some text
+string_of (Some jnull) = None
+string_of (Some (jbool _)) = None
+string_of (Some (jnum _)) = None
+string_of (Some (jarr _)) = None
+string_of (Some (jobj _)) = None
+
+abbrev pub is_object : JsonValue → Bool
+is_object (jobj _) = true
+is_object jnull = false
+is_object (jbool _) = false
+is_object (jnum _) = false
+is_object (jstr _) = false
+is_object (jarr _) = false
+
+abbrev pub is_null : JsonValue → Bool
+is_null jnull = true
+is_null (jobj _) = false
+is_null (jbool _) = false
+is_null (jnum _) = false
+is_null (jstr _) = false
+is_null (jarr _) = false
+
+abbrev pub present : Option JsonValue → Bool
+present None = false
+present (Some _) = true
+
+-- ---- Error codes (JSON-RPC 2.0, section 5.1)
+
+abbrev pub parse_error : ℤ
+parse_error = pos 0 -ℤ pos 32700
+
+abbrev pub invalid_request : ℤ
+invalid_request = pos 0 -ℤ pos 32600
+
+abbrev pub method_not_found : ℤ
+method_not_found = pos 0 -ℤ pos 32601
+
+abbrev pub invalid_params : ℤ
+invalid_params = pos 0 -ℤ pos 32602
+
+abbrev pub internal_error : ℤ
+internal_error = pos 0 -ℤ pos 32603
+
+abbrev pub reason_code : Reason → ℤ
+reason_code NotJson = parse_error
+reason_code BadParams = invalid_params
+reason_code Unwritable = internal_error
+reason_code TooLarge = invalid_request
+reason_code TooDeep = invalid_request
+reason_code DuplicateMember = invalid_request
+reason_code Batch = invalid_request
+reason_code NotObject = invalid_request
+reason_code BadVersion = invalid_request
+reason_code MixedKinds = invalid_request
+reason_code BadMethod = invalid_request
+reason_code MethodTooLong = invalid_request
+reason_code NullId = invalid_request
+reason_code BadId = invalid_request
+reason_code IdTooLong = invalid_request
+reason_code NoKind = invalid_request
+reason_code BothResultAndError = invalid_request
+reason_code MissingId = invalid_request
+reason_code BadResult = invalid_request
+reason_code BadError = invalid_request
+
+abbrev pub fault_code : Fault → ℤ
+fault_code NotInitialized = invalid_request
+fault_code Reinitialized = invalid_request
+fault_code UnknownMethod = method_not_found
+fault_code InvalidParams = invalid_params
+
+-- ---- Ids
+
+-- A fraction or an exponent: '.', 'e' or 'E'.
+abbrev pub has_fraction : List ℕ → Bool
+has_fraction [] = false
+has_fraction (b ∷ rest) = eqb b 0x2E || eqb b 0x65 || eqb b 0x45 || has_fraction rest
+
+-- An integer: a JSON number (RFC 8259, section 6) written without fraction and exponent.
+abbrev pub is_integer_text : List ℕ → Bool
+is_integer_text text = is_valid_number text && not (has_fraction text)
+
+abbrev pub bounded : ℕ → List ℕ → (List ℕ → Id) → Result Id Reason
+bounded max text make = cond (ltb max (length text)) (Err IdTooLong) (Ok (make text))
+
+-- The id of a request: a string, or an integer. Never null.
+abbrev pub request_id : Limits → JsonValue → Result Id Reason
+request_id limits (jstr text) = bounded limits.max_id text Text
+request_id limits (jnum text) = cond (is_integer_text text) (bounded limits.max_id text Number) (Err BadId)
+request_id _ jnull = Err NullId
+request_id _ (jbool _) = Err BadId
+request_id _ (jarr _) = Err BadId
+request_id _ (jobj _) = Err BadId
+
+abbrev pub some_id : Result Id Reason → Result (Option Id) Reason
+some_id (Err e) = Err e
+some_id (Ok id) = Ok (Some id)
+
+-- ---- A message with a "method": a request or a notification
+
+abbrev pub method_name : Limits → Option (List ℕ) → Result (List ℕ) Reason
+method_name _ None = Err BadMethod
+method_name limits (Some name) = cond (ltb limits.max_method (length name)) (Err MethodTooLong) (Ok name)
+
+-- No "id" member makes a notification.
+abbrev pub optional_id : Limits → Option JsonValue → Result (Option Id) Reason
+optional_id _ None = Ok None
+optional_id limits (Some value) = some_id (request_id limits value)
+
+-- "params" may be left out. If it is there, it is an object.
+abbrev pub params_fit : Option JsonValue → Bool
+params_fit None = true
+params_fit (Some value) = is_object value
+
+abbrev pub called : List ℕ → Option Id → Kind
+called method None = Notification method
+called method (Some id) = Request id method
+
+abbrev pub call : Limits → JsonValue → Option JsonValue → Option JsonValue → Result Kind Reason
+call limits method id params =
+  and_then (method_name limits (string_of (Some method))) (λ name.
+    and_then (optional_id limits id) (λ found.
+      cond (params_fit params) (Ok (called name found)) (Err BadParams)))
+
+-- ---- A message without "method": a response
+
+abbrev pub needed_id : Limits → Option JsonValue → Result Id Reason
+needed_id _ None = Err MissingId
+needed_id limits (Some value) = request_id limits value
+
+-- An error response may have the id null: the request's id could not be read.
+abbrev pub error_id : Limits → Option JsonValue → Result (Option Id) Reason
+error_id _ None = Err MissingId
+error_id limits (Some value) = cond (is_null value) (Ok None) (some_id (request_id limits value))
+
+-- An error code: a number written as an integer that fits in 64 bits.
+abbrev pub code_of : Option JsonValue → Option ℤ
+code_of None = None
+code_of (Some (jnum text)) = parse_i64 text
+code_of (Some jnull) = None
+code_of (Some (jbool _)) = None
+code_of (Some (jstr _)) = None
+code_of (Some (jarr _)) = None
+code_of (Some (jobj _)) = None
+
+abbrev pub failure : Option Id → Option ℤ → Option (List ℕ) → Result Kind Reason
+failure _ None _ = Err BadError
+failure _ (Some _) None = Err BadError
+failure id (Some code) (Some message) = Ok (Failure id code message)
+
+abbrev pub answered : Id → JsonValue → Result Kind Reason
+answered id result = cond (is_object result) (Ok (Response id)) (Err BadResult)
+
+-- Exactly one of "result" and "error".
+abbrev pub reply : Limits → Option JsonValue → Option JsonValue → Option JsonValue → Result Kind Reason
+reply _ _ None None = Err NoKind
+reply _ _ (Some _) (Some _) = Err BothResultAndError
+reply limits id (Some result) None = and_then (needed_id limits id) (λ found. answered found result)
+reply limits id None (Some error) =
+  and_then (error_id limits id) (λ found.
+    failure found (code_of (get error code-text)) (string_of (get error message-text)))
+
+-- ---- The whole message
+
+abbrev pub is_version : Option (List ℕ) → Bool
+is_version None = false
+is_version (Some text) = same_bytes text two-text
+
+-- What the six members say. No other member is looked at.
+abbrev pub envelope
+  : Limits → (jsonrpc id method params result error : Option JsonValue) → Result Kind Reason
+envelope limits jsonrpc id method params result error =
+  cond (not (is_version (string_of jsonrpc))) (Err BadVersion)
+    (elim method [
+      None ↦ reply limits id result error
+    | Some name ↦ cond (present result || present error) (Err MixedKinds) (call limits name id params)
+    ])
+
+abbrev pub members : Limits → JsonValue → Result Kind Reason
+members limits object =
+  envelope limits (get object jsonrpc-text) (get object id-text) (get object method-text)
+    (get object params-text) (get object result-text) (get object error-text)
+
+-- A batch is an array. Revision 2025-06-18 removed batches. No object in a message may repeat a name.
+abbrev pub classify : Limits → JsonValue → Result Kind Reason
+classify _ (jarr _) = Err Batch
+classify limits (jobj ms) = cond (object_has_duplicate_keys ms) (Err DuplicateMember) (members limits (jobj ms))
+classify _ jnull = Err NotObject
+classify _ (jbool _) = Err NotObject
+classify _ (jnum _) = Err NotObject
+classify _ (jstr _) = Err NotObject

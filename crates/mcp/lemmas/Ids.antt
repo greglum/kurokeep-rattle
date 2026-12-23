@@ -1,0 +1,148 @@
+-- Removing an id from the outstanding ones.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Some, [], cond, drop, false, length, refl, take, true, ℕ, ◌++◌, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?, lengths
+from std.List use append_assoc
+from std.Path use ap, sym, ◌∙◌
+from Rattle.mcp.specs.Lifecycle use holds, may_register, registered, same_id, without
+from Rattle.mcp.specs.Lemmas.Bytes use same_bytes_equal
+from Rattle.mcp.types use Id, Number, Text
+
+pub without_append : (xs ys : List Id) (id : Id)
+    → without (xs ++ ys) id ≡ without xs id ++ without ys id
+without_append [] ys id = refl
+without_append (x ∷ xs) ys id =
+  let ih = without_append xs ys id in
+  go ih (same_id x id) refl
+  where
+    go : without (xs ++ ys) id ≡ without xs id ++ without ys id
+        → (b : _) → same_id x id ≡ b → without ((x ∷ xs) ++ ys) id ≡ without (x ∷ xs) id ++ without ys id
+    go ih true h = grind only (h, ih)
+    go ih false h = grind only (h, ih)
+
+pub split_at : (xs : List Id) (i : ℕ) (x : Id)
+    → get_elem? xs i ≡ Some x → xs ≡ take i xs ++ x ∷ drop (i + 1) xs
+split_at [] _ _ h = absurd (cc only h)
+split_at (y ∷ ys) zero x h =
+  let same : y ≡ x = grind only h in
+  cc only same
+split_at (y ∷ ys) (suc n) x h =
+  let ih = split_at ys n x (grind only h) in
+  grind only (lengths, ih)
+
+pub take_front : (xs ys : List Id) (i : ℕ) → i ≤ length xs → take i (take i xs ++ ys) ≡ take i xs
+take_front _ _ zero _ = refl
+take_front [] _ (suc _) h = absurd (grind only (lengths, h))
+take_front (x ∷ xs) ys (suc n) h =
+  let ih = take_front xs ys n (grind only (lengths, h)) in
+  ap (λ zs. x ∷ zs) ih
+
+pub found_within : (xs : List Id) (i : ℕ) (x : Id) → get_elem? xs i ≡ Some x → i < length xs
+found_within [] _ _ h = absurd (cc only h)
+found_within (_ ∷ _) zero _ _ = grind only lengths
+found_within (_ ∷ ys) (suc n) x h =
+  let ih = found_within ys n x (grind only h) in
+  grind only (lengths, ih)
+
+-- Removing the matching id at `i`, when no earlier id matches.
+pub removed_step : (old : List Id) (i : ℕ) (x id : Id)
+    → get_elem? old i ≡ Some x → same_id x id ≡ true → without (take i old) id ≡ take i old
+    → without (take i old ++ drop (i + 1) old) id ≡ without old id
+removed_step old i x id hx same clean =
+  let tail = drop (i + 1) old in
+  let skip : without (x ∷ tail) id ≡ without tail id = grind only same in
+  sym (ap (λ zs. without zs id) (split_at old i x hx)
+    ∙ without_append (take i old) (x ∷ tail) id
+    ∙ ap (λ zs. without (take i old) id ++ zs) skip
+    ∙ sym (without_append (take i old) tail id))
+
+pub kept_step : (old : List Id) (i : ℕ) (x id : Id)
+    → get_elem? old i ≡ Some x → same_id x id ≡ false → without (take i old) id ≡ take i old
+    → without (take (i + 1) old) id ≡ take (i + 1) old
+kept_step old i x id hx differs clean =
+  let next : take (i + 1) old ≡ take i old ++ [ x ] = take_one old i x hx in
+  let one : without [ x ] id ≡ [ x ] = grind only differs in
+  ap (λ zs. without zs id) next
+    ∙ without_append (take i old) [ x ] id
+    ∙ ap (λ zs. zs ++ without [ x ] id) clean
+    ∙ ap (λ zs. take i old ++ zs) one
+    ∙ sym next
+  where
+    take_one : (xs : List Id) (n : ℕ) (y : Id) → get_elem? xs n ≡ Some y → take (n + 1) xs ≡ take n xs ++ [ y ]
+    take_one [] _ _ h = absurd (cc only h)
+    take_one (z ∷ zs) zero y h =
+      let same : z ≡ y = grind only h in
+      cc only same
+    take_one (z ∷ zs) (suc m) y h =
+      let ih = take_one zs m y (grind only h) in
+      grind only (lengths, ih)
+
+pub take_all : (xs : List Id) (i : ℕ) → length xs ≤ i → take i xs ≡ xs
+take_all [] zero _ = refl
+take_all [] (suc _) _ = refl
+take_all (x ∷ xs) zero h = absurd (grind only (lengths, h))
+take_all (x ∷ xs) (suc n) h =
+  let ih = take_all xs n (grind only (lengths, h)) in
+  grind only (lengths, ih)
+
+-- ---- No double completion, and a bound
+
+-- Two ids match only if they are the same id: the number 1 is not the string "1".
+pub same_id_equal : (a b : Id) → same_id a b ≡ true → a ≡ b
+same_id_equal (Number x) (Number y) h = ap Number (same_bytes_equal x y h)
+same_id_equal (Text x) (Text y) h = ap Text (same_bytes_equal x y h)
+same_id_equal (Number _) (Text _) h = absurd (cc only h)
+same_id_equal (Text _) (Number _) h = absurd (cc only h)
+
+-- After a completion the id is not outstanding, so a second response with it matches nothing.
+pub completed_is_gone : (ids : List Id) (id : Id) → holds (without ids id) id ≡ false
+completed_is_gone [] _ = refl
+completed_is_gone (x ∷ rest) id =
+  let ih = completed_is_gone rest id in
+  go ih (same_id x id) refl
+  where
+    go : holds (without rest id) id ≡ false → (b : Bool) → same_id x id ≡ b
+        → holds (without (x ∷ rest) id) id ≡ false
+    go ih true h = grind only (without, ih, h)
+    go ih false h = grind only (without, holds, ih, h)
+
+-- A completion leaves every other id outstanding.
+pub not_both : (x id other : Id) → same_id other id ≡ false → same_id x id ≡ true
+    → (b : Bool) → same_id x other ≡ b → same_id x other ≡ false
+not_both _ _ _ _ _ false m = m
+not_both x id other differs h true m =
+  let as_other : x ≡ other = same_id_equal x other m in
+  absurd (cc only (ap (λ y. same_id y id) as_other, h, differs))
+
+pub others_stay : (ids : List Id) (id other : Id) → same_id other id ≡ false
+    → holds (without ids id) other ≡ holds ids other
+others_stay [] _ _ _ = refl
+others_stay (x ∷ rest) id other differs =
+  let ih = others_stay rest id other differs in
+  go ih (same_id x id) refl
+  where
+    go : holds (without rest id) other ≡ holds rest other → (b : Bool) → same_id x id ≡ b
+        → holds (without (x ∷ rest) id) other ≡ holds (x ∷ rest) other
+    go ih true h =
+      let apart : same_id x other ≡ false = not_both x id other differs h (same_id x other) refl in
+      grind only (without, holds, ih, h, apart)
+    go ih false h = grind only (without, holds, ih, h)
+
+-- No more than `max` requests are ever outstanding.
+pub registered_bounded : (max : ℕ) (ids : List Id) (id : Id)
+    → length ids ≤ max → length (registered max ids id) ≤ max
+registered_bounded max ids id within = go (may_register max ids id) refl
+  where
+    go : (b : Bool) → may_register max ids id ≡ b → length (registered max ids id) ≤ max
+    go true h =
+      let room : length ids < max = grind only (may_register, h) in
+      grind only (registered, lengths, h, room)
+    go false h = grind only (registered, h, within)
+
+-- An id that is outstanding is not recorded again.
+pub not_again : (max : ℕ) (ids : List Id) (id : Id) → holds ids id ≡ true → registered max ids id ≡ ids
+not_again max ids id h =
+  let no : may_register max ids id ≡ false = grind only (may_register, h) in
+  grind only (registered, no)

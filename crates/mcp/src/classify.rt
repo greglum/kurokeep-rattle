@@ -1,0 +1,297 @@
+//! One decoded JSON value is exactly one kind of message (JSON-RPC 2.0, sections 4 and 5).
+
+use json::Value;
+
+use crate::{Id, Kind, Limits, Reason};
+
+#[total]
+pub fn owned(bytes: &[u8]) -> Vec<u8>
+    ensures { result ≡ bytes.now }
+{
+    let mut out = Vec::new();
+    for &byte in bytes {
+        out.push(byte);
+    }
+    out
+}
+
+/// Whether the text of a number has a fraction or an exponent.
+#[total]
+fn has_fraction(text: &[u8]) -> bool
+    ensures { result ≡ specs.has_fraction text.now }
+{
+    let mut i: usize = 0;
+    while i < text.len() {
+        let byte = text[i];
+        if byte == 0x2E || byte == 0x65 || byte == 0x45 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[total]
+fn is_integer_text(text: &[u8]) -> bool
+    ensures { result ≡ specs.is_integer_text text.now }
+{
+    if !json::validity::is_number_text(text) {
+        return false;
+    }
+    !has_fraction(text)
+}
+
+/// The id of a request: a string, or an integer. Never null.
+#[total]
+fn request_id(value: &Value, limits: Limits) -> Result<Id, Reason>
+    ensures { result ≡ specs.request_id limits value.now }
+{
+    match value {
+        Value::String(text) => {
+            if text.len() > limits.max_id {
+                return Err(Reason::IdTooLong);
+            }
+            return Ok(Id::Text(owned(text)));
+        }
+        Value::Number(text) => {
+            if !is_integer_text(text) {
+                return Err(Reason::BadId);
+            }
+            if text.len() > limits.max_id {
+                return Err(Reason::IdTooLong);
+            }
+            return Ok(Id::Number(owned(text)));
+        }
+        Value::Null => return Err(Reason::NullId),
+        _ => return Err(Reason::BadId),
+    }
+}
+
+/// The id member of a message that may be a notification: absent is `None`.
+#[total]
+pub fn optional_id(id: Option<&Value>, limits: Limits) -> Result<Option<Id>, Reason>
+    ensures { result ≡ specs.optional_id limits (specs.value_of id) }
+{
+    let Some(value) = id else { return Ok(None) };
+    match request_id(value, limits) {
+        Ok(found) => return Ok(Some(found)),
+        Err(e) => return Err(e),
+    }
+}
+
+#[total]
+pub fn text_of(value: Option<&Value>) -> Option<Vec<u8>>
+    ensures { result ≡ specs.string_of (specs.value_of value) }
+{
+    let Some(found) = value else { return None };
+    match found {
+        Value::String(text) => return Some(owned(text)),
+        _ => return None,
+    }
+}
+
+#[total]
+pub fn is_object(value: &Value) -> bool
+    ensures { result ≡ specs.is_object value.now }
+{
+    match value {
+        Value::Object(_) => return true,
+        _ => return false,
+    }
+}
+
+/// "params" may be left out. If it is there, it is an object.
+#[total]
+pub fn params_fit(params: Option<&Value>) -> bool
+    ensures { result ≡ specs.params_fit (specs.value_of params) }
+{
+    let Some(value) = params else { return true };
+    is_object(value)
+}
+
+#[total]
+fn method_name(method: &Value, limits: Limits) -> Result<Vec<u8>, Reason>
+    ensures { result ≡ specs.method_name limits (specs.string_of (Some method.now)) }
+{
+    match method {
+        Value::String(name) => {
+            if name.len() > limits.max_method {
+                return Err(Reason::MethodTooLong);
+            }
+            return Ok(owned(name));
+        }
+        _ => return Err(Reason::BadMethod),
+    }
+}
+
+/// A request or a notification.
+#[total]
+fn call(method: &Value, id: Option<&Value>, params: Option<&Value>, limits: Limits) -> Result<Kind, Reason>
+    ensures { result ≡ specs.call limits method.now (specs.value_of id) (specs.value_of params) }
+{
+    let name = match method_name(method, limits) {
+        Ok(name) => name,
+        Err(e) => return Err(e),
+    };
+    let found = match optional_id(id, limits) {
+        Ok(found) => found,
+        Err(e) => return Err(e),
+    };
+    if !params_fit(params) {
+        return Err(Reason::BadParams);
+    }
+    match found {
+        Some(id) => Ok(Kind::Request(id, name)),
+        None => Ok(Kind::Notification(name)),
+    }
+}
+
+#[total]
+fn is_null(value: &Value) -> bool
+    ensures { result ≡ specs.is_null value.now }
+{
+    match value {
+        Value::Null => return true,
+        _ => return false,
+    }
+}
+
+#[total]
+fn error_id(id: Option<&Value>, limits: Limits) -> Result<Option<Id>, Reason>
+    ensures { result ≡ specs.error_id limits (specs.value_of id) }
+{
+    let Some(value) = id else { return Err(Reason::MissingId) };
+    if is_null(value) {
+        return Ok(None);
+    }
+    match request_id(value, limits) {
+        Ok(found) => return Ok(Some(found)),
+        Err(e) => return Err(e),
+    }
+}
+
+/// An error code: a number written as an integer that fits in 64 bits.
+#[total]
+fn code_of(value: Option<&Value>) -> Option<i64>
+    ensures { result ≡ specs.code_of (specs.value_of value) }
+{
+    let Some(found) = value else { return None };
+    match found {
+        Value::Number(text) => return json::as_i64(text),
+        _ => return None,
+    }
+}
+
+#[total]
+fn answered(id: Option<&Value>, success: &Value, limits: Limits) -> Result<Kind, Reason>
+    ensures { result ≡ specs.reply limits (specs.value_of id) (Some success.now) None }
+{
+    let Some(value) = id else { return Err(Reason::MissingId) };
+    let found = match request_id(value, limits) {
+        Ok(found) => found,
+        Err(e) => return Err(e),
+    };
+    if !is_object(success) {
+        return Err(Reason::BadResult);
+    }
+    Ok(Kind::Response(found))
+}
+
+#[total]
+fn failed(id: Option<&Value>, error: &Value, limits: Limits) -> Result<Kind, Reason>
+    ensures { result ≡ specs.reply limits (specs.value_of id) None (Some error.now) }
+{
+    let found = match error_id(id, limits) {
+        Ok(found) => found,
+        Err(e) => return Err(e),
+    };
+    let Some(code) = code_of(json::get(error, b"code")) else { return Err(Reason::BadError) };
+    let Some(message) = text_of(json::get(error, b"message")) else { return Err(Reason::BadError) };
+    Ok(Kind::Failure(found, code, message))
+}
+
+/// A response: exactly one of "result" and "error".
+#[total]
+fn reply(id: Option<&Value>, success: Option<&Value>, error: Option<&Value>, limits: Limits) -> Result<Kind, Reason>
+    ensures { result ≡ specs.reply limits (specs.value_of id) (specs.value_of success) (specs.value_of error) }
+{
+    match success {
+        Some(value) => match error {
+            Some(_) => return Err(Reason::BothResultAndError),
+            None => return answered(id, value, limits),
+        },
+        None => match error {
+            Some(value) => return failed(id, value, limits),
+            None => return Err(Reason::NoKind),
+        },
+    }
+}
+
+#[total]
+fn is_version(jsonrpc: Option<&Value>) -> bool
+    ensures { result ≡ specs.is_version (specs.string_of (specs.value_of jsonrpc)) }
+{
+    let Some(value) = jsonrpc else { return false };
+    match value {
+        Value::String(text) => return crate::span::same(text, b"2.0"),
+        _ => return false,
+    }
+}
+
+#[total]
+fn envelope(
+    jsonrpc: Option<&Value>,
+    id: Option<&Value>,
+    method: Option<&Value>,
+    params: Option<&Value>,
+    success: Option<&Value>,
+    error: Option<&Value>,
+    limits: Limits,
+) -> Result<Kind, Reason>
+    ensures {
+        result ≡ specs.envelope limits (specs.value_of jsonrpc) (specs.value_of id) (specs.value_of method)
+            (specs.value_of params) (specs.value_of success) (specs.value_of error)
+    }
+{
+    if !is_version(jsonrpc) {
+        return Err(Reason::BadVersion);
+    }
+    let Some(name) = method else { return reply(id, success, error, limits) };
+    if success.is_some() || error.is_some() {
+        return Err(Reason::MixedKinds);
+    }
+    call(name, id, params, limits)
+}
+
+#[total]
+fn members(object: &Value, limits: Limits) -> Result<Kind, Reason>
+    ensures { result ≡ specs.members limits object.now }
+{
+    envelope(
+        json::get(object, b"jsonrpc"),
+        json::get(object, b"id"),
+        json::get(object, b"method"),
+        json::get(object, b"params"),
+        json::get(object, b"result"),
+        json::get(object, b"error"),
+        limits,
+    )
+}
+
+/// Which message a decoded JSON value is, or why it is none. A top-level array is refused as a
+/// batch, and an object that repeats a name at any depth is refused.
+#[total]
+pub fn classify(value: &Value, limits: Limits) -> Result<Kind, Reason>
+    ensures { result ≡ specs.classify limits value.now }
+{
+    match value {
+        Value::Array(_) => return Err(Reason::Batch),
+        Value::Object(_) => {
+            if json::has_duplicate_keys(value) {
+                return Err(Reason::DuplicateMember);
+            }
+            return members(value, limits);
+        }
+        _ => return Err(Reason::NotObject),
+    }
+}

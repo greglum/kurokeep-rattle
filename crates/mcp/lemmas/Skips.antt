@@ -1,0 +1,255 @@
+-- One step of the value skipper and of the member search.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, refl, true, ℕ, ◌+◌, ◌-◌,
+    ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?, lengths
+from std.Path use ap, sym, ◌∙◌
+from Rattle.json.specs.Rfc8259 use JsonValue, is_ws, parse_scalar, parse_string, skip_ws
+from Rattle.json.specs.Keys use same_bytes
+from Rattle.mcp.specs.Walk use find_members, is_close, is_filler, is_open, member_at, scalar_length, value_end, walk
+
+-- ---- Lists
+
+pub drop_head : (xs : List ℕ) (i b : ℕ) → get_elem? xs i ≡ Some b → drop i xs ≡ b ∷ drop (i + 1) xs
+drop_head [] _ _ h = absurd (cc only h)
+drop_head (x ∷ xs) zero b h =
+  let same : x ≡ b = grind only h in
+  cc only same
+drop_head (x ∷ xs) (suc n) b h =
+  let ih = drop_head xs n b (grind only h) in
+  grind only (lengths, ih)
+
+pub drop_past : (xs : List ℕ) (i : ℕ) → length xs ≤ i → drop i xs ≡ []
+drop_past [] zero _ = refl
+drop_past [] (suc _) _ = refl
+drop_past (x ∷ xs) zero h = absurd (grind only (lengths, h))
+drop_past (x ∷ xs) (suc n) h =
+  let ih = drop_past xs n (grind only (lengths, h)) in
+  grind only (lengths, ih)
+
+pub drop_left : (xs : List ℕ) (i : ℕ) → i ≤ length xs → length (drop i xs) + i ≡ length xs
+drop_left _ zero _ = grind only lengths
+drop_left [] (suc _) h = absurd (grind only (lengths, h))
+drop_left (x ∷ xs) (suc n) h =
+  let ih = drop_left xs n (grind only (lengths, h)) in
+  grind only (lengths, ih)
+
+pub drop_twice : (xs : List ℕ) (i k : ℕ) → drop k (drop i xs) ≡ drop (i + k) xs
+drop_twice xs zero k = grind only lengths
+drop_twice [] (suc n) k =
+  drop_past (drop (suc n) []) k (grind only lengths) ∙ sym (drop_past [] (suc n + k) (grind only lengths))
+drop_twice (x ∷ xs) (suc n) k =
+  let ih = drop_twice xs n k in
+  grind only (lengths, ih)
+
+-- ---- The walk
+
+-- Skipping is the same as dropping.
+pub walk_skip : (k depth : ℕ) (xs : List ℕ) → walk k depth xs ≡ walk 0 depth (drop k xs)
+walk_skip zero depth [] = refl
+walk_skip zero depth (_ ∷ _) = refl
+walk_skip (suc n) depth [] = refl
+walk_skip (suc n) depth (_ ∷ rest) =
+  let ih = walk_skip n depth rest in
+  ih
+
+pub walk_open : (depth b : ℕ) (rest : List ℕ) → is_open b ≡ true
+    → walk 0 depth (b ∷ rest) ≡ walk 0 (depth + 1) rest
+walk_open depth b rest opens =
+  let one : suc depth ≡ depth + 1 = omega in
+  let step : walk 0 depth (b ∷ rest) ≡ walk 0 (suc depth) rest = grind only (walk, opens) in
+  step ∙ ap (λ (k : ℕ). walk 0 k rest) one
+
+pub walk_close : (depth b : ℕ) (rest : List ℕ) → is_open b ≡ false → is_close b ≡ true → leb depth 1 ≡ false
+    → walk 0 depth (b ∷ rest) ≡ walk 0 (depth - 1) rest
+walk_close depth b rest opens closes deeper = grind only (walk, opens, closes, deeper)
+
+pub walk_filler : (depth b : ℕ) (rest : List ℕ)
+    → is_open b ≡ false → is_close b ≡ false → is_filler b ≡ true
+    → walk 0 depth (b ∷ rest) ≡ walk 0 depth rest
+walk_filler depth b rest opens closes fills = grind only (walk, opens, closes, fills)
+
+pub walk_token : (depth b n : ℕ) (rest : List ℕ)
+    → is_open b ≡ false → is_close b ≡ false → is_filler b ≡ false
+    → scalar_length (b ∷ rest) ≡ Some n
+    → walk 0 depth (b ∷ rest) ≡ walk (n - 1) depth rest
+walk_token depth b n rest opens closes fills long =
+  (λ i. cond (opens i) (walk 0 (suc depth) rest)
+    (cond (closes i) (cond (leb depth 1) (Some rest) (walk 0 (depth - 1) rest))
+      (cond (fills i) (walk 0 depth rest)
+        (elim (long i) [
+          None ↦ None
+        | Some m ↦ walk (m - 1) depth rest
+        ]))))
+
+pub walk_scalar : (depth b n : ℕ) (rest : List ℕ)
+    → is_open b ≡ false → is_close b ≡ false → is_filler b ≡ false
+    → scalar_length (b ∷ rest) ≡ Some (suc n)
+    → walk 0 depth (b ∷ rest) ≡ walk 0 depth (drop n rest)
+walk_scalar depth b n rest opens closes fills long =
+  let one : suc n - 1 ≡ n = omega in
+  walk_token depth b (suc n) rest opens closes fills long
+    ∙ ap (λ (k : ℕ). walk k depth rest) one ∙ walk_skip n depth rest
+
+-- ---- The member search
+
+-- What the search does once it has a value's end.
+abbrev pub after_value : ℕ → List ℕ → List ℕ → List ℕ → List ℕ → Option (List ℕ × List ℕ)
+after_value fuel key name start stop =
+  cond (same_bytes name key) (Some (start, stop))
+    (elim (skip_ws stop) [
+      [] ↦ None
+    | d ∷ more ↦ cond (eqb d 0x2C) (find_members fuel key more) None
+    ])
+
+pub find_nothing : (fuel : ℕ) (key : List ℕ) → find_members fuel key [] ≡ None
+find_nothing zero _ = refl
+find_nothing (suc _) _ = refl
+
+pub find_no_name : (fuel : ℕ) (key text : List ℕ) → parse_string (skip_ws text) ≡ None
+    → find_members fuel key text ≡ None
+find_no_name zero _ _ _ = refl
+find_no_name (suc fuel) key text h = grind only (find_members, h)
+
+pub find_no_colon : (fuel : ℕ) (key text name after : List ℕ)
+    → parse_string (skip_ws text) ≡ Some (name, after) → skip_ws after ≡ []
+    → find_members fuel key text ≡ None
+find_no_colon zero _ _ _ _ _ _ = refl
+find_no_colon (suc fuel) key text name after h e = grind only (find_members, h, e)
+
+pub find_other_byte : (fuel : ℕ) (key text name after : List ℕ) (c : ℕ) (tail : List ℕ)
+    → parse_string (skip_ws text) ≡ Some (name, after) → skip_ws after ≡ c ∷ tail → eqb c 0x3A ≡ false
+    → find_members fuel key text ≡ None
+find_other_byte zero _ _ _ _ _ _ _ _ _ = refl
+find_other_byte (suc fuel) key text name after c tail h e n = grind only (find_members, h, e, n)
+
+pub find_no_value : (fuel : ℕ) (key text name after : List ℕ) (tail : List ℕ)
+    → parse_string (skip_ws text) ≡ Some (name, after) → skip_ws after ≡ 0x3A ∷ tail
+    → value_end (skip_ws tail) ≡ None
+    → find_members fuel key text ≡ None
+find_no_value zero _ _ _ _ _ _ _ _ = refl
+find_no_value (suc fuel) key text name after tail h e v = grind only (find_members, h, e, v)
+
+pub find_value : (fuel : ℕ) (key text name after : List ℕ) (tail stop : List ℕ)
+    → parse_string (skip_ws text) ≡ Some (name, after) → skip_ws after ≡ 0x3A ∷ tail
+    → value_end (skip_ws tail) ≡ Some stop
+    → find_members (suc fuel) key text ≡ after_value fuel key name (skip_ws tail) stop
+find_value fuel key text name after tail stop h e v = grind only (find_members, after_value, h, e, v)
+
+pub skip_ws_twice : (xs : List ℕ) → skip_ws (skip_ws xs) ≡ skip_ws xs
+skip_ws_twice [] = refl
+skip_ws_twice (b ∷ rest) =
+  let ih = skip_ws_twice rest in
+  go ih (is_ws b) refl
+  where
+    go : skip_ws (skip_ws rest) ≡ skip_ws rest
+        → (w : Bool) → is_ws b ≡ w → skip_ws (skip_ws (b ∷ rest)) ≡ skip_ws (b ∷ rest)
+    go ih true h = grind only (skip_ws, h, ih)
+    go _ false h = grind only (skip_ws, h)
+
+pub find_ws : (fuel : ℕ) (key text : List ℕ) → find_members fuel key (skip_ws text) ≡ find_members fuel key text
+find_ws zero _ _ = refl
+find_ws (suc fuel) key text = grind only (find_members, skip_ws_twice text)
+
+-- ---- The loops
+
+-- The walk's invariant after one step.
+pub moved : (text : List ℕ) (pos depth i depth2 i2 newdepth newi : ℕ)
+    → depth2 ≡ newdepth → i2 ≡ newi
+    → pos < newi → newi ≤ length text → 0 < newdepth → newdepth ≤ newi
+    → walk 0 depth (drop i text) ≡ walk 0 newdepth (drop newi text)
+    → walk 0 depth (drop i text) ≡ walk 0 1 (drop (pos + 1) text)
+    → (pos < i2) × (i2 ≤ length text) × (0 < depth2) × (depth2 ≤ i2)
+      × (walk 0 depth2 (drop i2 text) ≡ walk 0 1 (drop (pos + 1) text))
+moved text pos depth i depth2 i2 newdepth newi same_depth same_i after within some small step old =
+  let here : walk 0 depth2 (drop i2 text) ≡ walk 0 newdepth (drop newi text) =
+      λ k. walk 0 (same_depth k) (drop (same_i k) text) in
+  (omega (same_i, after), omega (same_i, within), omega (same_depth, some),
+    omega (same_depth, same_i, small), here ∙ sym step ∙ old)
+
+pub scalar_step : (text : List ℕ) (depth i next b : ℕ) (value : JsonValue)
+    → get_elem? text i ≡ Some b → i < next → next ≤ length text
+    → parse_scalar (drop i text) ≡ Some (value, drop next text)
+    → is_open b ≡ false → is_close b ≡ false → is_filler b ≡ false
+    → walk 0 depth (drop i text) ≡ walk 0 depth (drop next text)
+scalar_step text depth i next b value at before within read opens closes fills =
+  let head : drop i text ≡ b ∷ drop (i + 1) text = drop_head text i b at in
+  let taken : length (drop i text) - length (drop next text) ≡ suc (next - i - 1) =
+      omega (drop_left text i (omega (before, within)), drop_left text next within, before) in
+  let long : scalar_length (b ∷ drop (i + 1) text) ≡ Some (suc (next - i - 1)) =
+      sym (ap scalar_length head)
+        ∙ ap (λ (r : Option (JsonValue × List ℕ)).
+              elim r [ None ↦ None | Some found ↦ Some (length (drop i text) - length found.1) ]) read
+        ∙ ap Some taken in
+  let rest : drop (next - i - 1) (drop (i + 1) text) ≡ drop next text =
+      drop_twice text (i + 1) (next - i - 1)
+        ∙ ap (λ (k : ℕ). drop k text) (omega (before)) in
+  ap (walk 0 depth) head
+    ∙ walk_scalar depth b (next - i - 1) (drop (i + 1) text) opens closes fills long
+    ∙ ap (walk 0 depth) rest
+
+pub value_end_open : (first : ℕ) (rest : List ℕ) → is_open first ≡ true
+    → value_end (first ∷ rest) ≡ walk 0 1 rest
+value_end_open first rest opens = grind only (value_end, opens)
+
+pub member_at_open : (key rest : List ℕ) → member_at key (0x7B ∷ rest) ≡ find_members (length rest) key rest
+member_at_open key rest = grind only (member_at)
+
+pub fuel_left : (fuel : ℕ) (key text name after : List ℕ)
+    → length text ≤ fuel → parse_string (skip_ws text) ≡ Some (name, after)
+    → (less : ℕ) × (fuel ≡ suc less)
+fuel_left zero _ [] _ _ _ read = absurd (cc only read)
+fuel_left zero _ (_ ∷ _) _ _ long _ = absurd (grind only (lengths, long))
+fuel_left (suc less) _ _ _ _ _ _ = (less, refl)
+
+-- The search, at a member whose value was skipped.
+pub member_step : (fuel : ℕ) (text key name : List ℕ) (i key_at after_name colon start stop : ℕ)
+    → length (drop i text) ≤ fuel
+    → drop key_at text ≡ skip_ws (drop i text)
+    → parse_string (drop key_at text) ≡ Some (name, drop after_name text)
+    → drop colon text ≡ skip_ws (drop after_name text)
+    → get_elem? text colon ≡ Some 0x3A
+    → drop start text ≡ skip_ws (drop (colon + 1) text)
+    → value_end (drop start text) ≡ Some (drop stop text)
+    → (less : ℕ) × (fuel ≡ suc less)
+      × (find_members fuel key (drop i text)
+          ≡ after_value less key name (drop start text) (drop stop text))
+member_step fuel text key name i key_at after_name colon start stop long at_key read at_colon is_colon at_start ends =
+  let named : parse_string (skip_ws (drop i text)) ≡ Some (name, drop after_name text) =
+      sym (ap parse_string at_key) ∙ read in
+  let spare = fuel_left fuel key (drop i text) name (drop after_name text) long named in
+  let colon_here : skip_ws (drop after_name text) ≡ 0x3A ∷ drop (colon + 1) text =
+      sym at_colon ∙ drop_head text colon 0x3A is_colon in
+  let valued : value_end (skip_ws (drop (colon + 1) text)) ≡ Some (drop stop text) =
+      sym (ap value_end at_start) ∙ ends in
+  (spare.0, spare.1,
+    ap (λ (f : ℕ). find_members f key (drop i text)) spare.1
+      ∙ find_value spare.0 key (drop i text) name (drop after_name text) (drop (colon + 1) text) (drop stop text)
+          named colon_here valued
+      ∙ ap (λ s. after_value spare.0 key name s (drop stop text)) (sym at_start))
+
+pub after_match : (less : ℕ) (key name start stop : List ℕ) → same_bytes name key ≡ true
+    → after_value less key name start stop ≡ Some (start, stop)
+after_match less key name start stop same =
+  ap (λ t. cond t (Some (start, stop))
+    (elim (skip_ws stop) [
+      [] ↦ None
+    | d ∷ more ↦ cond (eqb d 0x2C) (find_members less key more) None
+    ])) same
+
+pub after_end : (less : ℕ) (key name start stop : List ℕ) → same_bytes name key ≡ false
+    → skip_ws stop ≡ [] → after_value less key name start stop ≡ None
+after_end less key name start stop other ended = grind only (after_value, other, ended)
+
+pub after_byte : (less : ℕ) (key name start stop : List ℕ) (d : ℕ) (more : List ℕ)
+    → same_bytes name key ≡ false → skip_ws stop ≡ d ∷ more → eqb d 0x2C ≡ false
+    → after_value less key name start stop ≡ None
+after_byte less key name start stop d more other next byte =
+  grind only (after_value, other, next, byte)
+
+pub after_comma : (less : ℕ) (key name start stop : List ℕ) (more : List ℕ)
+    → same_bytes name key ≡ false → skip_ws stop ≡ 0x2C ∷ more
+    → after_value less key name start stop ≡ find_members less key more
+after_comma less key name start stop more other next = grind only (after_value, other, next)

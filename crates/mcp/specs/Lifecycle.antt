@@ -1,0 +1,291 @@
+-- Method names, protocol versions and the lifecycle, as tables.
+-- Model Context Protocol, "Lifecycle" (revisions 2025-03-26 and 2025-06-18).
+
+from Rattle.json.specs.Keys use same_bytes
+from RattleOwnership.References use RefValue
+from Rattle.mcp.specs.Names use
+    cancelled-text, initialize-text, initialized-text, list-changed-text, ping-text, progress-text,
+    tools-call-text, tools-list-text, v2025-03-26-text, v2025-06-18-text
+from Rattle.mcp.types use
+    Accepted, Answered, Cancelled, ClientState, Closed, Fault, Idle, Ignore, Initialize, Initialized, InvalidParams,
+    Method, New, NotInitialized, Open, Ping, Progress, Ready, Refuse, Reinitialized, Serve, ServerState,
+    ToolsCall, ToolsList, ToolsListChanged, Unknown, UnknownMethod, Verdict, Waiting
+from Rattle.mcp.types use
+    Failure, Id, Invalid, InitializeRequest, Kind, Message, NoParams, Notification, Number, Params, Request,
+    Response, Text, ToolCall, V20250326, V20250618, Version
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, length, ltb, not, true, ℕ, ◌&&◌, ◌++◌, ◌||◌, ◌∷◌
+
+abbrev pub route : List ℕ → Method
+route name =
+  cond (same_bytes name initialize-text) Initialize
+    (cond (same_bytes name ping-text) Ping
+      (cond (same_bytes name tools-list-text) ToolsList
+        (cond (same_bytes name tools-call-text) ToolsCall
+          (cond (same_bytes name initialized-text) Initialized
+            (cond (same_bytes name cancelled-text) Cancelled
+              (cond (same_bytes name progress-text) Progress
+                (cond (same_bytes name list-changed-text) ToolsListChanged Unknown)))))))
+
+-- ---- Versions
+
+abbrev pub member_of : List (List ℕ) → List ℕ → Bool
+member_of [] _ = false
+member_of (first ∷ rest) wanted = same_bytes first wanted || member_of rest wanted
+
+-- The versions this build supports, the latest first.
+abbrev pub supported : List (List ℕ)
+supported = [ v2025-06-18-text, v2025-03-26-text ]
+
+abbrev pub latest : List (List ℕ) → List ℕ
+latest [] = []
+latest (first ∷ _) = first
+
+-- A server answers the version that was asked for if it has it, and else its latest.
+abbrev pub choose : List (List ℕ) → List ℕ → List ℕ
+choose versions requested = cond (member_of versions requested) requested (latest versions)
+
+-- A client goes on only with a version that it has.
+abbrev pub accept : List (List ℕ) → List ℕ → Option (List ℕ)
+accept versions answered = cond (member_of versions answered) (Some answered) None
+
+abbrev pub version_bytes : Version → List ℕ
+version_bytes V20250618 = v2025-06-18-text
+version_bytes V20250326 = v2025-03-26-text
+
+abbrev pub version_bytes_of : Option Version → Option (List ℕ)
+version_bytes_of None = None
+version_bytes_of (Some version) = Some (version_bytes version)
+
+-- The bytes that an optional reference points to.
+abbrev pub slice_of : Option (RefValue (List ℕ)) → Option (List ℕ)
+slice_of None = None
+slice_of (Some it) = Some it.now
+
+abbrev pub usable : Option (List ℕ) → Bool
+usable None = false
+usable (Some answered) = member_of supported answered
+
+-- ---- The server side: the keep serves a client
+--
+-- | state    | message                              | next     | verdict             |
+-- |----------|--------------------------------------|----------|---------------------|
+-- | any      | request, not a request method        | same     | unknown method      |
+-- | any      | request ping                         | same     | serve               |
+-- | New      | request initialize, params readable  | Answered | serve               |
+-- | New      | request initialize, params bad       | New      | invalid params      |
+-- | New      | request tools/list, tools/call       | New      | not initialized     |
+-- | Answered | request initialize                   | Answered | already initialized |
+-- | Answered | request tools/list, tools/call       | Answered | not initialized     |
+-- | Ready    | request initialize                   | Ready    | already initialized |
+-- | Ready    | request tools/list                   | Ready    | serve               |
+-- | Ready    | request tools/call, params readable  | Ready    | serve               |
+-- | Ready    | request tools/call, params bad       | Ready    | invalid params      |
+-- | Answered | notification initialized             | Ready    | ignore              |
+-- | Ready    | notification cancelled, progress     | Ready    | serve               |
+-- | any      | any other notification               | same     | ignore              |
+
+abbrev pub server_request : ServerState → Method → Bool → ServerState × Verdict
+server_request state Ping _ = (state, Serve)
+server_request state Unknown _ = (state, Refuse UnknownMethod)
+server_request state Initialized _ = (state, Refuse UnknownMethod)
+server_request state Cancelled _ = (state, Refuse UnknownMethod)
+server_request state Progress _ = (state, Refuse UnknownMethod)
+server_request state ToolsListChanged _ = (state, Refuse UnknownMethod)
+server_request New Initialize readable = cond readable (Answered, Serve) (New, Refuse InvalidParams)
+server_request Answered Initialize _ = (Answered, Refuse Reinitialized)
+server_request Ready Initialize _ = (Ready, Refuse Reinitialized)
+server_request New ToolsList _ = (New, Refuse NotInitialized)
+server_request Answered ToolsList _ = (Answered, Refuse NotInitialized)
+server_request Ready ToolsList _ = (Ready, Serve)
+server_request New ToolsCall _ = (New, Refuse NotInitialized)
+server_request Answered ToolsCall _ = (Answered, Refuse NotInitialized)
+server_request Ready ToolsCall readable = (Ready, cond readable Serve (Refuse InvalidParams))
+
+abbrev pub server_notification : ServerState → Method → ServerState × Verdict
+server_notification New Initialized = (New, Ignore)
+server_notification Answered Initialized = (Ready, Ignore)
+server_notification Ready Initialized = (Ready, Ignore)
+server_notification New Cancelled = (New, Ignore)
+server_notification Answered Cancelled = (Answered, Ignore)
+server_notification Ready Cancelled = (Ready, Serve)
+server_notification New Progress = (New, Ignore)
+server_notification Answered Progress = (Answered, Ignore)
+server_notification Ready Progress = (Ready, Serve)
+server_notification state Initialize = (state, Ignore)
+server_notification state Ping = (state, Ignore)
+server_notification state ToolsList = (state, Ignore)
+server_notification state ToolsCall = (state, Ignore)
+server_notification state ToolsListChanged = (state, Ignore)
+server_notification state Unknown = (state, Ignore)
+
+-- Params are readable unless `read` said they are not.
+abbrev pub readable : Params → Bool
+readable Invalid = false
+readable NoParams = true
+readable (InitializeRequest _ _ _ _) = true
+readable (ToolCall _ _) = true
+
+abbrev pub served : ServerState → Kind → Params → ServerState × Verdict
+served state (Request _ method) params = server_request state (route method) (readable params)
+served state (Notification method) _ = server_notification state (route method)
+served state (Response _) _ = (state, Ignore)
+served state (Failure _ _ _) _ = (state, Ignore)
+
+abbrev pub serve : ServerState → Message → ServerState × Verdict
+serve state message = served state message.kind message.params
+
+-- ---- The client side: the keep calls an upstream
+--
+-- What may be sent:
+--
+-- | state   | method                                             | next    |
+-- |---------|----------------------------------------------------|---------|
+-- | Idle    | initialize                                         | Waiting |
+-- | Idle    | ping                                               | Idle    |
+-- | Waiting | ping                                               | Waiting |
+-- | Accepted | initialized                                       | Open     |
+-- | Accepted | ping                                              | Accepted |
+-- | Open     | ping, tools/list, tools/call, cancelled, progress | Open     |
+--
+-- Everything else may not be sent. The upstream's answer to initialize takes Waiting to Accepted.
+
+abbrev pub may_send : ClientState → Method → Bool
+may_send Idle Initialize = true
+may_send Idle Ping = true
+may_send Idle ToolsList = false
+may_send Idle ToolsCall = false
+may_send Idle Initialized = false
+may_send Idle Cancelled = false
+may_send Idle Progress = false
+may_send Idle ToolsListChanged = false
+may_send Idle Unknown = false
+may_send Waiting Ping = true
+may_send Waiting Initialize = false
+may_send Waiting ToolsList = false
+may_send Waiting ToolsCall = false
+may_send Waiting Initialized = false
+may_send Waiting Cancelled = false
+may_send Waiting Progress = false
+may_send Waiting ToolsListChanged = false
+may_send Waiting Unknown = false
+may_send Accepted Ping = true
+may_send Accepted Initialized = true
+may_send Accepted Initialize = false
+may_send Accepted ToolsList = false
+may_send Accepted ToolsCall = false
+may_send Accepted Cancelled = false
+may_send Accepted Progress = false
+may_send Accepted ToolsListChanged = false
+may_send Accepted Unknown = false
+may_send Open Ping = true
+may_send Open ToolsList = true
+may_send Open ToolsCall = true
+may_send Open Cancelled = true
+may_send Open Progress = true
+may_send Open Initialize = false
+may_send Open Initialized = false
+may_send Open ToolsListChanged = false
+may_send Open Unknown = false
+may_send Closed Initialize = false
+may_send Closed Ping = false
+may_send Closed ToolsList = false
+may_send Closed ToolsCall = false
+may_send Closed Initialized = false
+may_send Closed Cancelled = false
+may_send Closed Progress = false
+may_send Closed ToolsListChanged = false
+may_send Closed Unknown = false
+
+-- Only sending initialize moves the state.
+abbrev pub after_send : ClientState → Method → ClientState
+after_send Idle Initialize = Waiting
+after_send Idle Ping = Idle
+after_send Idle ToolsList = Idle
+after_send Idle ToolsCall = Idle
+after_send Idle Initialized = Idle
+after_send Idle Cancelled = Idle
+after_send Idle Progress = Idle
+after_send Idle ToolsListChanged = Idle
+after_send Idle Unknown = Idle
+after_send Waiting _ = Waiting
+after_send Accepted Initialized = Open
+after_send Accepted Initialize = Accepted
+after_send Accepted Ping = Accepted
+after_send Accepted ToolsList = Accepted
+after_send Accepted ToolsCall = Accepted
+after_send Accepted Cancelled = Accepted
+after_send Accepted Progress = Accepted
+after_send Accepted ToolsListChanged = Accepted
+after_send Accepted Unknown = Accepted
+after_send Open _ = Open
+after_send Closed _ = Closed
+
+-- The answer to initialize. `usable`: a result that was read, with a version this build supports.
+-- The second part says whether to send `notifications/initialized`.
+abbrev pub client_answered : ClientState → Bool → ClientState × Bool
+client_answered Waiting usable = cond usable (Accepted, true) (Closed, false)
+client_answered Idle _ = (Idle, false)
+client_answered Accepted _ = (Accepted, false)
+client_answered Open _ = (Open, false)
+client_answered Closed _ = (Closed, false)
+
+-- A request from the upstream. The keep offers no client features, so it serves only ping.
+abbrev pub ping_only : Method → Verdict
+ping_only Ping = Serve
+ping_only Initialize = Refuse UnknownMethod
+ping_only ToolsList = Refuse UnknownMethod
+ping_only ToolsCall = Refuse UnknownMethod
+ping_only Initialized = Refuse UnknownMethod
+ping_only Cancelled = Refuse UnknownMethod
+ping_only Progress = Refuse UnknownMethod
+ping_only ToolsListChanged = Refuse UnknownMethod
+ping_only Unknown = Refuse UnknownMethod
+
+abbrev pub client_request : ClientState → Method → Verdict
+client_request Closed _ = Ignore
+client_request Idle method = ping_only method
+client_request Waiting method = ping_only method
+client_request Accepted method = ping_only method
+client_request Open method = ping_only method
+
+abbrev pub client_notification : ClientState → Method → Verdict
+client_notification Open Cancelled = Serve
+client_notification Open Progress = Serve
+client_notification Open ToolsListChanged = Serve
+client_notification Open Initialize = Ignore
+client_notification Open Ping = Ignore
+client_notification Open ToolsList = Ignore
+client_notification Open ToolsCall = Ignore
+client_notification Open Initialized = Ignore
+client_notification Open Unknown = Ignore
+client_notification Idle _ = Ignore
+client_notification Waiting _ = Ignore
+client_notification Closed _ = Ignore
+client_notification Accepted _ = Ignore
+
+-- ---- Outstanding requests
+--
+-- A client keeps the ids it has sent and not yet seen answered. The ids are compared by kind and
+-- bytes: the number 1 and the string "1" differ.
+
+abbrev pub same_id : Id → Id → Bool
+same_id (Number a) (Number b) = same_bytes a b
+same_id (Text a) (Text b) = same_bytes a b
+same_id (Number _) (Text _) = false
+same_id (Text _) (Number _) = false
+
+abbrev pub holds : List Id → Id → Bool
+holds [] _ = false
+holds (first ∷ rest) id = same_id first id || holds rest id
+
+abbrev pub without : List Id → Id → List Id
+without [] _ = []
+without (first ∷ rest) id = cond (same_id first id) (without rest id) (first ∷ without rest id)
+
+-- An id is added if there is room for it and it is not outstanding.
+abbrev pub may_register : ℕ → List Id → Id → Bool
+may_register max ids id = ltb (length ids) max && not (holds ids id)
+
+abbrev pub registered : ℕ → List Id → Id → List Id
+registered max ids id = cond (may_register max ids id) (ids ++ [ id ]) ids

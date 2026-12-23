@@ -1,0 +1,167 @@
+//! Reading a message from bytes.
+
+use json::Value;
+
+use crate::classify::{classify, is_object, optional_id, params_fit, text_of};
+use crate::codes::echoes_id;
+use crate::lifecycle::route;
+use crate::span::{inside, member};
+use crate::{Id, Kind, Limits, Message, Method, Params, Reason, Rejection, Span};
+
+/// The id of a message that could not be accepted, if it has one that is a string or an integer.
+#[total]
+fn readable_id(value: &Value, limits: Limits) -> Option<Id>
+    ensures { result ≡ specs.readable_id limits value.now }
+{
+    match optional_id(json::get(value, b"id"), limits) {
+        Ok(id) => return id,
+        Err(_) => return None,
+    }
+}
+
+/// False for a response: an object without "method" that has "result" or "error".
+#[total]
+fn wants_reply(value: &Value) -> bool
+    ensures { result ≡ specs.wants_reply value.now }
+{
+    if json::get(value, b"method").is_some() {
+        return true;
+    }
+    if json::get(value, b"result").is_some() {
+        return false;
+    }
+    if json::get(value, b"error").is_some() {
+        return false;
+    }
+    true
+}
+
+/// A fault that a notification can have.
+#[total]
+fn notification_fault(reason: Reason) -> bool
+    ensures { result ≡ specs.notification_fault reason }
+{
+    match reason {
+        Reason::BadParams => true,
+        Reason::MethodTooLong => true,
+        _ => false,
+    }
+}
+
+#[total]
+fn rejection(value: &Value, reason: Reason, limits: Limits) -> Rejection
+    ensures { result ≡ specs.rejection limits value.now reason }
+{
+    let unanswered = notification_fault(reason) && json::get(value, b"id").is_none();
+    let reply = wants_reply(value) && !unanswered;
+    if echoes_id(reason) {
+        return Rejection { reason, id: readable_id(value, limits), reply };
+    }
+    Rejection { reason, id: None, reply }
+}
+
+#[total]
+fn unread(reason: Reason) -> Rejection
+    ensures { result ≡ specs.unread reason }
+{
+    Rejection { reason, id: None, reply: true }
+}
+
+#[total]
+fn body_span(text: &[u8], kind: &Kind) -> Option<Span>
+    ensures { result ≡ specs.body_span text.now kind.now }
+{
+    match kind {
+        Kind::Request(_, _) => return member(text, b"params"),
+        Kind::Notification(_) => return member(text, b"params"),
+        Kind::Response(_) => return member(text, b"result"),
+        Kind::Failure(_, _, _) => return inside(text, member(text, b"error"), b"data"),
+    }
+}
+
+#[total]
+pub fn member_of_value<'a>(value: Option<&'a Value>, name: &[u8]) -> Option<&'a Value>
+    ensures { specs.value_of result ≡ specs.member_of_value (specs.value_of value) name.now }
+{
+    let Some(found) = value else { return None };
+    json::get(found, name)
+}
+
+#[total]
+pub fn present_object(value: Option<&Value>) -> bool
+    ensures { result ≡ specs.present_object (specs.value_of value) }
+{
+    let Some(found) = value else { return false };
+    is_object(found)
+}
+
+#[total]
+fn initialize_params(text: &[u8], params: Option<&Value>) -> Params
+    ensures { result ≡ specs.initialize_params text.now (specs.value_of params) }
+{
+    if !present_object(member_of_value(params, b"capabilities")) {
+        return Params::Invalid;
+    }
+    let info = member_of_value(params, b"clientInfo");
+    let Some(protocol_version) = text_of(member_of_value(params, b"protocolVersion")) else { return Params::Invalid };
+    let Some(client_name) = text_of(member_of_value(info, b"name")) else { return Params::Invalid };
+    let Some(client_version) = text_of(member_of_value(info, b"version")) else { return Params::Invalid };
+    let Some(capabilities) = inside(text, member(text, b"params"), b"capabilities") else { return Params::Invalid };
+    Params::InitializeRequest(protocol_version, capabilities, client_name, client_version)
+}
+
+#[total]
+fn tool_params(text: &[u8], params: Option<&Value>) -> Params
+    ensures { result ≡ specs.tool_params text.now (specs.value_of params) }
+{
+    if !params_fit(member_of_value(params, b"arguments")) {
+        return Params::Invalid;
+    }
+    let Some(name) = text_of(member_of_value(params, b"name")) else { return Params::Invalid };
+    let arguments = inside(text, member(text, b"params"), b"arguments");
+    Params::ToolCall(name, arguments)
+}
+
+#[total]
+fn params_of(text: &[u8], value: &Value, kind: &Kind) -> Params
+    ensures { result ≡ specs.params_of text.now value.now kind.now }
+{
+    let Kind::Request(_, method) = kind else { return Params::NoParams };
+    let params = json::get(value, b"params");
+    match route(method) {
+        Method::Initialize => return initialize_params(text, params),
+        Method::ToolsCall => return tool_params(text, params),
+        _ => return Params::NoParams,
+    }
+}
+
+/// Reads one message. A top-level array, a repeated name at any depth and a text over the limits are
+/// refused with their own reasons.
+#[total]
+pub fn read(text: &[u8], limits: Limits) -> Result<Message, Rejection>
+    ensures { specs.merged result ≡ specs.read limits text.now }
+    ensures deep {
+        (r : types.Rejection) → result ≡ Err r → r.reason ≡ types.TooDeep → specs.TooDeep limits.max_depth text.now
+    }
+    ensures shallow {
+        (r : types.Rejection) → result ≡ Err r → r.reason ≡ types.NotJson → ¬ specs.TooDeep limits.max_depth text.now
+    }
+{
+    let bounds = json::Limits { max_depth: limits.max_depth, max_size: limits.max_message };
+    match json::parse_strict(text, bounds) {
+        Ok(value) => match classify(&value, limits) {
+            Ok(kind) => {
+                let body = body_span(text, &kind);
+                let params = params_of(text, &value, &kind);
+                return Ok(Message { kind, body, params });
+            }
+            Err(reason) => return Err(rejection(&value, reason, limits)),
+        },
+        Err(e) => match e {
+            json::Error::SizeLimit => return Err(unread(Reason::TooLarge)),
+            json::Error::DepthLimit => return Err(unread(Reason::TooDeep)),
+            json::Error::InvalidSyntax => return Err(unread(Reason::NotJson)),
+            json::Error::DuplicateKey => return Err(unread(Reason::DuplicateMember)),
+        },
+    }
+}

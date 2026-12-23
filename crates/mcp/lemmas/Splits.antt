@@ -1,0 +1,257 @@
+-- Each scalar parser of the JSON specification leaves a tail of what it was given.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, length, ltb, refl, take, true, ℕ,
+    ◌&&◌, ◌+◌, ◌++◌, ◌∷◌, ◌≡◌
+from native.List use lengths
+from std.List use append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.utf8.specs.Rfc3629 use decode_prefix
+from Rattle.json.specs.Rfc8259 use
+    JsonValue, jbool, jnull, jnum, jstr, lit_false, lit_null, lit_true, match_prefix, parse_escape,
+    parse_hex4, parse_literal, parse_number, parse_scalar, parse_string, parse_string_body_fuel,
+    prepend_bytes, scan_number_len
+from Rattle.utf8.specs.Rfc3629 use encode_scalar
+from Rattle.json.specs.Strings use combine_surr, is_high_surr, is_low_surr
+
+-- `rest` is what is left of `text` after some bytes at the front.
+abbrev pub Ends : List ℕ → List ℕ → Type 0
+Ends text rest = (front : List ℕ) × (text ≡ front ++ rest)
+
+pub ends_cons : (b : ℕ) (text rest : List ℕ) → Ends text rest → Ends (b ∷ text) rest
+ends_cons b _ _ h = (b ∷ h.0, ap (λ zs. b ∷ zs) h.1)
+
+pub ends_trans : (a b c : List ℕ) → Ends a b → Ends b c → Ends a c
+ends_trans a b c h k =
+  (h.0 ++ k.0, h.1 ∙ ap (λ zs. h.0 ++ zs) k.1 ∙ sym (append_assoc h.0 k.0 c))
+
+pub ends_drop : (n : ℕ) (text : List ℕ) → Ends text (drop n text)
+ends_drop zero [] = ([], refl)
+ends_drop zero (_ ∷ _) = ([], refl)
+ends_drop (suc _) [] = ([], refl)
+ends_drop (suc n) (b ∷ rest) = ends_cons b rest (drop n rest) (ends_drop n rest)
+
+pub match_ends : (pattern text rest : List ℕ) → match_prefix pattern text ≡ Some rest → Ends text rest
+match_ends [] text rest h = ([], cc only h)
+match_ends (_ ∷ _) [] _ h = absurd (cc only h)
+match_ends (p ∷ ps) (b ∷ bs) rest h =
+  let tail = match_ends ps bs rest (grind only h) in
+  ends_cons b bs rest tail
+
+pub literal_ends : (text : List ℕ) (v : JsonValue) (rest : List ℕ)
+    → parse_literal text ≡ Some (v, rest) → Ends text rest
+literal_ends text v rest e = one (match_prefix lit_null text) refl e
+  where
+    three : (r : Option (List ℕ)) → match_prefix lit_false text ≡ r
+        → ◌≡◌ {A = Option (JsonValue × List ℕ)} (elim r [ Some rest' ↦ Some (jbool false, rest') | None ↦ None ]) (Some (v, rest))
+        → Ends text rest
+    three None _ he = absurd (cc only he)
+    three (Some r) ep he =
+      let pair : (jbool false, r) ≡ (v, rest) = cc only he in
+      let same : r ≡ rest = ap (λ (p : JsonValue × List ℕ). p.1) pair in
+      subst (λ x. Ends text x) same (match_ends lit_false text r ep)
+    two : (r : Option (List ℕ)) → match_prefix lit_true text ≡ r
+        → ◌≡◌ {A = Option (JsonValue × List ℕ)} (elim r [ Some rest' ↦ Some (jbool true, rest') | None ↦ elim (match_prefix lit_false text) [ Some rest' ↦ Some (jbool false, rest') | None ↦ None ] ]) (Some (v, rest))
+        → Ends text rest
+    two (Some r) ep he =
+      let pair : (jbool true, r) ≡ (v, rest) = cc only he in
+      let same : r ≡ rest = ap (λ (p : JsonValue × List ℕ). p.1) pair in
+      subst (λ x. Ends text x) same (match_ends lit_true text r ep)
+    two None _ he = three (match_prefix lit_false text) refl he
+    one : (r : Option (List ℕ)) → match_prefix lit_null text ≡ r
+        → ◌≡◌ {A = Option (JsonValue × List ℕ)} (elim r [ Some rest' ↦ Some (jnull, rest') | None ↦ elim (match_prefix lit_true text) [ Some rest' ↦ Some (jbool true, rest') | None ↦ elim (match_prefix lit_false text) [ Some rest' ↦ Some (jbool false, rest') | None ↦ None ] ] ]) (Some (v, rest))
+        → Ends text rest
+    one (Some r) ep he =
+      let pair : (jnull, r) ≡ (v, rest) = cc only he in
+      let same : r ≡ rest = ap (λ (p : JsonValue × List ℕ). p.1) pair in
+      subst (λ x. Ends text x) same (match_ends lit_null text r ep)
+    one None _ he = two (match_prefix lit_true text) refl he
+
+pub hex4_ends : (text : List ℕ) (u : ℕ) (rest : List ℕ) → parse_hex4 text ≡ Some (u, rest) → Ends text rest
+hex4_ends [] _ _ h = absurd (cc only h)
+hex4_ends (_ ∷ []) _ _ h = absurd (cc only h)
+hex4_ends (_ ∷ _ ∷ []) _ _ h = absurd (cc only h)
+hex4_ends (_ ∷ _ ∷ _ ∷ []) _ _ h = absurd (cc only h)
+hex4_ends (a ∷ b ∷ c ∷ d ∷ more) u rest h =
+  let same : more ≡ rest = grind only (parse_hex4, h) in
+  ([ a, b, c, d ], ap (λ zs. a ∷ b ∷ c ∷ d ∷ zs) same)
+
+-- What `parse_escape` does with the number after "\u", as a definition of its own.
+abbrev pub surrogate : ℕ → List ℕ → Option (List ℕ × List ℕ)
+surrogate u after =
+  cond (is_high_surr u)
+    (elim after [
+      b1 ∷ b2 ∷ rest2 ↦
+        cond (eqb b1 0x5C && eqb b2 0x75)
+          (elim (parse_hex4 rest2) [
+            None ↦ None
+          | Some pair2 ↦
+              cond (is_low_surr pair2.0) (Some (encode_scalar (combine_surr u pair2.0), pair2.1)) None
+          ])
+          None
+    | _ ↦ None
+    ])
+    (cond (is_low_surr u) None (Some (encode_scalar u, after)))
+
+pub surrogate_ends : (u : ℕ) (after out rest : List ℕ) → surrogate u after ≡ Some (out, rest) → Ends after rest
+surrogate_ends u after out rest h = go (is_high_surr u) refl after h
+  where
+    second : (b1 b2 : ℕ) (rest2 : List ℕ) → is_high_surr u ≡ true → (r : Option (ℕ × List ℕ))
+        → parse_hex4 rest2 ≡ r → surrogate u (b1 ∷ b2 ∷ rest2) ≡ Some (out, rest)
+        → Ends (b1 ∷ b2 ∷ rest2) rest
+    second _ _ _ is None ep e = absurd (grind only (surrogate, is, ep, e))
+    second b1 b2 rest2 is (Some pair) ep e =
+      let same : pair.1 ≡ rest = grind only (surrogate, is, ep, e) in
+      let inner = hex4_ends rest2 pair.0 pair.1 ep in
+      let kept = subst (λ x. Ends rest2 x) same inner in
+      ends_cons b1 (b2 ∷ rest2) rest (ends_cons b2 rest2 rest kept)
+    go : (high : Bool) → is_high_surr u ≡ high → (after' : List ℕ) → surrogate u after' ≡ Some (out, rest)
+        → Ends after' rest
+    go false low after' e =
+      let same : after' ≡ rest = grind only (surrogate, low, e) in
+      ([], same)
+    go true is [] e = absurd (grind only (surrogate, is, e))
+    go true is (_ ∷ []) e = absurd (grind only (surrogate, is, e))
+    go true is (b1 ∷ b2 ∷ rest2) e = second b1 b2 rest2 is (parse_hex4 rest2) refl e
+
+pub hexed_ends : (more out rest : List ℕ) (r : Option (ℕ × List ℕ)) → parse_hex4 more ≡ r
+    → parse_escape (0x75 ∷ more) ≡ Some (out, rest) → Ends more rest
+hexed_ends more out rest None ep h =
+  let none : parse_escape (0x75 ∷ more) ≡ None =
+      ap (λ (r : Option (ℕ × List ℕ)). elim r [ None ↦ None | Some pair ↦ surrogate pair.0 pair.1 ]) ep in
+  absurd (cc only (sym none, h))
+hexed_ends more out rest (Some pair) ep h =
+  let body : surrogate pair.0 pair.1 ≡ Some (out, rest) =
+      sym (ap (λ (r : Option (ℕ × List ℕ)). elim r [ None ↦ None | Some found ↦ surrogate found.0 found.1 ]) ep)
+        ∙ h in
+  ends_trans more pair.1 rest (hex4_ends more pair.0 pair.1 ep) (surrogate_ends pair.0 pair.1 out rest body)
+
+pub escape_ends : (text out rest : List ℕ) → parse_escape text ≡ Some (out, rest) → Ends text rest
+escape_ends [] _ _ h = absurd (cc only h)
+escape_ends (b ∷ more) out rest h = go (eqb b 0x75) refl
+  where
+    go : (u : Bool) → eqb b 0x75 ≡ u → Ends (b ∷ more) rest
+    go false other =
+      let same : more ≡ rest = grind only (parse_escape, h, other) in
+      ([ b ], ap (λ zs. b ∷ zs) same)
+    go true is =
+      let byte : b ≡ 0x75 = grind only is in
+      let body : parse_escape (0x75 ∷ more) ≡ Some (out, rest) = sym (ap (λ c. parse_escape (c ∷ more)) byte) ∙ h in
+      ends_cons b more rest (hexed_ends more out rest (parse_hex4 more) refl body)
+
+pub prepended : (front : List ℕ) (r : Option (List ℕ × List ℕ)) (out rest : List ℕ)
+    → prepend_bytes front r ≡ Some (out, rest) → (tail : List ℕ) × (r ≡ Some (tail, rest))
+prepended _ None _ _ h = absurd (cc only h)
+prepended front (Some pair) out rest h =
+  let same : pair.1 ≡ rest = grind only (prepend_bytes, h) in
+  (pair.0, ap (λ x. Some (pair.0, x)) same)
+
+pub string_body_ends : (fuel : ℕ) (text out rest : List ℕ)
+    → parse_string_body_fuel fuel text ≡ Some (out, rest) → Ends text rest
+string_body_ends zero _ _ _ h = absurd (cc only h)
+string_body_ends (suc _) [] _ _ h = absurd (cc only h)
+string_body_ends (suc fuel) (b ∷ more) out rest h =
+  let again : (t o : List ℕ) → parse_string_body_fuel fuel t ≡ Some (o, rest) → Ends t rest =
+      λ t o e. string_body_ends fuel t o rest e in
+  control again (ltb b 0x20) refl
+  where
+    Again : Type 0
+    Again = (t o : List ℕ) → parse_string_body_fuel fuel t ≡ Some (o, rest) → Ends t rest
+    wide : Again → ltb b 0x20 ≡ false → eqb b 0x22 ≡ false → eqb b 0x5C ≡ false → ltb b 0x80 ≡ false
+        → (r : Option (ℕ × ℕ)) → decode_prefix (b ∷ more) ≡ r → Ends (b ∷ more) rest
+    wide _ low other not_slash high None ep =
+      absurd (grind only (parse_string_body_fuel, low, other, not_slash, high, ep, h))
+    wide again low other not_slash high (Some pair) ep =
+      let step : prepend_bytes (take pair.1 (b ∷ more))
+            (parse_string_body_fuel fuel (drop pair.1 (b ∷ more))) ≡ Some (out, rest) =
+          grind only (parse_string_body_fuel, low, other, not_slash, high, ep, h) in
+      let next = prepended (take pair.1 (b ∷ more))
+            (parse_string_body_fuel fuel (drop pair.1 (b ∷ more))) out rest step in
+      ends_trans (b ∷ more) (drop pair.1 (b ∷ more)) rest (ends_drop pair.1 (b ∷ more))
+        (again (drop pair.1 (b ∷ more)) next.0 next.1)
+    ascii : Again → ltb b 0x20 ≡ false → eqb b 0x22 ≡ false → eqb b 0x5C ≡ false
+        → (a : Bool) → ltb b 0x80 ≡ a → Ends (b ∷ more) rest
+    ascii again low other not_slash true is =
+      let step : prepend_bytes [ b ] (parse_string_body_fuel fuel more) ≡ Some (out, rest) =
+          grind only (parse_string_body_fuel, low, other, not_slash, is, h) in
+      let next = prepended [ b ] (parse_string_body_fuel fuel more) out rest step in
+      ends_cons b more rest (again more next.0 next.1)
+    ascii again low other not_slash false high =
+      wide again low other not_slash high (decode_prefix (b ∷ more)) refl
+    escaped : Again → ltb b 0x20 ≡ false → eqb b 0x22 ≡ false → eqb b 0x5C ≡ true
+        → (r : Option (List ℕ × List ℕ)) → parse_escape more ≡ r → Ends (b ∷ more) rest
+    escaped _ low other is None ep = absurd (grind only (parse_string_body_fuel, low, other, is, ep, h))
+    escaped again low other is (Some pair) ep =
+      let step : prepend_bytes pair.0 (parse_string_body_fuel fuel pair.1) ≡ Some (out, rest) =
+          grind only (parse_string_body_fuel, low, other, is, ep, h) in
+      let next = prepended pair.0 (parse_string_body_fuel fuel pair.1) out rest step in
+      ends_cons b more rest
+        (ends_trans more pair.1 rest (escape_ends more pair.0 pair.1 ep) (again pair.1 next.0 next.1))
+    slash : Again → ltb b 0x20 ≡ false → eqb b 0x22 ≡ false → (s : Bool) → eqb b 0x5C ≡ s
+        → Ends (b ∷ more) rest
+    slash again low other true is = escaped again low other is (parse_escape more) refl
+    slash again low other false not_slash = ascii again low other not_slash (ltb b 0x80) refl
+    quote : Again → ltb b 0x20 ≡ false → (q : Bool) → eqb b 0x22 ≡ q → Ends (b ∷ more) rest
+    quote _ low true is =
+      let same : more ≡ rest = grind only (parse_string_body_fuel, low, is, h) in
+      ([ b ], ap (λ zs. b ∷ zs) same)
+    quote again low false other = slash again low other (eqb b 0x5C) refl
+    control : Again → (c : Bool) → ltb b 0x20 ≡ c → Ends (b ∷ more) rest
+    control _ true is = absurd (grind only (parse_string_body_fuel, is, h))
+    control again false not_control = quote again not_control (eqb b 0x22) refl
+
+pub string_ends : (text out rest : List ℕ) → parse_string text ≡ Some (out, rest) → Ends text rest
+string_ends [] _ _ h = absurd (cc only h)
+string_ends (b ∷ more) out rest h = go (eqb b 0x22) refl
+  where
+    go : (q : Bool) → eqb b 0x22 ≡ q → Ends (b ∷ more) rest
+    go false other = absurd (grind only (parse_string, other, h))
+    go true is =
+      let body : parse_string_body_fuel (length more) more ≡ Some (out, rest) = grind only (parse_string, is, h) in
+      ends_cons b more rest (string_body_ends (length more) more out rest body)
+
+pub number_ends : (text out rest : List ℕ) → parse_number text ≡ Some (out, rest) → Ends text rest
+number_ends text out rest h = go (scan_number_len text) refl
+  where
+    go : (r : Option ℕ) → scan_number_len text ≡ r → Ends text rest
+    go None ep = absurd (grind only (parse_number, ep, h))
+    go (Some n) ep =
+      let same : drop n text ≡ rest = grind only (parse_number, ep, h) in
+      subst (λ x. Ends text x) same (ends_drop n text)
+
+pub scalar_ends : (text : List ℕ) (v : JsonValue) (rest : List ℕ)
+    → parse_scalar text ≡ Some (v, rest) → Ends text rest
+scalar_ends text v rest h = literal (parse_literal text) refl
+  where
+    number : parse_literal text ≡ None → parse_string text ≡ None → (r : Option (List ℕ × List ℕ))
+        → parse_number text ≡ r → Ends text rest
+    number lit st (Some pair) ep =
+      let same : pair.1 ≡ rest = grind only (parse_scalar, lit, st, ep, h) in
+      subst (λ x. Ends text x) same (number_ends text pair.0 pair.1 ep)
+    number lit st None ep = absurd (grind only (parse_scalar, lit, st, ep, h))
+    str : parse_literal text ≡ None → (r : Option (List ℕ × List ℕ)) → parse_string text ≡ r → Ends text rest
+    str lit (Some pair) ep =
+      let same : pair.1 ≡ rest = grind only (parse_scalar, lit, ep, h) in
+      subst (λ x. Ends text x) same (string_ends text pair.0 pair.1 ep)
+    str lit None ep = number lit ep (parse_number text) refl
+    literal : (r : Option (JsonValue × List ℕ)) → parse_literal text ≡ r → Ends text rest
+    literal (Some pair) ep =
+      let same : pair.1 ≡ rest = grind only (parse_scalar, ep, h) in
+      subst (λ x. Ends text x) same (literal_ends text pair.0 pair.1 ep)
+    literal None ep = str ep (parse_string text) refl
+
+-- ---- Lists
+
+pub len_append : (a b : List ℕ) → length (a ++ b) ≡ length a + length b
+len_append [] b = grind only lengths
+len_append (_ ∷ a) b =
+  let ih = len_append a b in
+  grind only (lengths, ih)
+
+pub drop_front : (front rest : List ℕ) → drop (length front) (front ++ rest) ≡ rest
+drop_front [] [] = refl
+drop_front [] (_ ∷ _) = refl
+drop_front (_ ∷ front) rest =
+  let ih = drop_front front rest in
+  ih

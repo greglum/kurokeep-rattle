@@ -1,0 +1,220 @@
+//! The pure core of JSON-RPC 2.0 message framing as the Model Context Protocol uses it: reading and
+//! writing messages, their ids and error codes, method names, the lifecycle of both sides and the
+//! requests that are outstanding. Proved equal to the definitions in `specs/`. It does no IO.
+
+#![targets("x86_64-linux")]
+
+mod classify;
+mod codes;
+mod initialize;
+mod lifecycle;
+mod outstanding;
+mod read;
+mod span;
+mod write;
+
+pub use classify::classify;
+pub use codes::{
+    code, echoes_id, fault_code, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR,
+};
+pub use initialize::initialize_reply;
+pub use lifecycle::{
+    client_answer, client_receive, client_send, client_version, route, serve, server_version, version_text,
+};
+pub use outstanding::{complete, register};
+pub use read::read;
+pub use write::{encode_failure, encode_notification, encode_request, encode_response};
+
+/// Bounds on what is read and written. The caller chooses them.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    /// The most bytes in one message.
+    pub max_message: usize,
+    /// The most arrays and objects that may be open at once. See the json crate for what a large limit
+    /// risks.
+    pub max_depth: usize,
+    /// The most bytes in an id: of a string after unescaping, or of the text of a number.
+    pub max_id: usize,
+    /// The most bytes in a method name.
+    pub max_method: usize,
+}
+
+/// 1 MiB for a message, 64 levels, and 128 bytes for an id and for a method name.
+pub const DEFAULT_LIMITS: Limits = Limits { max_message: 1048576, max_depth: 64, max_id: 128, max_method: 128 };
+
+/// The most requests a client keeps outstanding, unless it chooses otherwise.
+pub const DEFAULT_MAX_OUTSTANDING: usize = 64;
+
+/// The id of a request. A number is kept as its text, so it goes back as it came.
+#[derive(Drop)]
+pub enum Id {
+    Number(Vec<u8>),
+    Text(Vec<u8>),
+}
+
+/// What kind of message one JSON value is.
+#[derive(Drop)]
+pub enum Kind {
+    Request(Id, Vec<u8>),
+    Notification(Vec<u8>),
+    /// A response with a result.
+    Response(Id),
+    /// An error response: the id (`None` if it is null), the code and the message.
+    Failure(Option<Id>, i64, Vec<u8>),
+}
+
+/// Why a message is refused, or why a value is not written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    /// More than `max_message` bytes.
+    TooLarge,
+    /// More than `max_depth` arrays and objects open at once.
+    TooDeep,
+    NotJson,
+    /// Some object has two members with the same name.
+    DuplicateMember,
+    /// The value is an array. Batches are not supported.
+    Batch,
+    NotObject,
+    /// "jsonrpc" is missing or is not the string "2.0".
+    BadVersion,
+    /// "method" together with "result" or "error".
+    MixedKinds,
+    /// "method" is not a string.
+    BadMethod,
+    MethodTooLong,
+    /// The id of a request is null.
+    NullId,
+    /// The id is not a string or an integer.
+    BadId,
+    IdTooLong,
+    /// "params" is not an object.
+    BadParams,
+    /// Neither "method" nor "result" nor "error".
+    NoKind,
+    BothResultAndError,
+    /// A response without "id".
+    MissingId,
+    /// "result" is not an object.
+    BadResult,
+    /// "error" is not an object with an integer "code" and a string "message".
+    BadError,
+    /// A value to be written has a number that is no number or a string that is no UTF-8. Only writing
+    /// gives this.
+    Unwritable,
+}
+
+/// A refused message.
+#[derive(Drop)]
+pub struct Rejection {
+    pub reason: Reason,
+    /// The id of the message, if it could be read. An error response carries this id, or null.
+    pub id: Option<Id>,
+    /// False if the message must not be answered: a response, or a notification with a long method name
+    /// or bad "params". For a response, the id says which outstanding request failed.
+    pub reply: bool,
+}
+
+/// A range of bytes of a message: `start..stop`.
+#[derive(Clone, Copy)]
+pub struct Span {
+    pub start: usize,
+    pub stop: usize,
+}
+
+/// The params of the requests that are read here.
+#[derive(Drop)]
+pub enum Params {
+    /// Not a request whose params are read here.
+    NoParams,
+    /// `initialize`: "protocolVersion", the range of "capabilities", and "name" and "version" of
+    /// "clientInfo".
+    InitializeRequest(Vec<u8>, Span, Vec<u8>, Vec<u8>),
+    /// `tools/call`: "name", and the range of "arguments" if there are any.
+    ToolCall(Vec<u8>, Option<Span>),
+    /// `initialize` or `tools/call` with params that do not read. Answer -32602.
+    Invalid,
+}
+
+/// A message that was accepted.
+#[derive(Drop)]
+pub struct Message {
+    pub kind: Kind,
+    /// Where "params", "result" or the error's "data" is in the text, if it is there.
+    pub body: Option<Span>,
+    pub params: Params,
+}
+
+/// What an upstream says about itself in its result of `initialize`.
+#[derive(Drop)]
+pub struct InitializeResult {
+    pub protocol_version: Vec<u8>,
+    pub server_name: Vec<u8>,
+    pub server_version: Vec<u8>,
+    /// Whether it offers tools.
+    pub tools: bool,
+}
+
+/// The method names that the keep knows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    Initialize,
+    Ping,
+    ToolsList,
+    ToolsCall,
+    Initialized,
+    Cancelled,
+    Progress,
+    ToolsListChanged,
+    Unknown,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ServerState {
+    /// No `initialize` has been accepted.
+    New,
+    /// `initialize` was accepted. `notifications/initialized` is awaited.
+    Answered,
+    Ready,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ClientState {
+    Idle,
+    /// `initialize` was sent.
+    Waiting,
+    /// The upstream's answer was accepted. `notifications/initialized` has to be sent.
+    Accepted,
+    /// `notifications/initialized` was sent.
+    Open,
+    /// The upstream's answer was not accepted. Disconnect.
+    Closed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    NotInitialized,
+    Reinitialized,
+    UnknownMethod,
+    InvalidParams,
+}
+
+/// What to do with a message.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// Act on it.
+    Serve,
+    /// Do not answer it and do not act on it.
+    Ignore,
+    /// Answer with an error.
+    Refuse(Fault),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Version {
+    V20250618,
+    V20250326,
+}
+
+#[cfg(test)]
+mod tests;
