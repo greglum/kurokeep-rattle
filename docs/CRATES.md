@@ -18,9 +18,9 @@ takes from files under `vectors/`, skipped ones included, as its run reported (s
 | [`ct`](../crates/ct/README.md) | L1 | `equal` is true exactly for equal byte strings, `is_zero` exactly for all zeros | none | none | 5, handwritten | none | Timing, although avoiding early exit is the purpose |
 | [`sha256`](../crates/sha256/README.md) | L1 | One-shot and streaming digests equal the specification, for messages below 2^61 bytes | FIPS 180-4 | none | 16 | 78 | Timing, memory wiping |
 | [`sha512`](../crates/sha512/README.md) | L1 | SHA-512 and SHA-384, one-shot and streaming, equal the specification, for messages below 2^125 bytes | FIPS 180-4 | none | 26 | 278 | Timing, memory wiping |
-| [`kdf`](../crates/kdf/README.md) | L1 | HMAC, HKDF, HKDF-Expand-Label and PBKDF2 over SHA-256 equal the definitions | RFC 2104, 5869, 8018 and 8446 section 7.1 | `ct`, `hex`, `sha256` | 57 | 417 | Security, timing, memory wiping, strength of passwords and salts |
+| [`kdf`](../crates/kdf/README.md) | L1 | HMAC, HKDF, HKDF-Expand-Label and PBKDF2 over SHA-256 equal the definitions | RFC 2104, 5869, 8018 and 8446 section 7.1 | `ct`, `hex`, `sha256` | 68 | 417 | Security, timing, memory wiping, strength of passwords and salts |
 | [`chacha20poly1305`](../crates/chacha20poly1305/README.md) | L1 | Cipher, authenticator and AEAD equal the specification; what opens is exactly what sealing makes | RFC 8439 | `ct`, `hex` | 52 | 345 | Security, fresh nonces, timing, memory wiping |
-| [`x25519`](../crates/x25519/README.md) | L1 | The code computes the function of the standard. The caller must refuse an all-zero result. Nothing about the group law | RFC 7748 | `ct`, `hex` | 27 | 526 | Security, timing, memory wiping |
+| [`x25519`](../crates/x25519/README.md) | L1 | The code computes the function of the standard. `shared_secret` refuses an all-zero result; plain `x25519` leaves that to the caller. Nothing about the group law | RFC 7748 | `ct`, `hex` | 28 | 526 | Security, timing, memory wiping |
 | [`ed25519`](../crates/ed25519/README.md) | L1 | Signature verification equals the specification (cofactorless equation); the lemmas prove that p is prime and that the curve points form a group | RFC 8032, section 5.1.7 | `hex`, `sha512` | 42 | not in the runner | Security, timing (variable time, public inputs only), refusal of small-order keys |
 | [`http1`](../crates/http1/README.md) | L4 | Head, chunk-line and trailer parsers against a written grammar; no input has two accepted readings; no accepted head mixes `Content-Length` and `Transfer-Encoding` | RFC 9110 and 9112 | none | count not stated | not in the runner | Timing, allocation failure, agreement of the grammar with the text of the RFCs |
 | [`vecrun`](../crates/vecrun/README.md) | test tool | Nothing of its own: it has no contracts beyond the bounds that its calls need | none | the crates above except `http1` | none | runs them | Everything about its own input handling |
@@ -44,9 +44,9 @@ its 5 traces.
 
 | State | Crates |
 | --- | --- |
-| Reviewed | `hex`, `utf8`, `base64`, `sha256`, `chacha20poly1305` |
-| Reviewed, fixes open | `ct`, `http1`, `json`, `kdf`, `x25519` |
-| Not yet reviewed | `ed25519`, `sha512`, `vecrun` |
+| Reviewed, fixes applied | `hex`, `utf8`, `base64`, `sha256`, `chacha20poly1305`, `ct`, `kdf`, `x25519`, `sha512` |
+| Reviewed, fixes open | `ed25519`, `http1`, `json` |
+| Not yet reviewed | `vecrun` |
 
 No review is recorded for `m0_echo`. A review is a second reading of the contracts and code. It is
 not a security audit, and Rattle itself is a research preview that is not security audited.
