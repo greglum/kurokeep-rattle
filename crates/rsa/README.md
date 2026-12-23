@@ -29,7 +29,9 @@ key that is refused, a digest of a wrong length and a signature of a wrong lengt
   with what the signature gives. No code reads the padding or the ASN.1 in the signature's block, so bytes
   after the digest, a short padding or a DigestInfo without its NULL cannot get through.
 - **PSS**: every check of section 9.1.2 is made: the trailer byte, the unused top bit, the zero bytes, the byte
-  01, and the hash. The salt has to be as long as the hash.
+  01, and the hash. The salt has to be as long as the hash. The specification also asks that the encoded
+  message has emLen bytes, and `pss_verify_length` in [lemmas/Cases.antt](lemmas/Cases.antt) says that a
+  consistent one has.
 - **The signature** has exactly as many bytes as the modulus, and its number is below the modulus.
 
 ## Keys that are accepted
@@ -47,6 +49,14 @@ The RFC sets no such limits. They are this crate's policy, and are part of the s
 So 2048, 3072 and 4096 bits, and the exponents 3 and 65537, are accepted. The limits also bound the work that a
 key from outside can cause. That the modulus is a product of two primes is not checked, and cannot be.
 
+- A key whose size in bits is not a multiple of 8 is refused: the top bit of the first byte has to be set. A key
+  of 2047 or 3071 bits verifies nothing.
+- A caller that reads n and e from a DER `INTEGER` has to take off the one `00` byte that DER puts before a
+  number whose top bit is set, before the call. With that byte still on, the key is refused.
+- A PSS key or certificate that states other parameters than a salt as long as the hash and MGF1 with the same
+  hash is not served: its signatures are refused. Those two are what TLS 1.3 and the JSON Web Signature names
+  PS256, PS384 and PS512 use. The defaults of RFC 4055 (SHA-1, MGF1 with SHA-1, a salt of 20 bytes) are refused.
+
 ## Strictness
 
 - RFC 8017 lets a verifier take a DigestInfo without the NULL parameter. This one refuses it. The four
@@ -54,6 +64,14 @@ key from outside can cause. That the modulus is a product of two primes is not c
 - A salt of another length than the hash is refused, as TLS 1.3 (RFC 8446, section 4.2.3) and RFC 7518 (section
   3.5) require. Nine of the NIST PSS vectors are valid signatures with another salt length, and are refused.
 - SHA-1, SHA-224 and SHA-512/256 are not offered, nor is MGF1 with another hash than the message's.
+
+## Limits
+
+RFC 8017 answers "message too long" for a message above the limit of its hash function. This crate has no such
+answer. For SHA-256 the limit is 2^61 bytes: from there on the length that the padding holds wraps, in the
+specification of `crates/sha256` and in its code, and what `verify_pkcs1_v15` and `verify_pss` compute is no
+longer the RFC's function. For SHA-384 and SHA-512 the limit is 2^125 bytes. No x86-64 Linux process can hold
+a message of either size. The `_prehashed` functions take a digest and have no such limit.
 
 ## Layers
 
@@ -87,7 +105,7 @@ cancelled modulo an odd number, and one turn of each loop.
 ## Checked
 
 - `bazel build //crates/rsa:all` exits 0 with no axioms.
-- `bazel test //crates/rsa:rsa_test` passes 89 tests.
+- `bazel test //crates/rsa:rsa_test` passes 101 tests.
 - `bazel build //crates/rsa:rsa` refuses each of the changes under "Changes that the build refuses".
 
 The tests are single cases, each with the name of its vector:
@@ -97,8 +115,14 @@ The tests are single cases, each with the name of its vector:
 - Wycheproof forgeries: wrong padding bytes, short padding, bytes after the digest, a wrong or changed
   DigestInfo, a missing NULL, signatures of n or more, zeros put before or after a signature, wrong salt
   lengths and wrong trailers;
-- computed cases, which say so: the cube root forgery for the exponent 3, a valid signature with its leading
-  zeros taken off or with one more, and the edges of the key policy.
+- computed cases, which say so: the cube root forgery for the exponent 3; a valid signature with its leading
+  zeros taken off, with one more, or with two more on either side; a signature with n added that still has the
+  size of n; a SHA-384 signature under the other hash functions; and the edges of the key policy;
+- computed cases under throwaway keys, whose private halves were not kept. Two are accepted: the exponent
+  2^32 + 1, and the PSS block that the one with the top bit set differs from. Of the refused ones, each is made
+  so that one rule alone refuses it: a PSS block with the unused top bit set, a signature over a digest of 33, 49 or 65 bytes, the
+  exponent 2^32 + 3, a modulus of 4104 bits and one of 2047 bits. An exponent of 6 bytes is refused by two
+  rules, its size and its value.
 
 n and e are the DER integers of the vector files with the sign byte taken off by hand, since reading ASN.1
 belongs to another crate. `crates/hex` is a dependency for the tests alone.
@@ -125,6 +149,8 @@ it; where a goal opens, no proof is there for it.
 | the trailer is the byte cc | the proof of `pss-consistent-returns` |
 | the unused top bit may be 1 | the proof of `pss-consistent-returns` |
 | no last subtraction of n in a product | `montgomery-multiply`: the goal `returns-clause-small` opens |
+| in the specification, EM has to have one byte more than emLen | the proofs of `verify_is_steps` and `pss_verify_length` |
+| in the specification, EM of any size is taken | the proofs of `verify_is_steps` and `pss_verify_length` |
 
 ## Time
 
