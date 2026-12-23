@@ -64,13 +64,20 @@ fn window_refusal(issued: u64, window: Window, now: u64) -> Option<HoldError>
 }
 
 #[total]
-fn row_refusal(amount: Amount, taken: bool) -> Option<HoldError>
-    ensures { result ≡ specs.first (specs.row_checks amount taken) }
+fn too_large(amount: Amount) -> bool
+    ensures { result ≡ specs.too_large amount }
+{
+    amount.tokens > MAX_AMOUNT || or_zero(amount.cost) > MAX_AMOUNT
+}
+
+#[total]
+fn row_refusal(amount: Amount, bound: Amount, taken: bool) -> Option<HoldError>
+    ensures { result ≡ specs.first (specs.row_checks amount bound taken) }
 {
     if taken {
         return Some(HoldError::RequestIdTaken);
     }
-    if amount.tokens > MAX_AMOUNT || or_zero(amount.cost) > MAX_AMOUNT {
+    if too_large(amount) || too_large(bound) {
         return Some(HoldError::HoldTooLarge);
     }
     None
@@ -86,23 +93,23 @@ fn principal_too_high(limit: Option<PrincipalLimit>) -> bool
     }
 }
 
-/// Whether a limit for tokens or for cost is more than an amount can be.
+/// Whether a limit for tokens or for cost is more than an amount can be. The API key's limit counts if there is a key.
 #[total]
-fn too_high(limits: Limits, app: AppLimit) -> bool
-    ensures { result ≡ specs.too_high limits app }
+fn too_high(key: Option<u128>, limits: Limits, app: AppLimit) -> bool
+    ensures { result ≡ specs.too_high key limits app }
 {
     app.tokens > MAX_AMOUNT
         || or_zero(app.cost) > MAX_AMOUNT
         || principal_too_high(limits.principal)
-        || or_zero(limits.key_cost) > MAX_AMOUNT
+        || or_zero(key_limit(key, limits.key_cost)) > MAX_AMOUNT
         || or_zero(limits.keep_cost) > MAX_AMOUNT
 }
 
 #[total]
-fn limit_refusal(limits: Limits, app: AppLimit) -> Option<HoldError>
-    ensures { result ≡ specs.first (specs.limit_checks limits app) }
+fn limit_refusal(key: Option<u128>, limits: Limits, app: AppLimit) -> Option<HoldError>
+    ensures { result ≡ specs.first (specs.limit_checks key limits app) }
 {
-    if too_high(limits, app) {
+    if too_high(key, limits, app) {
         return Some(HoldError::LimitTooLarge);
     }
     if app.calls == 0 {
@@ -175,10 +182,10 @@ fn key_refusal(amount: Amount, limit: Option<u64>, used: Used) -> Option<HoldErr
 fn refusal(request: Request, limits: Limits, app: AppLimit, taken: bool, used: Used) -> Option<HoldError>
     ensures { result ≡ specs.first (specs.checks request limits app taken used) }
 {
-    if let Some(error) = row_refusal(request.amount, taken) {
+    if let Some(error) = row_refusal(request.amount, request.bound, taken) {
         return Some(error);
     }
-    if let Some(error) = limit_refusal(limits, app) {
+    if let Some(error) = limit_refusal(request.api_key, limits, app) {
         return Some(error);
     }
     if let Some(error) = app_refusal(request.amount, app, used) {
@@ -193,7 +200,8 @@ fn refusal(request: Request, limits: Limits, app: AppLimit, taken: bool, used: U
     key_refusal(request.amount, key_limit(request.api_key, limits.key_cost), used)
 }
 
-/// Whether a request takes over the idempotency key of an earlier attempt: it names that attempt, which was released.
+/// Whether a request takes over the idempotency key of an earlier attempt: it names that attempt, which was released
+/// because nothing was sent. An operator's release is not such a release.
 #[total]
 fn takes_over(request: Request, entry: Entry) -> bool
     ensures { result ≡ specs.takes_over request entry }
@@ -202,6 +210,28 @@ fn takes_over(request: Request, entry: Entry) -> bool
         Status::Released => return is_id(request.failover_from, entry.request),
         _ => return false,
     }
+}
+
+/// Whether a request goes on with an idempotency key that was checked before: it takes over the newest row under it.
+#[total]
+fn goes_on(request: Request, newest: Option<Entry>) -> bool
+    ensures { result ≡ specs.goes_on request newest }
+{
+    match newest {
+        Some(entry) => return takes_over(request, entry),
+        None => return false,
+    }
+}
+
+/// The time of an idempotency key is checked when the key is first used, and not again for a failover.
+#[total]
+fn age_refusal(request: Request, window: Window, now: u64, newest: Option<Entry>) -> Option<HoldError>
+    ensures { result ≡ specs.first (specs.age_checks request window now newest) }
+{
+    if goes_on(request, newest) {
+        return None;
+    }
+    window_refusal(request.issued, window, now)
 }
 
 /// The answer that an idempotency key gives because of the newest row that was made under it, if it gives one.
@@ -221,6 +251,7 @@ fn recall(request: Request, newest: Option<Entry>) -> Option<Result<Admitted, Ho
 
 /// Decides on a hold.
 ///
+/// - `alive` says that the instance of the request was not retired.
 /// - `newest` is the newest row under the request's idempotency key, for its app and principal.
 /// - `taken` says whether the request id has a row.
 /// - `used` is what counts against each limit in the month of `now`.
@@ -232,13 +263,17 @@ pub fn admit(
     limits: Limits,
     window: Window,
     now: u64,
+    alive: bool,
     newest: Option<Entry>,
     taken: bool,
     used: Used,
 ) -> Result<Admitted, HoldError>
-    ensures { result ≡ specs.admit request limits window now newest taken used }
+    ensures { result ≡ specs.admit request limits window now alive newest taken used }
 {
-    if let Some(error) = window_refusal(request.issued, window, now) {
+    if !alive {
+        return Err(HoldError::InstanceRetired);
+    }
+    if let Some(error) = age_refusal(request, window, now, newest) {
         return Err(error);
     }
     let Some(app) = limits.app else { return Err(HoldError::NoAppLimit) };
@@ -258,6 +293,7 @@ pub fn admit(
         month: month(now),
         held_at: now,
         held: request.amount,
+        bound: request.bound,
         status: Status::Reserved,
         dispatched: false,
         instance: request.instance,

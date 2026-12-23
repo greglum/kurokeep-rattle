@@ -62,7 +62,7 @@ pub struct Usage {
 /// Why there is no answer to what a call costs. A call without a price is not an error: see `hold_cost`.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum PriceError {
-    /// The input and the output together, or the cost, are over `MAX_AMOUNT`.
+    /// The input, the output or the cost is over `MAX_AMOUNT`.
     PriceTooLarge,
 }
 
@@ -109,9 +109,12 @@ pub enum Status {
     Unresolved(Reason),
     /// The hold was replaced by the actual cost. This is final.
     Settled(Spent),
-    /// The hold was returned, and nothing was charged. This is final. There is no other kind of release, and a row that
-    /// was released can give its idempotency key to the request that names it. See `Request::failover_from`.
+    /// The hold was returned, because nothing was sent. Nothing was charged. This is final. Only a row like this can
+    /// give its idempotency key to the request that names it. See `Request::failover_from`.
     Released,
+    /// An operator returned the hold of an unresolved call. Nothing was charged, but the vendor may have done the work.
+    /// This is final, and the row keeps its idempotency key for ever.
+    OperatorReleased,
 }
 
 /// One row of the ledger.
@@ -130,6 +133,8 @@ pub struct Entry {
     /// When the hold was made, in seconds since 1970.
     pub held_at: u64,
     pub held: Amount,
+    /// The most that the call can use and cost. An unresolved row holds at least this. It never changes.
+    pub bound: Amount,
     pub status: Status,
     /// Whether the call was ever marked as dispatched. This never goes back to false.
     pub dispatched: bool,
@@ -148,11 +153,15 @@ pub struct Request {
     pub fingerprint: Digest,
     /// The time that the idempotency key names, in seconds since 1970.
     pub issued: u64,
+    /// What to hold: what the call is expected to use at most.
     pub amount: Amount,
-    /// The attempt that this one replaces. If it is the newest under the idempotency key and was released, the key moves
-    /// to this request. It does not matter whether it was dispatched, or who released it.
+    /// The most that the call can use and cost, such as one token for each byte of input. If it is less than `amount`,
+    /// that is the bound.
+    pub bound: Amount,
+    /// The attempt that this one replaces. If it is the newest under the idempotency key, and is `Released`, the key
+    /// moves to this request. It does not matter whether it was dispatched. An operator's release never moves the key.
     pub failover_from: Option<u128>,
-    /// The running gateway that asks. Every start of a gateway needs an id of its own.
+    /// The running gateway that asks. Every start of a gateway needs an id of its own, that was never used before.
     pub instance: u128,
 }
 
@@ -182,7 +191,7 @@ pub struct Limits {
     pub keep_cost: Option<u64>,
 }
 
-/// Which idempotency keys are taken, in seconds before and after now.
+/// Which idempotency keys are taken, in seconds before and after now. A failover is not checked again.
 #[derive(Copy, Clone)]
 pub struct Window {
     pub past: u64,
@@ -211,13 +220,15 @@ pub struct Total {
     pub cost: u64,
 }
 
-/// The rows, oldest first, and the running totals of what was settled.
+/// The rows, oldest first, the running totals of what was settled, and the gateway instances that may not spend any
+/// more.
 ///
 /// The fields are private, so every ledger comes from `new` and the operations below.
 #[derive(Drop)]
 pub struct Ledger {
     entries: Vec<Entry>,
     totals: Vec<Total>,
+    retired: Vec<u128>,
 }
 
 /// The answer to a request for a hold.
@@ -232,19 +243,20 @@ pub enum Admitted {
 /// What can happen to a row.
 #[derive(Copy, Clone)]
 pub enum Event {
-    /// The call is about to be sent. Commit this before sending.
+    /// The call is about to be sent. Commit this before the request is handed to a connection. An instance that was
+    /// retired can't do it.
     Dispatch,
     /// The vendor reported the usage of a call that ended.
     Settle(Spent),
     /// It is proved that nothing reached the vendor, so nothing is charged. A vendor that answered with an error was
     /// reached: that is `MarkUnresolved`. After this event a failover may send the request once more.
     Release,
-    /// The call ended without a final usage. The amount is the most that it can still cost.
+    /// The call ended without a final usage. The row holds its bound from now on, or this amount if that is more.
     MarkUnresolved(Reason, Amount),
     /// The operator says what an unresolved call used and cost. If a cost is held for it, the operator has to give one.
     OperatorSettle(Spent),
-    /// The operator says that an unresolved call cost nothing. After this event a failover may send the request once
-    /// more, also if the vendor did complete it.
+    /// The operator says that an unresolved call cost nothing. The row keeps its idempotency key: nothing is sent
+    /// again.
     OperatorRelease,
 }
 
@@ -291,9 +303,11 @@ pub struct Report {
 /// Why a hold was refused. The ledger is unchanged.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum HoldError {
-    /// The idempotency key is older than `Window::past`.
+    /// The instance that asks was retired by `Ledger::reconcile`.
+    InstanceRetired,
+    /// The idempotency key is older than `Window::past`, and this is not a failover.
     IdempotencyTooOld,
-    /// The idempotency key is from more than `Window::future` after now.
+    /// The idempotency key is from more than `Window::future` after now, and this is not a failover.
     IdempotencyFromFuture,
     /// The app has no limits, so it can't spend.
     NoAppLimit,
@@ -301,7 +315,7 @@ pub enum HoldError {
     IdempotencyReused,
     /// The request id has a row already, and its idempotency key did not answer for it.
     RequestIdTaken,
-    /// The tokens or the cost are over `MAX_AMOUNT`.
+    /// The tokens or the cost of the amount, or of the bound, are over `MAX_AMOUNT`.
     HoldTooLarge,
     /// A limit for tokens or for cost is over `MAX_AMOUNT`.
     LimitTooLarge,
@@ -328,12 +342,15 @@ pub enum HoldError {
 pub enum StepError {
     /// No row has this request id.
     UnknownRequest,
-    /// The next five name the status of the row, which does not allow the event.
+    /// The instance that made the row was retired, so the call may not be sent any more.
+    InstanceRetired,
+    /// The next six name the status of the row, which does not allow the event.
     IsReserved,
     IsDispatched,
     IsUnresolved,
     IsSettled,
     IsReleased,
+    IsOperatorReleased,
     /// The operator settles a call that has a held cost, and does not say what it cost.
     CostMissing,
     /// The tokens or the cost of the event are over `MAX_AMOUNT`.

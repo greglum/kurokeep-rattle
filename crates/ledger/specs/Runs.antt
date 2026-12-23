@@ -1,17 +1,19 @@
 -- Sequences of operations, and the words that the theorems in lemmas/ use. No contract mentions these.
 
-from Rattle.ledger.specs.Admission use entry_of
-from Rattle.ledger.specs.Operations use apply, find, hold, reconcile, reconcile_all, release_stale
+from Rattle.ledger.specs.Admission use Answer, entry_of
+from Rattle.ledger.specs.Calendar use month
+from Rattle.ledger.specs.Operations use apply, find, hold, is_retired, reconcile, reconcile_all, release_stale
 from Rattle.ledger.specs.Rows use amount_of, held, in_account, in_phase, same_key, settled, spent_of
 from Rattle.ledger.specs.Steps use priced
 from Rattle.ledger.specs.Sums use sum
 from Rattle.ledger.types use
-    Account, Amount, AnyHeld, ApiKey, App, AppLimit, Calls, Cost, Dispatch, Dispatched, Entry, Event, Fresh, Keep,
-    Ledger, Limits, MarkUnresolved, Measure, OperatorRelease, OperatorSettle, Principal, PrincipalLimit, Reason, Release,
-    Released, Request, Reserved, Settle, Settled, Status, StepError, Tokens, Unresolved, Window
+    Account, Amount, AnyHeld, ApiKey, App, AppLimit, Calls, Cost, Dispatch, Dispatched, Duplicate, Entry, Event,
+    Fresh, InFlight, Keep, Ledger, Limits, MarkUnresolved, Measure, OperatorRelease, OperatorReleased, OperatorSettle,
+    Principal, PrincipalLimit, Reason, Release, Released, Request, Reserved, Settle, Settled, Status, StepError,
+    Tokens, Unresolved, Window
 from RattleGenerated.Prelude use
-    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, max, true, ℕ, ⊤, ◌++◌, ◌+◌, ◌-◌, ◌∷◌, ◌≡◌,
-    ◌≢◌, ◌≤◌
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, max, true, ℕ, ⊤, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌,
+    ◌≡◌, ◌≢◌, ◌≤◌
 
 pub data Op : Type 0 where
   Holds : Request → Limits → Window → (now : ℕ) → Op
@@ -33,13 +35,14 @@ run ledger (op ∷ ops) = run (after_op ledger op) ops
 
 -- ---- The life of a row
 
--- A settled or a released row is final.
+-- A settled row is final, and so is a released one, whoever released it.
 abbrev pub is_final : Status → Bool
 is_final Reserved = false
 is_final Dispatched = false
 is_final (Unresolved _) = false
 is_final (Settled _) = true
 is_final Released = true
+is_final OperatorReleased = true
 
 -- How many events a row can still take, at most.
 abbrev pub steps_left : Status → ℕ
@@ -48,6 +51,7 @@ steps_left Dispatched = 2
 steps_left (Unresolved _) = 1
 steps_left (Settled _) = 0
 steps_left Released = 0
+steps_left OperatorReleased = 0
 
 -- An event that ends a hold without a charge.
 abbrev pub ending : Status → Event
@@ -56,6 +60,16 @@ ending Dispatched = Release
 ending (Unresolved _) = OperatorRelease
 ending (Settled _) = Release
 ending Released = Release
+ending OperatorReleased = Release
+
+-- What that event makes of the row.
+abbrev pub ended : Status → Status
+ended Reserved = Released
+ended Dispatched = Released
+ended (Unresolved _) = OperatorReleased
+ended (Settled _) = Released
+ended Released = Released
+ended OperatorReleased = Released
 
 -- What stays the same in a row: all but its amount, its status and whether it was dispatched, and in a final row
 -- everything. A row that was dispatched says so for ever.
@@ -76,8 +90,9 @@ spend account measure month ledger = sum (charge account measure month) ledger.e
 
 -- ---- Overruns
 
--- By how much an operation raises what a row counts for. This is more than 0 only if a call cost more than was held
--- for it, or can still cost more. It compares the row before and after, so an event that is refused raises nothing.
+-- By how much an operation raises what the rows count for. This is more than 0 only if a call cost more than was held
+-- for it, or can still cost more: also when `reconcile` raises an open hold to its bound. It compares the rows before
+-- and after, so an event that is refused raises nothing.
 abbrev pub grown : (Entry → ℕ) → (before after : Option Entry) → ℕ
 grown weight (Some before) (Some after) = weight after - weight before
 grown _ (Some _) None = 0
@@ -87,8 +102,10 @@ abbrev pub raised : (Entry → ℕ) → Ledger → Op → ℕ
 raised weight ledger (Applies request event) =
   grown weight (find request ledger.entries) (find request (apply ledger request event).0.entries)
 raised _ _ (Holds _ _ _ _) = 0
-raised _ _ (Reconciles _ _) = 0
-raised _ _ (ReconcilesAll _) = 0
+raised weight ledger (Reconciles instance reason) =
+  sum weight (reconcile instance reason ledger).entries - sum weight ledger.entries
+raised weight ledger (ReconcilesAll reason) =
+  sum weight (reconcile_all reason ledger).entries - sum weight ledger.entries
 raised _ _ (ReleasesStale _ _) = 0
 
 abbrev pub overruns : (Entry → ℕ) → Ledger → List Op → ℕ
@@ -162,52 +179,76 @@ CapsCalls _ _ _ (ReleasesStale _ _) = ⊤
 abbrev pub CallsCapped : (app most_allowed : ℕ) → Ledger → List Op → Type 0
 CallsCapped app most_allowed = Always (CapsCalls app most_allowed)
 
--- ---- Runs in which a caller knows the most that a call can cost
+-- ---- Forgetting a row
 
--- An event charges, or goes on holding, no more than `top`.
-abbrev pub Affords : Measure → (top : ℕ) → (held : Amount) → Event → Type 0
-Affords measure top held (Settle spent) = spent_of measure (priced spent held) ≤ top
-Affords measure top held (OperatorSettle spent) = spent_of measure (priced spent held) ≤ top
-Affords measure top _ (MarkUnresolved _ amount) = amount_of measure amount ≤ top
-Affords _ _ _ Dispatch = ⊤
-Affords _ _ _ Release = ⊤
-Affords _ _ _ OperatorRelease = ⊤
+abbrev pub without : (id : ℕ) → List Entry → List Entry
+without _ [] = []
+without id (entry ∷ rest) = cond (eqb entry.request id) (without id rest) (entry ∷ without id rest)
 
--- `bound` gives, for each request id, the most that its call can cost. No event that is applied to a row of the
--- account goes over that bound, or over what the row holds if that is more. With a bound of 0, no call costs more than
--- was held for it.
-abbrev pub AffordsOp : Account → Measure → (bound : ℕ → ℕ) → Ledger → Op → Type 0
-AffordsOp account measure bound ledger (Applies request event) =
-  (old new : Entry) → find request ledger.entries ≡ Some old → (apply ledger request event).1 ≡ Ok new
-    → in_account account old ≡ true
-    → Affords measure (max (bound old.request) (amount_of measure old.held)) old.held event
-AffordsOp _ _ _ _ (Holds _ _ _ _) = ⊤
-AffordsOp _ _ _ _ (Reconciles _ _) = ⊤
-AffordsOp _ _ _ _ (ReconcilesAll _) = ⊤
-AffordsOp _ _ _ _ (ReleasesStale _ _) = ⊤
+-- The ledger once the row of an id is deleted. The running totals stay.
+abbrev pub forget : (id : ℕ) → Ledger → Ledger
+forget id ledger = record ledger { entries = without id ledger.entries }
 
-abbrev pub Affordable : Account → Measure → (bound : ℕ → ℕ) → Ledger → List Op → Type 0
-Affordable account measure bound = Always (AffordsOp account measure bound)
+-- What an operation has to respect for a final row that was forgotten. No hold has the row's id or is counted in its
+-- month, and a request under its key is no failover and comes when the key is too old. `reconcile_all` learns nothing
+-- from the row, because its instance is retired already.
+abbrev pub Past : Entry → Ledger → Op → Type 0
+Past entry _ (Holds request _ window now) =
+  (request.request ≢ entry.request) × (month now ≢ entry.month)
+    × (same_key request entry ≡ true → (request.failover_from ≡ None) × (request.issued + window.past < now))
+Past _ _ (Applies _ _) = ⊤
+Past _ _ (Reconciles _ _) = ⊤
+Past entry ledger (ReconcilesAll _) = is_retired entry.instance ledger.retired ≡ true
+Past _ _ (ReleasesStale _ _) = ⊤
 
--- By how much a held row can still go over what it holds.
-abbrev pub margin : Account → Measure → (month : ℕ) → (bound : ℕ → ℕ) → Entry → ℕ
-margin account measure month bound entry =
+-- ---- What the rows can still cost
+
+-- By how much a held row can still go over what it holds, up to its bound. An unresolved row holds its bound, so only
+-- an open row has a margin.
+abbrev pub margin : Account → Measure → (month : ℕ) → Entry → ℕ
+margin account measure month entry =
   cond (in_account account entry)
     (cond (eqb entry.month month)
-      (cond (in_phase AnyHeld entry.status) (bound entry.request - amount_of measure entry.held) 0) 0) 0
+      (cond (in_phase AnyHeld entry.status) (amount_of measure entry.bound - amount_of measure entry.held) 0) 0) 0
 
-abbrev pub margins : Account → Measure → (month : ℕ) → (bound : ℕ → ℕ) → Ledger → ℕ
-margins account measure month bound ledger = sum (margin account measure month bound) ledger.entries
+-- What an open row lacks to hold its bound.
+abbrev pub lacks : Account → Measure → Entry → ℕ
+lacks account measure entry =
+  cond (in_account account entry)
+    (cond (in_phase InFlight entry.status) (amount_of measure entry.bound - amount_of measure entry.held) 0) 0
 
--- Whenever a hold is given in the account, all held rows together can go over their holds by at most `room`.
-abbrev pub KeepsRoom : Account → Measure → (month : ℕ) → (bound : ℕ → ℕ) → (room : ℕ) → Ledger → Op → Type 0
-KeepsRoom account measure month bound room ledger (Holds request limits window now) =
-  Gives ledger request limits window now → asks account request ≡ true
-    → margins account measure month bound (hold ledger request limits window now).0 ≤ room
-KeepsRoom _ _ _ _ _ _ (Applies _ _) = ⊤
-KeepsRoom _ _ _ _ _ _ (Reconciles _ _) = ⊤
-KeepsRoom _ _ _ _ _ _ (ReconcilesAll _) = ⊤
-KeepsRoom _ _ _ _ _ _ (ReleasesStale _ _) = ⊤
+abbrev pub margins : Account → Measure → (month : ℕ) → Ledger → ℕ
+margins account measure month ledger = sum (margin account measure month) ledger.entries
+
+-- What a row charges now, and the most that it can charge within its bound.
+abbrev pub reach : Account → Measure → (month : ℕ) → Entry → ℕ
+reach account measure month entry = charge account measure month entry + margin account measure month entry
+
+-- The highest sum of margins after an operation of a run. Only a hold raises that sum.
+abbrev pub peak : Account → Measure → (month : ℕ) → Ledger → List Op → ℕ
+peak _ _ _ _ [] = 0
+peak account measure month ledger (op ∷ ops) =
+  max (margins account measure month (after_op ledger op)) (peak account measure month (after_op ledger op) ops)
+
+-- How far the bound of a request is above its amount, if it gets a hold in the app.
+abbrev pub width_given : (app : ℕ) → Measure → Request → Answer → ℕ
+width_given app measure request (Ok (Fresh _)) =
+  cond (eqb request.app app) (amount_of measure request.bound - amount_of measure request.amount) 0
+width_given _ _ _ (Ok (Duplicate _ _)) = 0
+width_given _ _ _ (Err _) = 0
+
+abbrev pub width : (app : ℕ) → Measure → Ledger → Op → ℕ
+width app measure ledger (Holds request limits window now) =
+  width_given app measure request (hold ledger request limits window now).1
+width _ _ _ (Applies _ _) = 0
+width _ _ _ (Reconciles _ _) = 0
+width _ _ _ (ReconcilesAll _) = 0
+width _ _ _ (ReleasesStale _ _) = 0
+
+-- The greatest of these in a run.
+abbrev pub widest : (app : ℕ) → Measure → Ledger → List Op → ℕ
+widest _ _ _ [] = 0
+widest app measure ledger (op ∷ ops) = max (width app measure ledger op) (widest app measure (after_op ledger op) ops)
 
 -- ---- Dispatches
 
@@ -233,15 +274,37 @@ abbrev pub all_dispatches : (key : Request) → Ledger → List Op → ℕ
 all_dispatches _ _ [] = 0
 all_dispatches key ledger (op ∷ ops) = dispatches key ledger op + all_dispatches key (after_op ledger op) ops
 
+-- 1 if a row under the key was released after it was dispatched.
+abbrev pub freed_in : Request → Result Entry StepError → ℕ
+freed_in key (Ok entry) = cond (same_key key entry) (cond entry.dispatched 1 0) 0
+freed_in _ (Err _) = 0
+
+-- 1 for an operation that says of a dispatched call under the key that nothing was sent.
+abbrev pub not_sent : (key : Request) → Ledger → Op → ℕ
+not_sent key ledger (Applies request Release) = freed_in key (apply ledger request Release).1
+not_sent _ _ (Applies _ (Settle _)) = 0
+not_sent _ _ (Applies _ Dispatch) = 0
+not_sent _ _ (Applies _ (MarkUnresolved _ _)) = 0
+not_sent _ _ (Applies _ (OperatorSettle _)) = 0
+not_sent _ _ (Applies _ OperatorRelease) = 0
+not_sent _ _ (Holds _ _ _ _) = 0
+not_sent _ _ (Reconciles _ _) = 0
+not_sent _ _ (ReconcilesAll _) = 0
+not_sent _ _ (ReleasesStale _ _) = 0
+
+abbrev pub all_not_sent : (key : Request) → Ledger → List Op → ℕ
+all_not_sent _ _ [] = 0
+all_not_sent key ledger (op ∷ ops) = not_sent key ledger op + all_not_sent key (after_op ledger op) ops
+
 -- ---- Failover
 
--- A row under the key of `key` that is released, and that `request` names in `failover_from`.
+-- A row under the key of `key` that is `Released`, and that `request` names in `failover_from`.
 abbrev pub Replaces : (key request : Request) → List Entry → Entry → Type 0
 Replaces key request entries old =
   (find old.request entries ≡ Some old) × (same_key key old ≡ true) × (old.status ≡ Released)
     × (request.failover_from ≡ Some old.request)
 
--- A request under the key does not name a released row of the key: it names nothing, or another row.
+-- A request under the key does not name a `Released` row of the key: it names nothing, or another row.
 abbrev pub Unnamed : (key : Request) → Ledger → Op → Type 0
 Unnamed key ledger (Holds request _ _ _) =
   same_key key (entry_of request 0) ≡ true → (old : Entry) → Replaces key request ledger.entries old → ⊥
@@ -259,14 +322,7 @@ Failed_over key ops id start =
     × ((hold (run start first_) request limits window now).1 ≡ Ok (Fresh (entry_of request now)))
     × Replaces key request (run start first_).entries old
 
--- ---- Runs without an operator who releases
-
-abbrev pub NoOperatorRelease : Ledger → Op → Type 0
-NoOperatorRelease _ (Applies _ event) = event ≢ OperatorRelease
-NoOperatorRelease _ (Holds _ _ _ _) = ⊤
-NoOperatorRelease _ (Reconciles _ _) = ⊤
-NoOperatorRelease _ (ReconcilesAll _) = ⊤
-NoOperatorRelease _ (ReleasesStale _ _) = ⊤
+-- ---- Charges
 
 -- The row charges, or may still charge, for a call: it is settled or unresolved.
 abbrev pub bears : Status → Bool
@@ -275,3 +331,14 @@ bears (Unresolved _) = true
 bears Reserved = false
 bears Dispatched = false
 bears Released = false
+bears OperatorReleased = false
+
+-- The row keeps its key for good: its call may have been sent and nobody follows it, or it ended with a charge or by
+-- the word of an operator.
+abbrev pub keeps_key : Status → Bool
+keeps_key (Settled _) = true
+keeps_key (Unresolved _) = true
+keeps_key OperatorReleased = true
+keeps_key Reserved = false
+keeps_key Dispatched = false
+keeps_key Released = false

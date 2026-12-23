@@ -1,0 +1,231 @@
+-- How large the margins of an app can be: its open calls, times the widest gap between the bound and the amount of a
+-- hold.
+
+from Rattle.ledger.specs.Operations use empty, secured, suspend
+from Rattle.ledger.specs.Rows use amount_of, in_account, in_phase
+from Rattle.ledger.specs.Runs use
+    Applies, CallsCapped, Capped, Holds, Op, Reconciles, ReconcilesAll, ReleasesStale, after_op, lacks, margin,
+    margins, overruns, peak, reach, run, spend, widest, width, width_given
+from Rattle.ledger.specs.Steps use allows, held_after, status_after, step
+from Rattle.ledger.specs.Sums use sum
+from Rattle.ledger.specs.Lemmas.Cases use step_ok
+from Rattle.ledger.specs.Lemmas.Margins use overrun_bounded
+from Rattle.ledger.specs.Lemmas.OpenCalls use calls_bounded, open_call, open_calls
+from Rattle.ledger.specs.Lemmas.Recovery use closed
+from Rattle.ledger.specs.Lemmas.Rooms use Adds, Lasts, none_op, short, short_adds, short_lasts
+from Rattle.ledger.specs.Lemmas.Sound use Sound, sound_empty, sound_op
+from Rattle.ledger.specs.Lemmas.Sums use sum_both, sum_less
+from Rattle.ledger.types use
+    Account, AnyHeld, App, Dispatch, Dispatched, Entry, Event, InFlight, Ledger, MarkUnresolved, Measure,
+    OperatorRelease, OperatorReleased, OperatorSettle, Principal, Reason, Release, Released, Reserved, Settle,
+    Settled, Status, Uncertain, Unresolved
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use elements, get_elem?, lengths, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Rows
+
+-- A row lacks no more than `w`. This is 0 if so.
+abbrev pub too_wide : (app : ℕ) → Measure → (w : ℕ) → Entry → ℕ
+too_wide app measure w e = lacks (App app) measure e - w
+
+within_cond : (s : Bool) {a b : ℕ} → a ≤ b → cond s a 0 ≤ cond s b 0
+within_cond true h = h
+within_cond false _ = omega
+
+lacks_step : (app : ℕ) (measure : Measure) (old : Entry) (event : Event) (new : Entry) → step old event ≡ Ok new
+    → lacks (App app) measure new ≤ lacks (App app) measure old
+lacks_step app measure old event new h =
+    omega only (ap (lacks (App app) measure) ((step_ok old event new h).2)
+      , within_cond (eqb old.app app) (go event old.status ((step_ok old event new h).0)))
+  where
+    gap : ℕ
+    gap = amount_of measure old.bound - amount_of measure old.held
+    go : (e : Event) (status : Status) → allows status e ≡ true
+        → cond (in_phase InFlight (status_after old.held e))
+            (amount_of measure old.bound - amount_of measure (held_after old.held old.bound e)) 0
+          ≤ cond (in_phase InFlight status) gap 0
+    go Dispatch Reserved _ = omega
+    go Dispatch Dispatched k = absurd (cc only k)
+    go Dispatch (Unresolved _) k = absurd (cc only k)
+    go Dispatch (Settled _) k = absurd (cc only k)
+    go Dispatch Released k = absurd (cc only k)
+    go Dispatch OperatorReleased k = absurd (cc only k)
+    go (Settle _) _ _ = omega
+    go Release _ _ = omega
+    go (MarkUnresolved _ _) _ _ = omega
+    go (OperatorSettle _) _ _ = omega
+    go OperatorRelease _ _ = omega
+
+lacks_suspended : (app : ℕ) (measure : Measure) (reason : Reason) (e : Entry) → lacks (App app) measure (suspend reason e) ≡ 0
+lacks_suspended app measure reason e =
+    ap (λ (t : Bool). cond (eqb e.app app)
+          (cond t (amount_of measure e.bound - amount_of measure (secured e.status e.held e.bound)) 0) 0) (closed reason e.status)
+      ∙ go (eqb e.app app)
+  where
+    go : (t : Bool) → cond {A = ℕ} t 0 0 ≡ 0
+    go true = refl
+    go false = refl
+
+width_lasts : (app : ℕ) (measure : Measure) (w : ℕ) → Lasts (too_wide app measure w)
+width_lasts app measure w =
+    ( λ old event new h k. omega only (k, lacks_step app measure old event new h)
+    , (λ reason e _. omega only (lacks_suspended app measure reason e))
+    , (λ e _. omega only (go (eqb e.app app))) )
+  where
+    go : (t : Bool) → cond {A = ℕ} t 0 0 ≡ 0
+    go true = refl
+    go false = refl
+
+-- A new row lacks what the request says, so no more than the widest of the run.
+width_adds : (app : ℕ) (measure : Measure) (w : ℕ) (ledger : Ledger) (op : Op) → width app measure ledger op ≤ w
+    → Adds (too_wide app measure w) ledger op
+width_adds app measure w ledger (Applies _ _) _ = tt
+width_adds app measure w ledger (Reconciles _ _) _ = tt
+width_adds app measure w ledger (ReconcilesAll _) _ = tt
+width_adds app measure w ledger (ReleasesStale _ _) _ = tt
+width_adds app measure w ledger (Holds request limits window now) low =
+    λ done. omega only (low, ap (width_given app measure request) (done.2))
+
+-- ---- Sums
+
+-- An account whose rows are all of one app: the app itself, or a principal in it.
+abbrev pub Inside : (app : ℕ) → Account → Type 0
+Inside app account = (e : Entry) → in_account account e ≡ true → eqb e.app app ≡ true
+
+pub app_inside : (app : ℕ) → Inside app (App app)
+app_inside app e h = h
+
+pub principal_inside : (app principal : ℕ) → Inside app (Principal app principal)
+principal_inside app principal e h = go (eqb e.app app) (eqb e.principal principal) h
+  where
+    go : (a b : Bool) → a && b ≡ true → a ≡ true
+    go true _ _ = refl
+    go false _ k = absurd (cc only k)
+
+margin_lacks : (app : ℕ) (account : Account) → Inside app account → (measure : Measure) (q : ℕ) (e : Entry)
+    → margin account measure q e ≤ lacks (App app) measure e + short measure e
+margin_lacks app account inside measure q e =
+    go (in_account account e) refl (eqb e.month q) e.status
+  where
+    gap : ℕ
+    gap = amount_of measure e.bound - amount_of measure e.held
+    go : (s : Bool) → in_account account e ≡ s → (m : Bool) (status : Status)
+        → cond s (cond m (cond (in_phase AnyHeld status) gap 0) 0) 0
+          ≤ cond (eqb e.app app) (cond (in_phase InFlight status) gap 0) 0 + cond (in_phase Uncertain status) gap 0
+    go false _ _ _ = omega
+    go true _ false _ = omega
+    go true mine true Reserved = omega only (ap (λ (t : Bool). cond t gap 0) (inside e mine))
+    go true mine true Dispatched = omega only (ap (λ (t : Bool). cond t gap 0) (inside e mine))
+    go true _ true (Unresolved _) = omega
+    go true _ true (Settled _) = omega
+    go true _ true Released = omega
+    go true _ true OperatorReleased = omega
+
+times_suc : (n w : ℕ) → (1 + n) * w ≡ w + n * w
+times_suc n w = omega
+
+times_more : (m n w : ℕ) → m ≤ n → m * w ≤ n * w
+times_more zero n w h = omega
+times_more (suc m) zero w h = absurd omega
+times_more (suc m) (suc n) w h = omega only (times_more m n w omega)
+
+lacks_bounded : (app : ℕ) (measure : Measure) (w : ℕ) (es : List Entry) → sum (too_wide app measure w) es ≡ 0
+    → sum (lacks (App app) measure) es ≤ sum (open_call app) es * w
+lacks_bounded app measure w [] _ = omega
+lacks_bounded app measure w (e ∷ es) none =
+    go (eqb e.app app) (in_phase InFlight e.status) refl refl (lacks_bounded app measure w es (omega only (none)))
+  where
+    gap : ℕ
+    gap = amount_of measure e.bound - amount_of measure e.held
+    go : (s p : Bool) → eqb e.app app ≡ s → in_phase InFlight e.status ≡ p
+        → sum (lacks (App app) measure) es ≤ sum (open_call app) es * w
+        → cond (eqb e.app app) (cond (in_phase InFlight e.status) gap 0) 0 + sum (lacks (App app) measure) es
+          ≤ (cond (eqb e.app app) (cond (in_phase InFlight e.status) 1 0) 0 + sum (open_call app) es) * w
+    go s p is open_ rest = omega only (lacks_is, rest, times, small s p lacks_is)
+      where
+        calls : ℕ
+        calls = cond s (cond {A = ℕ} p 1 0) 0
+        lacks_is : lacks (App app) measure e ≡ cond s (cond p gap 0) 0
+        lacks_is =
+          ap (λ (t : Bool). cond t (cond (in_phase InFlight e.status) gap 0) 0) is
+            ∙ ap (λ (t : Bool). cond s (cond t gap 0) 0) open_
+        times : (open_call app e + sum (open_call app) es) * w ≡ calls * w + sum (open_call app) es * w
+        times =
+          ap (λ (n : ℕ). (n + sum (open_call app) es) * w)
+              (ap (λ (t : Bool). cond t (cond {A = ℕ} (in_phase InFlight e.status) 1 0) 0) is
+                ∙ ap (λ (t : Bool). cond s (cond {A = ℕ} t 1 0) 0) open_)
+            ∙ split s p
+          where
+            split : (a b : Bool)
+                → (cond a (cond {A = ℕ} b 1 0) 0 + sum (open_call app) es) * w
+                  ≡ cond a (cond {A = ℕ} b 1 0) 0 * w + sum (open_call app) es * w
+            split true true = omega only (times_suc (sum (open_call app) es) w)
+            split true false = omega
+            split false _ = omega
+        small : (a b : Bool) → lacks (App app) measure e ≡ cond a (cond b gap 0) 0
+            → cond a (cond b gap 0) 0 ≤ cond a (cond {A = ℕ} b 1 0) 0 * w
+        small true true k = omega only (k, none)
+        small true false _ = omega
+        small false _ _ = omega
+
+-- What holds of a ledger that operations made.
+abbrev pub Narrow : (app : ℕ) → Measure → (w : ℕ) → Ledger → Type 0
+Narrow app measure w ledger =
+  (sum (short measure) ledger.entries ≡ 0) × (sum (too_wide app measure w) ledger.entries ≡ 0)
+
+narrow_op : (app : ℕ) (measure : Measure) (w : ℕ) (ledger : Ledger) (op : Op) → Sound ledger
+    → width app measure ledger op ≤ w → Narrow app measure w ledger → Narrow app measure w (after_op ledger op)
+narrow_op app measure w ledger op sound low (full, narrow) =
+    ( none_op (short measure) (short_lasts measure) ledger op sound (short_adds measure ledger op) full
+    , none_op (too_wide app measure w) (width_lasts app measure w) ledger op sound
+        (width_adds app measure w ledger op low) narrow )
+
+margins_narrow : (app : ℕ) (account : Account) → Inside app account → (measure : Measure) (q w : ℕ) (ledger : Ledger)
+    → Narrow app measure w ledger → margins account measure q ledger ≤ open_calls app ledger * w
+margins_narrow app account inside measure q w ledger (full, narrow) =
+    omega only (full, lacks_bounded app measure w ledger.entries narrow
+      , sum_less (margin account measure q) (λ e. lacks (App app) measure e + short measure e)
+          (margin_lacks app account inside measure q) ledger.entries
+      , sum_both (λ e. lacks (App app) measure e + short measure e) (lacks (App app) measure) (short measure) (λ e. refl)
+          ledger.entries)
+
+peak_narrow : (app : ℕ) (account : Account) → Inside app account → (measure : Measure) (q calls w : ℕ)
+    (ledger : Ledger) (ops : List Op) → Sound ledger → CallsCapped app calls ledger ops → open_calls app ledger ≤ calls
+    → widest app measure ledger ops ≤ w → Narrow app measure w ledger → peak account measure q ledger ops ≤ calls * w
+peak_narrow app account inside measure q calls w ledger [] _ _ _ _ _ = omega
+peak_narrow app account inside measure q calls w ledger (op ∷ ops) sound (cap, caps) few low narrow =
+    let next : Narrow app measure w (after_op ledger op) =
+        narrow_op app measure w ledger op sound (omega only (low)) narrow in
+    let few_next : open_calls app (after_op ledger op) ≤ calls =
+        calls_bounded app calls ledger [ op ] sound (cap, tt) few in
+    omega only (margins_narrow app account inside measure q w (after_op ledger op) next
+      , times_more (open_calls app (after_op ledger op)) calls w few_next
+      , peak_narrow app account inside measure q calls w (after_op ledger op) ops (sound_op ledger op sound) caps few_next
+          (omega only (low)) next)
+
+-- ---- The bound
+
+-- For an app or a principal, in any run: the margins were never more than the highest limit of open calls times the
+-- widest gap that a hold in the app had between its bound and its amount. `hold` checks the limit of calls.
+pub peak_bounded : (app : ℕ) (account : Account) → Inside app account → (measure : Measure) (q calls : ℕ)
+    (ops : List Op) → CallsCapped app calls empty ops
+    → peak account measure q empty ops ≤ calls * widest app measure empty ops
+peak_bounded app account inside measure q calls ops capped =
+    peak_narrow app account inside measure q calls (widest app measure empty ops) empty ops sound_empty capped omega omega
+      (refl, refl)
+
+-- So the spend and all that the open calls can still add go over the limit by at most that, and by what was reported
+-- above the bounds. No promise by a caller is left.
+pub overrun_fixed : (app : ℕ) (account : Account) → Inside app account → (measure : Measure) (q most_allowed calls : ℕ)
+    (ops : List Op) → Capped account measure most_allowed empty ops → CallsCapped app calls empty ops
+    → spend account measure q (run empty ops) + margins account measure q (run empty ops)
+      ≤ most_allowed + calls * widest app measure empty ops + overruns (reach account measure q) empty ops
+overrun_fixed app account inside measure q most_allowed calls ops capped calls_capped =
+    omega only (overrun_bounded account measure q most_allowed ops capped
+      , peak_bounded app account inside measure q calls ops calls_capped)

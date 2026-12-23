@@ -1,0 +1,243 @@
+-- A row may be deleted once no later operation can need it: then every answer is as if it was still there.
+
+from Rattle.ledger.specs.Admission use
+    Answer, admit, decide, first, goes_on, is_released, unless, window_checks, with_app
+from Rattle.ledger.specs.Calendar use month
+from Rattle.ledger.specs.Operations use
+    Applied, alive, apply, apply_to, drop_stale, empty, find, hold, hold_answer, is_some, keep_answer, latest,
+    map_rows, retire, retire_all, stepped, suspend, suspend_own, totals_after, written_with
+from Rattle.ledger.specs.Rows use amount_of, counted, held, in_account, in_phase, is_id, same_key, status_spent
+from Rattle.ledger.specs.Runs use
+    Always, Applies, Holds, Op, Past, Reconciles, ReconcilesAll, ReleasesStale, after_op, forget, is_final, run,
+    without
+from Rattle.ledger.specs.Steps use fenced_step
+from Rattle.ledger.specs.Sums use all_used, key_used, sum
+from Rattle.ledger.specs.Lemmas.Cases use fresh_is
+from Rattle.ledger.specs.Lemmas.History use final_refuses, final_stays
+from Rattle.ledger.specs.Lemmas.Sound use
+    Sound, always_sound, drop_keeps, own_keeps, sound_op, sound_run, suspend_keeps
+from Rattle.ledger.specs.Lemmas.Sums use Unique, eqb_is, eqb_same, put_keeps, test
+from Rattle.ledger.specs.Lemmas.Without use
+    eqb_not, find_gone, find_without, latest_without, retire_without, sum_without, without_append, without_map
+from Rattle.ledger.types use
+    Account, AnyHeld, ApiKey, App, Calls, Cost, Dispatched, Duplicate, Entry, Event, Fresh, IdempotencyFromFuture,
+    IdempotencyTooOld, InFlight, InstanceRetired, Keep, Ledger, Limits, Measure, OperatorReleased, Phase, Principal,
+    Released, Request, Reserved, Settled, Status, StepError, Tokens, Total, Uncertain, Unresolved, Used, Window
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- What a final row counts for
+
+final_free : (phase : Phase) (status : Status) → is_final status ≡ true → in_phase phase status ≡ false
+final_free _ Reserved h = absurd (cc only h)
+final_free _ Dispatched h = absurd (cc only h)
+final_free _ (Unresolved _) h = absurd (cc only h)
+final_free InFlight (Settled _) _ = refl
+final_free AnyHeld (Settled _) _ = refl
+final_free Uncertain (Settled _) _ = refl
+final_free InFlight Released _ = refl
+final_free AnyHeld Released _ = refl
+final_free Uncertain Released _ = refl
+final_free InFlight OperatorReleased _ = refl
+final_free AnyHeld OperatorReleased _ = refl
+final_free Uncertain OperatorReleased _ = refl
+
+nothing : (s : Bool) → cond {A = ℕ} s 0 0 ≡ 0
+nothing true = refl
+nothing false = refl
+
+holds_none : (account : Account) (measure : Measure) (phase : Phase) (e : Entry) → is_final e.status ≡ true
+    → held account measure phase e ≡ 0
+holds_none account measure phase e final =
+    ap (λ (t : Bool). cond (in_account account e) (cond t (amount_of measure e.held) 0) 0)
+        (final_free phase e.status final)
+      ∙ nothing (in_account account e)
+
+counts_none : (account : Account) (measure : Measure) (now_month : ℕ) (e : Entry) → is_final e.status ≡ true
+    → now_month ≢ e.month → counted account measure now_month e ≡ 0
+counts_none account measure now_month e final other =
+    omega only (holds_none account measure AnyHeld e final
+      , ap (λ (t : Bool). cond (in_account account e) (cond t (status_spent measure e.status) 0) 0)
+            (eqb_not e.month now_month (λ same. other (sym same)))
+          ∙ nothing (in_account account e))
+
+-- ---- Each operation
+
+used_same : (request : Request) (now_month id : ℕ) (e : Entry) (es : List Entry) (totals : List Total) → Unique es
+    → find id es ≡ Some e → is_final e.status ≡ true → now_month ≢ e.month
+    → all_used request now_month (without id es) totals ≡ all_used request now_month es totals
+used_same request now_month id e es totals unique found final other =
+    cc only
+      ( holds (App request.app) Tokens AnyHeld, holds (App request.app) Cost AnyHeld
+      , holds (App request.app) Calls InFlight, counts (Principal request.app request.principal) Tokens
+      , counts (Principal request.app request.principal) Cost, keyed request.api_key, holds Keep Cost AnyHeld )
+  where
+    holds : (account : Account) (measure : Measure) (phase : Phase)
+        → sum (held account measure phase) (without id es) ≡ sum (held account measure phase) es
+    holds account measure phase =
+      sum_without (held account measure phase) id e es unique found (holds_none account measure phase e final)
+    counts : (account : Account) (measure : Measure)
+        → sum (counted account measure now_month) (without id es) ≡ sum (counted account measure now_month) es
+    counts account measure =
+      sum_without (counted account measure now_month) id e es unique found
+        (counts_none account measure now_month e final other)
+    keyed : (key : Option ℕ) → key_used key now_month (without id es) ≡ key_used key now_month es
+    keyed None = refl
+    keyed (Some key) = counts (ApiKey key) Cost
+
+-- The key of a request is too old, and it is no failover: the rows don't matter.
+too_old : (request : Request) (limits : Limits) (window : Window) (now : ℕ) (newest : Option Entry) (taken : Bool)
+    (used : Used) → request.failover_from ≡ None → request.issued + window.past < now
+    → decide request limits window now newest taken used ≡ Err IdempotencyTooOld
+too_old request limits window now newest taken used stays late =
+    ap (λ (g : Bool). unless (first (cond g [] (window_checks request.issued window now)))
+          (with_app request limits now newest taken used limits.app)) (fresh_start newest)
+      ∙ ap (λ (t : Bool). unless (cond t (Some IdempotencyTooOld)
+            (first ((ltb (now + window.future) request.issued, IdempotencyFromFuture) ∷ [])))
+          (with_app request limits now newest taken used limits.app)) is_late
+  where
+    is_late : ltb (request.issued + window.past) now ≡ true
+    is_late = grind only (late)
+    none : (r : Bool) → cond r false false ≡ false
+    none true = refl
+    none false = refl
+    fresh_start : (r : Option Entry) → goes_on request r ≡ false
+    fresh_start None = refl
+    fresh_start (Some x) =
+      ap (λ (f : Option ℕ). cond (is_released x.status) (is_id f x.request) false) stays ∙ none (is_released x.status)
+
+answer_same : (ledger : Ledger) (e : Entry) (request : Request) (limits : Limits) (window : Window) (now : ℕ)
+    → Unique ledger.entries → find e.request ledger.entries ≡ Some e → is_final e.status ≡ true
+    → Past e ledger (Holds request limits window now)
+    → hold_answer (forget e.request ledger) request limits window now ≡ hold_answer ledger request limits window now
+answer_same ledger e request limits window now unique found final (new_id, new_month, key_past) =
+    go (test (same_key request e))
+  where
+    fewer : List Entry
+    fewer = without e.request ledger.entries
+    lives : Bool
+    lives = alive ledger request.instance
+    go : (same_key request e ≡ true) ⊎ (same_key request e ≡ false)
+        → hold_answer (forget e.request ledger) request limits window now ≡ hold_answer ledger request limits window now
+    go (inl mine) =
+      ap (λ (a : Answer). cond lives a (Err InstanceRetired))
+        (too_old request limits window now (latest request fewer) (is_some (find request.request fewer))
+            (all_used request (month now) fewer ledger.totals) ((key_past mine).0) ((key_past mine).1)
+          ∙ sym (too_old request limits window now (latest request ledger.entries)
+              (is_some (find request.request ledger.entries))
+              (all_used request (month now) ledger.entries ledger.totals) ((key_past mine).0) ((key_past mine).1)))
+    go (inr other) =
+      ap (λ (r : Option Entry). admit request limits window now lives r (is_some (find request.request fewer))
+            (all_used request (month now) fewer ledger.totals))
+          (latest_without request e.request e ledger.entries unique found other)
+        ∙ ap (λ (r : Option Entry). admit request limits window now lives (latest request ledger.entries) (is_some r)
+            (all_used request (month now) fewer ledger.totals))
+          (find_without e.request request.request ledger.entries new_id)
+        ∙ ap (λ (u : Used). admit request limits window now lives (latest request ledger.entries)
+            (is_some (find request.request ledger.entries)) u)
+          (used_same request (month now) e.request e ledger.entries ledger.totals unique found final new_month)
+
+kept_same : (ledger : Ledger) (id : ℕ) (request : Request) (limits : Limits) (window : Window) (now : ℕ)
+    → request.request ≢ id
+    → keep_answer (forget id ledger) (hold_answer ledger request limits window now)
+      ≡ forget id (keep_answer ledger (hold_answer ledger request limits window now))
+kept_same ledger id request limits window now other = go (hold_answer ledger request limits window now) refl
+  where
+    go : (a : Answer) → hold_answer ledger request limits window now ≡ a
+        → keep_answer (forget id ledger) a ≡ forget id (keep_answer ledger a)
+    go (Err _) _ = refl
+    go (Ok (Duplicate _ _)) _ = refl
+    go (Ok (Fresh new)) is =
+      ap (λ (l : List Entry). record ledger { entries = l })
+        (sym (without_append id ledger.entries new
+          (λ same. other (sym (ap (λ (r : Entry). r.request) ((fresh_is ledger request limits window now new is).1))
+            ∙ same))))
+
+apply_same : (ledger : Ledger) (e : Entry) (request : ℕ) (event : Event) → find e.request ledger.entries ≡ Some e
+    → is_final e.status ≡ true
+    → (apply (forget e.request ledger) request event).0 ≡ forget e.request (apply ledger request event).0
+apply_same ledger e request event found final = go (test (eqb request e.request))
+  where
+    fewer : Ledger
+    fewer = forget e.request ledger
+    wrote : (next : Entry) (totals : Option (List Total))
+        → (written_with fewer next totals).0 ≡ forget e.request (written_with ledger next totals).0
+    wrote next None = refl
+    wrote next (Some totals) =
+      ap (λ (l : List Entry). record ledger { entries = l; totals = totals })
+        (without_map e.request (λ r. cond (eqb r.request next.request) next r) (put_keeps next) ledger.entries)
+    moved : (r : Result Entry StepError) → (stepped fewer r).0 ≡ forget e.request (stepped ledger r).0
+    moved (Err _) = refl
+    moved (Ok next) = wrote next (totals_after next next.status ledger.totals)
+    there : (r : Option Entry) → (apply_to fewer event r).0 ≡ forget e.request (apply_to ledger event r).0
+    there None = refl
+    there (Some old) = moved (fenced_step old (alive ledger old.instance) event)
+    go : (eqb request e.request ≡ true) ⊎ (eqb request e.request ≡ false)
+        → (apply fewer request event).0 ≡ forget e.request (apply ledger request event).0
+    go (inl same) =
+      subst (λ (n : ℕ). (apply fewer n event).0 ≡ forget e.request (apply ledger n event).0)
+        (sym (eqb_is request e.request same))
+        (ap (λ (r : Option Entry). (apply_to fewer event r).0) (find_gone e.request ledger.entries)
+          ∙ sym (ap (λ (a : Applied). forget e.request a.0) (final_refuses ledger event e.request e found final)))
+    go (inr other) =
+      ap (λ (r : Option Entry). (apply_to fewer event r).0)
+          (find_without e.request request ledger.entries (λ same. absurd (cc only
+            (sym other ∙ ap (λ (n : ℕ). eqb n e.request) same ∙ eqb_same e.request))))
+        ∙ there (find request ledger.entries)
+
+op_same : (ledger : Ledger) (e : Entry) (op : Op) → Unique ledger.entries → find e.request ledger.entries ≡ Some e
+    → is_final e.status ≡ true → Past e ledger op
+    → after_op (forget e.request ledger) op ≡ forget e.request (after_op ledger op)
+op_same ledger e (Holds request limits window now) unique found final past =
+    ap (keep_answer (forget e.request ledger)) (answer_same ledger e request limits window now unique found final past)
+      ∙ kept_same ledger e.request request limits window now (past.0)
+op_same ledger e (Applies request event) _ found final _ = apply_same ledger e request event found final
+op_same ledger e (Reconciles instance reason) _ _ _ _ =
+    ap (λ (l : List Entry). record ledger { entries = l; retired = retire instance ledger.retired })
+      (without_map e.request (suspend_own instance reason) (own_keeps instance reason) ledger.entries)
+op_same ledger e (ReconcilesAll reason) unique found _ gone =
+    ap (λ (l : List Entry). record ledger {
+          entries = l; retired = retire_all (without e.request ledger.entries) ledger.retired })
+        (without_map e.request (suspend reason) (suspend_keeps reason) ledger.entries)
+      ∙ ap (λ (r : List ℕ). record ledger {
+          entries = without e.request (map_rows (suspend reason) ledger.entries); retired = r })
+        (retire_without e.request e ledger.entries ledger.retired unique found gone)
+op_same ledger e (ReleasesStale now age) _ _ _ _ =
+    ap (λ (l : List Entry). record ledger { entries = l })
+      (without_map e.request (drop_stale now age) (drop_keeps now age) ledger.entries)
+
+run_same : (ledger : Ledger) (e : Entry) (ops : List Op) → Sound ledger → find e.request ledger.entries ≡ Some e
+    → is_final e.status ≡ true → Always (Past e) ledger ops
+    → run (forget e.request ledger) ops ≡ forget e.request (run ledger ops)
+run_same ledger e [] _ _ _ _ = refl
+run_same ledger e (op ∷ ops) sound found final (past, rest) =
+    ap (λ (l : Ledger). run l ops) (op_same ledger e op (sound.0) found final past)
+      ∙ run_same (after_op ledger op) e ops (sound_op ledger op sound)
+          (final_stays ledger [ op ] e.request e found final) final rest
+
+-- ---- The rule
+
+-- A final row that is deleted is never missed, if all that comes later respects `Past`: the ledger goes on as it would
+-- have, only without that row.
+pub forgotten_goes_on : (before after_ : List Op) (e : Entry) → find e.request (run empty before).entries ≡ Some e
+    → is_final e.status ≡ true → Always (Past e) (run empty before) after_
+    → run (forget e.request (run empty before)) after_ ≡ forget e.request (run (run empty before) after_)
+forgotten_goes_on before after_ e found final past =
+    run_same (run empty before) e after_ (always_sound before) found final past
+
+-- And every hold that respects `Past` gets the answer that it would have got.
+pub forgotten_is_not_missed : (before after_ : List Op) (e : Entry) (request : Request) (limits : Limits)
+    (window : Window) (now : ℕ) → find e.request (run empty before).entries ≡ Some e
+    → is_final e.status ≡ true → Always (Past e) (run empty before) after_
+    → Past e (run (run empty before) after_) (Holds request limits window now)
+    → (hold (run (forget e.request (run empty before)) after_) request limits window now).1
+      ≡ (hold (run (run empty before) after_) request limits window now).1
+forgotten_is_not_missed before after_ e request limits window now found final past asked =
+    ap (λ (l : Ledger). (hold l request limits window now).1) (forgotten_goes_on before after_ e found final past)
+      ∙ answer_same (run (run empty before) after_) e request limits window now
+          ((sound_run (run empty before) after_ (always_sound before)).0)
+          (final_stays (run empty before) after_ e.request e found final) final asked

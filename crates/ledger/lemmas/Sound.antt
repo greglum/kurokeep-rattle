@@ -2,8 +2,8 @@
 
 from Rattle.ledger.specs.Admission use entry_of
 from Rattle.ledger.specs.Operations use
-    apply, drop_stale, empty, find, hold, is_reserved, is_some, is_stale, map_rows, put, suspend, suspend_own,
-    suspended, totals_after
+    apply, drop_stale, empty, find, hold, is_reserved, is_some, is_stale, map_rows, put, retire, retire_all, secured,
+    suspend, suspend_own, suspended, totals_after
 from Rattle.ledger.specs.Rows use held, in_account, settled, status_spent
 from Rattle.ledger.specs.Runs use Applies, Holds, Op, Reconciles, ReconcilesAll, ReleasesStale, after_op, run
 from Rattle.ledger.specs.Steps use allows, step
@@ -13,8 +13,8 @@ from Rattle.ledger.specs.Lemmas.Cases use Done, Granted, HoldDone, apply_cases, 
 from Rattle.ledger.specs.Lemmas.Sums use
     KeepsRequest, Unique, find_is, map_sum, put_keeps, sum-append, sum-put, sum_same, unique-append, unique-map
 from Rattle.ledger.types use
-    Account, Amount, ApiKey, App, Dispatch, Dispatched, Entry, Event, HoldError, Keep, Ledger, Limits,
-    MarkUnresolved, Measure, OperatorRelease, OperatorSettle, Principal, Reason, Release, Released, Request,
+    Account, Amount, ApiKey, App, Dispatch, Dispatched, Entry, Event, HoldError, Keep, Ledger, Limits, MarkUnresolved,
+    Measure, OperatorRelease, OperatorReleased, OperatorSettle, Principal, Reason, Release, Released, Request,
     RequestIdTaken, Reserved, Settle, Settled, Status, Total, Unresolved, Window
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
@@ -34,6 +34,7 @@ spent_none measure Reserved event _ = refl
 spent_none measure Dispatched event _ = refl
 spent_none measure (Unresolved _) event _ = refl
 spent_none measure Released event _ = refl
+spent_none measure OperatorReleased event _ = refl
 spent_none measure (Settled spent) Dispatch h = absurd (cc only h)
 spent_none measure (Settled spent) (Settle _) h = absurd (cc only h)
 spent_none measure (Settled spent) Release h = absurd (cc only h)
@@ -64,7 +65,7 @@ pub suspend_settled : (reason : Reason) (account : Account) (measure : Measure) 
     → settled account measure month (suspend reason e) ≡ settled account measure month e
 suspend_settled reason account measure month e =
     ap (λ (s : Bool). cond s (cond (eqb e.month month) (status_spent measure (suspended reason e.status)) 0) 0)
-        (account_same account e e.held (suspended reason e.status) e.dispatched)
+        (account_same account e (secured e.status e.held e.bound) (suspended reason e.status) e.dispatched)
       ∙ ap (λ (n : ℕ). cond (in_account account e) (cond (eqb e.month month) n 0) 0) (go e.status)
   where
     go : (status : Status) → status_spent measure (suspended reason status) ≡ status_spent measure status
@@ -73,6 +74,7 @@ suspend_settled reason account measure month e =
     go (Unresolved _) = refl
     go (Settled _) = refl
     go Released = refl
+    go OperatorReleased = refl
 
 -- What stays the same when any row is suspended stays the same when only the rows of an instance are.
 pub own_same : {A : Type 0} (instance : ℕ) (reason : Reason) (f : Entry → A) (e : Entry) → f (suspend reason e) ≡ f e
@@ -89,6 +91,7 @@ reserved_spent measure Dispatched _ = refl
 reserved_spent measure (Unresolved _) _ = refl
 reserved_spent measure (Settled _) h = absurd (cc only h)
 reserved_spent measure Released _ = refl
+reserved_spent measure OperatorReleased _ = refl
 
 pub drop_settled : (now age : ℕ) (account : Account) (measure : Measure) (month : ℕ) (e : Entry)
     → settled account measure month (drop_stale now age e) ≡ settled account measure month e
@@ -162,6 +165,7 @@ totals_follow account measure month e status totals next h = go status h
     go Dispatched k = same 0 refl k
     go (Unresolved _) k = same 0 refl k
     go Released k = same 0 refl k
+    go OperatorReleased k = same 0 refl k
 
 -- The row that is written has the id of the row that was found.
 pub new_found : (ledger : Ledger) (request : ℕ) (event : Event) (old new : Entry)
@@ -185,7 +189,7 @@ sound_done ledger request event next (unique, balanced) (old, new, totals, found
     subst (λ (l : Ledger). Sound l) (sym is)
       ( unique-map (λ e. cond (eqb e.request new.request) new e) (put_keeps new) ledger.entries unique, books )
   where
-    books : Balanced (record { entries = put new ledger.entries; totals = totals })
+    books : Balanced (record ledger { entries = put new ledger.entries; totals = totals })
     books account totaled measure month =
       let moved : sum (settled account measure month) (put new ledger.entries) + settled account measure month old
               ≡ sum (settled account measure month) ledger.entries + settled account measure month new =
@@ -199,6 +203,10 @@ sound_done ledger request event next (unique, balanced) (old, new, totals, found
           ap (λ (t : Bool). cond t (cond (eqb new.month month) (status_spent measure new.status) 0) 0) (totaled new) in
       omega only (moved, nothing, same, balanced account totaled measure month
         , totals_follow account measure month new new.status ledger.totals totals after_is)
+
+-- Which instances are retired does not matter here.
+fenced_sound : (ledger : Ledger) (retired : List ℕ) → Sound ledger → Sound (record ledger { retired = retired })
+fenced_sound ledger retired (unique, balanced) = (unique, λ account totaled measure month. balanced account totaled measure month)
 
 -- ---- Every operation keeps it
 
@@ -253,12 +261,15 @@ pub sound_op : (ledger : Ledger) (op : Op) → Sound ledger → Sound (after_op 
 sound_op ledger (Holds request limits window now) sound = sound_hold ledger request limits window now sound
 sound_op ledger (Applies request event) sound = sound_apply ledger request event sound
 sound_op ledger (Reconciles instance reason) sound =
-    sound_map (suspend_own instance reason) (own_keeps instance reason)
+    fenced_sound (record ledger { entries = map_rows (suspend_own instance reason) ledger.entries })
+      (retire instance ledger.retired) (sound_map (suspend_own instance reason) (own_keeps instance reason)
       (λ account measure month e.
         own_same instance reason (settled account measure month) e (suspend_settled reason account measure month e))
-      ledger sound
+      ledger sound)
 sound_op ledger (ReconcilesAll reason) sound =
-    sound_map (suspend reason) (suspend_keeps reason) (suspend_settled reason) ledger sound
+    fenced_sound (record ledger { entries = map_rows (suspend reason) ledger.entries })
+      (retire_all ledger.entries ledger.retired)
+      (sound_map (suspend reason) (suspend_keeps reason) (suspend_settled reason) ledger sound)
 sound_op ledger (ReleasesStale now age) sound =
     sound_map (drop_stale now age) (drop_keeps now age) (drop_settled now age) ledger sound
 

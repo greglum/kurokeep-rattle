@@ -1,16 +1,17 @@
 -- What an operation did, read off its answer.
 
 from Rattle.ledger.specs.Admission use
-    Answer, checks, entry_of, first, or_answer, recall, takes_over, unless, window_checks, with_app
+    Answer, age_checks, checks, decide, entry_of, first, or_answer, recall, takes_over, unless, with_app
 from Rattle.ledger.specs.Calendar use month
 from Rattle.ledger.specs.Operations use
-    apply, apply_to, find, hold, hold_answer, is_some, keep_answer, latest, put, stepped, totals_after, written_with
+    alive, apply, apply_to, find, hold, hold_answer, is_retired, is_some, keep_answer, latest, put, stepped,
+    totals_after, written_with
 from Rattle.ledger.specs.Rows use held, same_digest
-from Rattle.ledger.specs.Steps use after, allows, because, complete, fits, step
+from Rattle.ledger.specs.Steps use after, allows, because, complete, fenced_step, fits, is_dispatch, step
 from Rattle.ledger.specs.Sums use all_used
 from Rattle.ledger.types use
-    AmountTooLarge, AppLimit, CostMissing, Duplicate, Entry, Event, Fresh, HoldError, IdempotencyReused, Ledger,
-    Limits, Request, StepError, Total, Window
+    AmountTooLarge, AppLimit, CostMissing, Duplicate, Entry, Event, Fresh, HoldError, IdempotencyReused,
+    InstanceRetired, Ledger, Limits, Request, StepError, Total, Window
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -48,6 +49,15 @@ step_complete old event new h = go (allows old.status event) (complete old.held 
     go true false k = absurd (cc only k)
     go false false k = absurd (cc only k)
 
+-- A step past the fence is a step, and it is no dispatch for an instance that was retired.
+pub fenced_ok : (old : Entry) (alive : Bool) (event : Event) (new : Entry) → fenced_step old alive event ≡ Ok new
+    → (step old event ≡ Ok new) × (is_dispatch event && not alive ≡ false)
+fenced_ok old alive event new h = go (is_dispatch event && not alive) h
+  where
+    go : (f : Bool) → cond f (Err InstanceRetired) (step old event) ≡ Ok new → (step old event ≡ Ok new) × (f ≡ false)
+    go true k = absurd (cc only k)
+    go false k = (k, refl)
+
 -- ---- apply
 
 -- The event was applied: there is a row, it takes the event, and the new row and the new totals are written.
@@ -55,7 +65,7 @@ abbrev pub Done : Ledger → (request : ℕ) → Event → (next : Ledger) → T
 Done ledger request event next =
   (old : Entry) × (new : Entry) × (totals : List Total) × (find request ledger.entries ≡ Some old)
     × (step old event ≡ Ok new) × (totals_after new new.status ledger.totals ≡ Some totals)
-    × (next ≡ record { entries = put new ledger.entries; totals = totals })
+    × (next ≡ record ledger { entries = put new ledger.entries; totals = totals })
 
 -- An event is refused, and then nothing changes, or it is applied.
 pub apply_cases : (ledger : Ledger) (request : ℕ) (event : Event)
@@ -67,14 +77,31 @@ apply_cases ledger request event = go (find request ledger.entries) refl
         → ((written_with ledger new r).0 ≡ ledger) ⊎ Done ledger request event (written_with ledger new r).0
     write old new found stepped_ok None _ = inl refl
     write old new found stepped_ok (Some totals) is = inr (old, new, totals, found, stepped_ok, is, refl)
-    move : (old : Entry) → find request ledger.entries ≡ Some old → (r : Result Entry StepError) → step old event ≡ r
+    move : (old : Entry) → find request ledger.entries ≡ Some old → (r : Result Entry StepError)
+        → fenced_step old (alive ledger old.instance) event ≡ r
         → ((stepped ledger r).0 ≡ ledger) ⊎ Done ledger request event (stepped ledger r).0
     move old found (Err _) _ = inl refl
-    move old found (Ok new) is = write old new found is (totals_after new new.status ledger.totals) refl
+    move old found (Ok new) is =
+      write old new found (fenced_ok old (alive ledger old.instance) event new is).0
+        (totals_after new new.status ledger.totals) refl
     go : (r : Option Entry) → find request ledger.entries ≡ r
         → ((apply_to ledger event r).0 ≡ ledger) ⊎ Done ledger request event (apply_to ledger event r).0
     go None _ = inl refl
-    go (Some old) found = move old found (step old event) refl
+    go (Some old) found = move old found (fenced_step old (alive ledger old.instance) event) refl
+
+-- An event that would dispatch a row of a retired instance changes nothing.
+pub fence_cases : (ledger : Ledger) (request : ℕ) (event : Event) (old : Entry) → find request ledger.entries ≡ Some old
+    → ((apply ledger request event).0 ≡ ledger) ⊎ (is_dispatch event && not (alive ledger old.instance) ≡ false)
+fence_cases ledger request event old found =
+    go (fenced_step old (alive ledger old.instance) event) refl
+  where
+    answer : (apply ledger request event).0
+        ≡ (stepped ledger (fenced_step old (alive ledger old.instance) event)).0
+    answer = ap (λ (r : Option Entry). (apply_to ledger event r).0) found
+    go : (r : Result Entry StepError) → fenced_step old (alive ledger old.instance) event ≡ r
+        → ((apply ledger request event).0 ≡ ledger) ⊎ (is_dispatch event && not (alive ledger old.instance) ≡ false)
+    go (Err _) is = inl (answer ∙ ap (λ (r : Result Entry StepError). (stepped ledger r).0) is)
+    go (Ok new) is = inr (fenced_ok old (alive ledger old.instance) event new is).1
 
 -- ---- hold
 
@@ -95,7 +122,7 @@ recall_not_fresh request (Some row) entry h =
 -- Every check passed.
 abbrev pub Granted : Ledger → Request → Limits → Window → (now : ℕ) → Type 0
 Granted ledger request limits window now =
-  (app : AppLimit) × (limits.app ≡ Some app) × (first (window_checks request.issued window now) ≡ None)
+  (app : AppLimit) × (limits.app ≡ Some app) × (first (age_checks request window now (latest request ledger.entries)) ≡ None)
     × (recall request (latest request ledger.entries) ≡ None)
     × (first (checks request limits app (is_some (find request.request ledger.entries))
         (all_used request (month now) ledger.entries ledger.totals)) ≡ None)
@@ -104,7 +131,7 @@ pub fresh_is : (ledger : Ledger) (request : Request) (limits : Limits) (window :
     → hold_answer ledger request limits window now ≡ Ok (Fresh entry)
     → Granted ledger request limits window now × (entry ≡ entry_of request now)
 fresh_is ledger request limits window now entry h =
-    windows (first (window_checks request.issued window now)) refl h
+    fence (alive ledger request.instance) h
   where
     newest : Option Entry
     newest = latest request ledger.entries
@@ -112,13 +139,13 @@ fresh_is ledger request limits window now entry h =
     taken = is_some (find request.request ledger.entries)
     Goal : Type 0
     Goal = Granted ledger request limits window now × (entry ≡ entry_of request now)
-    check : (app : AppLimit) → limits.app ≡ Some app → first (window_checks request.issued window now) ≡ None
+    check : (app : AppLimit) → limits.app ≡ Some app → first (age_checks request window now (latest request ledger.entries)) ≡ None
         → recall request newest ≡ None → (r : Option HoldError)
         → first (checks request limits app taken (all_used request (month now) ledger.entries ledger.totals)) ≡ r
         → unless r (Ok (Fresh (entry_of request now))) ≡ Ok (Fresh entry) → Goal
     check app limited open_ new_ None is k = ((app, limited, open_, new_, is), cc only k)
     check app limited open_ new_ (Some _) _ k = absurd (cc only k)
-    look : (app : AppLimit) → limits.app ≡ Some app → first (window_checks request.issued window now) ≡ None
+    look : (app : AppLimit) → limits.app ≡ Some app → first (age_checks request window now (latest request ledger.entries)) ≡ None
         → (r : Option Answer) → recall request newest ≡ r
         → or_answer r (unless (first (checks request limits app taken
               (all_used request (month now) ledger.entries ledger.totals))) (Ok (Fresh (entry_of request now))))
@@ -128,19 +155,38 @@ fresh_is ledger request limits window now entry h =
       check app limited open_ is
         (first (checks request limits app taken (all_used request (month now) ledger.entries ledger.totals))) refl k
     look app limited open_ (Some answer) is k = absurd (recall_not_fresh request newest entry (is ∙ ap Some k))
-    limit : first (window_checks request.issued window now) ≡ None → (r : Option AppLimit) → limits.app ≡ r
+    limit : first (age_checks request window now (latest request ledger.entries)) ≡ None → (r : Option AppLimit) → limits.app ≡ r
         → with_app request limits now newest taken (all_used request (month now) ledger.entries ledger.totals) r
           ≡ Ok (Fresh entry)
         → Goal
     limit open_ None _ k = absurd (cc only k)
     limit open_ (Some app) is k = look app is open_ (recall request newest) refl k
-    windows : (r : Option HoldError) → first (window_checks request.issued window now) ≡ r
+    windows : (r : Option HoldError) → first (age_checks request window now (latest request ledger.entries)) ≡ r
         → unless r (with_app request limits now newest taken
               (all_used request (month now) ledger.entries ledger.totals) limits.app)
           ≡ Ok (Fresh entry)
         → Goal
     windows None is k = limit is limits.app refl k
     windows (Some _) _ k = absurd (cc only k)
+    fence : (a : Bool)
+        → cond a (decide request limits window now newest taken
+              (all_used request (month now) ledger.entries ledger.totals)) (Err InstanceRetired) ≡ Ok (Fresh entry)
+        → Goal
+    fence true k = windows (first (age_checks request window now (latest request ledger.entries))) refl k
+    fence false k = absurd (cc only k)
+
+-- An instance that was retired gets no hold.
+pub hold_alive : (ledger : Ledger) (request : Request) (limits : Limits) (window : Window) (now : ℕ) (entry : Entry)
+    → hold_answer ledger request limits window now ≡ Ok (Fresh entry) → is_retired request.instance ledger.retired ≡ false
+hold_alive ledger request limits window now entry h = go (is_retired request.instance ledger.retired) h
+  where
+    go : (r : Bool)
+        → cond (not r) (decide request limits window now (latest request ledger.entries)
+              (is_some (find request.request ledger.entries))
+              (all_used request (month now) ledger.entries ledger.totals)) (Err InstanceRetired) ≡ Ok (Fresh entry)
+        → r ≡ false
+    go true k = absurd (cc only k)
+    go false k = refl
 
 -- A hold is given: every check passed, there is one more row, and the answer has it.
 abbrev pub HoldDone : Ledger → Request → Limits → Window → (now : ℕ) → Type 0

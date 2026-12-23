@@ -1,0 +1,215 @@
+-- How often a key is dispatched: once, and once more for each time that somebody said that nothing was sent.
+
+from Rattle.ledger.specs.Admission use entry_of, is_released
+from Rattle.ledger.specs.Operations use
+    apply, drop_stale, empty, find, hold, is_reserved, is_some, latest, put, suspend, suspend_own, suspended,
+    totals_after
+from Rattle.ledger.specs.Rows use same_key
+from Rattle.ledger.specs.Runs use
+    Applies, Holds, Op, Reconciles, ReconcilesAll, ReleasesStale, after_op, all_dispatches, all_not_sent, freed_in,
+    not_sent, run
+from Rattle.ledger.specs.Steps use after, allows, status_after, step
+from Rattle.ledger.specs.Sums use sum
+from Rattle.ledger.specs.Lemmas.Attempts use no_rows, row_of
+from Rattle.ledger.specs.Lemmas.Balance use apply_ok
+from Rattle.ledger.specs.Lemmas.Cases use HoldDone, hold_cases, step_ok
+from Rattle.ledger.specs.Lemmas.Dispatches use AllUnsent, Unsent, run_sent, sent_row, unsent_op
+from Rattle.ledger.specs.Lemmas.History use final_takes_none
+from Rattle.ledger.specs.Lemmas.Keys use OneLive
+from Rattle.ledger.specs.Lemmas.Once use one_live
+from Rattle.ledger.specs.Lemmas.Overruns use refused_keeps
+from Rattle.ledger.specs.Lemmas.Sound use Sound, done_sum, own_same, sound_empty, sound_op
+from Rattle.ledger.specs.Lemmas.Sums use map_sum, sum-append, sum_less, sum_same
+from Rattle.ledger.types use
+    Amount, Dispatch, Dispatched, Entry, Event, Ledger, MarkUnresolved, OperatorRelease, OperatorReleased,
+    OperatorSettle, Reason, Release, Released, Request, Reserved, Settle, Settled, Status, StepError, Total,
+    Unresolved
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use elements, get_elem?, lengths, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- 1 for a row under the key that was dispatched and then released because nothing was sent.
+abbrev pub freed_row : (key : Request) → Entry → ℕ
+freed_row key entry = cond (same_key key entry) (cond entry.dispatched (cond (is_released entry.status) 1 0) 0) 0
+
+freed_none : (key : Request) (e : Entry) → is_released e.status ≡ false → freed_row key e ≡ 0
+freed_none key e lives =
+    ap (λ (r : Bool). cond (same_key key e) (cond e.dispatched (cond r 1 0) 0) 0) lives ∙ go (same_key key e) e.dispatched
+  where
+    go : (s d : Bool) → cond {A = ℕ} s (cond d 0 0) 0 ≡ 0
+    go true true = refl
+    go true false = refl
+    go false _ = refl
+
+-- ---- One operation
+
+freed_suspended : (key : Request) (reason : Reason) (e : Entry) → freed_row key (suspend reason e) ≡ freed_row key e
+freed_suspended key reason e =
+    ap (λ (r : Bool). cond (same_key key e) (cond e.dispatched (cond r 1 0) 0) 0) (go e.status)
+  where
+    go : (status : Status) → is_released (suspended reason status) ≡ is_released status
+    go Reserved = refl
+    go Dispatched = refl
+    go (Unresolved _) = refl
+    go (Settled _) = refl
+    go Released = refl
+    go OperatorReleased = refl
+
+freed_dropped : (key : Request) (now age : ℕ) (e : Entry) → Unsent e → freed_row key (drop_stale now age e) ≡ freed_row key e
+freed_dropped key now age e unsent = go (is_reserved e.status) refl (ltb (e.held_at + age) now)
+  where
+    never_sent : (x : Entry) → x.dispatched ≡ false → freed_row key x ≡ 0
+    never_sent x no_ =
+      ap (λ (d : Bool). cond (same_key key x) (cond d (cond (is_released x.status) 1 0) 0) 0) no_ ∙ none (same_key key x)
+      where
+        none : (s : Bool) → cond {A = ℕ} s 0 0 ≡ 0
+        none true = refl
+        none false = refl
+    go : (r : Bool) → is_reserved e.status ≡ r → (l : Bool)
+        → freed_row key (cond (cond r l false) (record e { status = Released }) e) ≡ freed_row key e
+    go true is true = never_sent (record e { status = Released }) (unsent is) ∙ sym (never_sent e (unsent is))
+    go true _ false = refl
+    go false _ _ = refl
+
+-- A row that takes an event was not released.
+takes_event : (status : Status) (event : Event) → allows status event ≡ true → is_released status ≡ false
+takes_event Reserved _ _ = refl
+takes_event Dispatched _ _ = refl
+takes_event (Unresolved _) _ _ = refl
+takes_event (Settled _) _ _ = refl
+takes_event OperatorReleased _ _ = refl
+takes_event Released event h = absurd (cc only (sym h ∙ final_takes_none Released event refl))
+
+apply_freed : (key : Request) (ledger : Ledger) (request : ℕ) (event : Event) → Sound ledger
+    → sum (freed_row key) (apply ledger request event).0.entries
+      ≡ sum (freed_row key) ledger.entries + not_sent key ledger (Applies request event)
+apply_freed key ledger request event sound = answered event (apply ledger request event).1 refl
+  where
+    w : Entry → ℕ
+    w = freed_row key
+    refused : (e : Event) (error : StepError) → (apply ledger request e).1 ≡ Err error
+        → sum w (apply ledger request e).0.entries ≡ sum w ledger.entries
+    refused e error is = ap (λ (l : Ledger). sum w l.entries) (refused_keeps ledger request e error is)
+    -- The old row counted for nothing, so the sum grows by what the new one counts.
+    grows : (e : Event) (new : Entry) → (apply ledger request e).1 ≡ Ok new
+        → (sum w (apply ledger request e).0.entries ≡ sum w ledger.entries + w new)
+          × ((old : Entry) × (new ≡ after old e))
+    grows e new is = go (apply_ok ledger request e new is)
+      where
+        go : (old : Entry) × (totals : List Total) × (find request ledger.entries ≡ Some old) × (step old e ≡ Ok new)
+              × (totals_after new new.status ledger.totals ≡ Some totals)
+              × ((apply ledger request e).0 ≡ record ledger { entries = put new ledger.entries; totals = totals })
+            → (sum w (apply ledger request e).0.entries ≡ sum w ledger.entries + w new)
+              × ((old : Entry) × (new ≡ after old e))
+        go (old, totals, found, stepped_ok, follow, next_is) =
+          ( omega only (freed_none key old (takes_event old.status e ((step_ok old e new stepped_ok).0))
+              , done_sum w ledger request e (apply ledger request e).0 sound
+                  (old, new, totals, found, stepped_ok, follow, next_is))
+          , (old, (step_ok old e new stepped_ok).2) )
+    other : (e : Event) → ((had : Amount) → is_released (status_after had e) ≡ false) → (r : Result Entry StepError)
+        → (apply ledger request e).1 ≡ r → sum w (apply ledger request e).0.entries ≡ sum w ledger.entries
+    other e not_free (Err error) is = refused e error is
+    other e not_free (Ok new) is = go (grows e new is)
+      where
+        go : (sum w (apply ledger request e).0.entries ≡ sum w ledger.entries + w new)
+              × ((old : Entry) × (new ≡ after old e))
+            → sum w (apply ledger request e).0.entries ≡ sum w ledger.entries
+        go (sums, (old, new_is)) =
+          omega only (sums, freed_none key new
+            (ap (λ (x : Entry). is_released x.status) new_is ∙ not_free old.held))
+    answered : (e : Event) (r : Result Entry StepError) → (apply ledger request e).1 ≡ r
+        → sum w (apply ledger request e).0.entries ≡ sum w ledger.entries + not_sent key ledger (Applies request e)
+    answered Release (Err error) is = omega only (refused Release error is, ap (freed_in key) is)
+    answered Release (Ok new) is = go (grows Release new is)
+      where
+        go : (sum w (apply ledger request Release).0.entries ≡ sum w ledger.entries + w new)
+              × ((old : Entry) × (new ≡ after old Release))
+            → sum w (apply ledger request Release).0.entries
+              ≡ sum w ledger.entries + not_sent key ledger (Applies request Release)
+        go (sums, (old, new_is)) =
+          omega only (sums, ap (freed_in key) is
+            , ap (λ (r : Bool). cond (same_key key new) (cond new.dispatched (cond {A = ℕ} r 1 0) 0) 0)
+                (ap (λ (x : Entry). is_released x.status) new_is))
+    answered Dispatch r is = omega only (other Dispatch (λ _. refl) r is)
+    answered (Settle spent) r is = omega only (other (Settle spent) (λ _. refl) r is)
+    answered (MarkUnresolved reason amount) r is = omega only (other (MarkUnresolved reason amount) (λ _. refl) r is)
+    answered (OperatorSettle spent) r is = omega only (other (OperatorSettle spent) (λ _. refl) r is)
+    answered OperatorRelease r is = omega only (other OperatorRelease (λ _. refl) r is)
+
+op_freed : (key : Request) (ledger : Ledger) (op : Op) → Sound ledger → AllUnsent ledger.entries
+    → sum (freed_row key) (after_op ledger op).entries ≡ sum (freed_row key) ledger.entries + not_sent key ledger op
+op_freed key ledger (Applies request event) sound _ = apply_freed key ledger request event sound
+op_freed key ledger (Reconciles instance reason) _ _ =
+    omega only (map_sum (freed_row key) (suspend_own instance reason) ledger.entries
+      , sum_same (λ e. freed_row key (suspend_own instance reason e)) (freed_row key)
+          (λ e. own_same instance reason (freed_row key) e (freed_suspended key reason e)) ledger.entries)
+op_freed key ledger (ReconcilesAll reason) _ _ =
+    omega only (map_sum (freed_row key) (suspend reason) ledger.entries
+      , sum_same (λ e. freed_row key (suspend reason e)) (freed_row key) (freed_suspended key reason) ledger.entries)
+op_freed key ledger (ReleasesStale now age) _ all =
+    omega only (map_sum (freed_row key) (drop_stale now age) ledger.entries, each ledger.entries all)
+  where
+    each : (es : List Entry) → AllUnsent es
+        → sum (λ e. freed_row key (drop_stale now age e)) es ≡ sum (freed_row key) es
+    each [] _ = refl
+    each (e ∷ es) (one, rest) = omega only (freed_dropped key now age e one, each es rest)
+op_freed key ledger (Holds request limits window now) _ _ = go (hold_cases ledger request limits window now)
+  where
+    go : ((hold ledger request limits window now).0 ≡ ledger) ⊎ HoldDone ledger request limits window now
+        → sum (freed_row key) (hold ledger request limits window now).0.entries ≡ sum (freed_row key) ledger.entries + 0
+    go (inl same) = omega only (ap (λ (l : Ledger). sum (freed_row key) l.entries) same)
+    go (inr (_, is, _)) =
+      omega only (ap (λ (l : Ledger). sum (freed_row key) l.entries) is
+        , sum-append (freed_row key) ledger.entries [ entry_of request now ]
+        , freed_none key (entry_of request now) refl)
+
+run_freed : (key : Request) (ledger : Ledger) (ops : List Op) → Sound ledger → AllUnsent ledger.entries
+    → sum (freed_row key) (run ledger ops).entries
+      ≡ sum (freed_row key) ledger.entries + all_not_sent key ledger ops
+run_freed key ledger [] _ _ = omega
+run_freed key ledger (op ∷ ops) sound all =
+    omega only (op_freed key ledger op sound all
+      , run_freed key (after_op ledger op) ops (sound_op ledger op sound) (unsent_op ledger op all))
+
+-- ---- All rows of a key but the newest are released
+
+all_but_one : (key : Request) (es : List Entry) → OneLive key es
+    → sum (sent_row key) es ≤ 1 + sum (freed_row key) es
+all_but_one key [] _ = omega
+all_but_one key (e ∷ es) (head_, tail_) =
+    go (latest key es) refl (same_key key e) refl (all_but_one key es tail_)
+  where
+    small : (s d : Bool) → cond s (cond d 1 0) 0 ≤ cond {A = ℕ} s 1 0
+    small true true = omega
+    small true false = omega
+    small false _ = omega
+    go : (r : Option Entry) → latest key es ≡ r → (s : Bool) → same_key key e ≡ s
+        → sum (sent_row key) es ≤ 1 + sum (freed_row key) es
+        → sent_row key e + sum (sent_row key) es ≤ 1 + (freed_row key e + sum (freed_row key) es)
+    go _ _ false other rest =
+      omega only (rest, ap (λ (s : Bool). cond s (cond {A = ℕ} e.dispatched 1 0) 0) other)
+    go (Some x) is true mine rest =
+      let same : freed_row key e ≡ sent_row key e =
+          ap (λ (r : Bool). cond (same_key key e) (cond e.dispatched (cond {A = ℕ} r 1 0) 0) 0)
+            (head_ mine (ap is_some is)) in
+      omega only (rest, same)
+    go None is true _ _ =
+      omega only (small (same_key key e) e.dispatched, bool_small (same_key key e)
+        , sum_less (sent_row key) (row_of key) (λ x. small (same_key key x) x.dispatched) es, no_rows key es is)
+      where
+        bool_small : (s : Bool) → cond {A = ℕ} s 1 0 ≤ 1
+        bool_small true = omega
+        bool_small false = omega
+
+-- Over any sequence of operations, whatever an operator does: a key is dispatched at most once, and once more for each
+-- time that a dispatched call under it was released, which says that nothing was sent.
+pub dispatches_bounded : (key : Request) (ops : List Op)
+    → all_dispatches key empty ops ≤ 1 + all_not_sent key empty ops
+dispatches_bounded key ops =
+    omega only (run_sent key empty ops sound_empty tt, run_freed key empty ops sound_empty tt
+      , all_but_one key (run empty ops).entries (one_live key ops))

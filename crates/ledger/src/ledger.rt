@@ -4,7 +4,7 @@ use crate::admit::admit;
 use crate::book::post;
 use crate::calendar::month;
 use crate::rows::same_key;
-use crate::step::step;
+use crate::step::{cover, step};
 use crate::sums::{all_used, report};
 use crate::{Admitted, Entry, Event, HoldError, Ledger, Limits, Reason, Report, Request, Status, StepError, Window};
 
@@ -51,17 +51,47 @@ fn put(entries: &Vec<Entry>, new: Entry) -> Vec<Entry>
     out
 }
 
+/// The row of a call that nobody follows any more: it is unresolved if it was open, and holds its bound.
 #[total]
 fn suspend(entry: Entry, reason: Reason) -> Entry
     ensures { result ≡ specs.suspend reason entry }
 {
     let mut next = entry;
     match entry.status {
-        Status::Reserved => next.status = Status::Unresolved(reason),
-        Status::Dispatched => next.status = Status::Unresolved(reason),
+        Status::Reserved => {
+            next.status = Status::Unresolved(reason);
+            next.held = cover(entry.held, entry.bound);
+        }
+        Status::Dispatched => {
+            next.status = Status::Unresolved(reason);
+            next.held = cover(entry.held, entry.bound);
+        }
         _ => {}
     }
     next
+}
+
+/// Whether an instance was retired.
+#[total]
+fn is_retired(retired: &Vec<u128>, instance: u128) -> bool
+    ensures { result ≡ specs.is_retired instance retired.now }
+{
+    for &other in retired {
+        if other == instance {
+            return true;
+        }
+    }
+    false
+}
+
+/// Adds an instance to the retired ones, once.
+#[total]
+fn retire(retired: &mut Vec<u128>, instance: u128)
+    ensures { retired.new ≡ specs.retire instance retired.old }
+{
+    if !is_retired(retired, instance) {
+        retired.push(instance);
+    }
 }
 
 /// Whether nothing was sent for a row, and its hold is more than `age` seconds old.
@@ -80,7 +110,7 @@ impl Ledger {
     pub fn new() -> Ledger
         ensures { result ≡ specs.empty }
     {
-        Ledger { entries: Vec::new(), totals: Vec::new() }
+        Ledger { entries: Vec::new(), totals: Vec::new(), retired: Vec::new() }
     }
 
     /// Holds the amount of a request, unless something speaks against it. See `admit`.
@@ -98,7 +128,8 @@ impl Ledger {
         let used = all_used(&self.entries, &self.totals, request, month(now));
         let newest = latest(&self.entries, request);
         let taken = find(&self.entries, request.request).is_some();
-        let answer = admit(request, limits, window, now, newest, taken, used);
+        let alive = !is_retired(&self.retired, request.instance);
+        let answer = admit(request, limits, window, now, alive, newest, taken, used);
         if let Ok(Admitted::Fresh(entry)) = answer {
             self.entries.push(entry);
         }
@@ -113,7 +144,8 @@ impl Ledger {
         ensures answer { result ≡ (specs.apply self.old request event).1 }
     {
         let Some(entry) = find(&self.entries, request) else { return Err(StepError::UnknownRequest) };
-        let next = match step(entry, event) {
+        let alive = !is_retired(&self.retired, entry.instance);
+        let next = match step(entry, alive, event) {
             Ok(next) => next,
             Err(error) => return Err(error),
         };
@@ -126,9 +158,10 @@ impl Ledger {
         Ok(next)
     }
 
-    /// Marks the open holds that one instance made unresolved, and leaves all others as they are. For the end of a
-    /// shutdown, by the instance itself, and for an instance that is known to be gone. The amounts stay held until
-    /// each request is settled or released.
+    /// Retires an instance, and marks the open holds that it made unresolved. All other rows stay as they are. From
+    /// now on the instance gets no hold and dispatches nothing. So this also ends an instance that only seems to be
+    /// gone. For the end of a shutdown, by the instance itself, or for another one. Each hold is raised to its bound,
+    /// and stays until the request is settled or released.
     #[total]
     pub fn reconcile(&mut self, instance: u128, reason: Reason)
         ensures { self.new ≡ specs.reconcile instance reason self.old }
@@ -142,10 +175,12 @@ impl Ledger {
             }
         }
         self.entries = out;
+        retire(&mut self.retired, instance);
     }
 
-    /// Marks every open hold unresolved, whoever made it. Only for the start of a single gateway, when nothing else
-    /// can be running on this ledger. With more than one, use `reconcile`.
+    /// The same for every instance that made a row: retires them all, and marks every open hold unresolved. Only for
+    /// the start of a single gateway, before its first request. An instance that made no row yet is not known here,
+    /// and is not retired. With more than one gateway, use `reconcile`.
     #[total]
     pub fn reconcile_all(&mut self, reason: Reason)
         ensures { self.new ≡ specs.reconcile_all reason self.old }
@@ -153,6 +188,7 @@ impl Ledger {
         let mut out = Vec::new();
         for &entry in &self.entries {
             out.push(suspend(entry, reason));
+            retire(&mut self.retired, entry.instance);
         }
         self.entries = out;
     }

@@ -1,17 +1,20 @@
 -- After a crash: what `reconcile` and `release_stale` leave behind.
 
+from Rattle.ledger.specs.Calendar use month
 from Rattle.ledger.specs.Operations use
-    drop_stale, find, is_reserved, is_stale, reconcile, reconcile_all, release_stale, suspend, suspend_own,
+    drop_stale, find, is_reserved, is_stale, reconcile, reconcile_all, release_stale, secured, suspend, suspend_own,
     suspended
-from Rattle.ledger.specs.Rows use held, in_phase, settled
-from Rattle.ledger.specs.Steps use after
+from Rattle.ledger.specs.Rows use amount_of, held, in_account, in_phase, settled
+from Rattle.ledger.specs.Runs use lacks
 from Rattle.ledger.specs.Sums use sum
-from Rattle.ledger.specs.Lemmas.Limits use held_dropped, held_suspended
-from Rattle.ledger.specs.Lemmas.Sound use drop_keeps, drop_settled, own_keeps, own_same, suspend_keeps, suspend_settled
-from Rattle.ledger.specs.Lemmas.Sums use eqb_same, find-map, in_some, map_sum, sum_less, sum_same
+from Rattle.ledger.specs.Lemmas.Limits use held_dropped
+from Rattle.ledger.specs.Lemmas.Overruns use greater_is
+from Rattle.ledger.specs.Lemmas.Sound use
+    account_same, drop_keeps, drop_settled, own_keeps, own_same, suspend_keeps, suspend_settled
+from Rattle.ledger.specs.Lemmas.Sums use eqb_same, find-map, in_some, map_sum, sum_both, sum_less, sum_same
 from Rattle.ledger.types use
-    Account, AnyHeld, Dispatched, Entry, InFlight, Ledger, Measure, Reason, Released, Reserved, Settled, Status,
-    Unresolved
+    Account, AnyHeld, Dispatched, Entry, InFlight, Ledger, Measure, OperatorReleased, Reason, Released, Reserved,
+    Settled, Status, Unresolved
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -23,19 +26,49 @@ from std.Path use ap, subst, sym, ◌∙◌
 
 -- ---- Both forms of reconciling
 
-closed : (reason : Reason) (status : Status) → in_phase InFlight (suspended reason status) ≡ false
+pub closed : (reason : Reason) (status : Status) → in_phase InFlight (suspended reason status) ≡ false
 closed reason Reserved = refl
 closed reason Dispatched = refl
 closed reason (Unresolved _) = refl
 closed reason (Settled _) = refl
 closed reason Released = refl
+closed reason OperatorReleased = refl
 
--- What is held and what is settled stay the same, for every account, measure and month.
-abbrev pub KeepsSums : (before after : Ledger) → Type 0
-KeepsSums before after =
-  (account : Account) (measure : Measure) (month : ℕ)
-    → (sum (held account measure AnyHeld) after.entries ≡ sum (held account measure AnyHeld) before.entries)
-      × (sum (settled account measure month) after.entries ≡ sum (settled account measure month) before.entries)
+-- A row that is suspended holds what it lacked too, so it holds its bound.
+pub held_suspended : (reason : Reason) (account : Account) (measure : Measure) (e : Entry)
+    → held account measure AnyHeld (suspend reason e) ≡ held account measure AnyHeld e + lacks account measure e
+held_suspended reason account measure e =
+    ap (λ (s : Bool). cond s (cond (in_phase AnyHeld (suspended reason e.status))
+          (amount_of measure (secured e.status e.held e.bound)) 0) 0)
+        (account_same account e (secured e.status e.held e.bound) (suspended reason e.status) e.dispatched)
+      ∙ go (in_account account e) e.status
+  where
+    go : (s : Bool) (status : Status)
+        → cond s (cond (in_phase AnyHeld (suspended reason status)) (amount_of measure (secured status e.held e.bound)) 0) 0
+          ≡ cond s (cond (in_phase AnyHeld status) (amount_of measure e.held) 0) 0
+            + cond s (cond (in_phase InFlight status) (amount_of measure e.bound - amount_of measure e.held) 0) 0
+    go false _ = refl
+    go true Reserved = omega only (greater_is measure e.held e.bound)
+    go true Dispatched = omega only (greater_is measure e.held e.bound)
+    go true (Unresolved _) = omega
+    go true (Settled _) = refl
+    go true Released = refl
+    go true OperatorReleased = refl
+
+-- What an open row of one instance lacks.
+abbrev pub own_lacks : (instance : ℕ) → Account → Measure → Entry → ℕ
+own_lacks instance account measure entry = cond (eqb entry.instance instance) (lacks account measure entry) 0
+
+held_own : (instance : ℕ) (reason : Reason) (account : Account) (measure : Measure) (e : Entry)
+    → held account measure AnyHeld (suspend_own instance reason e)
+      ≡ held account measure AnyHeld e + own_lacks instance account measure e
+held_own instance reason account measure e = go (eqb e.instance instance)
+  where
+    go : (t : Bool)
+        → held account measure AnyHeld (cond t (suspend reason e) e)
+          ≡ held account measure AnyHeld e + cond t (lacks account measure e) 0
+    go true = held_suspended reason account measure e
+    go false = omega
 
 -- ---- reconcile_all
 
@@ -57,11 +90,16 @@ none_open reason ledger id e h =
       let same : suspend reason x ≡ e = cc only k in
       ap (λ (r : Entry). in_phase InFlight r.status) (sym same) ∙ closed reason x.status
 
-pub reconcile_all_keeps : (reason : Reason) (ledger : Ledger) → KeepsSums ledger (reconcile_all reason ledger)
-reconcile_all_keeps reason ledger account measure month =
+-- What is settled stays the same. What is held grows by exactly what the open rows lacked to hold their bounds.
+pub reconcile_all_secures : (reason : Reason) (ledger : Ledger) (account : Account) (measure : Measure) (month : ℕ)
+    → (sum (held account measure AnyHeld) (reconcile_all reason ledger).entries
+          ≡ sum (held account measure AnyHeld) ledger.entries + sum (lacks account measure) ledger.entries)
+      × (sum (settled account measure month) (reconcile_all reason ledger).entries
+          ≡ sum (settled account measure month) ledger.entries)
+reconcile_all_secures reason ledger account measure month =
     ( map_sum (held account measure AnyHeld) (suspend reason) ledger.entries
-        ∙ sum_same (λ e. held account measure AnyHeld (suspend reason e)) (held account measure AnyHeld)
-            (held_suspended reason account measure) ledger.entries
+        ∙ sum_both (λ e. held account measure AnyHeld (suspend reason e)) (held account measure AnyHeld)
+            (lacks account measure) (held_suspended reason account measure) ledger.entries
     , map_sum (settled account measure month) (suspend reason) ledger.entries
         ∙ sum_same (λ e. settled account measure month (suspend reason e)) (settled account measure month)
             (suspend_settled reason account measure month) ledger.entries )
@@ -110,13 +148,17 @@ none_of_its_own_open instance reason ledger id e h own =
     go None k = absurd (cc only k)
     go (Some x) k = made x (eqb x.instance instance) refl (cc only k)
 
-pub reconcile_keeps : (instance : ℕ) (reason : Reason) (ledger : Ledger)
-    → KeepsSums ledger (reconcile instance reason ledger)
-reconcile_keeps instance reason ledger account measure month =
+-- What is settled stays the same. What is held grows by exactly what the open rows of this instance lacked.
+pub reconcile_secures : (instance : ℕ) (reason : Reason) (ledger : Ledger) (account : Account) (measure : Measure)
+    (month : ℕ)
+    → (sum (held account measure AnyHeld) (reconcile instance reason ledger).entries
+          ≡ sum (held account measure AnyHeld) ledger.entries + sum (own_lacks instance account measure) ledger.entries)
+      × (sum (settled account measure month) (reconcile instance reason ledger).entries
+          ≡ sum (settled account measure month) ledger.entries)
+reconcile_secures instance reason ledger account measure month =
     ( map_sum (held account measure AnyHeld) (suspend_own instance reason) ledger.entries
-        ∙ sum_same (λ e. held account measure AnyHeld (suspend_own instance reason e)) (held account measure AnyHeld)
-            (λ e. own_same instance reason (held account measure AnyHeld) e (held_suspended reason account measure e))
-            ledger.entries
+        ∙ sum_both (λ e. held account measure AnyHeld (suspend_own instance reason e)) (held account measure AnyHeld)
+            (own_lacks instance account measure) (held_own instance reason account measure) ledger.entries
     , map_sum (settled account measure month) (suspend_own instance reason) ledger.entries
         ∙ sum_same (λ e. settled account measure month (suspend_own instance reason e)) (settled account measure month)
             (λ e. own_same instance reason (settled account measure month) e
@@ -135,6 +177,7 @@ stale_is now age e h = go e.status refl (ap (λ (t : Bool). cond t (ltb (e.held_
     go (Unresolved _) _ k = absurd (cc only k)
     go (Settled _) _ k = absurd (cc only k)
     go Released _ k = absurd (cc only k)
+    go OperatorReleased _ k = absurd (cc only k)
 
 -- No row is stale afterwards.
 pub none_stale : (now age : ℕ) (ledger : Ledger) (id : ℕ) (e : Entry)

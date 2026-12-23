@@ -6,8 +6,9 @@ from Rattle.ledger.specs.Rows use is_id, same_digest
 from Rattle.ledger.types use
     Admitted, Amount, AppCallsFull, AppCostSpent, AppLimit, AppTokensSpent, AppUnpriced, CallsLimitZero, Dispatched,
     Duplicate, Entry, Fresh, HoldError, HoldTooLarge, IdempotencyFromFuture, IdempotencyReused, IdempotencyTooOld,
-    KeepCostSpent, KeyCostSpent, KeyUnpriced, LimitTooLarge, Limits, NoAppLimit, PrincipalCostSpent, PrincipalLimit, PrincipalTokensSpent,
-    PrincipalUnpriced, Released, Request, RequestIdTaken, Reserved, Settled, Status, Unresolved, Used, Window
+    InstanceRetired, KeepCostSpent, KeyCostSpent, KeyUnpriced, LimitTooLarge, Limits, NoAppLimit, OperatorReleased,
+    PrincipalCostSpent, PrincipalLimit, PrincipalTokensSpent, PrincipalUnpriced, Released, Request, RequestIdTaken,
+    Reserved, Settled, Status, Unresolved, Used, Window
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, leb, ltb, true, ℕ, ◌&&◌, ◌++◌,
     ◌+◌, ◌||◌, ◌∷◌
@@ -26,22 +27,29 @@ abbrev pub window_checks : (issued : ℕ) → Window → (now : ℕ) → List Ch
 window_checks issued window now =
   (ltb (issued + window.past) now, IdempotencyTooOld) ∷ (ltb (now + window.future) issued, IdempotencyFromFuture) ∷ []
 
-abbrev pub row_checks : Amount → (taken : Bool) → List Check
-row_checks amount taken =
-  (taken, RequestIdTaken) ∷ (ltb most amount.tokens || ltb most (or amount.cost 0), HoldTooLarge) ∷ []
+abbrev pub too_large : Amount → Bool
+too_large amount = ltb most amount.tokens || ltb most (or amount.cost 0)
+
+abbrev pub row_checks : (amount bound : Amount) → (taken : Bool) → List Check
+row_checks amount bound taken = (taken, RequestIdTaken) ∷ (too_large amount || too_large bound, HoldTooLarge) ∷ []
 
 -- Whether a limit for tokens or for cost is more than an amount can be.
 abbrev pub principal_too_high : Option PrincipalLimit → Bool
 principal_too_high None = false
 principal_too_high (Some limit) = ltb most limit.tokens || ltb most (or limit.cost 0)
 
-abbrev pub too_high : Limits → AppLimit → Bool
-too_high limits app =
-  ltb most app.tokens || ltb most (or app.cost 0) || principal_too_high limits.principal
-    || ltb most (or limits.key_cost 0) || ltb most (or limits.keep_cost 0)
+-- The limit of an API key counts if the request has one.
+abbrev pub key_limit : (key limit : Option ℕ) → Option ℕ
+key_limit None _ = None
+key_limit (Some _) limit = limit
 
-abbrev pub limit_checks : Limits → AppLimit → List Check
-limit_checks limits app = (too_high limits app, LimitTooLarge) ∷ (eqb app.calls 0, CallsLimitZero) ∷ []
+abbrev pub too_high : (key : Option ℕ) → Limits → AppLimit → Bool
+too_high key limits app =
+  ltb most app.tokens || ltb most (or app.cost 0) || principal_too_high limits.principal
+    || ltb most (or (key_limit key limits.key_cost) 0) || ltb most (or limits.keep_cost 0)
+
+abbrev pub limit_checks : (key : Option ℕ) → Limits → AppLimit → List Check
+limit_checks key limits app = (too_high key limits app, LimitTooLarge) ∷ (eqb app.calls 0, CallsLimitZero) ∷ []
 
 -- There is a cost limit, and the call has no price to hold against it.
 abbrev pub unpriced : (cost limit : Option ℕ) → Bool
@@ -78,15 +86,10 @@ abbrev pub key_checks : Amount → (limit : Option ℕ) → Used → List Check
 key_checks amount limit used =
   (unpriced amount.cost limit, KeyUnpriced) ∷ (over_cost used.key_cost amount.cost limit, KeyCostSpent) ∷ []
 
--- The limit of an API key counts if the request has one.
-abbrev pub key_limit : (key limit : Option ℕ) → Option ℕ
-key_limit None _ = None
-key_limit (Some _) limit = limit
-
 abbrev pub checks : Request → Limits → AppLimit → (taken : Bool) → Used → List Check
 checks request limits app taken used =
-  row_checks request.amount taken
-    ++ (limit_checks limits app
+  row_checks request.amount request.bound taken
+    ++ (limit_checks request.api_key limits app
       ++ (app_checks request.amount app used
         ++ (principal_checks request.amount limits.principal used
           ++ (keep_checks request.amount limits.keep_cost used
@@ -100,10 +103,21 @@ is_released Reserved = false
 is_released Dispatched = false
 is_released (Unresolved _) = false
 is_released (Settled _) = false
+is_released OperatorReleased = false
 
--- An attempt that was released gives its key to the request that names it. Every release is one without a charge.
+-- An attempt for which nothing was sent gives its key to the request that names it. An attempt that an operator
+-- released may have been sent, so it does not.
 abbrev pub takes_over : Request → Entry → Bool
 takes_over request entry = cond (is_released entry.status) (is_id request.failover_from entry.request) false
+
+-- Whether a request takes over the newest row under its idempotency key.
+abbrev pub goes_on : Request → (newest : Option Entry) → Bool
+goes_on _ None = false
+goes_on request (Some entry) = takes_over request entry
+
+-- The time in an idempotency key is checked when the key is first used, and not again for a failover.
+abbrev pub age_checks : Request → Window → (now : ℕ) → (newest : Option Entry) → List Check
+age_checks request window now newest = cond (goes_on request newest) [] (window_checks request.issued window now)
 
 abbrev pub Answer : Type 0
 Answer = Result Admitted HoldError
@@ -130,6 +144,7 @@ entry_of request now = record {
   month = month now;
   held_at = now;
   held = request.amount;
+  bound = request.bound;
   status = Reserved;
   dispatched = false;
   instance = request.instance
@@ -150,7 +165,13 @@ with_app request limits now newest taken used (Some app) =
   or_answer (recall request newest)
     (unless (first (checks request limits app taken used)) (Ok (Fresh (entry_of request now))))
 
-abbrev pub admit : Request → Limits → Window → (now : ℕ) → (newest : Option Entry) → (taken : Bool) → Used → Answer
-admit request limits window now newest taken used =
-  unless (first (window_checks request.issued window now))
-    (with_app request limits now newest taken used limits.app)
+-- What an instance gets that may still spend.
+abbrev pub decide : Request → Limits → Window → (now : ℕ) → (newest : Option Entry) → (taken : Bool) → Used → Answer
+decide request limits window now newest taken used =
+  unless (first (age_checks request window now newest)) (with_app request limits now newest taken used limits.app)
+
+-- An instance that was retired gets nothing.
+abbrev pub admit : Request → Limits → Window → (now : ℕ) → (alive : Bool) → (newest : Option Entry) → (taken : Bool)
+    → Used → Answer
+admit request limits window now alive newest taken used =
+  cond alive (decide request limits window now newest taken used) (Err InstanceRetired)

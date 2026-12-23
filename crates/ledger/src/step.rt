@@ -29,6 +29,7 @@ fn allows(status: Status, event: Event) -> bool
         },
         Status::Settled(_) => return false,
         Status::Released => return false,
+        Status::OperatorReleased => return false,
     }
 }
 
@@ -43,6 +44,7 @@ fn because(status: Status) -> StepError
         Status::Unresolved(_) => return StepError::IsUnresolved,
         Status::Settled(_) => return StepError::IsSettled,
         Status::Released => return StepError::IsReleased,
+        Status::OperatorReleased => return StepError::IsOperatorReleased,
     }
 }
 
@@ -105,6 +107,14 @@ fn greater_cost(left: Option<u64>, right: Option<u64>) -> Option<u64>
     }
 }
 
+/// The least amount that covers both.
+#[total]
+pub fn cover(left: Amount, right: Amount) -> Amount
+    ensures { result ≡ specs.cover left right }
+{
+    Amount { tokens: greater(left.tokens, right.tokens), cost: greater_cost(left.cost, right.cost) }
+}
+
 /// What was spent, at the held cost if no cost is given.
 #[total]
 fn priced(spent: Spent, held: Amount) -> Spent
@@ -130,24 +140,18 @@ fn after(entry: Entry, event: Event) -> Entry
         Event::Settle(spent) => next.status = Status::Settled(priced(spent, entry.held)),
         Event::OperatorSettle(spent) => next.status = Status::Settled(priced(spent, entry.held)),
         Event::Release => next.status = Status::Released,
-        Event::OperatorRelease => next.status = Status::Released,
+        Event::OperatorRelease => next.status = Status::OperatorReleased,
         Event::MarkUnresolved(reason, amount) => {
             next.status = Status::Unresolved(reason);
-            next.held = Amount {
-                tokens: greater(entry.held.tokens, amount.tokens),
-                cost: greater_cost(entry.held.cost, amount.cost),
-            };
+            next.held = cover(cover(entry.held, entry.bound), amount);
         }
     }
     next
 }
 
-/// The row after an event, or why it stays as it is.
-///
-/// A settled row has the actual cost, also if that is more than what was held. A row that is marked unresolved holds
-/// the amount of the event, and never less than before.
+/// The row after an event, or why its status or the event does not allow it.
 #[total]
-pub fn step(entry: Entry, event: Event) -> Result<Entry, StepError>
+fn move_on(entry: Entry, event: Event) -> Result<Entry, StepError>
     ensures { result ≡ specs.step entry event }
 {
     if !allows(entry.status, event) {
@@ -160,4 +164,30 @@ pub fn step(entry: Entry, event: Event) -> Result<Entry, StepError>
         return Err(StepError::AmountTooLarge);
     }
     Ok(after(entry, event))
+}
+
+#[total]
+fn is_dispatch(event: Event) -> bool
+    ensures { result ≡ specs.is_dispatch event }
+{
+    match event {
+        Event::Dispatch => return true,
+        _ => return false,
+    }
+}
+
+/// The row after an event, or why it stays as it is.
+///
+/// `alive` says that the instance that made the row was not retired. Without that, nothing may be sent for it.
+///
+/// A settled row has the actual cost, also if that is more than what was held. A row that is marked unresolved holds
+/// its bound or the amount of the event, and never less than before.
+#[total]
+pub fn step(entry: Entry, alive: bool, event: Event) -> Result<Entry, StepError>
+    ensures { result ≡ specs.fenced_step entry alive event }
+{
+    if is_dispatch(event) && !alive {
+        return Err(StepError::InstanceRetired);
+    }
+    move_on(entry, event)
 }

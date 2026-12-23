@@ -91,15 +91,51 @@ fn a_failover_has_to_be_for_the_same_thing_and_within_the_limits() {
 }
 
 #[test]
-fn an_operator_release_lets_a_key_be_unresolved_twice() {
+fn an_operator_release_never_lets_a_key_be_unresolved_twice() {
     let mut ledger = Ledger::new();
     let first = request(1, 50);
     assert!(fresh(ledger.hold(first, ample(), WINDOW, NOW)));
     assert!(fail(&mut ledger, 1, Reason::ProviderError));
     // The vendor may have completed this call. The operator says that it cost nothing.
     assert!(ledger.apply(1, Event::OperatorRelease).is_ok());
-    assert!(fresh(ledger.hold(instead(first, 2, 1), ample(), WINDOW, NOW)));
-    assert!(fail(&mut ledger, 2, Reason::ProviderError));
-    // Only one of the two holds something at any time.
-    assert!(usage_is(&ledger, (0, 0), 0, (62, 1), 112));
+    assert!(is_operator_released(&ledger, 1));
+    // A request that names the row is answered like one that names a row that can't be taken over.
+    assert!(duplicate_of(ledger.hold(instead(first, 2, 1), ample(), WINDOW, NOW)) == Some(1));
+    assert!(error_of(ledger.apply(2, Event::Dispatch)) == Some(StepError::UnknownRequest));
+    assert!(usage_is(&ledger, (0, 0), 0, (0, 0), 0));
+}
+
+#[test]
+fn a_key_is_sent_once_however_often_an_operator_releases_it() {
+    let mut ledger = Ledger::new();
+    let first = request(1, 50);
+    assert!(fresh(ledger.hold(first, ample(), WINDOW, NOW)));
+    // Each round tries the next attempt, loses track of it, and has the operator release it.
+    for id in 1..6 {
+        if id > 1 {
+            assert!(duplicate_of(ledger.hold(instead(first, id, id - 1), ample(), WINDOW, NOW)) == Some(1));
+            assert!(duplicate_of(ledger.hold(instead(first, id, 1), ample(), WINDOW, NOW)) == Some(1));
+        }
+        // Only the first one is ever sent.
+        assert!(fail(&mut ledger, id, Reason::ProviderError) == (id == 1));
+        let _ = ledger.apply(id, Event::OperatorRelease);
+    }
+    assert!(is_operator_released(&ledger, 1));
+    assert!(ledger.entry(2).is_none());
+}
+
+#[test]
+fn a_failover_may_come_after_the_time_in_the_key_is_over() {
+    let mut ledger = Ledger::new();
+    let first = request(1, 50);
+    assert!(fresh(ledger.hold(first, ample(), WINDOW, NOW + 86400)));
+    assert!(not_sent(&mut ledger, 1));
+    // One second later the key is too old for any request that is not a failover.
+    let late = NOW + 86401;
+    assert!(refusal(ledger.hold(instead(first, 2, 9), ample(), WINDOW, late)) == Some(HoldError::IdempotencyTooOld));
+    assert!(refusal(ledger.hold(first, ample(), WINDOW, late)) == Some(HoldError::IdempotencyTooOld));
+    assert!(fresh(ledger.hold(instead(first, 2, 1), ample(), WINDOW, late)));
+    // A clock that went back does not stop it either.
+    assert!(not_sent(&mut ledger, 2));
+    assert!(fresh(ledger.hold(instead(first, 3, 2), ample(), WINDOW, NOW - 3600)));
 }

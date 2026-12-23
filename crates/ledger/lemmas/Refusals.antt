@@ -1,17 +1,17 @@
 -- Every error of an event has its cause.
 
 from Rattle.ledger.specs.Books use add_settled, in_front, more, post, starting
-from Rattle.ledger.specs.Operations use apply, apply_to, find, stepped, totals_after, written_with
+from Rattle.ledger.specs.Operations use apply, apply_to, find, is_retired, stepped, totals_after, written_with
 from Rattle.ledger.specs.Pricing use most, or
 from Rattle.ledger.specs.Rows use held, settled, spent_of
-from Rattle.ledger.specs.Steps use after, allows, because, complete, fits, says_cost, step
+from Rattle.ledger.specs.Steps use after, allows, because, complete, fits, is_dispatch, says_cost, step
 from Rattle.ledger.specs.Sums use booked, sum
 from Rattle.ledger.specs.Lemmas.Sound use Sound, app_totaled
 from Rattle.ledger.types use
-    Amount, AmountTooLarge, App, Cost, CostMissing, Dispatch, Dispatched, Entry, Event, IsDispatched, IsReleased,
-    IsReserved, IsSettled, IsUnresolved, Ledger, MarkUnresolved, OperatorRelease, OperatorSettle, Reason, Release,
-    Released, Reserved, Settle, Settled, Spent, Status, StepError, Tokens, Total, TotalTooLarge, UnknownRequest,
-    Unresolved
+    Amount, AmountTooLarge, App, Cost, CostMissing, Dispatch, Dispatched, Entry, Event, InstanceRetired,
+    IsDispatched, IsOperatorReleased, IsReleased, IsReserved, IsSettled, IsUnresolved, Ledger, MarkUnresolved,
+    OperatorRelease, OperatorReleased, OperatorSettle, Reason, Release, Released, Reserved, Settle, Settled, Spent,
+    Status, StepError, Tokens, Total, TotalTooLarge, UnknownRequest, Unresolved
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -35,6 +35,10 @@ StepCause ledger request event IsDispatched = NotNow ledger request event Dispat
 StepCause ledger request event IsUnresolved = (reason : Reason) × NotNow ledger request event (Unresolved reason)
 StepCause ledger request event IsSettled = (spent : Spent) × NotNow ledger request event (Settled spent)
 StepCause ledger request event IsReleased = NotNow ledger request event Released
+StepCause ledger request event IsOperatorReleased = NotNow ledger request event OperatorReleased
+StepCause ledger request event InstanceRetired =
+  (e : Entry) × (find request ledger.entries ≡ Some e) × (event ≡ Dispatch)
+    × (is_retired e.instance ledger.retired ≡ true)
 StepCause ledger request event CostMissing =
   (e : Entry) × (spent : Spent) × (cost : ℕ) × (find request ledger.entries ≡ Some e)
     × (event ≡ OperatorSettle spent) × (spent.cost ≡ None) × (e.held.cost ≡ Some cost)
@@ -131,12 +135,14 @@ apply_refused ledger request event error (_, balanced) h = go (find request ledg
     named e found (Unresolved reason) is no_ = (reason, (e, found, is, no_))
     named e found (Settled spent) is no_ = (spent, (e, found, is, no_))
     named e found Released is no_ = (e, found, is, no_)
+    named e found OperatorReleased is no_ = (e, found, is, no_)
     too_much : (e new : Entry) → find request ledger.entries ≡ Some e → step e event ≡ Ok new
         → (status : Status) → new.status ≡ status → totals_after new status ledger.totals ≡ None → Cause TotalTooLarge
     too_much e new found ok Reserved _ k = absurd (cc only k)
     too_much e new found ok Dispatched _ k = absurd (cc only k)
     too_much e new found ok (Unresolved _) _ k = absurd (cc only k)
     too_much e new found ok Released _ k = absurd (cc only k)
+    too_much e new found ok OperatorReleased _ k = absurd (cc only k)
     too_much e new found ok (Settled spent) is k =
       (e, new, spent, found, ok, is, more_ (post_refused_is new.app new.month spent ledger.totals k))
       where
@@ -173,8 +179,26 @@ apply_refused ledger request event error (_, balanced) h = go (find request ledg
               × (e.held.cost ≡ Some cost) → Cause CostMissing
         missing (spent, cost, is, none, had) = (e, spent, cost, found, is, none, had)
     move e found false a _ _ _ _ k _ = subst Cause (cc only k) (named e found e.status refl a)
+    dispatches_ : (other : Event) → is_dispatch other ≡ true → other ≡ Dispatch
+    dispatches_ Dispatch _ = refl
+    dispatches_ (Settle _) k = absurd (cc only k)
+    dispatches_ (OperatorSettle _) k = absurd (cc only k)
+    dispatches_ Release k = absurd (cc only k)
+    dispatches_ (MarkUnresolved _ _) k = absurd (cc only k)
+    dispatches_ OperatorRelease k = absurd (cc only k)
+    fenced : (e : Entry) → find request ledger.entries ≡ Some e → (d : Bool) → is_dispatch event ≡ d
+        → (r : Bool) → is_retired e.instance ledger.retired ≡ r
+        → (stepped ledger (cond (d && not (not r)) (Err InstanceRetired) (step e event))).1 ≡ Err error → Cause error
+    fenced e found true sends true gone k =
+      let same : InstanceRetired ≡ error = cc only k in
+      subst Cause same (e, found, dispatches_ event sends, gone)
+    fenced e found true _ false _ k =
+      move e found (allows e.status event) refl (complete e.held event) refl (fits event) refl k refl
+    fenced e found false _ _ _ k =
+      move e found (allows e.status event) refl (complete e.held event) refl (fits event) refl k refl
     go : (r : Option Entry) → find request ledger.entries ≡ r → (apply_to ledger event r).1 ≡ Err error → Cause error
     go None is k =
       let same : UnknownRequest ≡ error = cc only k in
       subst Cause same is
-    go (Some e) found k = move e found (allows e.status event) refl (complete e.held event) refl (fits event) refl k refl
+    go (Some e) found k =
+      fenced e found (is_dispatch event) refl (is_retired e.instance ledger.retired) refl k

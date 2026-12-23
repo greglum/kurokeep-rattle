@@ -1,0 +1,279 @@
+-- An instance that was retired holds nothing open, dispatches nothing and gets nothing, whatever comes later.
+
+from Rattle.ledger.specs.Admission use Answer, decide, entry_of
+from Rattle.ledger.specs.Calendar use month
+from Rattle.ledger.specs.Operations use
+    apply, apply_to, drop_stale, empty, find, hold, is_retired, is_some, is_stale, keep_answer, latest, reconcile,
+    reconcile_all, retire, retire_all, stepped, suspend, suspend_own
+from Rattle.ledger.specs.Rows use in_phase
+from Rattle.ledger.specs.Runs use Applies, Holds, Op, Reconciles, ReconcilesAll, ReleasesStale, after_op, run
+from Rattle.ledger.specs.Steps use step
+from Rattle.ledger.specs.Sums use all_used, sum
+from Rattle.ledger.specs.Lemmas.Cases use Done, HoldDone, apply_cases, hold_alive, hold_cases, step_ok
+from Rattle.ledger.specs.Lemmas.Failovers use row_in
+from Rattle.ledger.specs.Lemmas.OpenCalls use stays_closed
+from Rattle.ledger.specs.Lemmas.Recovery use closed
+from Rattle.ledger.specs.Lemmas.Sound use Sound, always_sound, done_sum, sound_op
+from Rattle.ledger.specs.Lemmas.Sums use eqb_is, eqb_same, map_sum, sum-append, sum_less, sum_none
+from Rattle.ledger.types use
+    Dispatch, Entry, Event, InFlight, InstanceRetired, Ledger, Limits, Reason, Released, Request, Window
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use elements, get_elem?, lengths, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The retired instances
+
+eqb_not : (a b : ℕ) → a ≢ b → eqb a b ≡ false
+eqb_not a b other = grind only (other)
+
+retired_append : (instance other : ℕ) (retired : List ℕ)
+    → is_retired instance (retired ++ [ other ]) ≡ is_retired instance retired || eqb other instance
+retired_append instance other [] = go (eqb other instance)
+  where
+    go : (t : Bool) → cond t true false ≡ t
+    go true = refl
+    go false = refl
+retired_append instance other (x ∷ xs) = go (eqb x instance) (retired_append instance other xs)
+  where
+    go : (t : Bool) → is_retired instance (xs ++ [ other ]) ≡ is_retired instance xs || eqb other instance
+        → cond t true (is_retired instance (xs ++ [ other ])) ≡ cond t true (is_retired instance xs) || eqb other instance
+    go true _ = refl
+    go false k = k
+
+-- Who is retired after `retire`: the instance, and those that were.
+retired_is : (instance other : ℕ) (retired : List ℕ)
+    → is_retired instance (retire other retired) ≡ is_retired instance retired || eqb other instance
+retired_is instance other retired = go (is_retired other retired) refl
+  where
+    already : (t : Bool) → eqb other instance ≡ t → is_retired other retired ≡ true
+        → is_retired instance retired ≡ is_retired instance retired || t
+    already true same gone =
+      let here : is_retired instance retired ≡ true =
+          ap (λ (n : ℕ). is_retired n retired) (sym (eqb_is other instance same)) ∙ gone in
+      here ∙ sym (ap (λ (b : Bool). b || true) here)
+    already false _ _ = or_false (is_retired instance retired)
+      where
+        or_false : (b : Bool) → b ≡ b || false
+        or_false true = refl
+        or_false false = refl
+    go : (t : Bool) → is_retired other retired ≡ t
+        → is_retired instance (cond t retired (retired ++ [ other ])) ≡ is_retired instance retired || eqb other instance
+    go true gone =
+      already (eqb other instance) refl gone
+    go false _ = retired_append instance other retired
+
+pub stays_retired : (instance other : ℕ) (retired : List ℕ) → is_retired instance retired ≡ true
+    → is_retired instance (retire other retired) ≡ true
+stays_retired instance other retired h =
+    retired_is instance other retired ∙ ap (λ (b : Bool). b || eqb other instance) h
+
+all_stay_retired : (instance : ℕ) (es : List Entry) (retired : List ℕ) → is_retired instance retired ≡ true
+    → is_retired instance (retire_all es retired) ≡ true
+all_stay_retired instance [] retired h = h
+all_stay_retired instance (e ∷ es) retired h =
+    all_stay_retired instance es (retire e.instance retired) (stays_retired instance e.instance retired h)
+
+pub now_retired : (instance : ℕ) (reason : Reason) (ledger : Ledger)
+    → is_retired instance (reconcile instance reason ledger).retired ≡ true
+now_retired instance reason ledger =
+    retired_is instance instance ledger.retired ∙ ap (λ (t : Bool). is_retired instance ledger.retired || t)
+      (eqb_same instance) ∙ go (is_retired instance ledger.retired)
+  where
+    go : (b : Bool) → b || true ≡ true
+    go true = refl
+    go false = refl
+
+-- Every instance that made a row is retired by `reconcile_all`.
+pub all_now_retired : (reason : Reason) (ledger : Ledger) (id : ℕ) (e : Entry) → find id ledger.entries ≡ Some e
+    → is_retired e.instance (reconcile_all reason ledger).retired ≡ true
+all_now_retired reason ledger id e found = go ledger.entries ledger.retired found
+  where
+    go : (es : List Entry) (retired : List ℕ) → find id es ≡ Some e → is_retired e.instance (retire_all es retired) ≡ true
+    go [] _ k = absurd (cc only k)
+    go (x ∷ es) retired k = which (go es (retire x.instance retired)) (eqb x.request id) k
+      where
+        which : (find id es ≡ Some e → is_retired e.instance (retire_all es (retire x.instance retired)) ≡ true)
+            → (t : Bool) → cond t (Some x) (find id es) ≡ Some e
+            → is_retired e.instance (retire_all es (retire x.instance retired)) ≡ true
+        which _ true j =
+          all_stay_retired e.instance es (retire x.instance retired)
+            (retired_is e.instance x.instance retired
+              ∙ ap (λ (t : Bool). is_retired e.instance retired || t)
+                  (ap (λ (r : Entry). eqb x.instance r.instance) (sym (same j)) ∙ eqb_same x.instance)
+              ∙ or_true (is_retired e.instance retired))
+          where
+            same : Some x ≡ Some e → x ≡ e
+            same i = cc only i
+            or_true : (b : Bool) → b || true ≡ true
+            or_true true = refl
+            or_true false = refl
+        which later false j = later j
+
+-- No operation brings an instance back.
+retired_op : (instance : ℕ) (ledger : Ledger) (op : Op) → is_retired instance ledger.retired ≡ true
+    → is_retired instance (after_op ledger op).retired ≡ true
+retired_op instance ledger (Reconciles other reason) h = stays_retired instance other ledger.retired h
+retired_op instance ledger (ReconcilesAll reason) h = all_stay_retired instance ledger.entries ledger.retired h
+retired_op instance ledger (ReleasesStale now age) h = h
+retired_op instance ledger (Holds request limits window now) h = go (hold_cases ledger request limits window now)
+  where
+    go : ((hold ledger request limits window now).0 ≡ ledger) ⊎ HoldDone ledger request limits window now
+        → is_retired instance (hold ledger request limits window now).0.retired ≡ true
+    go (inl same) = ap (λ (l : Ledger). is_retired instance l.retired) same ∙ h
+    go (inr (_, is, _)) = ap (λ (l : Ledger). is_retired instance l.retired) is ∙ h
+retired_op instance ledger (Applies request event) h = go (apply_cases ledger request event)
+  where
+    go : ((apply ledger request event).0 ≡ ledger) ⊎ Done ledger request event (apply ledger request event).0
+        → is_retired instance (apply ledger request event).0.retired ≡ true
+    go (inl same) = ap (λ (l : Ledger). is_retired instance l.retired) same ∙ h
+    go (inr (_, _, _, _, _, _, is)) = ap (λ (l : Ledger). is_retired instance l.retired) is ∙ h
+
+pub stays_out : (instance : ℕ) (ledger : Ledger) (ops : List Op) → is_retired instance ledger.retired ≡ true
+    → is_retired instance (run ledger ops).retired ≡ true
+stays_out instance ledger [] h = h
+stays_out instance ledger (op ∷ ops) h = stays_out instance (after_op ledger op) ops (retired_op instance ledger op h)
+
+-- ---- No row of a retired instance is open
+
+-- 1 for an open row of the instance.
+abbrev pub open_of : (instance : ℕ) → Entry → ℕ
+open_of instance entry = cond (eqb entry.instance instance) (cond (in_phase InFlight entry.status) 1 0) 0
+
+open_step : (instance : ℕ) (old : Entry) (event : Event) (new : Entry) → step old event ≡ Ok new
+    → open_of instance new ≤ open_of instance old
+open_step instance old event new h =
+    omega only (ap (open_of instance) ((step_ok old event new h).2)
+      , go (eqb old.instance instance) (stays_closed old.status event old.held ((step_ok old event new h).0)))
+  where
+    go : (t : Bool) {a b : ℕ} → a ≤ b → cond t a 0 ≤ cond t b 0
+    go true k = k
+    go false _ = omega
+
+open_suspended : (instance : ℕ) (reason : Reason) (e : Entry) → open_of instance (suspend reason e) ≡ 0
+open_suspended instance reason e =
+    ap (λ (t : Bool). cond (eqb e.instance instance) (cond {A = ℕ} t 1 0) 0) (closed reason e.status)
+      ∙ go (eqb e.instance instance)
+  where
+    go : (t : Bool) → cond {A = ℕ} t 0 0 ≡ 0
+    go true = refl
+    go false = refl
+
+open_own : (instance other : ℕ) (reason : Reason) (e : Entry)
+    → open_of instance (suspend_own other reason e) ≤ open_of instance e
+open_own instance other reason e = go (eqb e.instance other)
+  where
+    go : (t : Bool) → open_of instance (cond t (suspend reason e) e) ≤ open_of instance e
+    go true = omega only (open_suspended instance reason e)
+    go false = omega
+
+open_dropped : (instance now age : ℕ) (e : Entry) → open_of instance (drop_stale now age e) ≤ open_of instance e
+open_dropped instance now age e = go (is_stale now age e)
+  where
+    none : (t : Bool) → cond {A = ℕ} t 0 0 ≡ 0
+    none true = refl
+    none false = refl
+    go : (t : Bool) → open_of instance (cond t (record e { status = Released }) e) ≤ open_of instance e
+    go true = omega only (none (eqb e.instance instance))
+    go false = omega
+
+closed_op : (instance : ℕ) (ledger : Ledger) (op : Op) → Sound ledger → is_retired instance ledger.retired ≡ true
+    → sum (open_of instance) (after_op ledger op).entries ≤ sum (open_of instance) ledger.entries
+closed_op instance ledger (Reconciles other reason) _ _ =
+    omega only (map_sum (open_of instance) (suspend_own other reason) ledger.entries
+      , sum_less (λ e. open_of instance (suspend_own other reason e)) (open_of instance) (open_own instance other reason)
+          ledger.entries)
+closed_op instance ledger (ReconcilesAll reason) _ _ =
+    omega only (map_sum (open_of instance) (suspend reason) ledger.entries
+      , sum_none (λ e. open_of instance (suspend reason e)) (open_suspended instance reason) ledger.entries)
+closed_op instance ledger (ReleasesStale now age) _ _ =
+    omega only (map_sum (open_of instance) (drop_stale now age) ledger.entries
+      , sum_less (λ e. open_of instance (drop_stale now age e)) (open_of instance) (open_dropped instance now age)
+          ledger.entries)
+closed_op instance ledger (Applies request event) sound _ = go (apply_cases ledger request event)
+  where
+    go : ((apply ledger request event).0 ≡ ledger) ⊎ Done ledger request event (apply ledger request event).0
+        → sum (open_of instance) (apply ledger request event).0.entries ≤ sum (open_of instance) ledger.entries
+    go (inl same) = omega only (ap (λ (l : Ledger). sum (open_of instance) l.entries) same)
+    go (inr (old, new, totals, found, stepped, follow, is)) =
+      omega only (done_sum (open_of instance) ledger request event (apply ledger request event).0 sound
+          (old, new, totals, found, stepped, follow, is)
+        , open_step instance old event new stepped)
+closed_op instance ledger (Holds request limits window now) _ gone = go (hold_cases ledger request limits window now)
+  where
+    go : ((hold ledger request limits window now).0 ≡ ledger) ⊎ HoldDone ledger request limits window now
+        → sum (open_of instance) (hold ledger request limits window now).0.entries ≤ sum (open_of instance) ledger.entries
+    go (inl same) = omega only (ap (λ (l : Ledger). sum (open_of instance) l.entries) same)
+    go (inr (_, is, given)) =
+      omega only (ap (λ (l : Ledger). sum (open_of instance) l.entries) is
+        , sum-append (open_of instance) ledger.entries [ entry_of request now ], another (eqb request.instance instance) refl)
+      where
+        another : (t : Bool) → eqb request.instance instance ≡ t → cond {A = ℕ} t 1 0 ≡ 0
+        another false _ = refl
+        another true same =
+          absurd (cc only (sym (hold_alive ledger request limits window now (entry_of request now) given)
+            ∙ ap (λ (n : ℕ). is_retired n ledger.retired) (eqb_is request.instance instance same) ∙ gone))
+
+closed_run : (instance : ℕ) (ledger : Ledger) (ops : List Op) → Sound ledger → is_retired instance ledger.retired ≡ true
+    → sum (open_of instance) (run ledger ops).entries ≤ sum (open_of instance) ledger.entries
+closed_run instance ledger [] _ _ = omega
+closed_run instance ledger (op ∷ ops) sound gone =
+    omega only (closed_op instance ledger op sound gone
+      , closed_run instance (after_op ledger op) ops (sound_op ledger op sound) (retired_op instance ledger op gone))
+
+none_left : (instance : ℕ) (reason : Reason) (ledger : Ledger)
+    → sum (open_of instance) (reconcile instance reason ledger).entries ≡ 0
+none_left instance reason ledger =
+    map_sum (open_of instance) (suspend_own instance reason) ledger.entries
+      ∙ sum_none (λ e. open_of instance (suspend_own instance reason e)) (λ e. go e (eqb e.instance instance) refl)
+          ledger.entries
+  where
+    go : (e : Entry) (t : Bool) → eqb e.instance instance ≡ t → open_of instance (cond t (suspend reason e) e) ≡ 0
+    go e true _ = open_suspended instance reason e
+    go e false other = ap (λ (t : Bool). cond t (cond {A = ℕ} (in_phase InFlight e.status) 1 0) 0) other
+
+-- After `reconcile` of an instance, whatever comes later: no row that this instance made is open. So nothing that the
+-- instance does late can leave a hold that nobody follows.
+pub retired_never_opens : (instance : ℕ) (reason : Reason) (before after_ : List Op) (id : ℕ) (e : Entry)
+    → find id (run (reconcile instance reason (run empty before)) after_).entries ≡ Some e → e.instance ≡ instance
+    → in_phase InFlight e.status ≡ false
+retired_never_opens instance reason before after_ id e found own = go (in_phase InFlight e.status) refl
+  where
+    start : Ledger
+    start = reconcile instance reason (run empty before)
+    nothing : sum (open_of instance) (run start after_).entries ≡ 0
+    nothing =
+      omega only (closed_run instance start after_
+          (sound_op (run empty before) (Reconciles instance reason) (always_sound before))
+          (now_retired instance reason (run empty before))
+        , none_left instance reason (run empty before))
+    go : (t : Bool) → in_phase InFlight e.status ≡ t → t ≡ false
+    go false _ = refl
+    go true open_ =
+      absurd (omega only (nothing, row_in (open_of instance) id (run start after_).entries e found
+        , ap (λ (t : Bool). cond t (cond {A = ℕ} (in_phase InFlight e.status) 1 0) 0)
+            (ap (λ (n : ℕ). eqb n instance) own ∙ eqb_same instance)
+        , ap (λ (t : Bool). cond {A = ℕ} t 1 0) open_))
+
+-- ---- What a retired instance is answered
+
+-- It gets no hold, and nothing changes. The error says why.
+pub retired_gets_nothing : (ledger : Ledger) (request : Request) (limits : Limits) (window : Window) (now : ℕ)
+    → is_retired request.instance ledger.retired ≡ true
+    → hold ledger request limits window now ≡ (ledger, Err InstanceRetired)
+retired_gets_nothing ledger request limits window now gone =
+    ap (λ (a : Answer). (keep_answer ledger a, a))
+      (ap (λ (r : Bool). cond (not r) (decide request limits window now (latest request ledger.entries)
+            (is_some (find request.request ledger.entries))
+            (all_used request (month now) ledger.entries ledger.totals)) (Err InstanceRetired)) gone)
+
+-- It dispatches nothing, whatever became of the row, and nothing changes.
+pub retired_sends_nothing : (ledger : Ledger) (id : ℕ) (e : Entry) → find id ledger.entries ≡ Some e
+    → is_retired e.instance ledger.retired ≡ true → apply ledger id Dispatch ≡ (ledger, Err InstanceRetired)
+retired_sends_nothing ledger id e found gone =
+    ap (apply_to ledger Dispatch) found
+      ∙ ap (λ (r : Bool). stepped ledger (cond (not (not r)) (Err InstanceRetired) (step e Dispatch))) gone

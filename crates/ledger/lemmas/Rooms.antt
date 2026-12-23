@@ -1,0 +1,207 @@
+-- What is true of the amounts in every row: an unresolved row holds its bound, and a bound can be stored.
+
+from Rattle.ledger.specs.Admission use entry_of
+from Rattle.ledger.specs.Operations use
+    apply, drop_stale, empty, find, hold, is_stale, map_rows, secured, stepped, suspend, suspend_own, suspended
+from Rattle.ledger.specs.Pricing use most, or
+from Rattle.ledger.specs.Rows use amount_of, in_account, in_phase
+from Rattle.ledger.specs.Runs use
+    Applies, Holds, Op, Reconciles, ReconcilesAll, ReleasesStale, after_op, charge, grown, margin, raised, run
+from Rattle.ledger.specs.Steps use after, step
+from Rattle.ledger.specs.Sums use sum
+from Rattle.ledger.specs.Lemmas.Cases use Done, Granted, HoldDone, apply_cases, hold_cases, step_ok
+from Rattle.ledger.specs.Lemmas.Failovers use row_in
+from Rattle.ledger.specs.Lemmas.Granted use bound_small
+from Rattle.ledger.specs.Lemmas.Overruns use covered, greater_is, grown_none, raised_by_row, raised_is
+from Rattle.ledger.specs.Lemmas.Sound use Sound, done_sum, sound_empty, sound_op
+from Rattle.ledger.specs.Lemmas.Sums use sum-append
+from Rattle.ledger.types use
+    Account, AnyHeld, Calls, Cost, Dispatch, Dispatched, Entry, Event, Ledger, MarkUnresolved, Measure,
+    OperatorRelease, OperatorReleased, OperatorSettle, Reason, Release, Released, Reserved, Settle, Settled, Status,
+    Tokens, Uncertain, Unresolved
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use elements, get_elem?, lengths, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- What is true of every row that operations made
+
+-- A weight that is 0 for every row of a ledger stays 0, if no operation gives a row with more.
+abbrev pub Adds : (Entry → ℕ) → Ledger → Op → Type 0
+Adds w ledger (Holds request limits window now) =
+  HoldDone ledger request limits window now → w (entry_of request now) ≡ 0
+Adds _ _ (Applies _ _) = ⊤
+Adds _ _ (Reconciles _ _) = ⊤
+Adds _ _ (ReconcilesAll _) = ⊤
+Adds _ _ (ReleasesStale _ _) = ⊤
+
+abbrev pub Lasts : (Entry → ℕ) → Type 0
+Lasts w =
+  ((old : Entry) (event : Event) (new : Entry) → step old event ≡ Ok new → w old ≡ 0 → w new ≡ 0)
+    × ((reason : Reason) (e : Entry) → w e ≡ 0 → w (suspend reason e) ≡ 0)
+    × ((e : Entry) → w e ≡ 0 → w (record e { status = Released }) ≡ 0)
+
+row_none : (w : Entry → ℕ) (id : ℕ) (es : List Entry) (e : Entry) → sum w es ≡ 0 → find id es ≡ Some e → w e ≡ 0
+row_none w id es e none found = omega only (none, row_in w id es e found)
+
+map_none : (w : Entry → ℕ) (f : Entry → Entry) → ((e : Entry) → w e ≡ 0 → w (f e) ≡ 0) → (es : List Entry)
+    → sum w es ≡ 0 → sum w (map_rows f es) ≡ 0
+map_none w f keeps [] _ = refl
+map_none w f keeps (e ∷ es) none =
+    omega only (keeps e (omega only (none)), map_none w f keeps es (omega only (none)))
+
+pub none_op : (w : Entry → ℕ) → Lasts w → (ledger : Ledger) (op : Op) → Sound ledger → Adds w ledger op
+    → sum w ledger.entries ≡ 0 → sum w (after_op ledger op).entries ≡ 0
+none_op w (_, suspends, _) ledger (Reconciles instance reason) _ _ none =
+    map_none w (suspend_own instance reason) (λ e k. go e k (eqb e.instance instance)) ledger.entries none
+  where
+    go : (e : Entry) → w e ≡ 0 → (t : Bool) → w (cond t (suspend reason e) e) ≡ 0
+    go e k true = suspends reason e k
+    go e k false = k
+none_op w (_, suspends, _) ledger (ReconcilesAll reason) _ _ none =
+    map_none w (suspend reason) (suspends reason) ledger.entries none
+none_op w (_, _, drops) ledger (ReleasesStale now age) _ _ none =
+    map_none w (drop_stale now age) (λ e k. go e k (is_stale now age e)) ledger.entries none
+  where
+    go : (e : Entry) → w e ≡ 0 → (t : Bool) → w (cond t (record e { status = Released }) e) ≡ 0
+    go e k true = drops e k
+    go e k false = k
+none_op w (steps, _, _) ledger (Applies request event) sound _ none = go (apply_cases ledger request event)
+  where
+    go : ((apply ledger request event).0 ≡ ledger) ⊎ Done ledger request event (apply ledger request event).0
+        → sum w (apply ledger request event).0.entries ≡ 0
+    go (inl same) = ap (λ (l : Ledger). sum w l.entries) same ∙ none
+    go (inr (old, new, totals, found, stepped, follow, is)) =
+      omega only (none, steps old event new stepped (row_none w request ledger.entries old none found)
+        , done_sum w ledger request event (apply ledger request event).0 sound
+            (old, new, totals, found, stepped, follow, is))
+none_op w _ ledger (Holds request limits window now) _ adds none = go (hold_cases ledger request limits window now)
+  where
+    go : ((hold ledger request limits window now).0 ≡ ledger) ⊎ HoldDone ledger request limits window now
+        → sum w (hold ledger request limits window now).0.entries ≡ 0
+    go (inl same) = ap (λ (l : Ledger). sum w l.entries) same ∙ none
+    go (inr (granted, is, given)) =
+      omega only (none, adds (granted, is, given), ap (λ (l : Ledger). sum w l.entries) is
+        , sum-append w ledger.entries [ entry_of request now ])
+
+none_run : (w : Entry → ℕ) → Lasts w → ((ledger : Ledger) (op : Op) → Adds w ledger op) → (ledger : Ledger)
+    (ops : List Op) → Sound ledger → sum w ledger.entries ≡ 0 → sum w (run ledger ops).entries ≡ 0
+none_run w lasts adds ledger [] _ none = none
+none_run w lasts adds ledger (op ∷ ops) sound none =
+    none_run w lasts adds (after_op ledger op) ops (sound_op ledger op sound)
+      (none_op w lasts ledger op sound (adds ledger op) none)
+
+-- ---- An unresolved row holds its bound
+
+abbrev pub short : Measure → Entry → ℕ
+short measure e = cond (in_phase Uncertain e.status) (amount_of measure e.bound - amount_of measure e.held) 0
+
+pub short_adds : (measure : Measure) (ledger : Ledger) (op : Op) → Adds (short measure) ledger op
+short_adds measure ledger (Holds _ _ _ _) = λ _. refl
+short_adds measure ledger (Applies _ _) = tt
+short_adds measure ledger (Reconciles _ _) = tt
+short_adds measure ledger (ReconcilesAll _) = tt
+short_adds measure ledger (ReleasesStale _ _) = tt
+
+pub short_lasts : (measure : Measure) → Lasts (short measure)
+short_lasts measure = (steps, suspends, λ _ _. refl)
+  where
+    steps : (old : Entry) (event : Event) (new : Entry) → step old event ≡ Ok new → short measure old ≡ 0
+        → short measure new ≡ 0
+    steps old event new h _ = ap (short measure) ((step_ok old event new h).2) ∙ go event
+      where
+        go : (ev : Event) → short measure (after old ev) ≡ 0
+        go Dispatch = refl
+        go (Settle _) = refl
+        go Release = refl
+        go (OperatorSettle _) = refl
+        go OperatorRelease = refl
+        go (MarkUnresolved _ amount) = omega only (covered measure old.held old.bound amount)
+    suspends : (reason : Reason) (x : Entry) → short measure x ≡ 0 → short measure (suspend reason x) ≡ 0
+    suspends reason x k = go x.status k
+      where
+        go : (status : Status)
+            → cond (in_phase Uncertain status) (amount_of measure x.bound - amount_of measure x.held) 0 ≡ 0
+            → cond (in_phase Uncertain (suspended reason status))
+                (amount_of measure x.bound - amount_of measure (secured status x.held x.bound)) 0 ≡ 0
+        go Reserved _ = omega only (greater_is measure x.held x.bound)
+        go Dispatched _ = omega only (greater_is measure x.held x.bound)
+        go (Unresolved _) j = j
+        go (Settled _) _ = refl
+        go Released _ = refl
+        go OperatorReleased _ = refl
+
+-- After any sequence of operations, an unresolved row holds its bound, however it became unresolved. So it has no
+-- margin.
+pub unresolved_holds_bound : (ops : List Op) (id : ℕ) (e : Entry) (measure : Measure)
+    → find id (run empty ops).entries ≡ Some e → in_phase Uncertain e.status ≡ true
+    → amount_of measure e.bound ≤ amount_of measure e.held
+unresolved_holds_bound ops id e measure found open_ =
+    omega only (row_none (short measure) id (run empty ops).entries e
+        (none_run (short measure) (short_lasts measure) (short_adds measure) empty ops sound_empty refl) found
+      , ap (λ (t : Bool). cond t (amount_of measure e.bound - amount_of measure e.held) 0) open_)
+
+pub unresolved_has_no_margin : (ops : List Op) (id : ℕ) (e : Entry) (account : Account) (measure : Measure) (q : ℕ)
+    → find id (run empty ops).entries ≡ Some e → in_phase Uncertain e.status ≡ true
+    → margin account measure q e ≡ 0
+unresolved_has_no_margin ops id e account measure q found open_ =
+    go (in_account account e) (eqb e.month q) (in_phase AnyHeld e.status)
+      (omega only (unresolved_holds_bound ops id e measure found open_))
+  where
+    go : (s m p : Bool) {n : ℕ} → n ≡ 0 → cond s (cond m (cond p n 0) 0) 0 ≡ 0
+    go true true true k = k
+    go true true false _ = refl
+    go true false _ _ = refl
+    go false _ _ _ = refl
+
+-- ---- The bound of a row is an amount that can be stored
+
+-- After any sequence of operations, the bound of every row is at most the greatest amount: `hold` refuses any other.
+pub bound_fits : (ops : List Op) (id : ℕ) (e : Entry) (measure : Measure) → find id (run empty ops).entries ≡ Some e
+    → amount_of measure e.bound ≤ most
+bound_fits ops id e measure found =
+    omega only (row_none w id (run empty ops).entries e
+      (none_run w (steps, (λ _ _ k. k), (λ _ k. k)) adds empty ops sound_empty refl) found)
+  where
+    w : Entry → ℕ
+    w x = amount_of measure x.bound - most
+    steps : (old : Entry) (event : Event) (new : Entry) → step old event ≡ Ok new → w old ≡ 0 → w new ≡ 0
+    steps old event new h k = ap w ((step_ok old event new h).2) ∙ k
+    adds : (ledger : Ledger) (op : Op) → Adds w ledger op
+    adds ledger (Applies _ _) = tt
+    adds ledger (Reconciles _ _) = tt
+    adds ledger (ReconcilesAll _) = tt
+    adds ledger (ReleasesStale _ _) = tt
+    adds ledger (Holds request limits window now) = λ done. small (done.0)
+      where
+        small : Granted ledger request limits window now → amount_of measure request.bound - most ≡ 0
+        small granted = go measure (bound_small ledger request limits window now granted)
+          where
+            go : (m : Measure) → (request.bound.tokens ≤ most) × (or request.bound.cost 0 ≤ most)
+                → amount_of m request.bound - most ≡ 0
+            go Tokens (tokens, _) = omega only (tokens)
+            go Cost (_, cost) = omega only (cost)
+            go Calls _ = omega
+
+-- One event raises what counts by at most the greatest amount, whatever a vendor or an operator reports. Nothing bounds
+-- the number of such events.
+pub raised_at_most : (account : Account) (measure : Measure) (q : ℕ) (ops : List Op) (request : ℕ) (event : Event)
+    → raised (charge account measure q) (run empty ops) (Applies request event) ≤ most
+raised_at_most account measure q ops request event = go (apply_cases ledger request event)
+  where
+    ledger : Ledger
+    ledger = run empty ops
+    w : Entry → ℕ
+    w = charge account measure q
+    go : ((apply ledger request event).0 ≡ ledger) ⊎ Done ledger request event (apply ledger request event).0
+        → raised w ledger (Applies request event) ≤ most
+    go (inl same) =
+      omega only (ap (λ (l : Ledger). grown w (find request ledger.entries) (find request l.entries)) same
+        ∙ grown_none w (find request ledger.entries))
+    go (inr (old, new, totals, found, stepped_ok, follow, is)) =
+      omega only (raised_is w ledger request event (old, new, totals, found, stepped_ok, follow, is)
+        , raised_by_row account measure q old event new stepped_ok, bound_fits ops request old measure found)

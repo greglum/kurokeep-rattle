@@ -2,13 +2,14 @@
 
 from Rattle.ledger.specs.Pricing use most, or
 from Rattle.ledger.types use
-    Amount, AmountTooLarge, CostMissing, Dispatch, Dispatched, Entry, Event, IsDispatched, IsReleased, IsReserved, IsSettled,
-    IsUnresolved, MarkUnresolved, OperatorRelease, OperatorSettle, Release, Released, Reserved, Settle, Settled, Spent,
-    Status, StepError, Unresolved
+    Amount, AmountTooLarge, CostMissing, Dispatch, Dispatched, Entry, Event, InstanceRetired, IsDispatched,
+    IsOperatorReleased, IsReleased, IsReserved, IsSettled, IsUnresolved, MarkUnresolved, OperatorRelease,
+    OperatorReleased, OperatorSettle, Release, Released, Reserved, Settle, Settled, Spent, Status, StepError,
+    Unresolved
 from RattleGenerated.Prelude use
-    Bool, Err, None, Ok, Option, Result, Some, cond, false, leb, max, true, ℕ, ◌&&◌, ◌+◌
+    Bool, Err, None, Ok, Option, Result, Some, cond, false, leb, max, not, true, ℕ, ◌&&◌, ◌+◌
 
--- The state machine. A settled or a released row takes no event.
+-- The state machine. A settled row takes no event, and neither does a released one.
 abbrev pub allows : Status → Event → Bool
 allows Reserved Dispatch = true
 allows Reserved Release = true
@@ -28,6 +29,7 @@ because Dispatched = IsDispatched
 because (Unresolved _) = IsUnresolved
 because (Settled _) = IsSettled
 because Released = IsReleased
+because OperatorReleased = IsOperatorReleased
 
 abbrev pub spent_fits : Spent → Bool
 spent_fits spent = leb (spent.input + spent.output) most && leb (or spent.cost 0) most
@@ -72,18 +74,21 @@ status_after _ Dispatch = Dispatched
 status_after held (Settle spent) = Settled (priced spent held)
 status_after held (OperatorSettle spent) = Settled (priced spent held)
 status_after _ Release = Released
-status_after _ OperatorRelease = Released
+status_after _ OperatorRelease = OperatorReleased
 status_after _ (MarkUnresolved reason _) = Unresolved reason
 
--- Only `MarkUnresolved` changes the amount. It never holds less than before.
-abbrev pub held_after : Amount → Event → Amount
-held_after held (MarkUnresolved _ amount) =
-  record { tokens = max held.tokens amount.tokens; cost = greater_cost held.cost amount.cost }
-held_after held Dispatch = held
-held_after held (Settle _) = held
-held_after held (OperatorSettle _) = held
-held_after held Release = held
-held_after held OperatorRelease = held
+-- The least amount that covers both.
+abbrev pub cover : (left right : Amount) → Amount
+cover left right = record { tokens = max left.tokens right.tokens; cost = greater_cost left.cost right.cost }
+
+-- Only `MarkUnresolved` changes the amount. The row holds its bound then, and never less than before.
+abbrev pub held_after : (held bound : Amount) → Event → Amount
+held_after held bound (MarkUnresolved _ amount) = cover (cover held bound) amount
+held_after held _ Dispatch = held
+held_after held _ (Settle _) = held
+held_after held _ (OperatorSettle _) = held
+held_after held _ Release = held
+held_after held _ OperatorRelease = held
 
 -- Once a call was dispatched, its row says so for ever.
 abbrev pub sent_after : Bool → Event → Bool
@@ -97,14 +102,27 @@ sent_after sent OperatorRelease = sent
 abbrev pub after : Entry → Event → Entry
 after entry event =
   record entry {
-    held = held_after entry.held event;
+    held = held_after entry.held entry.bound event;
     status = status_after entry.held event;
     dispatched = sent_after entry.dispatched event
   }
 
+-- What the status of a row and the event allow.
 abbrev pub step : Entry → Event → Result Entry StepError
 step entry event =
   cond (allows entry.status event)
     (cond (complete entry.held event) (cond (fits event) (Ok (after entry event)) (Err AmountTooLarge))
       (Err CostMissing))
     (Err (because entry.status))
+
+abbrev pub is_dispatch : Event → Bool
+is_dispatch Dispatch = true
+is_dispatch (Settle _) = false
+is_dispatch (OperatorSettle _) = false
+is_dispatch Release = false
+is_dispatch (MarkUnresolved _ _) = false
+is_dispatch OperatorRelease = false
+
+-- Nothing is sent for a row once the instance that made it was retired. This comes first, so the error says why.
+abbrev pub fenced_step : Entry → (alive : Bool) → Event → Result Entry StepError
+fenced_step entry alive event = cond (is_dispatch event && not alive) (Err InstanceRetired) (step entry event)

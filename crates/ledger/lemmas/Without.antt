@@ -1,0 +1,131 @@
+-- The rows without one of them: what is found, and what is summed.
+
+from Rattle.ledger.specs.Operations use find, is_retired, latest, map_rows, or_else, retire, retire_all
+from Rattle.ledger.specs.Rows use same_key
+from Rattle.ledger.specs.Runs use without
+from Rattle.ledger.specs.Sums use sum
+from Rattle.ledger.specs.Lemmas.Fences use stays_retired
+from Rattle.ledger.specs.Lemmas.Sums use KeepsRequest, Unique, eqb_is
+from Rattle.ledger.types use Entry, Request
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub eqb_not : (a b : ℕ) → a ≢ b → eqb a b ≡ false
+eqb_not a b other = grind only (other)
+
+-- ---- Rows without one
+
+without_none : (id : ℕ) (es : List Entry) → find id es ≡ None → without id es ≡ es
+without_none id [] _ = refl
+without_none id (x ∷ es) none = go (without_none id es) (eqb x.request id) none
+  where
+    go : (find id es ≡ None → without id es ≡ es) → (t : Bool) → cond t (Some x) (find id es) ≡ None
+        → cond t (without id es) (x ∷ without id es) ≡ x ∷ es
+    go _ true k = absurd (cc only k)
+    go later false k = ap (λ (l : List Entry). x ∷ l) (later k)
+
+pub find_gone : (id : ℕ) (es : List Entry) → find id (without id es) ≡ None
+find_gone id [] = refl
+find_gone id (x ∷ es) = go (eqb x.request id) refl (find_gone id es)
+  where
+    go : (t : Bool) → eqb x.request id ≡ t → find id (without id es) ≡ None
+        → find id (cond t (without id es) (x ∷ without id es)) ≡ None
+    go true _ later = later
+    go false is later = ap (λ (t : Bool). cond t (Some x) (find id (without id es))) is ∙ later
+
+pub find_without : (id other : ℕ) (es : List Entry) → other ≢ id → find other (without id es) ≡ find other es
+find_without id other [] _ = refl
+find_without id other (x ∷ es) differs = go (eqb x.request id) refl (find_without id other es differs)
+  where
+    go : (t : Bool) → eqb x.request id ≡ t → find other (without id es) ≡ find other es
+        → find other (cond t (without id es) (x ∷ without id es)) ≡ cond (eqb x.request other) (Some x) (find other es)
+    go true is later =
+      later ∙ sym (ap (λ (t : Bool). cond t (Some x) (find other es))
+        (eqb_not x.request other (λ same. differs (sym same ∙ eqb_is x.request id is))))
+    go false _ later = ap (λ (r : Option Entry). cond (eqb x.request other) (Some x) r) later
+
+pub without_map : (id : ℕ) (f : Entry → Entry) → KeepsRequest f → (es : List Entry)
+    → map_rows f (without id es) ≡ without id (map_rows f es)
+without_map id f keeps [] = refl
+without_map id f keeps (x ∷ es) =
+    go (eqb x.request id) (without_map id f keeps es)
+      ∙ sym (ap (λ (n : ℕ). cond (eqb n id) (without id (map_rows f es)) (f x ∷ without id (map_rows f es))) (keeps x))
+  where
+    go : (t : Bool) → map_rows f (without id es) ≡ without id (map_rows f es)
+        → map_rows f (cond t (without id es) (x ∷ without id es))
+          ≡ cond t (without id (map_rows f es)) (f x ∷ without id (map_rows f es))
+    go true later = later
+    go false later = ap (λ (l : List Entry). f x ∷ l) later
+
+pub without_append : (id : ℕ) (es : List Entry) (new : Entry) → new.request ≢ id
+    → without id (es ++ [ new ]) ≡ without id es ++ [ new ]
+without_append id [] new other = ap (λ (t : Bool). cond t [] (new ∷ [])) (eqb_not new.request id other)
+without_append id (x ∷ es) new other = go (eqb x.request id) (without_append id es new other)
+  where
+    go : (t : Bool) → without id (es ++ [ new ]) ≡ without id es ++ [ new ]
+        → cond t (without id (es ++ [ new ])) (x ∷ without id (es ++ [ new ]))
+          ≡ cond t (without id es) (x ∷ without id es) ++ [ new ]
+    go true later = later
+    go false later = ap (λ (l : List Entry). x ∷ l) later
+
+-- A row that counts 0 is not missed in a sum.
+pub sum_without : (w : Entry → ℕ) (id : ℕ) (e : Entry) (es : List Entry) → Unique es → find id es ≡ Some e → w e ≡ 0
+    → sum w (without id es) ≡ sum w es
+sum_without w id e [] _ found _ = absurd (cc only found)
+sum_without w id e (x ∷ es) (fresh, rest) found none =
+    go (λ k. sum_without w id e es rest k none) (eqb x.request id) refl found
+  where
+    go : (find id es ≡ Some e → sum w (without id es) ≡ sum w es)
+        → (t : Bool) → eqb x.request id ≡ t → cond t (Some x) (find id es) ≡ Some e
+        → sum w (cond t (without id es) (x ∷ without id es)) ≡ w x + sum w es
+    go _ true is k =
+      let same : x ≡ e = cc only k in
+      let absent : find id es ≡ None = ap (λ (n : ℕ). find n es) (sym (eqb_is x.request id is)) ∙ fresh in
+      omega only (ap (sum w) (without_none id es absent), ap w same, none)
+    go later false _ k = omega only (later k)
+
+pub latest_without : (key : Request) (id : ℕ) (e : Entry) (es : List Entry) → Unique es → find id es ≡ Some e
+    → same_key key e ≡ false → latest key (without id es) ≡ latest key es
+latest_without key id e [] _ found _ = absurd (cc only found)
+latest_without key id e (x ∷ es) (fresh, rest) found other =
+    go (λ k. latest_without key id e es rest k other) (eqb x.request id) refl found
+  where
+    skip : (r : Option Entry) → r ≡ or_else r None
+    skip None = refl
+    skip (Some _) = refl
+    go : (find id es ≡ Some e → latest key (without id es) ≡ latest key es)
+        → (t : Bool) → eqb x.request id ≡ t → cond t (Some x) (find id es) ≡ Some e
+        → latest key (cond t (without id es) (x ∷ without id es))
+          ≡ or_else (latest key es) (cond (same_key key x) (Some x) None)
+    go _ true is k =
+      let same : x ≡ e = cc only k in
+      let absent : find id es ≡ None = ap (λ (n : ℕ). find n es) (sym (eqb_is x.request id is)) ∙ fresh in
+      ap (latest key) (without_none id es absent) ∙ skip (latest key es)
+        ∙ ap (λ (t : Bool). or_else (latest key es) (cond t (Some x) None)) (sym (ap (same_key key) same ∙ other))
+    go later false _ k = ap (λ (r : Option Entry). or_else r (cond (same_key key x) (Some x) None)) (later k)
+
+retire_known : (instance : ℕ) (retired : List ℕ) → is_retired instance retired ≡ true → retire instance retired ≡ retired
+retire_known instance retired gone = ap (λ (t : Bool). cond t retired (retired ++ [ instance ])) gone
+
+pub retire_without : (id : ℕ) (e : Entry) (es : List Entry) (retired : List ℕ) → Unique es → find id es ≡ Some e
+    → is_retired e.instance retired ≡ true → retire_all (without id es) retired ≡ retire_all es retired
+retire_without id e [] _ _ found _ = absurd (cc only found)
+retire_without id e (x ∷ es) retired (fresh, rest) found gone =
+    go (λ k. retire_without id e es (retire x.instance retired) rest k
+          (stays_retired e.instance x.instance retired gone)) (eqb x.request id) refl found
+  where
+    go : (find id es ≡ Some e
+            → retire_all (without id es) (retire x.instance retired) ≡ retire_all es (retire x.instance retired))
+        → (t : Bool) → eqb x.request id ≡ t → cond t (Some x) (find id es) ≡ Some e
+        → retire_all (cond t (without id es) (x ∷ without id es)) retired ≡ retire_all es (retire x.instance retired)
+    go _ true is k =
+      let same : x ≡ e = cc only k in
+      let absent : find id es ≡ None = ap (λ (n : ℕ). find n es) (sym (eqb_is x.request id is)) ∙ fresh in
+      ap (λ (l : List Entry). retire_all l retired) (without_none id es absent)
+        ∙ ap (retire_all es) (sym (retire_known x.instance retired
+            (ap (λ (r : Entry). is_retired r.instance retired) same ∙ gone)))
+    go later false _ k = later k

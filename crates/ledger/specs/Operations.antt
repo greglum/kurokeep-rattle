@@ -4,16 +4,16 @@ from Rattle.ledger.specs.Admission use Answer, admit
 from Rattle.ledger.specs.Books use post
 from Rattle.ledger.specs.Calendar use month
 from Rattle.ledger.specs.Rows use same_key
-from Rattle.ledger.specs.Steps use step
+from Rattle.ledger.specs.Steps use cover, fenced_step
 from Rattle.ledger.specs.Sums use all_used
 from Rattle.ledger.types use
-    Dispatched, Duplicate, Entry, Event, Fresh, Ledger, Limits, Reason, Released, Request, Reserved, Settled, Status,
-    StepError, Total, TotalTooLarge, UnknownRequest, Unresolved, Window
+    Amount, Dispatched, Duplicate, Entry, Event, Fresh, Ledger, Limits, OperatorReleased, Reason, Released, Request,
+    Reserved, Settled, Status, StepError, Total, TotalTooLarge, UnknownRequest, Unresolved, Window
 from RattleGenerated.Prelude use
-    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, ltb, true, ℕ, ◌++◌, ◌+◌, ◌∷◌
+    Bool, Err, List, None, Ok, Option, Result, Some, cond, eqb, false, ltb, not, true, ℕ, [], ◌++◌, ◌+◌, ◌∷◌
 
 abbrev pub empty : Ledger
-empty = record { entries = []; totals = [] }
+empty = record { entries = []; totals = []; retired = [] }
 
 abbrev pub is_some : Option Entry → Bool
 is_some None = false
@@ -40,6 +40,24 @@ map_rows f (entry ∷ rest) = f entry ∷ map_rows f rest
 abbrev pub put : Entry → List Entry → List Entry
 put new = map_rows (λ entry. cond (eqb entry.request new.request) new entry)
 
+-- ---- Instances
+
+-- An instance that is retired gets no hold and dispatches nothing.
+abbrev pub is_retired : (instance : ℕ) → (retired : List ℕ) → Bool
+is_retired _ [] = false
+is_retired instance (other ∷ rest) = cond (eqb other instance) true (is_retired instance rest)
+
+abbrev pub retire : (instance : ℕ) → (retired : List ℕ) → List ℕ
+retire instance retired = cond (is_retired instance retired) retired (retired ++ [ instance ])
+
+-- Every instance that made a row.
+abbrev pub retire_all : List Entry → (retired : List ℕ) → List ℕ
+retire_all [] retired = retired
+retire_all (entry ∷ rest) retired = retire_all rest (retire entry.instance retired)
+
+abbrev pub alive : Ledger → (instance : ℕ) → Bool
+alive ledger instance = not (is_retired instance ledger.retired)
+
 -- ---- hold
 
 abbrev pub keep_answer : Ledger → Answer → Ledger
@@ -49,8 +67,8 @@ keep_answer ledger (Err _) = ledger
 
 abbrev pub hold_answer : Ledger → Request → Limits → Window → (now : ℕ) → Answer
 hold_answer ledger request limits window now =
-  admit request limits window now (latest request ledger.entries) (is_some (find request.request ledger.entries))
-    (all_used request (month now) ledger.entries ledger.totals)
+  admit request limits window now (alive ledger request.instance) (latest request ledger.entries)
+    (is_some (find request.request ledger.entries)) (all_used request (month now) ledger.entries ledger.totals)
 
 abbrev pub hold : Ledger → Request → Limits → Window → (now : ℕ) → Ledger × Answer
 hold ledger request limits window now =
@@ -68,10 +86,12 @@ totals_after _ Reserved totals = Some totals
 totals_after _ Dispatched totals = Some totals
 totals_after _ (Unresolved _) totals = Some totals
 totals_after _ Released totals = Some totals
+totals_after _ OperatorReleased totals = Some totals
 
 abbrev pub written_with : Ledger → Entry → Option (List Total) → Applied
 written_with ledger _ None = (ledger, Err TotalTooLarge)
-written_with ledger next (Some totals) = (record { entries = put next ledger.entries; totals = totals }, Ok next)
+written_with ledger next (Some totals) =
+  (record ledger { entries = put next ledger.entries; totals = totals }, Ok next)
 
 abbrev pub stepped : Ledger → Result Entry StepError → Applied
 stepped ledger (Err error) = (ledger, Err error)
@@ -79,7 +99,8 @@ stepped ledger (Ok next) = written_with ledger next (totals_after next next.stat
 
 abbrev pub apply_to : Ledger → Event → Option Entry → Applied
 apply_to ledger _ None = (ledger, Err UnknownRequest)
-apply_to ledger event (Some entry) = stepped ledger (step entry event)
+apply_to ledger event (Some entry) =
+  stepped ledger (fenced_step entry (alive ledger entry.instance) event)
 
 abbrev pub apply : Ledger → (request : ℕ) → Event → Applied
 apply ledger request event = apply_to ledger event (find request ledger.entries)
@@ -92,20 +113,39 @@ suspended reason Dispatched = Unresolved reason
 suspended _ (Unresolved reason) = Unresolved reason
 suspended _ (Settled spent) = Settled spent
 suspended _ Released = Released
+suspended _ OperatorReleased = OperatorReleased
+
+-- An open row holds its bound from then on, as if it was marked unresolved.
+abbrev pub secured : Status → (held bound : Amount) → Amount
+secured Reserved held bound = cover held bound
+secured Dispatched held bound = cover held bound
+secured (Unresolved _) held _ = held
+secured (Settled _) held _ = held
+secured Released held _ = held
+secured OperatorReleased held _ = held
 
 abbrev pub suspend : Reason → Entry → Entry
-suspend reason entry = record entry { status = suspended reason entry.status }
+suspend reason entry =
+  record entry { held = secured entry.status entry.held entry.bound; status = suspended reason entry.status }
 
--- Every open hold, whoever made it.
+-- Every open hold, whoever made it. Every instance that made a row is retired.
 abbrev pub reconcile_all : Reason → Ledger → Ledger
-reconcile_all reason ledger = record ledger { entries = map_rows (suspend reason) ledger.entries }
+reconcile_all reason ledger =
+  record ledger {
+    entries = map_rows (suspend reason) ledger.entries;
+    retired = retire_all ledger.entries ledger.retired
+  }
 
--- Only the open holds that one instance made.
+-- Only the open holds that one instance made, and only that instance is retired.
 abbrev pub suspend_own : (instance : ℕ) → Reason → Entry → Entry
 suspend_own instance reason entry = cond (eqb entry.instance instance) (suspend reason entry) entry
 
 abbrev pub reconcile : (instance : ℕ) → Reason → Ledger → Ledger
-reconcile instance reason ledger = record ledger { entries = map_rows (suspend_own instance reason) ledger.entries }
+reconcile instance reason ledger =
+  record ledger {
+    entries = map_rows (suspend_own instance reason) ledger.entries;
+    retired = retire instance ledger.retired
+  }
 
 abbrev pub is_reserved : Status → Bool
 is_reserved Reserved = true
@@ -113,6 +153,7 @@ is_reserved Dispatched = false
 is_reserved (Unresolved _) = false
 is_reserved (Settled _) = false
 is_reserved Released = false
+is_reserved OperatorReleased = false
 
 abbrev pub is_stale : (now age : ℕ) → Entry → Bool
 is_stale now age entry = cond (is_reserved entry.status) (ltb (entry.held_at + age) now) false

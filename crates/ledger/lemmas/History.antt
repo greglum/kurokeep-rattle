@@ -2,23 +2,24 @@
 
 from Rattle.ledger.specs.Admission use entry_of
 from Rattle.ledger.specs.Operations use
-    apply, apply_to, drop_stale, find, hold, is_reserved, map_rows, put, stepped, suspend, suspend_own, suspended
+    alive, apply, apply_to, drop_stale, find, hold, is_reserved, map_rows, put, secured, stepped, suspend,
+    suspend_own, suspended
 from Rattle.ledger.specs.Pricing use or
 from Rattle.ledger.specs.Rows use amount_of, held, in_phase
 from Rattle.ledger.specs.Runs use
-    Applies, Became, Holds, Op, Reconciles, ReconcilesAll, ReleasesStale, after_op, ending, is_final, run,
+    Applies, Became, Holds, Op, Reconciles, ReconcilesAll, ReleasesStale, after_op, ended, ending, is_final, run,
     steps_left
 from Rattle.ledger.specs.Steps use
-    after, allows, because, complete, fits, greater_cost, held_after, priced_at, says_cost, sent_after,
-    status_after, step
+    after, allows, because, complete, fenced_step, fits, greater_cost, held_after, is_dispatch, priced_at, says_cost,
+    sent_after, status_after, step
 from Rattle.ledger.specs.Lemmas.Cases use Done, HoldDone, apply_cases, hold_cases, step_complete, step_ok
 from Rattle.ledger.specs.Lemmas.Sound use drop_keeps, new_found, own_keeps, suspend_keeps
 from Rattle.ledger.specs.Lemmas.Sums use
     KeepsRequest, eqb_is, find-append, find-map, find-put, find-put-other, in_some, test
 from Rattle.ledger.types use
-    Amount, AmountTooLarge, AnyHeld, Calls, Cost, CostMissing, Dispatch, Dispatched, Entry, Event, Ledger,
-    MarkUnresolved, Measure, OperatorRelease, OperatorSettle, Reason, Release, Released, Reserved, Settle, Settled,
-    Spent, Status, Tokens, Unresolved
+    Amount, AmountTooLarge, AnyHeld, Calls, Cost, CostMissing, Dispatch, Dispatched, Entry, Event, InstanceRetired,
+    Ledger, MarkUnresolved, Measure, OperatorRelease, OperatorReleased, OperatorSettle, Reason, Release, Released,
+    Reserved, Settle, Settled, Spent, Status, StepError, Tokens, Unresolved
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -57,6 +58,12 @@ final_takes_none Released Release _ = refl
 final_takes_none Released (MarkUnresolved _ _) _ = refl
 final_takes_none Released (OperatorSettle _) _ = refl
 final_takes_none Released OperatorRelease _ = refl
+final_takes_none OperatorReleased Dispatch _ = refl
+final_takes_none OperatorReleased (Settle _) _ = refl
+final_takes_none OperatorReleased Release _ = refl
+final_takes_none OperatorReleased (MarkUnresolved _ _) _ = refl
+final_takes_none OperatorReleased (OperatorSettle _) _ = refl
+final_takes_none OperatorReleased OperatorRelease _ = refl
 
 -- A settled or a released row holds nothing, so a row that takes an event is held.
 pub allowed_held : (status : Status) (event : Event) → allows status event ≡ true → in_phase AnyHeld status ≡ true
@@ -65,6 +72,7 @@ allowed_held Dispatched event _ = refl
 allowed_held (Unresolved _) event _ = refl
 allowed_held (Settled s) event h = absurd (cc only (h, final_takes_none (Settled s) event refl))
 allowed_held Released event h = absurd (cc only (h, final_takes_none Released event refl))
+allowed_held OperatorReleased event h = absurd (cc only (h, final_takes_none OperatorReleased event refl))
 
 sent_stays : (sent : Bool) (event : Event) → sent ≡ true → sent_after sent event ≡ true
 sent_stays sent Dispatch h = refl
@@ -85,14 +93,21 @@ became_step old event new h = go (step_ok old event new h)
 
 pub became_suspended : (reason : Reason) (e : Entry) → Became e (suspend reason e)
 became_suspended reason e =
-    (refl, (λ final. ap (λ (s : Status). record e { status = s }) (go e.status final)), (λ sent. sent))
+    (refl, (λ final. go e.status refl final), (λ sent. sent))
   where
-    go : (status : Status) → is_final status ≡ true → suspended reason status ≡ status
-    go Reserved h = absurd (cc only h)
-    go Dispatched h = absurd (cc only h)
-    go (Unresolved _) h = absurd (cc only h)
-    go (Settled _) _ = refl
-    go Released _ = refl
+    same : (status : Status) → e.status ≡ status
+        → secured status e.held e.bound ≡ e.held → suspended reason status ≡ status → suspend reason e ≡ e
+    same status is held_same status_same =
+      ap (λ (a : Amount). record e { held = a; status = suspended reason e.status })
+          (ap (λ (s : Status). secured s e.held e.bound) is ∙ held_same)
+        ∙ ap (λ (s : Status). record e { status = s }) (ap (suspended reason) is ∙ status_same ∙ sym is)
+    go : (status : Status) → e.status ≡ status → is_final status ≡ true → suspend reason e ≡ e
+    go Reserved _ h = absurd (cc only h)
+    go Dispatched _ h = absurd (cc only h)
+    go (Unresolved _) _ h = absurd (cc only h)
+    go (Settled spent) is _ = same (Settled spent) is refl refl
+    go Released is _ = same Released is refl refl
+    go OperatorReleased is _ = same OperatorReleased is refl refl
 
 pub became_own : (instance : ℕ) (reason : Reason) (e : Entry) → Became e (suspend_own instance reason e)
 became_own instance reason e = go (eqb e.instance instance)
@@ -110,6 +125,7 @@ became_dropped now age e = go (is_reserved e.status) refl (ltb (e.held_at + age)
     clash (Unresolved _) h _ = absurd (cc only h)
     clash (Settled _) h _ = absurd (cc only h)
     clash Released h _ = absurd (cc only h)
+    clash OperatorReleased h _ = absurd (cc only h)
     go : (r : Bool) → is_reserved e.status ≡ r → (l : Bool)
         → Became e (cond (cond r l false) (record e { status = Released }) e)
     go true is true = (refl, (λ final. absurd (clash e.status is final)), (λ sent. sent))
@@ -126,14 +142,15 @@ holds_on measure old event new h =
     cost_more None b = omega
     cost_more (Some a) None = omega
     cost_more (Some a) (Some b) = omega
-    go : (m : Measure) (event : Event) → amount_of m old.held ≤ amount_of m (held_after old.held event)
+    go : (m : Measure) (event : Event) → amount_of m old.held ≤ amount_of m (held_after old.held old.bound event)
     go m Dispatch = omega
     go m (Settle _) = omega
     go m (OperatorSettle _) = omega
     go m Release = omega
     go m OperatorRelease = omega
     go Tokens (MarkUnresolved _ amount) = omega
-    go Cost (MarkUnresolved _ amount) = cost_more old.held.cost amount.cost
+    go Cost (MarkUnresolved _ amount) =
+      omega only (cost_more old.held.cost old.bound.cost, cost_more (greater_cost old.held.cost old.bound.cost) amount.cost)
     go Calls (MarkUnresolved _ amount) = omega
 
 -- ---- A row in a run
@@ -160,7 +177,7 @@ applied ledger request event id e found = go (apply_cases ledger request event)
         old_there : find new.request ledger.entries ≡ Some old
         old_there = new_found ledger request event old new there stepped_ok
         which : (eqb id new.request ≡ true) ⊎ (eqb id new.request ≡ false)
-            → StillThere id e (record { entries = put new ledger.entries; totals = totals })
+            → StillThere id e (record ledger { entries = put new ledger.entries; totals = totals })
         which (inl same) =
           let id_is : id ≡ new.request = eqb_is id new.request same in
           let row_is : e ≡ old =
@@ -213,15 +230,26 @@ final_stays ledger ops id e found final = go (there_after ledger ops id e found)
     go : StillThere id e (run ledger ops) → find id (run ledger ops).entries ≡ Some e
     go (later, found_later, became) = found_later ∙ ap Some (became.1 final)
 
--- It takes no event: the ledger stays the same, and the error names what the row is.
+-- It takes no event: the ledger stays the same, and the error names what the row is, or that its instance was retired.
 pub final_refuses : (ledger : Ledger) (event : Event) (id : ℕ) (e : Entry) → find id ledger.entries ≡ Some e
-    → is_final e.status ≡ true → apply ledger id event ≡ (ledger, Err (because e.status))
+    → is_final e.status ≡ true
+    → apply ledger id event
+      ≡ ( ledger
+        , Err (cond (is_dispatch event && not (alive ledger e.instance)) InstanceRetired (because e.status)) )
 final_refuses ledger event id e found final =
     ap (apply_to ledger event) found
-      ∙ ap (λ (t : Bool).
-            stepped ledger (cond t (cond (complete e.held event) (cond (fits event) (Ok (after e event)) (Err AmountTooLarge))
-              (Err CostMissing)) (Err (because e.status))))
-          (final_takes_none e.status event final)
+      ∙ ap (λ (r : Result Entry StepError).
+            stepped ledger (cond (is_dispatch event && not (alive ledger e.instance)) (Err InstanceRetired) r))
+          (ap (λ (t : Bool). cond t (cond (complete e.held event) (cond (fits event) (Ok (after e event)) (Err AmountTooLarge))
+                (Err CostMissing)) (Err (because e.status)))
+            (final_takes_none e.status event final))
+      ∙ go (is_dispatch event && not (alive ledger e.instance))
+  where
+    go : (f : Bool)
+        → stepped ledger (cond f (Err InstanceRetired) (Err (because e.status)))
+          ≡ (ledger, Err (cond f InstanceRetired (because e.status)))
+    go true = refl
+    go false = refl
 
 -- What an operator says about a call with a held cost: it always has a cost, and exactly that is charged.
 pub operator_states_cost : (old : Entry) (spent : Spent) (new : Entry) (cost : ℕ)
@@ -241,25 +269,36 @@ operator_states_cost old spent new cost h priced_is =
 
 -- ---- Every hold can end
 
--- A hold that is not final has an event that ends it at once, without a charge. It always succeeds.
+-- A hold that is not final has an event that ends it at once, without a charge. It always succeeds, also when the
+-- instance was retired.
 pub can_end : (ledger : Ledger) (id : ℕ) (e : Entry) → find id ledger.entries ≡ Some e → is_final e.status ≡ false
     → apply ledger id (ending e.status)
-      ≡ ( record ledger { entries = put (record e { status = Released }) ledger.entries }
-        , Ok (record e { status = Released }) )
-can_end ledger id e found lives = ap (apply_to ledger (ending e.status)) found ∙ ap (stepped ledger) (go e.status refl lives)
+      ≡ ( record ledger { entries = put (record e { status = ended e.status }) ledger.entries }
+        , Ok (record e { status = ended e.status }) )
+can_end ledger id e found lives =
+    ap (apply_to ledger (ending e.status)) found ∙ go e.status refl lives
   where
     there : (status : Status) → e.status ≡ status
-        → step (record e { status = status }) (ending status) ≡ Ok (record e { status = Released })
-        → step e (ending e.status) ≡ Ok (record e { status = Released })
+        → stepped ledger (fenced_step (record e { status = status }) (alive ledger e.instance) (ending status))
+          ≡ ( record ledger { entries = put (record e { status = ended status }) ledger.entries }
+            , Ok (record e { status = ended status }) )
+        → stepped ledger (fenced_step e (alive ledger e.instance) (ending e.status))
+          ≡ ( record ledger { entries = put (record e { status = ended e.status }) ledger.entries }
+            , Ok (record e { status = ended e.status }) )
     there status is h =
-      ap (λ (s : Status). step (record e { status = s }) (ending s)) is ∙ h
+      subst (λ (s : Status). stepped ledger (fenced_step (record e { status = s }) (alive ledger e.instance) (ending s))
+          ≡ ( record ledger { entries = put (record e { status = ended s }) ledger.entries }
+            , Ok (record e { status = ended s }) )) (sym is) h
     go : (status : Status) → e.status ≡ status → is_final status ≡ false
-        → step e (ending e.status) ≡ Ok (record e { status = Released })
+        → stepped ledger (fenced_step e (alive ledger e.instance) (ending e.status))
+          ≡ ( record ledger { entries = put (record e { status = ended e.status }) ledger.entries }
+            , Ok (record e { status = ended e.status }) )
     go Reserved is _ = there Reserved is refl
     go Dispatched is _ = there Dispatched is refl
     go (Unresolved reason) is _ = there (Unresolved reason) is refl
     go (Settled _) _ h = absurd (cc only h)
     go Released _ h = absurd (cc only h)
+    go OperatorReleased _ h = absurd (cc only h)
 
 goes_down : (status : Status) (event : Event) (held : Amount) → allows status event ≡ true
     → steps_left (status_after held event) < steps_left status
@@ -293,6 +332,12 @@ goes_down Released Release held h = absurd (cc only h)
 goes_down Released (MarkUnresolved _ _) held h = absurd (cc only h)
 goes_down Released (OperatorSettle _) held h = absurd (cc only h)
 goes_down Released OperatorRelease held h = absurd (cc only h)
+goes_down OperatorReleased Dispatch held h = absurd (cc only h)
+goes_down OperatorReleased (Settle _) held h = absurd (cc only h)
+goes_down OperatorReleased Release held h = absurd (cc only h)
+goes_down OperatorReleased (MarkUnresolved _ _) held h = absurd (cc only h)
+goes_down OperatorReleased (OperatorSettle _) held h = absurd (cc only h)
+goes_down OperatorReleased OperatorRelease held h = absurd (cc only h)
 
 -- Each event brings a row closer to its end: no row takes more than three.
 pub closer : (old : Entry) (event : Event) (new : Entry) → step old event ≡ Ok new

@@ -1,11 +1,12 @@
 -- What an event raises: nothing if it is refused, and never more than the greatest amount.
 
-from Rattle.ledger.specs.Operations use apply, apply_to, find, put, stepped, totals_after, written_with
+from Rattle.ledger.specs.Operations use alive, apply, apply_to, find, put, stepped, totals_after, written_with
 from Rattle.ledger.specs.Pricing use most, or
 from Rattle.ledger.specs.Rows use amount_of, held, in_account, in_phase, spent_of, status_spent
 from Rattle.ledger.specs.Runs use Applies, charge, grown, raised
 from Rattle.ledger.specs.Steps use
-    after, allows, fits, greater_cost, held_after, priced, priced_at, sent_after, spent_fits, status_after, step
+    after, allows, cover, fenced_step, fits, greater_cost, held_after, priced, priced_at, sent_after, spent_fits,
+    status_after, step
 from Rattle.ledger.specs.Lemmas.Cases use Done, apply_cases, step_ok
 from Rattle.ledger.specs.Lemmas.History use allowed_held
 from Rattle.ledger.specs.Lemmas.Sound use account_same
@@ -38,9 +39,9 @@ refused_keeps ledger request event error h = go (find request ledger.entries) h
     move (Ok new) k = write new (totals_after new new.status ledger.totals) k
     go : (r : Option Entry) → (apply_to ledger event r).1 ≡ Err error → (apply_to ledger event r).0 ≡ ledger
     go None _ = refl
-    go (Some old) k = move (step old event) k
+    go (Some old) k = move (fenced_step old (alive ledger old.instance) event) k
 
-grown_none : (w : Entry → ℕ) (row : Option Entry) → grown w row row ≡ 0
+pub grown_none : (w : Entry → ℕ) (row : Option Entry) → grown w row row ≡ 0
 grown_none w None = refl
 grown_none w (Some e) = omega
 
@@ -93,28 +94,35 @@ pub charge_after : (account : Account) (measure : Measure) (q : ℕ) (old : Entr
     → step old event ≡ Ok new
     → charge account measure q new
       ≡ cond (in_account account old) (cond (eqb old.month q)
-          (worth measure (status_after old.held event) (held_after old.held event)) 0) 0
+          (worth measure (status_after old.held event) (held_after old.held old.bound event)) 0) 0
 charge_after account measure q old event new h =
     ap (charge account measure q) ((step_ok old event new h).2)
       ∙ charge_is account measure q (after old event)
       ∙ ap (λ (s : Bool). cond s (cond (eqb old.month q)
-              (worth measure (status_after old.held event) (held_after old.held event)) 0) 0)
-          (account_same account old (held_after old.held event) (status_after old.held event)
+              (worth measure (status_after old.held event) (held_after old.held old.bound event)) 0) 0)
+          (account_same account old (held_after old.held old.bound event) (status_after old.held event)
             (sent_after old.dispatched event))
 
--- ---- One event raises at most the greatest amount
+-- ---- One event raises at most the greatest amount or the bound
 
 pub greater_is : (measure : Measure) (had amount : Amount)
-    → amount_of measure (record { tokens = max had.tokens amount.tokens; cost = greater_cost had.cost amount.cost })
-      ≤ max (amount_of measure had) (amount_of measure amount)
-greater_is Tokens had amount = omega
+    → amount_of measure (cover had amount) ≡ max (amount_of measure had) (amount_of measure amount)
+greater_is Tokens had amount = refl
 greater_is Cost had amount = go had.cost amount.cost
   where
-    go : (a b : Option ℕ) → or (greater_cost a b) 0 ≤ max (or a 0) (or b 0)
+    go : (a b : Option ℕ) → or (greater_cost a b) 0 ≡ max (or a 0) (or b 0)
     go None b = omega
     go (Some a) None = omega
-    go (Some a) (Some b) = omega
-greater_is Calls had amount = omega
+    go (Some a) (Some b) = refl
+greater_is Calls had amount = refl
+
+-- What an unresolved row holds: the greatest of its hold, its bound and the amount that it was given.
+pub covered : (measure : Measure) (had bound amount : Amount)
+    → amount_of measure (cover (cover had bound) amount)
+      ≡ max (max (amount_of measure had) (amount_of measure bound)) (amount_of measure amount)
+covered measure had bound amount =
+    greater_is measure (cover had bound) amount
+      ∙ ap (λ (n : ℕ). max n (amount_of measure amount)) (greater_is measure had bound)
 
 settled_most : (measure : Measure) (spent : Spent) (had : Amount) → spent_fits spent ≡ true
     → spent_of measure (priced spent had) ≤ amount_of measure had + most
@@ -132,10 +140,11 @@ settled_most measure spent had h = go measure spent.cost refl
     go Calls None _ = omega
     go Calls (Some _) _ = omega
 
-raises_worth : (measure : Measure) (status : Status) (had : Amount) (event : Event) → in_phase AnyHeld status ≡ true
-    → fits event ≡ true
-    → worth measure (status_after had event) (held_after had event) ≤ worth measure status had + most
-raises_worth measure status had event is_held fitted = omega only (go event fitted, keeps)
+raises_worth : (measure : Measure) (status : Status) (had bound : Amount) (event : Event)
+    → in_phase AnyHeld status ≡ true → fits event ≡ true
+    → worth measure (status_after had event) (held_after had bound event)
+      ≤ worth measure status had + max most (amount_of measure bound)
+raises_worth measure status had bound event is_held fitted = omega only (go event fitted, keeps)
   where
     keeps : amount_of measure had ≤ worth measure status had
     keeps = omega only (ap (λ (t : Bool). cond t (amount_of measure had) 0) is_held)
@@ -145,38 +154,31 @@ raises_worth measure status had event is_held fitted = omega only (go event fitt
     small Cost amount h = grind only (h)
     small Calls amount h = omega
     go : (e : Event) → fits e ≡ true
-        → worth measure (status_after had e) (held_after had e) ≤ amount_of measure had + most
+        → worth measure (status_after had e) (held_after had bound e)
+          ≤ amount_of measure had + max most (amount_of measure bound)
     go Dispatch _ = omega
     go (Settle spent) h = omega only (settled_most measure spent had h)
     go Release _ = omega
-    go (MarkUnresolved _ amount) h = omega only (greater_is measure had amount, small measure amount h)
+    go (MarkUnresolved _ amount) h = omega only (covered measure had bound amount, small measure amount h)
     go (OperatorSettle spent) h = omega only (settled_most measure spent had h)
     go OperatorRelease _ = omega
 
--- Overruns are bounded for each event, whatever a vendor or an operator reports. Nothing bounds their number.
-pub raised_at_most : (account : Account) (measure : Measure) (q : ℕ) (ledger : Ledger) (request : ℕ) (event : Event)
-    → raised (charge account measure q) ledger (Applies request event) ≤ most
-raised_at_most account measure q ledger request event = go (apply_cases ledger request event)
+-- An event raises what a row charges by at most the greatest amount, or by the bound of the row.
+pub raised_by_row : (account : Account) (measure : Measure) (q : ℕ) (old : Entry) (event : Event) (new : Entry)
+    → step old event ≡ Ok new
+    → charge account measure q new - charge account measure q old ≤ max most (amount_of measure old.bound)
+raised_by_row account measure q old event new stepped_ok =
+    let ok : (allows old.status event ≡ true) × (fits event ≡ true) × (new ≡ after old event) =
+        step_ok old event new stepped_ok in
+    omega only (charge_is account measure q old, charge_after account measure q old event new stepped_ok
+      , both (in_account account old) (eqb old.month q)
+          (worth measure (status_after old.held event) (held_after old.held old.bound event))
+          (worth measure old.status old.held)
+          (raises_worth measure old.status old.held old.bound event (allowed_held old.status event ok.0) ok.1))
   where
-    w : Entry → ℕ
-    w = charge account measure q
-    both : (s m : Bool) (a b : ℕ) → a ≤ b + most → cond s (cond m a 0) 0 - cond s (cond m b 0) 0 ≤ most
+    most_ : ℕ
+    most_ = max most (amount_of measure old.bound)
+    both : (s m : Bool) (a b : ℕ) → a ≤ b + most_ → cond s (cond m a 0) 0 - cond s (cond m b 0) 0 ≤ most_
     both true true a b h = omega only (h)
     both true false a b h = omega
     both false _ a b h = omega
-    go : ((apply ledger request event).0 ≡ ledger) ⊎ Done ledger request event (apply ledger request event).0
-        → raised w ledger (Applies request event) ≤ most
-    go (inl same) =
-      let nothing : raised w ledger (Applies request event) ≡ 0 =
-          ap (λ (l : Ledger). grown w (find request ledger.entries) (find request l.entries)) same
-            ∙ grown_none w (find request ledger.entries) in
-      omega only (nothing)
-    go (inr (old, new, totals, found, stepped_ok, follow, is)) =
-      let ok : (allows old.status event ≡ true) × (fits event ≡ true) × (new ≡ after old event) =
-          step_ok old event new stepped_ok in
-      omega only (raised_is w ledger request event (old, new, totals, found, stepped_ok, follow, is)
-        , charge_is account measure q old, charge_after account measure q old event new stepped_ok
-        , both (in_account account old) (eqb old.month q)
-            (worth measure (status_after old.held event) (held_after old.held event))
-            (worth measure old.status old.held)
-            (raises_worth measure old.status old.held event (allowed_held old.status event ok.0) ok.1))
