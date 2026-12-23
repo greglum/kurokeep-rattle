@@ -8,6 +8,7 @@
 mod batch;
 mod extended;
 mod faults;
+mod flood;
 mod limits;
 mod logins;
 mod portals;
@@ -69,6 +70,7 @@ fn main() {
             sessions::SCENARIOS,
             limits::SCENARIOS,
             faults::SCENARIOS,
+            flood::SCENARIOS,
         ],
         Some("trust") => vec![logins::TRUST],
         Some("md5") => vec![logins::MD5],

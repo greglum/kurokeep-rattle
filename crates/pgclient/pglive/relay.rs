@@ -2,6 +2,7 @@
 //!
 //! It cuts both directions into messages first, so an edit never depends on how the bytes were delivered.
 
+use crate::flood::pour;
 use crate::server::{Server, TIMEOUT};
 use pgclient::{Answer, Connection};
 use std::io::{Read, Write};
@@ -43,6 +44,8 @@ pub enum Plan {
     NewsAfterReady,
     /// The same, but in a write of its own, a while after the scenario called `release`.
     NewsLater,
+    /// Once the scenario called `release` after the login, notifications without a pause, until it calls it again.
+    FloodLater,
     /// The first ReadyForQuery is followed by 3 bytes of a message, and then nothing more comes.
     SilenceInHeader,
     /// The same, with all but the last byte of the message.
@@ -75,6 +78,8 @@ struct Shared {
     is_released: AtomicBool,
     /// How many bytes of the large row the client's side took.
     taken: AtomicUsize,
+    /// How many messages of the flood were written.
+    poured: AtomicUsize,
 }
 
 /// One direction, cut into messages.
@@ -224,14 +229,22 @@ fn send_huge_row(to: &mut TcpStream, shared: &Shared) {
     }
 }
 
-/// Waits for the scenario, but not for ever, and then a while longer, so that the client is waiting by then.
-fn send_later(to: &mut TcpStream, shared: &Shared) -> bool {
+/// Waits for the scenario, but not for ever.
+fn is_let_go(shared: &Shared) -> bool {
     let start = Instant::now();
     while !shared.is_released.swap(false, Ordering::SeqCst) {
         if start.elapsed() > TIMEOUT {
             return false;
         }
         thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+/// Waits a while longer than for the scenario, so that the client is waiting by then.
+fn send_later(to: &mut TcpStream, shared: &Shared) -> bool {
+    if !is_let_go(shared) {
+        return false;
     }
     thread::sleep(LATER);
     send(to, &news(), None)
@@ -258,6 +271,11 @@ fn from_server(plan: Plan, from: TcpStream, mut to: TcpStream, shared: &Shared) 
         }
         if plan == Plan::NewsLater && kind == b'Z' && !send_later(&mut to, shared) {
             break;
+        }
+        if plan == Plan::FloodLater && kind == b'Z' && !is_ready {
+            if !is_let_go(shared) || !pour(&mut to, &shared.is_released, &shared.poured) {
+                break;
+            }
         }
         if kind == b'C' {
             shared.is_done.store(true, Ordering::SeqCst);
@@ -327,6 +345,7 @@ impl Relay {
             is_suspended: AtomicBool::new(false),
             is_released: AtomicBool::new(false),
             taken: AtomicUsize::new(0),
+            poured: AtomicUsize::new(0),
         });
         let (one, two) = (shared.clone(), shared.clone());
         let work = thread::spawn(move || {
@@ -341,7 +360,7 @@ impl Relay {
         Ok(Relay { address, shared, work })
     }
 
-    /// Lets the next message of `NewsLater` go.
+    /// Lets the next message of `NewsLater` go, or begins and ends the flood of `FloodLater`.
     pub fn release(&self) {
         self.shared.is_released.store(true, Ordering::SeqCst);
     }
@@ -364,6 +383,11 @@ impl Relay {
     /// Whether the answer came before the server had the client's Sync.
     pub fn was_early(&self) -> bool {
         self.shared.was_early.load(Ordering::SeqCst)
+    }
+
+    /// How many messages of the flood were written. That doesn't change any more once a later message has come.
+    pub fn poured(&self) -> usize {
+        self.shared.poured.load(Ordering::SeqCst)
     }
 
     /// Waits for the relay to end, which it does when the client is gone. Gives how much of a large row was taken.

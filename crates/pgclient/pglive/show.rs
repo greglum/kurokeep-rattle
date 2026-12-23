@@ -143,6 +143,7 @@ pub fn end(end: End) -> String {
     match end {
         End::ReadyAgain => String::from("finished"),
         End::Quiet => String::from("quiet"),
+        End::TimeUp => String::from("time up"),
         End::Over => String::from("session over"),
         End::Broke(Failure::NotConnected) => String::from("not connected"),
         End::Broke(Failure::AlreadyClosed) => String::from("already closed"),

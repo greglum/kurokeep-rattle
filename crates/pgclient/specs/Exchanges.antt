@@ -8,7 +8,7 @@ from Rattle.pgclient.specs.Turns use Next
 from Rattle.pgclient.specs.Views use event_of
 from Rattle.pgclient.specs.Widths use unknown, widths_after
 from Rattle.pgclient.types use
-    Advance, AnyWidth, Broke, Budget, End, Event, Failure, Finished, GoOn, KeepOn, Line, Machine, Misplaced, More,
+    Advance, AnyWidth, Broke, Budget, End, Event, Failure, Finished, GoOn, Idle, KeepOn, Line, Machine, Misplaced, More,
     Outcome, Over, OverBudget, ReadMore, ReadyAgain, Refused, SessionOver, Stopped, Took, Track, Turn, Undecodable,
     Unexpected, Width, WrongWidth
 from Rattle.pgwire.specs.Framing use frame_of
@@ -19,6 +19,14 @@ from Rattle.pgwire.types use Error, Frame, Limits, Message, Refused as Bad, Requ
 -- 64 MiB for a DataRow, and 1 MiB for every other message.
 abbrev pub query_limits : Limits
 query_limits = record { data_row = 67108864; other = 1048576 }
+
+-- Between queries no row may come. No DataRow is short enough for this, since the length counts its own 4 bytes.
+abbrev pub idle_limits : Limits
+idle_limits = record { data_row = 0; other = 1048576 }
+
+abbrev pub limits_of : Machine → Limits
+limits_of (Idle _) = idle_limits
+limits_of _ = query_limits
 
 abbrev pub spend : Budget → (size : ℕ) → Option Budget
 spend left size =
@@ -31,6 +39,12 @@ capped limits left = record {
   data_row = min limits.data_row (left.bytes - 1);
   other = min limits.other (left.bytes - 1)
 }
+
+-- What to do when no message may come any more. A query has not ended yet, so it would need one more. But between
+-- queries nothing has to come. So as long as no byte is there, more is awaited, and the first byte is too much.
+abbrev pub with_none_left : Machine → (waiting : List ℕ) → Advance
+with_none_left (Idle _) [] = ReadMore
+with_none_left _ _ = Stopped (Broke OverBudget)
 
 -- What the header says without a budget.
 abbrev pub too_large : Frame → Failure
@@ -93,17 +107,19 @@ taken reached waiting events trace message size =
 abbrev pub absorbed : (sources : List (Option ℕ)) → Track → List ℕ → List Event → Bool × List Line → Turn → State
 absorbed _ track waiting events trace More = ((track, ReadMore), waiting, events, trace)
 absorbed _ track waiting events trace (Refused error) =
-  ((track, Stopped (Broke (refusal query_limits waiting error))), waiting, events, noted trace (line true waiting 0))
+  ((track, Stopped (Broke (refusal (limits_of track.machine) waiting error))), waiting, events,
+    noted trace (line true waiting 0))
 absorbed sources track waiting events trace (Took message size after outcome) =
   taken (verdict sources track message after outcome (spend track.left size)) waiting events
     (noted trace (line true waiting size)) message size
 
--- With no message left, it stops, whatever waits. Otherwise the decoder looks for a message that the budget allows.
+-- With no message left, nothing is decoded. Otherwise the decoder looks for a message that the machine and the budget
+-- allow.
 abbrev pub Pursued : List Request → (sources : List (Option ℕ)) → Track → List ℕ → List Event → Bool × List Line
     → State → Type 0
 Pursued requests sources track waiting events trace after =
-  ((track.left.messages ≡ 0) × (after ≡ ((track, Stopped (Broke OverBudget)), waiting, events, trace)))
+  ((track.left.messages ≡ 0) × (after ≡ ((track, with_none_left track.machine waiting), waiting, events, trace)))
   ⊎ ((0 < track.left.messages)
       × (turn : Turn)
-      × Next (capped query_limits track.left) requests track.machine waiting turn
+      × Next (capped (limits_of track.machine) track.left) requests track.machine waiting turn
       × (after ≡ absorbed sources track waiting events trace turn))

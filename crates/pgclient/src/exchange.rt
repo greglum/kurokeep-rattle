@@ -27,6 +27,17 @@ fn lesser(one: usize, other: usize) -> usize
     if one < other { one } else { other }
 }
 
+/// Between queries no DataRow may come, so its header is enough to refuse it.
+#[total]
+fn limits_of(machine: Machine) -> Limits
+    ensures { result ≡ specs.limits_of machine }
+{
+    match machine {
+        Machine::Idle(_) => return Limits { data_row: 0, other: DEFAULT_LIMITS.other },
+        _ => return DEFAULT_LIMITS,
+    }
+}
+
 /// The limits for the next message: `limits`, or what the budget has left if that is less. A length doesn't count the
 /// type byte.
 #[total]
@@ -138,7 +149,7 @@ fn absorb(
         Turn::More => return Advance::ReadMore,
         Turn::Refused(error) => {
             trace.note(line(true, inbox.waiting(), 0));
-            return Advance::Stopped(End::Broke(refusal(DEFAULT_LIMITS, inbox.waiting(), error)));
+            return Advance::Stopped(End::Broke(refusal(limits_of(track.machine), inbox.waiting(), error)));
         }
         Turn::Took(message, size, after, outcome) => {
             trace.note(line(true, inbox.waiting(), size));
@@ -154,10 +165,27 @@ fn absorb(
     }
 }
 
+/// What to do when no message may come any more. A query would need one, for its end. Between queries nothing has to
+/// come, so it waits, and any byte that comes is over the budget.
+#[total]
+fn with_none_left(machine: Machine, waiting: &[u8]) -> Advance
+    ensures { result ≡ specs.with_none_left machine waiting.now }
+{
+    match machine {
+        Machine::Idle(_) => {
+            if waiting.len() == 0 {
+                return Advance::ReadMore;
+            }
+            return Advance::Stopped(End::Broke(Failure::OverBudget));
+        }
+        _ => return Advance::Stopped(End::Broke(Failure::OverBudget)),
+    }
+}
+
 /// Looks at the message that the waiting bytes start with, and does all that it asks for but to read more.
 ///
-/// `requests` and `sources` are those of the batch, or empty. If no message may come any more, it stops at once, so
-/// nothing more is read. A message with more bytes than the budget has left is refused as soon as its length is there.
+/// `requests` and `sources` are those of the batch, or empty. If no message may come any more, nothing is decoded: see
+/// `with_none_left`. A message with more bytes than the budget has left is refused as soon as its length is there.
 #[total]
 pub fn pursue(
     requests: &[Request],
@@ -173,8 +201,8 @@ pub fn pursue(
     }
 {
     if track.left.messages == 0 {
-        return Advance::Stopped(End::Broke(Failure::OverBudget));
+        return with_none_left(track.machine, inbox.waiting());
     }
-    let turn = next(capped(DEFAULT_LIMITS, track.left), requests, track.machine, inbox.waiting());
+    let turn = next(capped(limits_of(track.machine), track.left), requests, track.machine, inbox.waiting());
     absorb(sources, track, inbox, events, trace, turn)
 }

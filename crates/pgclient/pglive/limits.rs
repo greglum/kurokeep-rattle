@@ -4,7 +4,7 @@ use crate::Scenario;
 use crate::faults::is_poisoned;
 use crate::relay::{LATER, Plan, open_through};
 use crate::server::{QUIET, Server, Verdict, ensure, expect, expect_end, prepare, query, still_works};
-use pgclient::{Budget, Event};
+use pgclient::{Budget, DEFAULT_BUDGET, Event};
 use std::time::Instant;
 
 pub const SCENARIOS: &[Scenario] = &[
@@ -19,6 +19,11 @@ pub const SCENARIOS: &[Scenario] = &[
     ),
     ("budget_refuses_a_large_row", "a row of 32 MiB, with 1 MiB to spend", large_row),
     ("budget_is_for_idle_too", "a notification that is longer than what is left", idle_over_budget),
+    (
+        "idle_uses_up_its_budget",
+        "with its last message taken, `idle` waits for the silence. One more closes the connection",
+        idle_uses_up,
+    ),
 ];
 
 /// The length of a DataRow with one value counts itself (4), the count of values (2) and the value's length (4).
@@ -107,5 +112,26 @@ fn idle_over_budget(server: &Server) -> Verdict {
     connection.set_budget(Budget { messages: 100, bytes: 1000 });
     let answer = connection.idle(QUIET);
     expect_end(&connection, &answer, "notified news short", "over budget")?;
+    is_poisoned(&mut connection)
+}
+
+fn idle_uses_up(server: &Server) -> Verdict {
+    let mut connection = server.open()?;
+    query(&mut connection, "listen news", "done LISTEN / ready I")?;
+    let mut other = server.open()?;
+    for text in ["notify news, 'one'", "notify news, 'two'"] {
+        query(&mut other, text, "done NOTIFY / ready I")?;
+    }
+    connection.set_budget(Budget { messages: 2, bytes: 1000 });
+    let answer = connection.idle(QUIET);
+    expect_end(&connection, &answer, "notified news one / notified news two", "quiet")?;
+    connection.set_budget(DEFAULT_BUDGET);
+    still_works(&mut connection)?;
+    for text in ["notify news, 'three'", "notify news, 'four'"] {
+        query(&mut other, text, "done NOTIFY / ready I")?;
+    }
+    connection.set_budget(Budget { messages: 1, bytes: 1000 });
+    let answer = connection.idle(QUIET);
+    expect_end(&connection, &answer, "notified news three", "over budget")?;
     is_poisoned(&mut connection)
 }

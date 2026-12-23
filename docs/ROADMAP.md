@@ -44,7 +44,7 @@ the socket shell, the server side, and interoperation tests.
 client shells and SSE.
 
 **M6, PostgreSQL.** `pgwire` and `scram` are proved and committed. `pgclient` logs in and runs
-103 scenarios against PostgreSQL 16, 17 and 18 (`tools/pglive/run.sh`). Remaining: channel binding
+106 scenarios against PostgreSQL 16, 17 and 18 (`tools/pglive/run.sh`). Remaining: channel binding
 over TLS once the handshake exists, and storage on top.
 
 **Wire, other.** `jwt` is proved, reviewed and committed. MCP framing (`mcp`) is proved and committed; its transport is not started.

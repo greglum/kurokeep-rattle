@@ -1,0 +1,343 @@
+-- How the bytes were delivered makes no difference: what a look at the first message gives is the same if more bytes
+-- are there already. Those are what is left then. Only when more is asked for does it matter what comes next.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, inl, inr, length, ltb, refl, take, true, ℕ, ⊤, ◌*◌,
+    ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.pgclient.specs.Exchanges use
+    Pursued, State, absorbed, capped, is_refused, limits_of, refusal, settle, spend, taken, too_large, verdict,
+    with_none_left
+from Rattle.pgclient.specs.Tracing use line, noted
+from Rattle.pgclient.specs.Turns use Next
+from Rattle.pgclient.specs.Views use column, columns, event_of, report, texts
+from Rattle.pgclient.types use
+    Advance, Broke, Budget, Event, Extended, Failure, Idle, Line, Machine, More, OverBudget, ReadMore, Refused, Simple,
+    Stopped, Took, Track, Turn
+from Rattle.pgwire.specs.Decoding use
+    ColumnWithin, Decodes, FieldWithin, Inside, NoMessage, ValueWithin, Within, find_field, part, view, view_value
+from Rattle.pgwire.specs.Framing use
+    after_length, after_type, fixed_length, frame_of, is_backend_type, is_unsupported, is_wrong, limit_for
+from Rattle.pgwire.specs.Lemmas.Decoder use written_whole
+from Rattle.pgwire.specs.Lemmas.Frames use after_length_is
+from Rattle.pgwire.specs.Lemmas.Steps use choose, past
+from Rattle.pgwire.specs.Messages use Valid, encode
+from Rattle.pgwire.specs.Wire use All
+from Rattle.pgwire.types use
+    AuthenticationCleartextPassword, AuthenticationMd5Password, AuthenticationOk, AuthenticationSasl,
+    AuthenticationSaslContinue, AuthenticationSaslFinal, BackendKeyData, BindComplete, CloseComplete, Column,
+    CommandComplete, Complete, DataRow, Decoded, EmptyQueryResponse, Error, ErrorResponse, Field, Frame, Incomplete,
+    Invalid, LengthTooSmall, Limits, Malformed, Message, More as Wants, NegotiateProtocolVersion, NoData,
+    NoticeResponse, NotificationResponse, ParameterDescription, ParameterStatus, ParseComplete, PortalSuspended,
+    ReadyForQuery, Refused as Bad, Request, RowDescription, Span, TooLarge, UnknownType, Unsupported, UnsupportedAuthentication,
+    Whole, WrongLength
+from native.List use drop-append_of_le, length-append, take-append-drop, take-append_of_le
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The frame
+
+-- Each of the tests on a header stays as it is, and the one for the length can only go from "short" to "whole".
+frames_agree : (small large wrong short shorter : Bool) (whole frame : Frame) → (shorter ≡ true → short ≡ true)
+    → cond small (Bad LengthTooSmall) (cond large (Bad TooLarge)
+        (cond wrong (Bad WrongLength) (cond short Wants whole))) ≡ frame
+    → frame ≢ Wants
+    → cond small (Bad LengthTooSmall) (cond large (Bad TooLarge)
+        (cond wrong (Bad WrongLength) (cond shorter Wants whole))) ≡ frame
+frames_agree true large wrong short shorter whole frame less h some = h
+frames_agree false true wrong short shorter whole frame less h some = h
+frames_agree false false true short shorter whole frame less h some = h
+frames_agree false false false true shorter whole frame less h some = absurd (some (sym h))
+frames_agree false false false false true whole frame less h some = absurd (cc only (less refl))
+frames_agree false false false false false whole frame less h some = h
+
+still_short : (size : ℕ) (l more : List ℕ) → ltb (4 + length (l ++ more)) size ≡ true
+    → ltb (4 + length l) size ≡ true
+still_short size l more h =
+  let both : length (l ++ more) ≡ length l + length more = length-append l more in
+  grind only (h, both)
+
+type_more : (limits : Limits) (kind : ℕ) (l more : List ℕ) (frame : Frame) → after_type limits kind l ≡ frame
+    → frame ≢ Wants → after_type limits kind (l ++ more) ≡ frame
+type_more limits kind [] more frame h some = absurd (some (sym h))
+type_more limits kind (a ∷ []) more frame h some = absurd (some (sym h))
+type_more limits kind (a ∷ b ∷ []) more frame h some = absurd (some (sym h))
+type_more limits kind (a ∷ b ∷ c ∷ []) more frame h some = absurd (some (sym h))
+type_more limits kind (a ∷ b ∷ c ∷ d ∷ l) more frame h some =
+  let size = 16777216 * a + 65536 * b + 256 * c + d in
+  frames_agree (ltb size 4) (ltb (limit_for limits kind) size) (is_wrong (fixed_length kind) size)
+    (ltb (4 + length l) size) (ltb (4 + length (l ++ more)) size) (Whole (1 + size)) frame (still_short size l more) h
+    some
+
+known_more : (unsupported known : Bool) (refused unknown before after frame : Frame)
+    → (before ≡ frame → after ≡ frame) → cond unsupported refused (cond known before unknown) ≡ frame
+    → cond unsupported refused (cond known after unknown) ≡ frame
+known_more true known refused unknown before after frame same h = h
+known_more false true refused unknown before after frame same h = same h
+known_more false false refused unknown before after frame same h = h
+
+frame_more : (limits : Limits) (input more : List ℕ) (frame : Frame) → frame_of limits input ≡ frame → frame ≢ Wants
+    → frame_of limits (input ++ more) ≡ frame
+frame_more limits [] more frame h some = absurd (some (sym h))
+frame_more limits (kind ∷ l) more frame h some =
+  known_more (is_unsupported kind) (is_backend_type kind) (Bad (Unsupported kind)) (Bad (UnknownType kind))
+    (after_type limits kind l) (after_type limits kind (l ++ more)) frame
+    (λ is. type_more limits kind l more frame is some) h
+
+type_there : (limits : Limits) (kind : ℕ) (l : List ℕ) (size : ℕ) → after_type limits kind l ≡ Whole size
+    → size ≤ length (kind ∷ l)
+type_there limits kind [] size h = absurd (cc only h)
+type_there limits kind (a ∷ []) size h = absurd (cc only h)
+type_there limits kind (a ∷ b ∷ []) size h = absurd (cc only h)
+type_there limits kind (a ∷ b ∷ c ∷ []) size h = absurd (cc only h)
+type_there limits kind (a ∷ b ∷ c ∷ d ∷ l) size h =
+  let (_, _, there, is) = after_length_is (fixed_length kind) (limit_for limits kind)
+      (16777216 * a + 65536 * b + 256 * c + d) size l h in
+  omega only (there, is)
+
+all_there : (limits : Limits) (input : List ℕ) (size : ℕ) → frame_of limits input ≡ Whole size → size ≤ length input
+all_there limits [] size h = absurd (cc only h)
+all_there limits (kind ∷ l) size h =
+  let (_, h1) = past (is_unsupported kind) (Bad (Unsupported kind))
+      (cond (is_backend_type kind) (after_type limits kind l) (Bad (UnknownType kind))) (Whole size)
+      (λ e. cc only e) h in
+  elim (choose (is_backend_type kind) (after_type limits kind l) (Bad (UnknownType kind)) (Whole size) h1) [
+    | inl (_, is) ↦ type_there limits kind l size is
+    | inr (_, bad) ↦ absurd (cc only bad)
+  ]
+
+-- ---- The decoder
+
+pub decodes_more : (limits : Limits) (input more : List ℕ) (found : Decoded) → found ≢ Incomplete
+    → Decodes limits input found → Decodes limits (input ++ more) found
+decodes_more limits input more Incomplete some h = absurd (some refl)
+decodes_more limits input more (Complete message size) some (framed, there, inside, valid, whole) =
+  let cut : take size (input ++ more) ≡ take size input = take-append_of_le size input more there in
+  let both : length (input ++ more) ≡ length input + length more = length-append input more in
+  ( frame_more limits input more (Whole size) framed (λ is. cc only is), omega only (there, both), inside
+  , subst (λ w. Valid (view w message)) (sym cut) valid
+  , subst (λ w. w ≡ encode (view w message)) (sym cut) whole )
+decodes_more limits input more (Invalid error) some (inl framed) =
+  inl (frame_more limits input more (Bad error) framed (λ is. cc only is))
+decodes_more limits input more (Invalid error) some (inr (malformed, (size, framed), nothing)) =
+  let there = all_there limits input size framed in
+  let cut : take size (input ++ more) ≡ take size input = take-append_of_le size input more there in
+  let longer = frame_more limits input more (Whole size) framed (λ is. cc only is) in
+  inr (malformed, (size, longer), λ m rest valid is.
+    nothing m (drop size input) valid
+      (sym (take-append-drop size input)
+        ∙ ap (λ w. w ++ drop size input) (sym cut ∙ written_whole limits (input ++ more) size m rest longer is)))
+
+-- ---- What a caller gets
+
+-- The part of a list that ends before its first `n` items do.
+cut_part : (start count n : ℕ) (l more : List ℕ) → start + count ≤ n → n ≤ length l
+    → take count (drop start (l ++ more)) ≡ take count (drop start l)
+cut_part zero count n l more within there = take-append_of_le count l more omega
+cut_part (suc start) count n [] more within there = absurd (omega (within, there))
+cut_part (suc start) count zero (x ∷ l) more within there = absurd (omega within)
+cut_part (suc start) count (suc n) (x ∷ l) more within there =
+  cut_part start count n l more (omega within) (omega there)
+
+part_more : (size : ℕ) (input more : List ℕ) (span : Span) → size ≤ length input → Within size span
+    → part (input ++ more) span ≡ part input span
+part_more size input more span there within =
+  cut_part span.start (span.end - span.start) size input more (omega within) there
+
+value_more : (size : ℕ) (input more : List ℕ) (value : Option Span) → size ≤ length input → ValueWithin size value
+    → view_value (input ++ more) value ≡ view_value input value
+value_more size input more None there within = refl
+value_more size input more (Some span) there within = ap (λ t. Some t) (part_more size input more span there within)
+
+texts_more : (size : ℕ) (input more : List ℕ) (values : List (Option Span)) → size ≤ length input
+    → All (ValueWithin size) values → texts (input ++ more) values ≡ texts input values
+texts_more size input more [] there all = refl
+texts_more size input more (value ∷ values) there all =
+  λ i. value_more size input more value there all.0 i ∷ texts_more size input more values there all.1 i
+
+columns_more : (size : ℕ) (input more : List ℕ) (cs : List Column) → size ≤ length input
+    → All (ColumnWithin size) cs → columns (input ++ more) cs ≡ columns input cs
+columns_more size input more [] there all = refl
+columns_more size input more (c ∷ cs) there all =
+  λ i. record {
+    name = part_more size input more c.name there all.0 i;
+    table = c.table;
+    attribute = c.attribute;
+    type_id = c.type_id;
+    type_size = c.type_size;
+    type_modifier = c.type_modifier;
+    format = c.format
+  } ∷ columns_more size input more cs there all.1 i
+
+found_within : (size code : ℕ) (fields : List Field) → All (FieldWithin size) fields
+    → ValueWithin size (find_field code fields)
+found_within size code [] all = tt
+found_within size code (f ∷ fields) all = go (eqb f.code code) (found_within size code fields all.1)
+  where
+    go : (test : Bool) → ValueWithin size (find_field code fields)
+        → ValueWithin size (cond test (Some f.text) (find_field code fields))
+    go true others = all.0
+    go false others = others
+
+report_more : (size : ℕ) (input more : List ℕ) (fields : List Field) → size ≤ length input
+    → All (FieldWithin size) fields → report (input ++ more) fields ≡ report input fields
+report_more size input more fields there all =
+  λ i. record {
+    severity = value_more size input more (find_field 86 fields) there (found_within size 86 fields all) i;
+    code = value_more size input more (find_field 67 fields) there (found_within size 67 fields all) i;
+    text = value_more size input more (find_field 77 fields) there (found_within size 77 fields all) i
+  }
+
+event_more : (size : ℕ) (input more : List ℕ) (message : Message) → size ≤ length input → Inside size message
+    → event_of (input ++ more) message ≡ event_of input message
+event_more size input more (RowDescription cs) there h =
+  ap (λ e. Event.Columns e) (columns_more size input more cs there h)
+event_more size input more (DataRow values) there h = ap (λ e. Event.Row e) (texts_more size input more values there h)
+event_more size input more (CommandComplete tag) there h =
+  ap (λ e. Event.Completed e) (part_more size input more tag there h)
+event_more size input more EmptyQueryResponse there h = refl
+event_more size input more (ErrorResponse fields) there h =
+  ap (λ e. Event.Failed e) (report_more size input more fields there h)
+event_more size input more (NoticeResponse fields) there h =
+  ap (λ e. Event.Noticed e) (report_more size input more fields there h)
+event_more size input more ParseComplete there h = refl
+event_more size input more BindComplete there h = refl
+event_more size input more CloseComplete there h = refl
+event_more size input more NoData there h = refl
+event_more size input more (ParameterDescription types) there h = refl
+event_more size input more PortalSuspended there h = refl
+event_more size input more (NotificationResponse process channel payload) there h =
+  λ i. Event.Notified process (part_more size input more channel there h.0 i)
+    (part_more size input more payload there h.1 i)
+event_more size input more (ParameterStatus name text) there h =
+  λ i. Event.Setting (part_more size input more name there h.0 i) (part_more size input more text there h.1 i)
+event_more size input more (ReadyForQuery status) there h = refl
+event_more size input more (BackendKeyData process secret) there h = refl
+event_more size input more (NegotiateProtocolVersion minor options) there h = refl
+event_more size input more AuthenticationOk there h = refl
+event_more size input more AuthenticationCleartextPassword there h = refl
+event_more size input more (AuthenticationMd5Password salt) there h = refl
+event_more size input more (AuthenticationSasl mechanisms) there h = refl
+event_more size input more (AuthenticationSaslContinue rest) there h = refl
+event_more size input more (AuthenticationSaslFinal rest) there h = refl
+event_more size input more (UnsupportedAuthentication code rest) there h = refl
+
+-- The type byte is there, so a trace says the same.
+line_more : (limits : Limits) (input more : List ℕ) (size : ℕ) (frame : Frame) → frame_of limits input ≡ frame
+    → frame ≢ Wants → line true (input ++ more) size ≡ line true input size
+line_more limits [] more size frame h some = absurd (some (sym h))
+line_more limits (kind ∷ l) more size frame h some = refl
+
+-- ---- Why a message is refused
+
+-- Whether the rest of a message is there makes no difference to who refused its length.
+blamed : (unsupported known small large wrong short shorter : Bool) (refused unknown whole : Frame)
+    → too_large whole ≡ OverBudget
+    → too_large (cond unsupported refused (cond known (cond small (Bad LengthTooSmall) (cond large (Bad TooLarge)
+          (cond wrong (Bad WrongLength) (cond short Wants whole)))) unknown))
+      ≡ too_large (cond unsupported refused (cond known (cond small (Bad LengthTooSmall) (cond large (Bad TooLarge)
+          (cond wrong (Bad WrongLength) (cond shorter Wants whole)))) unknown))
+blamed true known small large wrong short shorter refused unknown whole over = refl
+blamed false false small large wrong short shorter refused unknown whole over = refl
+blamed false true true large wrong short shorter refused unknown whole over = refl
+blamed false true false true wrong short shorter refused unknown whole over = refl
+blamed false true false false true short shorter refused unknown whole over = refl
+blamed false true false false false true true refused unknown whole over = refl
+blamed false true false false false false false refused unknown whole over = refl
+blamed false true false false false true false refused unknown whole over = sym over
+blamed false true false false false false true refused unknown whole over = over
+
+header_waits : (unsupported known : Bool) (kind : ℕ)
+    → cond unsupported (Bad (Unsupported kind)) (cond known Wants (Bad (UnknownType kind))) ≢ Bad TooLarge
+header_waits true known kind = λ is. cc only is
+header_waits false true kind = λ is. cc only is
+header_waits false false kind = λ is. cc only is
+
+large_more : (limits strict : Limits) (input more : List ℕ) → frame_of strict input ≡ Bad TooLarge
+    → too_large (frame_of limits input) ≡ too_large (frame_of limits (input ++ more))
+large_more limits strict [] more h = absurd (cc only h)
+large_more limits strict (kind ∷ []) more h =
+  absurd (header_waits (is_unsupported kind) (is_backend_type kind) kind h)
+large_more limits strict (kind ∷ a ∷ []) more h =
+  absurd (header_waits (is_unsupported kind) (is_backend_type kind) kind h)
+large_more limits strict (kind ∷ a ∷ b ∷ []) more h =
+  absurd (header_waits (is_unsupported kind) (is_backend_type kind) kind h)
+large_more limits strict (kind ∷ a ∷ b ∷ c ∷ []) more h =
+  absurd (header_waits (is_unsupported kind) (is_backend_type kind) kind h)
+large_more limits strict (kind ∷ a ∷ b ∷ c ∷ d ∷ l) more h =
+  let size = 16777216 * a + 65536 * b + 256 * c + d in
+  blamed (is_unsupported kind) (is_backend_type kind) (ltb size 4) (ltb (limit_for limits kind) size)
+    (is_wrong (fixed_length kind) size) (ltb (4 + length l) size) (ltb (4 + length (l ++ more)) size)
+    (Bad (Unsupported kind)) (Bad (UnknownType kind)) (Whole (1 + size)) refl
+
+refusal_more : (limits strict : Limits) (input more : List ℕ) (error : Error) → Decodes strict input (Invalid error)
+    → refusal limits input error ≡ refusal limits (input ++ more) error
+refusal_more limits strict input more TooLarge (inl framed) = large_more limits strict input more framed
+refusal_more limits strict input more TooLarge (inr (malformed, _, _)) = absurd (cc only malformed)
+refusal_more limits strict input more (UnknownType kind) h = refl
+refusal_more limits strict input more (Unsupported kind) h = refl
+refusal_more limits strict input more LengthTooSmall h = refl
+refusal_more limits strict input more WrongLength h = refl
+refusal_more limits strict input more Malformed h = refl
+
+refused_line : (limits : Limits) (input more : List ℕ) (error : Error) → Decodes limits input (Invalid error)
+    → line true (input ++ more) 0 ≡ line true input 0
+refused_line limits input more error (inl framed) = line_more limits input more 0 (Bad error) framed (λ is. cc only is)
+refused_line limits input more error (inr (_, (size, framed), _)) =
+  line_more limits input more 0 (Whole size) framed (λ is. cc only is)
+
+-- ---- One look
+
+-- The same state, with more bytes after those that wait.
+abbrev pub followed_by : State → List ℕ → State
+followed_by after more = (after.0, after.1 ++ more, after.2, after.3)
+
+none_more : (now : Machine) (waiting more : List ℕ) → with_none_left now waiting ≢ ReadMore
+    → with_none_left now waiting ≡ with_none_left now (waiting ++ more)
+none_more (Simple state) waiting more some = refl
+none_more (Extended state) waiting more some = refl
+none_more (Idle state) [] more some = absurd (some refl)
+none_more (Idle state) (first ∷ rest) more some = refl
+
+settle_more : (is_bad : Bool) (reached : Track × Advance) (waiting more : List ℕ) (events : List Event)
+    (trace : Bool × List Line) (message : Message) (size : ℕ) → size ≤ length waiting
+    → event_of (waiting ++ more) message ≡ event_of waiting message
+    → followed_by (settle is_bad reached waiting events trace message size) more
+      ≡ settle is_bad reached (waiting ++ more) events trace message size
+settle_more true reached waiting more events trace message size there same = refl
+settle_more false reached waiting more events trace message size there same =
+  λ i. (reached, sym (drop-append_of_le size waiting more there) i, events ++ [ sym same i ], trace)
+
+-- If a look at the bytes that wait takes a message, refuses one or ends the exchange, then so can a look at the same
+-- bytes with any others after them. The verdict, the machine, the budget, the events and the trace are the same, and
+-- the others are left. That nothing else can come of it is in Answers.
+pub grouping_makes_no_difference :
+    (requests : List Request) (sources : List (Option ℕ)) (track : Track) (waiting more : List ℕ) (events : List Event)
+    (trace : Bool × List Line) (after : State) → after.0.1 ≢ ReadMore
+    → Pursued requests sources track waiting events trace after
+    → Pursued requests sources track (waiting ++ more) events trace (followed_by after more)
+grouping_makes_no_difference requests sources track waiting more events trace after some (inl (none, is)) =
+  let same = none_more track.machine waiting more (λ reads. some (ap (λ s. s.0.1) is ∙ reads)) in
+  inl (none, ap (λ s. followed_by s more) is ∙ ap (λ a. ((track, a), waiting ++ more, events, trace)) same)
+grouping_makes_no_difference requests sources track waiting more events trace after some (inr (left, More, _, is)) =
+  absurd (some (ap (λ s. s.0.1) is))
+grouping_makes_no_difference requests sources track waiting more events trace after some
+    (inr (left, Refused error, looked, is)) =
+  let limits = limits_of track.machine in
+  let strict = capped limits track.left in
+  let why = refusal_more limits strict waiting more error looked in
+  let said = sym (refused_line strict waiting more error looked) in
+  inr (left, Refused error, decodes_more strict waiting more (Invalid error) (λ e. cc only e) looked,
+    ap (λ s. followed_by s more) is
+      ∙ (λ i. ((track, Stopped (Broke (why i))), waiting ++ more, events, noted trace (said i))))
+grouping_makes_no_difference requests sources track waiting more events trace after some
+    (inr (left, Took message size next outcome, (decoded, stepped), is)) =
+  let strict = capped (limits_of track.machine) track.left in
+  let reached = verdict sources track message next outcome (spend track.left size) in
+  let (framed, there, inside, _, _) = decoded in
+  let said = sym (line_more strict waiting more size (Whole size) framed (λ e. cc only e)) in
+  inr (left, Took message size next outcome,
+    (decodes_more strict waiting more (Complete message size) (λ e. cc only e) decoded, stepped),
+    ap (λ s. followed_by s more) is
+      ∙ settle_more (is_refused reached.1) reached waiting more events (noted trace (line true waiting size)) message
+          size there (event_more size waiting more message there inside)
+      ∙ ap (λ l. taken reached (waiting ++ more) events (noted trace l) message size) said)

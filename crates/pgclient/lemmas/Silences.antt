@@ -1,0 +1,80 @@
+-- Between queries: nothing has to come, and no row may.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, Option, cond, false, inl, inr, ltb, min, refl, true, ℕ, [], ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.pgclient.specs.Exchanges use
+    Pursued, State, absorbed, capped, idle_limits, refusal, too_large, with_none_left
+from Rattle.pgclient.types use
+    Broke, Budget, Event, Idle, Line, More, OverBudget, ReadMore, Refused, Stopped, Took, Track, Undecodable, Width
+from Rattle.pgwire.specs.Framing use after_length, after_type, fixed_length, frame_of, is_wrong, limit_for
+from Rattle.pgwire.types use Error, IdleState, Refused as Bad, Request, TooLarge
+from std.Path use ap, sym, ◌∙◌
+
+abbrev pub idle_track : IdleState → List Width → Width → Budget → Track
+idle_track state known width left = record { machine = Idle state; known = known; width = width; left = left }
+
+-- ---- The last message of a budget
+
+-- When the budget has no message left and no byte is there, `idle` waits. It takes nothing, and doesn't end.
+pub silence_costs_no_message :
+    (requests : List Request) (sources : List (Option ℕ)) (state : IdleState) (known : List Width) (width : Width)
+    (left : Budget) (events : List Event) (trace : Bool × List Line) (after : State) → left.messages ≡ 0
+    → Pursued requests sources (idle_track state known width left) [] events trace after
+    → after ≡ ((idle_track state known width left, ReadMore), [], events, trace)
+silence_costs_no_message requests sources state known width left events trace after spent (inl (none, is)) = is
+silence_costs_no_message requests sources state known width left events trace after spent (inr (some, _, _, is)) =
+  absurd (omega only (spent, some))
+
+-- And one byte is too much, whatever it is. It is not decoded, and it is no event.
+pub a_byte_is_over_the_budget :
+    (requests : List Request) (sources : List (Option ℕ)) (state : IdleState) (known : List Width) (width : Width)
+    (left : Budget) (first : ℕ) (rest : List ℕ) (events : List Event) (trace : Bool × List Line) (after : State)
+    → left.messages ≡ 0
+    → Pursued requests sources (idle_track state known width left) (first ∷ rest) events trace after
+    → after ≡ ((idle_track state known width left, Stopped (Broke OverBudget)), first ∷ rest, events, trace)
+a_byte_is_over_the_budget requests sources state known width left first rest events trace after spent
+    (inl (none, is)) = is
+a_byte_is_over_the_budget requests sources state known width left first rest events trace after spent
+    (inr (some, _, _, is)) = absurd (omega only (spent, some))
+
+-- ---- Rows
+
+abbrev row_header : (a b c d : ℕ) (after : List ℕ) → List ℕ
+row_header a b c d after = 68 ∷ a ∷ b ∷ c ∷ d ∷ after
+
+row_frame : (left : Budget) (a b c d : ℕ) (after : List ℕ) → 4 ≤ 16777216 * a + 65536 * b + 256 * c + d
+    → frame_of (capped idle_limits left) (row_header a b c d after) ≡ Bad TooLarge
+row_frame left a b c d after h = grind
+
+row_alone : (a b c d : ℕ) (after : List ℕ) → 4 ≤ 16777216 * a + 65536 * b + 256 * c + d
+    → frame_of idle_limits (row_header a b c d after) ≡ Bad TooLarge
+row_alone a b c d after h = grind
+
+-- The header of a DataRow is enough to refuse it, whatever comes after it, even nothing. No budget changes that. And
+-- the caller is told that it was too large, and not that it was over the budget.
+pub no_rows_while_idle :
+    (requests : List Request) (sources : List (Option ℕ)) (state : IdleState) (known : List Width) (width : Width)
+    (left : Budget) (a b c d : ℕ) (rest : List ℕ) (events : List Event) (trace : Bool × List Line) (after : State)
+    → 0 < left.messages → 4 ≤ 16777216 * a + 65536 * b + 256 * c + d
+    → Pursued requests sources (idle_track state known width left) (68 ∷ a ∷ b ∷ c ∷ d ∷ rest) events trace after
+    → (after.0 ≡ (idle_track state known width left, Stopped (Broke (Undecodable TooLarge))))
+      × (after.1 ≡ 68 ∷ a ∷ b ∷ c ∷ d ∷ rest) × (after.2 ≡ events)
+no_rows_while_idle requests sources state known width left a b c d rest events trace after some long (inl (none, is)) =
+  absurd (omega only (some, none))
+no_rows_while_idle requests sources state known width left a b c d rest events trace after some long
+    (inr (_, More, (framed, _), is)) = absurd (cc only (sym (row_frame left a b c d rest long) ∙ framed))
+no_rows_while_idle requests sources state known width left a b c d rest events trace after some long
+    (inr (_, Took message size next outcome, ((framed, _, _, _, _), _), is)) =
+  absurd (cc only (sym (row_frame left a b c d rest long) ∙ framed))
+no_rows_while_idle requests sources state known width left a b c d rest events trace after some long
+    (inr (_, Refused error, inr (_, (size, framed), _), is)) =
+  absurd (cc only (sym (row_frame left a b c d rest long) ∙ framed))
+no_rows_while_idle requests sources state known width left a b c d rest events trace after some long
+    (inr (_, Refused error, inl framed, is)) =
+  let row = row_header a b c d rest in
+  let large : error ≡ TooLarge = cc only (sym framed ∙ row_frame left a b c d rest long) in
+  let why : refusal idle_limits row error ≡ Undecodable TooLarge =
+    ap (refusal idle_limits row) large ∙ ap too_large (row_alone a b c d rest long) in
+  ( ap (λ s. s.0) is ∙ ap (λ f. (idle_track state known width left, Stopped (Broke f))) why
+  , ap (λ s. s.1) is, ap (λ s. s.2) is )

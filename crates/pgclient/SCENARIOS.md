@@ -1,6 +1,6 @@
 # What pglive found
 
-All 103 scenarios passed on each version. Each compares the whole sequence of messages with the expected one, or says
+All 106 scenarios passed on each version. Each compares the whole sequence of messages with the expected one, or says
 what it looks at. The servers were the official images for arm64, which `tools/pglive/run.sh` pins by their digests.
 
 | Scenario | What it shows | 16.16 | 17.12 | 18.7 |
@@ -91,6 +91,7 @@ what it looks at. The servers were the official images for arm64, which `tools/p
 | `budget_refuses_a_row_on_its_header` | of a row of 64 MiB the client reads the header, answers before more comes, and takes no more | pass | pass | pass |
 | `budget_refuses_a_large_row` | a row of 32 MiB, with 1 MiB to spend | pass | pass | pass |
 | `budget_is_for_idle_too` | a notification that is longer than what is left | pass | pass | pass |
+| `idle_uses_up_its_budget` | with its last message taken, `idle` waits for the silence. One more closes the connection | pass | pass | pass |
 | `timeout_closes_the_connection` | a query takes too long, and then the connection takes no other | pass | pass | pass |
 | `timeout_of_nothing_is_refused` | for a login, for a session and for `idle` | pass | pass | pass |
 | `timeout_while_connecting` | a listener that accepts nobody | pass | pass | pass |
@@ -108,12 +109,14 @@ what it looks at. The servers were the official images for arm64, which `tools/p
 | `query_over_budget` | more messages than the caller allows close the connection | pass | pass | pass |
 | `query_over_budget_in_bytes` | and so do more bytes | pass | pass | pass |
 | `answer_before_the_sync` | Flush alone gets the whole answer. Without it nothing comes before the Sync | pass | pass | pass |
+| `flood_ends_a_query` | small messages that are here already don't keep a query going | pass | pass | pass |
+| `flood_ends_idle_and_nothing_is_lost` | nor `idle`, which leaves the connection open and the other messages for the next call | pass | pass | pass |
 
 `idle_step`, the start-up and both query machines followed every message of the three servers, and no disagreement with
 the specifications of `pgwire` or `scram` was found. That is evidence for these exchanges and no others.
 
 A real server doesn't misbehave when asked to. So a relay between the client and the server changes, delays or ends
-what the server says, in the scenarios of `strangers.rs` and in some of `faults.rs`, `limits.rs` and `portals.rs`. It
+what the server says, in the scenarios of `strangers.rs` and `flood.rs` and in some of `faults.rs`, `limits.rs` and `portals.rs`. It
 cuts both directions into messages first. In `setting_while_idle` and `setting_before_idle` the message comes from the
 relay too, since a server of these versions sends a ParameterStatus only just before a ReadyForQuery.
 
@@ -128,6 +131,13 @@ Some scenarios measure time or bytes:
   second longer.
 - `next_address_gets_its_time`: `localhost` has two addresses. The first has a listener that accepts nobody. With a
   timeout of 4 seconds, the login has to take at least 2, and succeed.
+- `flood_ends_a_query`: the relay sends numbered notifications without a pause. One read brings 5,461 of them, and the
+  timeout is 100 microseconds. The query has to end within half a second after that, and to have taken fewer than half
+  of a read. The time alone would not show a missing look at the clock, since the client takes a whole read in about a
+  millisecond, and looks at the clock before the next one.
+- `flood_ends_idle_and_nothing_is_lost`: three calls of `idle` with a timeout of 100 ms end with `TimeUp`, each within
+  half a second after that. Then the flood stops, and one more call takes the rest. Every number came once and in order,
+  as many as the relay sent, and the session still works.
 
 ## Does the check notice a mistake?
 
@@ -139,6 +149,10 @@ was run on PostgreSQL 18, with the 69 scenarios that there were then. This was n
 | --- | --- |
 | `bytea_output=escape` instead of `hex`, `S` and `P` swapped in Describe and Close, and no NotificationResponse while idle | 25 of 69 |
 | only the last of these | `notify_between_queries` |
+
+For the two scenarios with a flood, the look at the clock after each message was taken out of `converse`, and nothing
+else. On PostgreSQL 18, just these two of the 106 failed. The query had taken all 5,461 messages of a read, and `idle`
+ended as quiet after 595,616 messages.
 
 ## What was not checked
 

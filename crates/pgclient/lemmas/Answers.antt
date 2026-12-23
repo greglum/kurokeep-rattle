@@ -1,0 +1,311 @@
+-- One look at the bytes that wait has one result. The contract of the decoder leaves open where in the input a range
+-- lies, if the same bytes stand in two places. But no result says where: it only has the bytes.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, length, refl, true, ℕ, ◌++◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from Rattle.pgclient.specs.Exchanges use
+    Pursued, State, absorbed, capped, go_on, is_refused, limits_of, refusal, settle, spend, taken, verdict
+from Rattle.pgclient.specs.Lemmas.Groupings use followed_by, grouping_makes_no_difference
+from Rattle.pgclient.specs.Tracing use line, noted
+from Rattle.pgclient.specs.Turns use Next, step
+from Rattle.pgclient.specs.Views use column, columns, event_of, report, texts
+from Rattle.pgclient.specs.Widths use learned, row_width, due, widths_after
+from Rattle.pgclient.types use
+    Advance, AnyWidth, Broke, Budget, ColumnInfo, Event, Exactly, Finished, GoOn, Line, Machine, Misplaced, More,
+    NoRowsDue, Outcome, ReadMore, Refused, Report, SessionOver, Stopped, Took, Track, Turn, Width
+from Rattle.pgwire.specs.Decoding use find_field, view, view_column, view_field, view_value
+from Rattle.pgwire.specs.Lemmas.Promises use decodes_same
+from Rattle.pgwire.specs.Messages use
+    Backend, ColumnText, authentication_cleartext, authentication_continue, authentication_final, authentication_md5,
+    authentication_ok, authentication_other, authentication_sasl, backend_key_data, bind_complete, close_complete,
+    command_complete, data_row, empty_query_response, error_response, negotiate_version, no_data, notice_response,
+    notification_response, parameter_description, parameter_status, parse_complete, portal_suspended, ready_for_query,
+    row_description
+from Rattle.pgwire.specs.Startup use kind_of
+from Rattle.pgwire.types use
+    AuthenticationCleartextPassword, AuthenticationMd5Password, AuthenticationOk, AuthenticationSasl,
+    AuthenticationSaslContinue, AuthenticationSaslFinal, BackendKeyData, BindComplete, CloseComplete, Column,
+    CommandComplete, Complete, DataRow, EmptyQueryResponse, ErrorResponse, Field, Incomplete, Invalid, Kind, Message,
+    NegotiateProtocolVersion, NoData, NoticeResponse, NotificationResponse, ParameterDescription, ParameterStatus,
+    ParseComplete, PortalSuspended, ReadyForQuery, Request, RowDescription, Span, UnsupportedAuthentication
+from std.List use map
+from std.Path use ap, sym, ◌∙◌
+
+-- ---- What is used of a message, from its bytes alone
+
+abbrev infos : List ColumnText → List ColumnInfo
+infos [] = []
+infos (c ∷ rest) = record {
+  name = c.0;
+  table = c.1;
+  attribute = c.2;
+  type_id = c.3;
+  type_size = c.4;
+  type_modifier = c.5;
+  format = c.6
+} ∷ infos rest
+
+abbrev find_text : ℕ → List (ℕ × List ℕ) → Option (List ℕ)
+find_text _ [] = None
+find_text code (field ∷ rest) = cond (eqb field.0 code) (Some field.1) (find_text code rest)
+
+abbrev said : List (ℕ × List ℕ) → Report
+said fields = record { severity = find_text 86 fields; code = find_text 67 fields; text = find_text 77 fields }
+
+abbrev event_in : Backend → Event
+event_in (row_description cs) = Event.Columns (infos cs)
+event_in (data_row values) = Event.Row values
+event_in (command_complete tag) = Event.Completed tag
+event_in empty_query_response = Event.EmptyQuery
+event_in (error_response fields) = Event.Failed (said fields)
+event_in (notice_response fields) = Event.Noticed (said fields)
+event_in parse_complete = Event.Parsed
+event_in bind_complete = Event.Bound
+event_in close_complete = Event.Closed
+event_in no_data = Event.NoColumns
+event_in (parameter_description types) = Event.Takes types
+event_in portal_suspended = Event.Suspended
+event_in (notification_response process channel payload) = Event.Notified process channel payload
+event_in (parameter_status name text) = Event.Setting name text
+event_in (ready_for_query status) = Event.Ready status
+event_in (backend_key_data process secret) = Event.Key process secret
+event_in (negotiate_version _ _) = Event.Negotiated
+event_in authentication_ok = Event.Authentication
+event_in authentication_cleartext = Event.Authentication
+event_in (authentication_md5 _) = Event.Authentication
+event_in (authentication_sasl _) = Event.Authentication
+event_in (authentication_continue _) = Event.Authentication
+event_in (authentication_final _) = Event.Authentication
+event_in (authentication_other _ _) = Event.Authentication
+
+abbrev kind_in : Backend → Kind
+kind_in (row_description _) = Kind.Columns
+kind_in (data_row _) = Kind.Row
+kind_in (command_complete _) = Kind.Completed
+kind_in empty_query_response = Kind.EmptyQuery
+kind_in (error_response _) = Kind.Failure
+kind_in (notice_response _) = Kind.Notice
+kind_in parse_complete = Kind.ParseDone
+kind_in bind_complete = Kind.BindDone
+kind_in close_complete = Kind.CloseDone
+kind_in no_data = Kind.NoRows
+kind_in (parameter_description _) = Kind.Parameters
+kind_in portal_suspended = Kind.Suspended
+kind_in (notification_response _ _ _) = Kind.Notification
+kind_in (parameter_status _ _) = Kind.Parameter
+kind_in (ready_for_query _) = Kind.ReadyForNext
+kind_in (backend_key_data _ _) = Kind.KeyData
+kind_in (negotiate_version _ _) = Kind.Negotiate
+kind_in authentication_ok = Kind.AuthOk
+kind_in authentication_cleartext = Kind.AuthCleartext
+kind_in (authentication_md5 _) = Kind.AuthMd5
+kind_in (authentication_sasl _) = Kind.AuthSasl
+kind_in (authentication_continue _) = Kind.AuthSaslContinue
+kind_in (authentication_final _) = Kind.AuthSaslFinal
+kind_in (authentication_other _ _) = Kind.AuthOther
+
+-- How many columns or values a message has. The widths need nothing else but its kind.
+abbrev count_in : Backend → ℕ
+count_in (row_description cs) = length cs
+count_in (data_row values) = length values
+count_in _ = 0
+
+abbrev widths_in : (sources : List (Option ℕ)) (known : List Width) → Machine → Width → Kind → ℕ
+    → List Width × Option Width
+widths_in _ known machine width Kind.Columns count = learned known machine width (Exactly count)
+widths_in _ known machine width Kind.NoRows _ = learned known machine width NoRowsDue
+widths_in sources known machine width Kind.Row count = (known, row_width (due sources known machine width) count)
+widths_in _ known _ _ Kind.Completed _ = (known, Some AnyWidth)
+widths_in _ known _ _ Kind.Suspended _ = (known, Some AnyWidth)
+widths_in _ known _ _ Kind.EmptyQuery _ = (known, Some AnyWidth)
+widths_in _ known _ _ Kind.Failure _ = (known, Some AnyWidth)
+widths_in _ known _ width _ _ = (known, Some width)
+
+infos_are : (input : List ℕ) (cs : List Column) → columns input cs ≡ infos (map (view_column input) cs)
+infos_are input [] = refl
+infos_are input (c ∷ cs) = ap (λ rest. column input c ∷ rest) (infos_are input cs)
+
+texts_are : (input : List ℕ) (values : List (Option Span)) → texts input values ≡ map (view_value input) values
+texts_are input [] = refl
+texts_are input (value ∷ values) = ap (λ rest. view_value input value ∷ rest) (texts_are input values)
+
+text_is : (input : List ℕ) (code : ℕ) (fields : List Field)
+    → view_value input (find_field code fields) ≡ find_text code (map (view_field input) fields)
+text_is input code [] = refl
+text_is input code (f ∷ fields) = go (eqb f.code code) (text_is input code fields)
+  where
+    go : (test : Bool) → view_value input (find_field code fields) ≡ find_text code (map (view_field input) fields)
+        → view_value input (cond test (Some f.text) (find_field code fields))
+          ≡ cond test (Some (view_field input f).1) (find_text code (map (view_field input) fields))
+    go true rest = refl
+    go false rest = rest
+
+said_is : (input : List ℕ) (fields : List Field) → report input fields ≡ said (map (view_field input) fields)
+said_is input fields = λ i. record {
+  severity = text_is input 86 fields i;
+  code = text_is input 67 fields i;
+  text = text_is input 77 fields i
+}
+
+event_is : (input : List ℕ) (message : Message) → event_of input message ≡ event_in (view input message)
+event_is input (RowDescription cs) = ap (λ e. Event.Columns e) (infos_are input cs)
+event_is input (DataRow values) = ap (λ e. Event.Row e) (texts_are input values)
+event_is input (ErrorResponse fields) = ap (λ e. Event.Failed e) (said_is input fields)
+event_is input (NoticeResponse fields) = ap (λ e. Event.Noticed e) (said_is input fields)
+event_is input (CommandComplete tag) = refl
+event_is input EmptyQueryResponse = refl
+event_is input ParseComplete = refl
+event_is input BindComplete = refl
+event_is input CloseComplete = refl
+event_is input NoData = refl
+event_is input (ParameterDescription types) = refl
+event_is input PortalSuspended = refl
+event_is input (NotificationResponse process channel payload) = refl
+event_is input (ParameterStatus name text) = refl
+event_is input (ReadyForQuery status) = refl
+event_is input (BackendKeyData process secret) = refl
+event_is input (NegotiateProtocolVersion minor options) = refl
+event_is input AuthenticationOk = refl
+event_is input AuthenticationCleartextPassword = refl
+event_is input (AuthenticationMd5Password salt) = refl
+event_is input (AuthenticationSasl mechanisms) = refl
+event_is input (AuthenticationSaslContinue rest) = refl
+event_is input (AuthenticationSaslFinal rest) = refl
+event_is input (UnsupportedAuthentication code rest) = refl
+
+count_is : {A B : Type 0} (f : A → B) (items : List A) → length items ≡ length (map f items)
+count_is f [] = refl
+count_is f (_ ∷ items) = ap suc (count_is f items)
+
+-- The kind of a message, and what it says of the widths.
+abbrev Told : (sources : List (Option ℕ)) (known : List Width) → Machine → Width → List ℕ → Message → Type 0
+Told sources known machine width input message =
+  (kind_of message ≡ kind_in (view input message))
+  × (widths_after sources known machine width message
+      ≡ widths_in sources known machine width (kind_in (view input message)) (count_in (view input message)))
+
+told_is : (sources : List (Option ℕ)) (known : List Width) (machine : Machine) (width : Width) (input : List ℕ)
+    (message : Message) → Told sources known machine width input message
+told_is sources known machine width input (RowDescription cs) =
+  (refl, ap (λ n. learned known machine width (Exactly n)) (count_is (view_column input) cs))
+told_is sources known machine width input (DataRow values) =
+  (refl, ap (λ n. (known, row_width (due sources known machine width) n)) (count_is (view_value input) values))
+told_is sources known machine width input (ErrorResponse fields) = (refl, refl)
+told_is sources known machine width input (NoticeResponse fields) = (refl, refl)
+told_is sources known machine width input (CommandComplete tag) = (refl, refl)
+told_is sources known machine width input EmptyQueryResponse = (refl, refl)
+told_is sources known machine width input ParseComplete = (refl, refl)
+told_is sources known machine width input BindComplete = (refl, refl)
+told_is sources known machine width input CloseComplete = (refl, refl)
+told_is sources known machine width input NoData = (refl, refl)
+told_is sources known machine width input (ParameterDescription types) = (refl, refl)
+told_is sources known machine width input PortalSuspended = (refl, refl)
+told_is sources known machine width input (NotificationResponse process channel payload) = (refl, refl)
+told_is sources known machine width input (ParameterStatus name text) = (refl, refl)
+told_is sources known machine width input (ReadyForQuery status) = (refl, refl)
+told_is sources known machine width input (BackendKeyData process secret) = (refl, refl)
+told_is sources known machine width input (NegotiateProtocolVersion minor options) = (refl, refl)
+told_is sources known machine width input AuthenticationOk = (refl, refl)
+told_is sources known machine width input AuthenticationCleartextPassword = (refl, refl)
+told_is sources known machine width input (AuthenticationMd5Password salt) = (refl, refl)
+told_is sources known machine width input (AuthenticationSasl mechanisms) = (refl, refl)
+told_is sources known machine width input (AuthenticationSaslContinue rest) = (refl, refl)
+told_is sources known machine width input (AuthenticationSaslFinal rest) = (refl, refl)
+told_is sources known machine width input (UnsupportedAuthentication code rest) = (refl, refl)
+
+-- ---- Two messages with the same bytes
+
+verdict_same : (sources : List (Option ℕ)) (track : Track) (a b : Message) (next : Machine) (outcome : Outcome)
+    (left : Option Budget)
+    → widths_after sources track.known track.machine track.width a
+      ≡ widths_after sources track.known track.machine track.width b
+    → verdict sources track a next outcome left ≡ verdict sources track b next outcome left
+verdict_same sources track a b next outcome None same = refl
+verdict_same sources track a b next Finished (Some left) same = refl
+verdict_same sources track a b next SessionOver (Some left) same = refl
+verdict_same sources track a b next Misplaced (Some left) same = refl
+verdict_same sources track a b next GoOn (Some left) same = ap (go_on track next left) same
+
+settle_same : (is_bad : Bool) (reached : Track × Advance) (waiting : List ℕ) (events : List Event)
+    (trace : Bool × List Line) (a b : Message) (size : ℕ) → event_of waiting a ≡ event_of waiting b
+    → settle is_bad reached waiting events trace a size ≡ settle is_bad reached waiting events trace b size
+settle_same true reached waiting events trace a b size same = refl
+settle_same false reached waiting events trace a b size same =
+  λ i. (reached, (settle false reached waiting events trace a size).1, events ++ [ same i ], trace)
+
+took_same : (sources : List (Option ℕ)) (track : Track) (waiting : List ℕ) (events : List Event)
+    (trace : Bool × List Line) (a b : Message) (size : ℕ) (next : Machine) (outcome : Outcome)
+    → view waiting a ≡ view waiting b
+    → absorbed sources track waiting events trace (Took a size next outcome)
+      ≡ absorbed sources track waiting events trace (Took b size next outcome)
+took_same sources track waiting events trace a b size next outcome same =
+  let (_, wa) = told_is sources track.known track.machine track.width waiting a in
+  let (_, wb) = told_is sources track.known track.machine track.width waiting b in
+  let widths = wa
+    ∙ ap (λ v. widths_in sources track.known track.machine track.width (kind_in v) (count_in v)) same ∙ sym wb in
+  let event = event_is waiting a ∙ ap event_in same ∙ sym (event_is waiting b) in
+  let left = spend track.left size in
+  let more = noted trace (line true waiting size) in
+  let reached = verdict sources track b next outcome left in
+  ap (λ r. taken r waiting events more a size) (verdict_same sources track a b next outcome left widths)
+    ∙ settle_same (is_refused reached.1) reached waiting events more a b size event
+
+turns_same : (requests : List Request) (sources : List (Option ℕ)) (track : Track) (waiting : List ℕ)
+    (events : List Event) (trace : Bool × List Line) (a b : Turn)
+    → Next (capped (limits_of track.machine) track.left) requests track.machine waiting a
+    → Next (capped (limits_of track.machine) track.left) requests track.machine waiting b
+    → absorbed sources track waiting events trace a ≡ absorbed sources track waiting events trace b
+turns_same requests sources track waiting events trace More More ha hb = refl
+turns_same requests sources track waiting events trace (Refused a) (Refused b) ha hb =
+  ap (λ error. absorbed sources track waiting events trace (Refused error))
+    (decodes_same (capped (limits_of track.machine) track.left) waiting (Invalid a) (Invalid b) ha hb)
+turns_same requests sources track waiting events trace (Took a size next outcome) (Took b other then result)
+    (da, sa) (db, sb) =
+  let (ends, same) =
+    decodes_same (capped (limits_of track.machine) track.left) waiting (Complete a size) (Complete b other) da db in
+  let (ka, _) = told_is sources track.known track.machine track.width waiting a in
+  let (kb, _) = told_is sources track.known track.machine track.width waiting b in
+  let kinds : kind_of a ≡ kind_of b = ka ∙ ap kind_in same ∙ sym kb in
+  let steps : (next, outcome) ≡ (then, result) = sa ∙ ap (step requests track.machine) kinds ∙ sym sb in
+  took_same sources track waiting events trace a b size next outcome same
+    ∙ ap (λ n. absorbed sources track waiting events trace (Took b n next outcome)) ends
+    ∙ ap (λ p. absorbed sources track waiting events trace (Took b other p.0 p.1)) steps
+turns_same requests sources track waiting events trace More (Refused b) ha hb =
+  absurd (decodes_same (capped (limits_of track.machine) track.left) waiting Incomplete (Invalid b) ha hb)
+turns_same requests sources track waiting events trace More (Took b other then result) ha hb =
+  absurd (decodes_same (capped (limits_of track.machine) track.left) waiting Incomplete (Complete b other) ha hb.0)
+turns_same requests sources track waiting events trace (Refused a) More ha hb =
+  absurd (decodes_same (capped (limits_of track.machine) track.left) waiting (Invalid a) Incomplete ha hb)
+turns_same requests sources track waiting events trace (Refused a) (Took b other then result) ha hb =
+  absurd (decodes_same (capped (limits_of track.machine) track.left) waiting (Invalid a) (Complete b other) ha hb.0)
+turns_same requests sources track waiting events trace (Took a size next outcome) More ha hb =
+  absurd (decodes_same (capped (limits_of track.machine) track.left) waiting (Complete a size) Incomplete ha.0 hb)
+turns_same requests sources track waiting events trace (Took a size next outcome) (Refused b) ha hb =
+  absurd (decodes_same (capped (limits_of track.machine) track.left) waiting (Complete a size) (Invalid b) ha.0 hb)
+
+-- ---- One look
+
+-- The contract of `pursue` leaves it no choice.
+pub one_look_has_one_result :
+    (requests : List Request) (sources : List (Option ℕ)) (track : Track) (waiting : List ℕ) (events : List Event)
+    (trace : Bool × List Line) (a b : State) → Pursued requests sources track waiting events trace a
+    → Pursued requests sources track waiting events trace b → a ≡ b
+one_look_has_one_result requests sources track waiting events trace a b (inl (_, ia)) (inl (_, ib)) = ia ∙ sym ib
+one_look_has_one_result requests sources track waiting events trace a b (inl (none, _)) (inr (some, _, _, _)) =
+  absurd (omega only (none, some))
+one_look_has_one_result requests sources track waiting events trace a b (inr (some, _, _, _)) (inl (none, _)) =
+  absurd (omega only (none, some))
+one_look_has_one_result requests sources track waiting events trace a b (inr (_, ta, la, ia)) (inr (_, tb, lb, ib)) =
+  ia ∙ turns_same requests sources track waiting events trace ta tb la lb ∙ sym ib
+
+-- So if a look takes a message, refuses one or ends the exchange, then a look with more bytes behind the first ones can
+-- only give the same, and leave those. It doesn't matter whether they came in the same read or later.
+pub bytes_behind_change_nothing :
+    (requests : List Request) (sources : List (Option ℕ)) (track : Track) (waiting more : List ℕ) (events : List Event)
+    (trace : Bool × List Line) (after other : State) → after.0.1 ≢ ReadMore
+    → Pursued requests sources track waiting events trace after
+    → Pursued requests sources track (waiting ++ more) events trace other → other ≡ followed_by after more
+bytes_behind_change_nothing requests sources track waiting more events trace after other some short long =
+  one_look_has_one_result requests sources track (waiting ++ more) events trace other (followed_by after more) long
+    (grouping_makes_no_difference requests sources track waiting more events trace after some short)

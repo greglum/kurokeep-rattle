@@ -9,6 +9,8 @@ pub struct Inbox {
     used: usize,
     /// While nothing waits it holds no bytes, so that a large message isn't kept.
     ghost lean: { (used ≡ 0) ⊎ (used < length bytes) },
+    /// It keeps 65,536 used bytes or more only while more than 65,536 wait.
+    ghost tight: { (used < 65536) ⊎ (65536 < length bytes - used) },
 }
 
 impl Model for Inbox {
@@ -57,6 +59,20 @@ pub fn past(bytes: &[u8], count: usize) -> &[u8]
     &bytes[count..]
 }
 
+/// An inbox where the first `used` bytes were used already. What waits is what comes after them, whether or not the
+/// used ones are given back. That is done if they are many and few wait, so that a byte that waits is copied only for
+/// one that was used.
+#[total]
+fn compact(bytes: Vec<u8>, used: usize) -> Inbox
+    requires within { used < length bytes }
+    ensures { result ≡ drop used bytes }
+{
+    if used >= 65536 && bytes.len() - used <= 65536 {
+        return Inbox { bytes: copied(&bytes[used..]), used: 0 };
+    }
+    Inbox { bytes, used }
+}
+
 impl Inbox {
     #[total]
     pub fn new() -> Inbox
@@ -85,17 +101,16 @@ impl Inbox {
         append(&mut self.bytes, more);
     }
 
-    /// Drops the first `count` bytes, or all of them if there are fewer. If nothing is left, the memory is given back.
+    /// Drops the first `count` bytes, or all of them if there are fewer. If nothing is left, the memory is given back,
+    /// and if little is left after much, most of it.
     #[total]
     pub fn take(&mut self, count: usize)
         ensures { self.new ≡ drop count self.old }
     {
-        let left = self.bytes.len() - self.used;
-        if count >= left {
-            self.bytes = Vec::new();
-            self.used = 0;
-        } else {
-            self.used += count;
+        let old = std::mem::replace(self, Inbox::new());
+        let left = old.bytes.len() - old.used;
+        if count < left {
+            *self = compact(old.bytes, old.used + count);
         }
     }
 }

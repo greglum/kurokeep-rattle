@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use pgwire::{ExtendedState, IdleState, Request, SimpleState};
 
 use crate::clock::{is_usable, share, time_left, wait_for};
-use crate::endings::{is_fatal, read_failure, settled, write_failure};
+use crate::endings::{after_message, ended, is_fatal, read_failure, settled, write_failure};
 use crate::inbox::{front, past};
 use crate::trace::line;
 use crate::{
@@ -250,7 +250,9 @@ fn converse(
             Advance::ReadMore => refill(link, deadline, quiet)?,
             // The next message may be here already, and that is no reason to go on for ever.
             Advance::KeepOn => {
-                deadline.left()?;
+                if let Err(failure) = deadline.left() {
+                    return Ok(after_message(quiet.is_some(), failure));
+                }
             }
             Advance::Stopped(end) => return Ok(end),
         }
@@ -295,11 +297,7 @@ impl Connection {
             &mut events,
             &mut self.trace,
         );
-        let broke = match came {
-            Ok(end) => end,
-            Err(failure) => End::Broke(failure),
-        };
-        let end = settled(quiet.is_some(), link.inbox.waiting().len() == 0, broke);
+        let end = settled(quiet.is_some(), link.inbox.waiting().len() == 0, ended(came));
         if !is_fatal(end) {
             self.link = Some(link);
         }
@@ -330,7 +328,12 @@ impl Connection {
     }
 
     /// Takes what comes while no query is running, until nothing came for the time `quiet`, or until the time for a
-    /// whole call is over. A message that has begun is waited for that long too.
+    /// whole call is over.
+    ///
+    /// - If messages keep coming, it ends with `End::TimeUp`, and the connection stays open. Call again for the rest.
+    /// - A message that has begun is waited for until the time is over, and not only for `quiet`. If it isn't all
+    ///   read by then, the connection is closed. So leave time for the longest message.
+    /// - A budget that is just used up does no harm, but the next byte is over it, and closes the connection.
     #[partial]
     #[never_panics]
     #[unconfined]
