@@ -1,0 +1,164 @@
+//! Messages in several records, records with several messages, and what the caller has to give again.
+//!
+//! COMPUTED values, not published ones. A server written in Python made them, which shares nothing with this crate. Its key
+//! schedule and records use the hash functions of Python and an AEAD of its own, and give the values of RFC 8448. Its keys and
+//! signatures are from the Python package cryptography 51.0.1. The keys were made for these tests only.
+
+use super::{at, begun, bytes, heard, is_complete, is_fatal, is_send, judging, quiet, refuses, stays_over, told};
+use crate::*;
+
+/// `count` times the byte c.
+fn cookie(count: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for _ in 0..count {
+        out.push(b'c');
+    }
+    out
+}
+
+fn put(out: &mut Vec<u8>, more: &[u8]) {
+    for &byte in more {
+        out.push(byte);
+    }
+}
+
+/// `message` in records of at most 2^14 bytes, without protection.
+fn records(message: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut rest = message;
+    while rest.len() > 0 {
+        let count = rest.len().min(16384);
+        put(&mut out, &[22, 3, 3, (count / 256 % 256) as u8, (count % 256) as u8]);
+        put(&mut out, &rest[..count]);
+        rest = &rest[count..];
+    }
+    out
+}
+
+/// A HelloRetryRequest that asks only for this cookie: `front` is what comes before the cookie.
+fn request(front: &[u8], count: usize) -> Vec<u8> {
+    let mut out = bytes(front);
+    put(&mut out, &cookie(count));
+    records(&out)
+}
+
+fn key() -> LeafKey {
+    LeafKey::P256(bytes(b"04fca064bdeb06cf8095a1a03f06aabb82b8daf49979810fbaab40bcd45c50d23ed86b1b60c53d0e3c8d0db6cb82b050330d4fc64de59fecec942fd0a6d75dcccb"))
+}
+
+// The request with a cookie of 20000 bytes needs two records, and so does the second ClientHello.
+#[test]
+fn long_cookie() {
+    let input = request(b"02004e540303cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c001301004e2c002b00020304002c4e224e20", 20000);
+    let (now, step, rest) = heard(begun(b"", standard_limits()).0, &input, 1000);
+    let Step::Send(made) = step else { panic!() };
+    assert!(rest.len() == 0 && made.len() == 20188);
+    assert!(sha256::digest(&made).to_vec() == bytes(b"989d58b1b42c2b096ad70f17826735456eb25d2d9b91a081fac4a4193b67a1b1"));
+    let flight = bytes(
+        b"160303005a020000560303a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf00130100002e002b0002030400330024001d0020675dd574ed7789310b3d2e7681f3790b466c773b1521fecf36577958371ea52f170303002651dbedb4e4a4ddae0c4bde1e58abff69b6dadd42ba97d2c90ec12ce5b54975df132e93323eb717030300a7bb2ca79311f5b1ec24c9a3db6d01172a5341fd7f3833a26eb12f37aba7341f312c2476b792c4f80752489230cd3d014b3bf3fc535ad90b36dfa7f066905618d2220bdd83582ce73aca07e653095c7de421fb10257bdba45145bb148adcfbdc9fea9093a0917ee3fbc5739091a3937ac9002480d79e6df5d7cdb8247b50f3e1689fb1db4f0219dabd0f099035cec180948726da2735d6e7b3ee8858952bbd93b57dd2c5080c8c61",
+    );
+    let (now, step, rest) = heard(now, &flight, 1000);
+    let Step::Judge(_) = step else { panic!() };
+    assert!(rest.len() == 0);
+    let (_, step) = judge(now, Verdict::Accepted(key()));
+    assert!(is_complete(&step, b"170303003550014d6f39827c5809c58eda84ec3ac375bcc42a078e34478d135d0668a4ced443a00c2e4b2b44bb2ce83dd1550c045306e9c458d7", Some(b"http/1.1")));
+}
+
+// A cookie of 65409 bytes fits into the request. In the second ClientHello the other extensions have 121 bytes, so all of them
+// would have 2^16: one more than there may be.
+#[test]
+fn cookie_that_does_not_fit() {
+    let input = request(b"0200ffb50303cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c00130100ff8d002b00020304002cff83ff81", 65409);
+    let (now, step, _) = heard(begun(b"", standard_limits()).0, &input, 1000);
+    assert!(is_fatal(&step, Ending::Ours(AlertDescription::InternalError), b"15030300020250"));
+    assert!(stays_over(now, Ending::Ours(AlertDescription::InternalError)));
+}
+
+// Section 4.1.4: the server asked for secp256r1, and then takes x25519.
+#[test]
+fn another_group_after_the_retry() {
+    let (now, step) = told(at(0), &bytes(b"1603030038020000340303cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c00130100000c002b00020304003300020017"));
+    assert!(is_send(&step, b"16030300cd010000c90303000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f0000061301130213030100009a00000013001100000e7365727665722e6578616d706c65002b0003020304000a00060004001d0017003300470045001700410468ec7cf08cd4106e43b14de895426522bd0a45150c027e45c7953434d747e7bae3af39a88ebbee8679bb61e7845c3a89cb9b5a3237c3fdb0b0587dbaf415118d000d001400120403050308070804080508060401050106010010000b000908687474702f312e31"));
+    assert!(refuses(now, b"160303005a020000560303a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf00130100002e002b0002030400330024001d0020675dd574ed7789310b3d2e7681f3790b466c773b1521fecf36577958371ea52f", AlertDescription::IllegalParameter, b"1503030002022f"));
+}
+
+// Section 5.1: a message right before a change of keys has to end its record.
+#[test]
+fn retry_with_more_in_its_record() {
+    assert!(refuses(at(0), b"1603030039020000340303cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c00130100000c002b0002030400330002001702", AlertDescription::UnexpectedMessage, b"1503030002020a"));
+}
+
+// All messages up to Finished come in one record. `judge` goes through what waits after the Certificate, to the end.
+#[test]
+fn judge_goes_on_to_the_end() {
+    let flight = bytes(
+        b"160303005a020000560303a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf00130100002e002b0002030400330024001d0020675dd574ed7789310b3d2e7681f3790b466c773b1521fecf36577958371ea52f17030300bcd884ca07a96dbb3ae25b864343c4150284c5feb40e53ea1677a7064c12117ff433198fa75be50cfc38eec0fe3e80d3f3625fb2ce9d7b9b67a3a58cadece9d1e3550967c9e501510d89038e85085e0880f750f4e90ffd66d12dc19fcc67966a2584c26451061e0146cb319d7deb8f3697448438f4b084c6223a4d0ed8ef188d1a0149c98abadfd811b8a344c3aa552e51aa4e30d34652daf2c96507b0b849cffe5022c639d990ddf03589d9be742e809a6c97dc396daf5ea48bb83b18",
+    );
+    let (now, step) = told(at(0), &flight);
+    let Step::Judge(_) = step else { panic!() };
+    let (now, step) = judge(now, Verdict::Accepted(key()));
+    assert!(is_complete(&step, b"1703030035fbedfcd0cfe91636fe1c69019a33854cb2b5e1ae2254b95a6c159088d3b3b27bf2fa7ec8204ba7947ea8c3cd684ccaab57a3e74c42", Some(b"http/1.1")));
+    let (_, step) = told(now, &[]);
+    let Step::NeedMore = step else { panic!() };
+}
+
+// The same with a signature that is wrong.
+#[test]
+fn judge_goes_on_to_an_alert() {
+    let flight = bytes(
+        b"160303005a020000560303a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf00130100002e002b0002030400330024001d0020675dd574ed7789310b3d2e7681f3790b466c773b1521fecf36577958371ea52f17030300bcd884ca07a96dbb3ae25b864343c4150284c5feb40e53ea1677a7064c12117ff433198fa75be50cfc38eec0fe3e80d3f3625fb2ce9d7b9b67a3a58cadece9d1e3550967c9e501510d89038e85085e0880f750f4e90ffd66d12dc19fcc67966a2584c26451061e0146cb319d7deb8f3697448438f4b084c6223a4d0ed8ef188d1a0149c98abadfd911b8a344c3aa552e51aa4e30d34652daf2c96507b0b849cffe5022c639d990ddf03589d9be23fd307e7d75798a0228fed8b7950f31",
+    );
+    let (now, step) = told(at(0), &flight);
+    let Step::Judge(_) = step else { panic!() };
+    let (now, step) = judge(now, Verdict::Accepted(key()));
+    assert!(is_fatal(&step, Ending::Ours(AlertDescription::DecryptError), b"1703030013eddee912135d5172f7e4be752deb798a43b8fc"));
+    assert!(stays_over(now, Ending::Ours(AlertDescription::DecryptError)));
+}
+
+// Section 4.4.2: extensions of a certificate "MUST correspond to ones from the ClientHello message", and this client sends none
+// that may be there: status_request(5) wasn't offered, and ALPN(16) belongs into EncryptedExtensions.
+#[test]
+fn extensions_of_certificates() {
+    assert!(refuses(at(2), b"170303003eeb4d973cf2a256e9706f997c0b7d8ea60df542d8e84015bb3b386acf37654257616bae3e35bbff3c116e859f96c46d0b68d5d65748fb1ddd5bf864cdf64f", AlertDescription::UnsupportedExtension, b"1703030013ed83e9c7a3dfc482bd53174d08957bf4d9fb14"));
+    assert!(refuses(at(2), b"1703030044eb4d973af2a256e7706f997c0b7d8ea60df542d8e84015bb3b386ac6376041261704ae304dabff346510e2f7e2a622f0485a8ed58530b3ad47f72db3982e7f389ed1ede9", AlertDescription::IllegalParameter, b"1703030013edc2e93cbc17f3a649effb3638b1edf9a9341c"));
+    assert!(refuses(at(2), b"1703030038eb4d9736f2a256d3706f997c0b7d8ea60df542d8e84015bb3b386ac5376542526068da4822bbff29e927e12f9e433f1cb1feeee0cd0dfeac", AlertDescription::DecodeError, b"1703030013eddfe9512bc004f84ed29568b7414338bd832f"));
+}
+
+// While a verdict is due nothing is taken, however often it is given, and nothing is kept.
+#[test]
+fn nothing_is_taken_while_judging() {
+    let mut now = judging();
+    let input = cookie(5000);
+    for _ in 0..3 {
+        let (next, step, taken) = receive(now, &input);
+        let Step::NeedVerdict = step else { panic!() };
+        assert!(taken == 0 && next.inbox.waiting().len() == 0 && next.pending.waiting().len() == 0);
+        now = next;
+    }
+    let Stage::Judging(_, _) = &now.stage else { panic!() };
+}
+
+// 82181 bytes may wait. After `NeedMore` there is room for 65536 more, also after the longest record without its last byte.
+#[test]
+fn long_input() {
+    let mut record = bytes(b"1703034100");
+    put(&mut record, &cookie(16639));
+    let (now, step) = told(at(5), &record);
+    let Step::NeedMore = step else { panic!() };
+    let (_, step, taken) = receive(now, &cookie(70000));
+    assert!(taken == 65537);
+    let Step::Fatal(Ending::Ours(AlertDescription::BadRecordMac), _) = step else { panic!() };
+    let (_, step, taken) = receive(at(5), &cookie(90000));
+    assert!(taken == 82181);
+    let Step::Fatal(Ending::Ours(AlertDescription::UnexpectedMessage), _) = step else { panic!() };
+}
+
+// After the handshake, and once the connection is over, there is no transcript.
+#[test]
+fn nothing_is_kept() {
+    assert!(at(4).log.len() > 0);
+    let now = at(5);
+    assert!(now.log.len() == 0 && now.inbox.waiting().len() == 0 && now.pending.waiting().len() == 0);
+    let (now, _) = close(at(4));
+    assert!(now.log.len() == 0);
+}

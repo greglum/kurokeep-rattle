@@ -1,0 +1,73 @@
+//! How many records may carry one handshake message.
+//!
+//! COMPUTED values, not published ones. A server written in Python made them, which shares nothing with this crate. Its key
+//! schedule and records use the hash functions of Python and an AEAD of its own, and give the values of RFC 8448. Its keys and
+//! signatures are from the Python package cryptography 51.0.1. The keys were made for these tests only.
+
+use super::{at, begun, bytes, quiet, refuses};
+use crate::*;
+
+fn with(now: Client, fragments: u32) -> Client {
+    let mut now = now;
+    now.limits = Limits { fragments, ..now.limits };
+    now
+}
+
+/// The ServerHello of the good handshake, with one byte in each record.
+fn single_bytes() -> Vec<u8> {
+    let mut out = Vec::new();
+    for byte in bytes(
+        b"020000560303a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf00130100002e002b0002030400330024001d0020675dd574ed7789310b3d2e7681f3790b466c773b1521fecf36577958371ea52f",
+    ) {
+        for part in [22, 3, 3, 0, 1, byte] {
+            out.push(part);
+        }
+    }
+    out
+}
+
+fn is_refused(now: Client, input: &[u8]) -> bool {
+    let mut now = now;
+    let (next, step, _) = receive(now, input);
+    now = next;
+    let Step::Fatal(Ending::Ours(AlertDescription::UnexpectedMessage), _) = step else { return false };
+    let Stage::Ended(_) = &now.stage else { return false };
+    true
+}
+
+// The ServerHello has 90 bytes, so it comes in 90 records.
+#[test]
+fn records_of_one_message() {
+    let limits = Limits { fragments: 90, ..standard_limits() };
+    let now = quiet(begun(b"", limits).0, &single_bytes());
+    let Stage::Settings(_) = &now.stage else { panic!() };
+    let limits = Limits { fragments: 89, ..standard_limits() };
+    assert!(is_refused(begun(b"", limits).0, &single_bytes()));
+}
+
+// The standard limit is 256. This ServerHello says that it has 2^16 bytes, so 257 records with few bytes don't end it.
+#[test]
+fn standard_limit() {
+    assert!(standard_limits().fragments == 256);
+    let mut input = bytes(b"16030300050201000000");
+    for _ in 0..255 {
+        for byte in [22, 3, 3, 0, 1, 0] {
+            input.push(byte);
+        }
+    }
+    let now = quiet(at(0), &input);
+    assert!(refuses(now, b"160303000100", AlertDescription::UnexpectedMessage, b"1503030002020a"));
+}
+
+// Two tickets. The third record ends the first ticket and begins the second one, so it counts for both.
+#[test]
+fn record_with_the_end_and_the_beginning() {
+    quiet(with(at(5), 3), &bytes(b"1703030015d51cb62a448fbd8f458087b948a7fbb8c484fac68c1703030015080f8aa3442d599e95ea1ee448fd1fca5313820e1b170303001efeb8cbdeee67674a718962648d05e15311fcc842fc9db9ea7f2fc7d718c31703030015b2675fb64eadf4feecd9d5cd801b631a1c70a5eee9170303001c303b75c1530bf402abfb04b5dd28a843067b34207a9ecad769cc6cfe"));
+    assert!(refuses(with(at(5), 3), b"1703030015d51cb62a448fbd8f458087b948a7fbb8c484fac68c1703030015080f8aa3442d599e95ea1ee448fd1fca5313820e1b170303001efeb8cbdeee67674a718962648d05e15311fcc842fc9db9ea7f2fc7d718c31703030015b2675fb64eadf4feecd9d5cd801b631a1c70a5eee91703030015303b75c145131121d1429efb5190f1bcc9ef19f57f1703030018f389ccd7b155a1cdb06a0421426a63badedd01505ae7d05d", AlertDescription::UnexpectedMessage, b"1703030013a7af9404d83dc6d2064e4313dd0c65fcf0fc4f"));
+}
+
+// 0 allows no message at all.
+#[test]
+fn no_records() {
+    assert!(is_refused(begun(b"", Limits { fragments: 0, ..standard_limits() }).0, &single_bytes()));
+}

@@ -7,10 +7,10 @@ from RattleGenerated.Prelude use
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 from Rattle.handshake.specs.Late use key_update_message, updated
 from Rattle.handshake.specs.Lemmas.Walk use Use
-from Rattle.handshake.specs.Lemmas.Writing use Item, Orderly, Written, put, used_with, write_all
+from Rattle.handshake.specs.Lemmas.Writing use Item, Orderly, Progress, Written, change_if, is_finished, put, used_with, write_all
 from Rattle.handshake.specs.Machine use alert_record, or_nothing
 from Rattle.handshake.specs.Outgoing use content_with, is_worn, more_pieces, one_piece, pieces
-from Rattle.handshake.specs.Wire use keyed, plain_flight, rotated, sealed, stepped
+from Rattle.handshake.specs.Wire use change_record, keyed, plain_flight, rotated, sealed, stepped, with_change
 from Rattle.handshake.types use Half
 from Rattle.tls13.specs.Alerts use alert_of
 from Rattle.tls13.specs.Messages use message_of
@@ -28,42 +28,86 @@ regroup (x ∷ a) b c = ap (λ l. x ∷ l) (regroup a b c)
 -- ---- One more item
 
 -- There is an orderly list with these bytes, and it leaves the direction like this.
-abbrev pub Book : Half → (sent : List ℕ) → (finished : Bool) → Type 0
-Book write sent finished =
+abbrev pub Book : (compatible : Bool) → Half → (sent : List ℕ) → Progress → (due : Bool) → Type 0
+Book compatible write sent progress due =
   (items : List Item) × (epoch : ℕ) × (uses : List Use) × (write_all items ≡ Some (write, sent, epoch, uses))
-    × Orderly finished items
+    × Orderly compatible progress due items
 
 one_more : (items : List Item) (old next : Written) (item : Item) → write_all items ≡ Some old → put old item ≡ Some next
     → write_all (item ∷ items) ≡ Some next
 one_more items old next item is e = ap (λ found. then found (λ it. put it item)) is ∙ e
 
-pub book-hello : (version : ℕ) (message sent more : List ℕ) → plain_flight (length message) version message ≡ Some more
-    → Book Half.Plain sent false → Book Half.Plain (sent ++ more) false
-book-hello version message sent more made (items, epoch, uses, is, orderly) =
-    (Item.Hello version message ∷ items, epoch, uses,
-      one_more items (Half.Plain, sent, epoch, uses) (Half.Plain, sent ++ more, epoch, uses) (Item.Hello version message) is
-        (ap (λ found. then found (λ more. Some (Half.Plain, sent ++ more, epoch, uses))) made),
-      Orderly.a_hello version message items orderly)
-
-pub book-keys : (secret : Secret) (sent : List ℕ) → Book Half.Plain sent false → Book (keyed secret) sent false
-book-keys secret sent (items, epoch, uses, is, orderly) =
-    (Item.First secret ∷ items, suc epoch, uses,
-      one_more items (Half.Plain, sent, epoch, uses) (keyed secret, sent, suc epoch, uses) (Item.First secret) is refl,
-      Orderly.the_keys secret items orderly)
-
-book-data : (write : Half) (content sent more : List ℕ) → sealed write ContentType.ApplicationData content ≡ Some more
-    → Book write sent true → Book (stepped write) (sent ++ more) true
-book-data write content sent more made (items, epoch, uses, is, orderly) =
-    (Item.Data content ∷ items, epoch, used_with write epoch uses,
-      one_more items (write, sent, epoch, uses) (stepped write, sent ++ more, epoch, used_with write epoch uses)
-        (Item.Data content) is
-        (ap (λ found. then found (λ more. Some (stepped write, sent ++ more, epoch, used_with write epoch uses))) made),
-      Orderly.some_data content items orderly)
-
 abbrev pub HasKeys : Half → Type 0
 HasKeys Half.Plain = ⊥
 HasKeys Half.Shut = ⊥
 HasKeys (Half.Keyed _ _ _) = ⊤
+
+abbrev NotShut : Half → Type 0
+NotShut Half.Plain = ⊤
+NotShut Half.Shut = ⊥
+NotShut (Half.Keyed _ _ _) = ⊤
+
+change-is : (items : List Item) (write : Half) (sent : List ℕ) (epoch : ℕ) (uses : List Use) → NotShut write
+    → write_all items ≡ Some (write, sent, epoch, uses)
+    → write_all (Item.Change ∷ items) ≡ Some (write, sent ++ change_record, epoch, uses)
+change-is items Half.Plain sent epoch uses _ is =
+    one_more items (Half.Plain, sent, epoch, uses) (Half.Plain, sent ++ change_record, epoch, uses) Item.Change is refl
+change-is items Half.Shut sent epoch uses none is = absurd none
+change-is items (Half.Keyed old keys sequence) sent epoch uses _ is =
+    one_more items (Half.Keyed old keys sequence, sent, epoch, uses)
+      (Half.Keyed old keys sequence, sent ++ change_record, epoch, uses) Item.Change is refl
+
+-- If a change_cipher_spec is due, it goes out before these bytes.
+abbrev Changed : (due : Bool) → List Item → Half → (sent more : List ℕ) (epoch : ℕ) (uses : List Use) → Type 0
+Changed due items write sent more epoch uses =
+  (first : List ℕ) × (write_all (change_if due items) ≡ Some (write, first, epoch, uses))
+    × (first ++ more ≡ sent ++ with_change due more)
+
+changing : (due : Bool) (items : List Item) (write : Half) (sent more : List ℕ) (epoch : ℕ) (uses : List Use) → NotShut write
+    → write_all items ≡ Some (write, sent, epoch, uses) → Changed due items write sent more epoch uses
+changing true items write sent more epoch uses may is =
+    (sent ++ change_record, change-is items write sent epoch uses may is, regroup sent change_record more)
+changing false items write sent more epoch uses may is = (sent, is, refl)
+
+hello-is : (items : List Item) (version : ℕ) (message sent more : List ℕ) (epoch : ℕ) (uses : List Use)
+    → plain_flight (length message) version message ≡ Some more → write_all items ≡ Some (Half.Plain, sent, epoch, uses)
+    → write_all (Item.Hello version message ∷ items) ≡ Some (Half.Plain, sent ++ more, epoch, uses)
+hello-is items version message sent more epoch uses made is =
+    one_more items (Half.Plain, sent, epoch, uses) (Half.Plain, sent ++ more, epoch, uses) (Item.Hello version message) is
+      (ap (λ found. then found (λ more. Some (Half.Plain, sent ++ more, epoch, uses))) made)
+
+pub book-first : (compatible : Bool) (message more : List ℕ) → plain_flight (length message) 0x0301 message ≡ Some more
+    → Book compatible Half.Plain more Progress.First compatible
+book-first compatible message more made =
+    (Item.Hello 0x0301 message ∷ [], 0, [], hello-is [] 0x0301 message [] more 0 [] made refl,
+      Orderly.the_hello message compatible [] Orderly.nothing_yet)
+
+pub book-second : (compatible due : Bool) (message sent more : List ℕ)
+    → plain_flight (length message) 0x0303 message ≡ Some more → Book compatible Half.Plain sent Progress.First due
+    → Book compatible Half.Plain (sent ++ with_change due more) Progress.Second false
+book-second compatible due message sent more made (items, epoch, uses, is, orderly) =
+    let (first, changed, same) = changing due items Half.Plain sent more epoch uses _ is in
+    (Item.Hello 0x0303 message ∷ change_if due items, epoch, uses,
+      hello-is (change_if due items) 0x0303 message first more epoch uses made changed
+        ∙ ap (λ s. Some (Half.Plain, s, epoch, uses)) same,
+      Orderly.the_second message due items orderly)
+
+pub book-keys : (compatible : Bool) (progress : Progress) (due : Bool) (secret : Secret) (sent : List ℕ)
+    → is_finished progress ≡ false → Book compatible Half.Plain sent progress due → Book compatible (keyed secret) sent progress due
+book-keys compatible progress due secret sent early (items, epoch, uses, is, orderly) =
+    (Item.First secret ∷ items, suc epoch, uses,
+      one_more items (Half.Plain, sent, epoch, uses) (keyed secret, sent, suc epoch, uses) (Item.First secret) is refl,
+      Orderly.the_keys secret progress due items early orderly)
+
+book-data : (compatible due : Bool) (write : Half) (content sent more : List ℕ)
+    → sealed write ContentType.ApplicationData content ≡ Some more
+    → Book compatible write sent Progress.Done due → Book compatible (stepped write) (sent ++ more) Progress.Done due
+book-data compatible due write content sent more made (items, epoch, uses, is, orderly) =
+    (Item.Data content ∷ items, epoch, used_with write epoch uses,
+      one_more items (write, sent, epoch, uses) (stepped write, sent ++ more, epoch, used_with write epoch uses)
+        (Item.Data content) is
+        (ap (λ found. then found (λ more. Some (stepped write, sent ++ more, epoch, used_with write epoch uses))) made),
+      Orderly.some_data content due items orderly)
 
 last-is : (items : List Item) (write : Half) (message sent more : List ℕ) (secret : Secret) (epoch : ℕ) (uses : List Use)
     → HasKeys write → sealed write ContentType.Handshake message ≡ Some more
@@ -77,46 +121,57 @@ last-is items (Half.Keyed old keys sequence) message sent more secret epoch uses
       (ap (λ found. then found (λ more.
         Some (keyed secret, sent ++ more, suc epoch, (epoch, sequence, usage_limit keys) ∷ uses))) made)
 
-pub book-finished : (write : Half) (body sent more : List ℕ) (secret : Secret) → HasKeys write
-    → sealed write ContentType.Handshake (message_of 20 body) ≡ Some more → Book write sent false
-    → Book (keyed secret) (sent ++ more) true
-book-finished write body sent more secret has made (items, epoch, uses, is, orderly) =
-    (Item.Last (message_of 20 body) secret ∷ items, suc epoch, used_with write epoch uses,
-      last-is items write (message_of 20 body) sent more secret epoch uses has made is,
-      Orderly.the_finished body secret items orderly)
+has-open : (write : Half) → HasKeys write → NotShut write
+has-open Half.Plain none = absurd none
+has-open Half.Shut none = absurd none
+has-open (Half.Keyed _ _ _) _ = _
 
-book-last : (write : Half) (message sent more : List ℕ) (secret : Secret) → HasKeys write
-    → sealed write ContentType.Handshake message ≡ Some more → Book write sent true → Book (keyed secret) (sent ++ more) true
-book-last write message sent more secret has made (items, epoch, uses, is, orderly) =
-    (Item.Last message secret ∷ items, suc epoch, used_with write epoch uses,
-      last-is items write message sent more secret epoch uses has made is, Orderly.an_update message secret items orderly)
+pub book-finished : (compatible : Bool) (progress : Progress) (due : Bool) (write : Half) (body sent more : List ℕ)
+    (secret : Secret) → is_finished progress ≡ false → HasKeys write
+    → sealed write ContentType.Handshake (message_of 20 body) ≡ Some more → Book compatible write sent progress due
+    → Book compatible (keyed secret) (sent ++ with_change due more) Progress.Done false
+book-finished compatible progress due write body sent more secret early has made (items, epoch, uses, is, orderly) =
+    let (first, changed, same) = changing due items write sent more epoch uses (has-open write has) is in
+    (Item.Last (message_of 20 body) secret ∷ change_if due items, suc epoch, used_with write epoch uses,
+      last-is (change_if due items) write (message_of 20 body) first more secret epoch uses has made changed
+        ∙ ap (λ s. Some (keyed secret, s, suc epoch, used_with write epoch uses)) same,
+      Orderly.the_finished body secret progress due items early orderly)
 
-pub book-stop : (write : Half) (sent : List ℕ) (finished : Bool) → Book write sent finished → Book Half.Shut sent finished
-book-stop write sent finished (items, epoch, uses, is, orderly) =
+book-last : (compatible due : Bool) (write : Half) (ask : Bool) (sent more : List ℕ) (secret : Secret) → HasKeys write
+    → sealed write ContentType.Handshake (key_update_message ask) ≡ Some more → Book compatible write sent Progress.Done due
+    → Book compatible (keyed secret) (sent ++ more) Progress.Done due
+book-last compatible due write ask sent more secret has made (items, epoch, uses, is, orderly) =
+    (Item.Last (key_update_message ask) secret ∷ items, suc epoch, used_with write epoch uses,
+      last-is items write (key_update_message ask) sent more secret epoch uses has made is,
+      Orderly.an_update ask secret due items orderly)
+
+pub book-stop : (compatible : Bool) (progress : Progress) (due : Bool) (write : Half) (sent : List ℕ)
+    → Book compatible write sent progress due → Book compatible Half.Shut sent progress due
+book-stop compatible progress due write sent (items, epoch, uses, is, orderly) =
     (Item.Stop ∷ items, epoch, uses,
       one_more items (write, sent, epoch, uses) (Half.Shut, sent, epoch, uses) Item.Stop is refl,
-      Orderly.a_stop finished items orderly)
+      Orderly.a_stop progress due items orderly)
 
-pub same-bytes : (write : Half) (sent other : List ℕ) (finished : Bool) → sent ≡ other → Book write sent finished
-    → Book write other finished
-same-bytes write sent other finished same book = subst (λ s. Book write s finished) same book
+same-bytes : (compatible : Bool) (progress : Progress) (due : Bool) (write : Half) (sent other : List ℕ) → sent ≡ other
+    → Book compatible write sent progress due → Book compatible write other progress due
+same-bytes compatible progress due write sent other same book = subst (λ s. Book compatible write s progress due) same book
 
 -- The alert goes out, or, if there is no number for it, nothing does.
-pub book-alert : (write : Half) (alert : AlertDescription) (sent : List ℕ) (finished : Bool) → Book write sent finished
-    → Book Half.Shut (sent ++ alert_record write alert) finished
-book-alert write alert sent finished (items, epoch, uses, is, orderly) = go (sealed write ContentType.Alert (alert_of alert)) refl
+pub book-alert : (compatible : Bool) (progress : Progress) (due : Bool) (write : Half) (alert : AlertDescription) (sent : List ℕ)
+    → Book compatible write sent progress due → Book compatible Half.Shut (sent ++ alert_record write alert) progress due
+book-alert compatible progress due write alert sent (items, epoch, uses, is, orderly) = go (sealed write ContentType.Alert (alert_of alert)) refl
   where
     go : (found : Option (List ℕ)) → sealed write ContentType.Alert (alert_of alert) ≡ found
-        → Book Half.Shut (sent ++ or_nothing found) finished
+        → Book compatible Half.Shut (sent ++ or_nothing found) progress due
     go None made =
-      same-bytes Half.Shut sent (sent ++ []) finished (sym (append-nil sent))
-        (book-stop write sent finished (items, epoch, uses, is, orderly))
+      same-bytes compatible progress due Half.Shut sent (sent ++ []) (sym (append-nil sent))
+        (book-stop compatible progress due write sent (items, epoch, uses, is, orderly))
     go (Some more) made =
       (Item.Alert alert ∷ items, epoch, used_with write epoch uses,
         one_more items (write, sent, epoch, uses) (Half.Shut, sent ++ more, epoch, used_with write epoch uses)
           (Item.Alert alert) is
           (ap (λ found. then found (λ more. Some (Half.Shut, sent ++ more, epoch, used_with write epoch uses))) made),
-        Orderly.an_alert finished alert items orderly)
+        Orderly.an_alert progress due alert items orderly)
 
 -- ---- KeyUpdate and application data
 
@@ -130,90 +185,90 @@ rotated-is Half.Plain next is = absurd (cc only is)
 rotated-is Half.Shut next is = absurd (cc only is)
 rotated-is (Half.Keyed secret _ _) next is = (expanded secret traffic_upd [], cc only is)
 
-pub book-update : (write next : Half) (ask : Bool) (sent more : List ℕ) → updated write ask ≡ Some (next, more)
-    → Book write sent true → Book next (sent ++ more) true
-book-update write next ask sent more is book =
+pub book-update : (compatible due : Bool) (write next : Half) (ask : Bool) (sent more : List ℕ) → updated write ask ≡ Some (next, more)
+    → Book compatible write sent Progress.Done due → Book compatible next (sent ++ more) Progress.Done due
+book-update compatible due write next ask sent more is book =
     go (sealed write ContentType.Handshake (key_update_message ask)) (rotated write) refl refl is
   where
     go : (made : Option (List ℕ)) (new : Option Half) → sealed write ContentType.Handshake (key_update_message ask) ≡ made
         → rotated write ≡ new → then {B = Half × List ℕ} made (λ bytes. then new (λ next. Some (next, bytes))) ≡ Some (next, more)
-        → Book next (sent ++ more) true
+        → Book compatible next (sent ++ more) Progress.Done due
     go None new made turned e = absurd (cc only e)
     go (Some bytes) None made turned e = absurd (cc only e)
     go (Some bytes) (Some half) made turned e =
       let (secret, same) = rotated-is write half turned in
       let first : keyed secret ≡ next = sym same ∙ (cc only e) in
       let second : bytes ≡ more = cc only e in
-      subst (λ h. Book h (sent ++ more) true) first
-        (book-last write (key_update_message ask) sent more secret (rotated-has write half turned) (made ∙ ap Some second) book)
+      subst (λ h. Book compatible h (sent ++ more) Progress.Done due) first
+        (book-last compatible due write ask sent more secret (rotated-has write half turned) (made ∙ ap Some second) book)
 
-content-book : (write next : Half) (piece sent more : List ℕ) → content_with write piece ≡ Some (next, more)
-    → Book write sent true → Book next (sent ++ more) true
-content-book write next piece sent more is book = go (sealed write ContentType.ApplicationData piece) refl is
+content-book : (compatible due : Bool) (write next : Half) (piece sent more : List ℕ) → content_with write piece ≡ Some (next, more)
+    → Book compatible write sent Progress.Done due → Book compatible next (sent ++ more) Progress.Done due
+content-book compatible due write next piece sent more is book = go (sealed write ContentType.ApplicationData piece) refl is
   where
     go : (made : Option (List ℕ)) → sealed write ContentType.ApplicationData piece ≡ made
-        → then {B = Half × List ℕ} made (λ bytes. Some (stepped write, bytes)) ≡ Some (next, more) → Book next (sent ++ more) true
+        → then {B = Half × List ℕ} made (λ bytes. Some (stepped write, bytes)) ≡ Some (next, more) → Book compatible next (sent ++ more) Progress.Done due
     go None made e = absurd (cc only e)
     go (Some bytes) made e =
       let first : stepped write ≡ next = cc only e in
       let second : bytes ≡ more = cc only e in
-      subst (λ h. Book h (sent ++ more) true) first
-        (book-data write piece sent more (made ∙ ap Some second) book)
+      subst (λ h. Book compatible h (sent ++ more) Progress.Done due) first
+        (book-data compatible due write piece sent more (made ∙ ap Some second) book)
 
-piece-book : (write next : Half) (piece sent more : List ℕ) → one_piece write piece ≡ Some (next, more)
-    → Book write sent true → Book next (sent ++ more) true
+piece-book : (compatible due : Bool) (write next : Half) (piece sent more : List ℕ) → one_piece write piece ≡ Some (next, more)
+    → Book compatible write sent Progress.Done due → Book compatible next (sent ++ more) Progress.Done due
 unfolding one_piece
-piece-book write next piece sent more is book = go (is_worn write) (updated write false) refl is
+piece-book compatible due write next piece sent more is book = go (is_worn write) (updated write false) refl is
   where
     go : (worn : Bool) (new : Option (Half × List ℕ)) → updated write false ≡ new
         → cond worn (then new (λ it. then (content_with it.0 piece) (λ then_it. Some (then_it.0, it.1 ++ then_it.1))))
             (content_with write piece) ≡ Some (next, more)
-        → Book next (sent ++ more) true
-    go false new made e = content-book write next piece sent more e book
+        → Book compatible next (sent ++ more) Progress.Done due
+    go false new made e = content-book compatible due write next piece sent more e book
     go true None made e = absurd (cc only e)
     go true (Some (half, first)) made e = second (content_with half piece) refl e
       where
         second : (found : Option (Half × List ℕ)) → content_with half piece ≡ found
-            → then {B = Half × List ℕ} found (λ then_it. Some (then_it.0, first ++ then_it.1)) ≡ Some (next, more) → Book next (sent ++ more) true
+            → then {B = Half × List ℕ} found (λ then_it. Some (then_it.0, first ++ then_it.1)) ≡ Some (next, more) → Book compatible next (sent ++ more) Progress.Done due
         second None is_made e = absurd (cc only e)
         second (Some (last, rest)) is_made e =
           let one : last ≡ next = cc only e in
           let two : first ++ rest ≡ more = cc only e in
-          subst (λ h. Book h (sent ++ more) true) one
-            (same-bytes last ((sent ++ first) ++ rest) (sent ++ more) true
+          subst (λ h. Book compatible h (sent ++ more) Progress.Done due) one
+            (same-bytes compatible Progress.Done due last ((sent ++ first) ++ rest) (sent ++ more)
               (regroup sent first rest ∙ ap (λ l. sent ++ l) two)
-              (content-book half last piece (sent ++ first) rest is_made (book-update write half false sent first made book)))
+              (content-book compatible due half last piece (sent ++ first) rest is_made (book-update compatible due write half false sent first made book)))
 
-pub book-pieces : (fuel : ℕ) (write next : Half) (content sent more : List ℕ) → pieces fuel write content ≡ Some (next, more)
-    → Book write sent true → Book next (sent ++ more) true
-book-pieces zero write next content sent more is book =
+pub book-pieces : (compatible due : Bool) (fuel : ℕ) (write next : Half) (content sent more : List ℕ) → pieces fuel write content ≡ Some (next, more)
+    → Book compatible write sent Progress.Done due → Book compatible next (sent ++ more) Progress.Done due
+book-pieces compatible due zero write next content sent more is book =
     let one : write ≡ next = cc only is in
     let two : [] ≡ more = cc only is in
-    subst (λ h. Book h (sent ++ more) true) one
-      (same-bytes write sent (sent ++ more) true (sym (append-nil sent) ∙ ap (λ l. sent ++ l) two) book)
-book-pieces (suc fuel) write next [] sent more is book =
+    subst (λ h. Book compatible h (sent ++ more) Progress.Done due) one
+      (same-bytes compatible Progress.Done due write sent (sent ++ more) (sym (append-nil sent) ∙ ap (λ l. sent ++ l) two) book)
+book-pieces compatible due (suc fuel) write next [] sent more is book =
     let one : write ≡ next = cc only is in
     let two : [] ≡ more = cc only is in
-    subst (λ h. Book h (sent ++ more) true) one
-      (same-bytes write sent (sent ++ more) true (sym (append-nil sent) ∙ ap (λ l. sent ++ l) two) book)
-book-pieces (suc fuel) write next (x ∷ xs) sent more is book =
-    go (one_piece write (take 16384 (x ∷ xs))) refl (λ half. book-pieces fuel half) is
+    subst (λ h. Book compatible h (sent ++ more) Progress.Done due) one
+      (same-bytes compatible Progress.Done due write sent (sent ++ more) (sym (append-nil sent) ∙ ap (λ l. sent ++ l) two) book)
+book-pieces compatible due (suc fuel) write next (x ∷ xs) sent more is book =
+    go (one_piece write (take 16384 (x ∷ xs))) refl (λ half. book-pieces compatible due fuel half) is
   where
     go : (one : Option (Half × List ℕ)) → one_piece write (take 16384 (x ∷ xs)) ≡ one
         → ((half next : Half) (content sent more : List ℕ) → pieces fuel half content ≡ Some (next, more)
-            → Book half sent true → Book next (sent ++ more) true)
-        → more_pieces (λ half. pieces fuel half (drop 16384 (x ∷ xs))) one ≡ Some (next, more) → Book next (sent ++ more) true
+            → Book compatible half sent Progress.Done due → Book compatible next (sent ++ more) Progress.Done due)
+        → more_pieces (λ half. pieces fuel half (drop 16384 (x ∷ xs))) one ≡ Some (next, more) → Book compatible next (sent ++ more) Progress.Done due
     go None made rest_book e = absurd (cc only e)
     go (Some (half, first)) made rest_book e = second (pieces fuel half (drop 16384 (x ∷ xs))) refl e
       where
         second : (found : Option (Half × List ℕ)) → pieces fuel half (drop 16384 (x ∷ xs)) ≡ found
-            → then {B = Half × List ℕ} found (λ rest. Some (rest.0, first ++ rest.1)) ≡ Some (next, more) → Book next (sent ++ more) true
+            → then {B = Half × List ℕ} found (λ rest. Some (rest.0, first ++ rest.1)) ≡ Some (next, more) → Book compatible next (sent ++ more) Progress.Done due
         second None is_made e = absurd (cc only e)
         second (Some (last, rest)) is_made e =
           let one : last ≡ next = cc only e in
           let two : first ++ rest ≡ more = cc only e in
-          subst (λ h. Book h (sent ++ more) true) one
-            (same-bytes last ((sent ++ first) ++ rest) (sent ++ more) true
+          subst (λ h. Book compatible h (sent ++ more) Progress.Done due) one
+            (same-bytes compatible Progress.Done due last ((sent ++ first) ++ rest) (sent ++ more)
               (regroup sent first rest ∙ ap (λ l. sent ++ l) two)
               (rest_book half last (drop 16384 (x ∷ xs)) (sent ++ first) rest is_made
-                (piece-book write half (take 16384 (x ∷ xs)) sent first made book)))
+                (piece-book compatible due write half (take 16384 (x ∷ xs)) sent first made book)))

@@ -5,19 +5,19 @@
 //! for in the message, each with its number and lengths. The whole messages are from an independent Python program that
 //! writes the structures of RFC 8446.
 
-use super::{bytes, has_part};
+use super::{bytes, has_part, http, our_offers, our_offers_after};
 use crate::*;
 
 /// The message for these fields and an x25519 key.
 fn made(random: &[u8], session_id: &[u8], name: &[u8], key: &[u8]) -> Vec<u8> {
     let (random, session_id, key) = (bytes(random), bytes(session_id), bytes(key));
     let share = KeyShare::X25519(*key[..].as_array().unwrap());
-    client_hello(&ClientFields { random: random[..].as_array().unwrap(), session_id: &session_id, name, share }).unwrap()
+    client_hello(&ClientFields { random: random[..].as_array().unwrap(), session_id: &session_id, name: Some(name), protocols: &http(), share }).unwrap()
 }
 
 /// Fields that are made up.
-fn fields<'a>(session_id: &'a [u8], name: &'a [u8], share: KeyShare) -> ClientFields<'a> {
-    ClientFields { random: &[1; 32], session_id, name, share }
+fn fields<'a>(session_id: &'a [u8], name: &'a [u8], protocols: &'a [Vec<u8>], share: KeyShare) -> ClientFields<'a> {
+    ClientFields { random: &[1; 32], session_id, name: Some(name), protocols, share }
 }
 
 const X25519: KeyShare = KeyShare::X25519([3; 32]);
@@ -85,30 +85,30 @@ fn whole_with_secp256r1() {
     let random = bytes(b"cb34ecb1e78163ba1c38c6dacb196a6dffa21a8d9912ec18a2ef6283024dece7");
     let key = bytes(&super::hellos::SHARE_P256[16..]);
     let share = KeyShare::Secp256r1(*key[..].as_array().unwrap());
-    let fields = ClientFields { random: random[..].as_array().unwrap(), session_id: &[], name: b"server", share };
+    let fields = ClientFields { random: random[..].as_array().unwrap(), session_id: &[], name: Some(b"server"), protocols: &http(), share };
     assert!(client_hello(&fields).unwrap() == bytes(b"010000c10303cb34ecb1e78163ba1c38c6dacb196a6dffa21a8d9912ec18a2ef6283024dece7000006130113021303010000920000000b0009000006736572766572002b0003020304000a00060004001d00170033004700450017004104583e054b7a66672ae020ad9d2686fcc85b5ad41a134a0f03ee72b893052bd85b4c8de6776f5b04ac07d83540eab3e3d9c547bc6528c4317d294686093a6cad7d000d001400120403050308070804080508060401050106010010000b000908687474702f312e31"));
 }
 
 // The numbers and the groups that go with the message. x25519 is 0x001D and secp256r1 is 0x0017 (section 4.2.7).
 #[test]
 fn offers() {
-    assert!(client_offers() == [0, 43, 10, 51, 13, 16]);
+    assert!(our_offers() == [0, 43, 10, 51, 13, 16].to_vec());
     assert!(client_groups() == [Group::X25519, Group::Secp256r1]);
-    let hello = client_hello(&fields(&[], b"server", X25519)).unwrap();
+    let hello = client_hello(&fields(&[], b"server", &http(), X25519)).unwrap();
     assert!(has_part(&hello, b"000a00060004001d0017"));
     let mut retry = RetryRequest { suite: Suite::Aes128GcmSha256, group: Some(Group::Secp256r1), cookie: None };
-    assert!(offers_after_retry(&retry) == [0, 43, 10, 51, 13, 16].to_vec());
+    assert!(our_offers_after(&retry) == [0, 43, 10, 51, 13, 16].to_vec());
     retry.cookie = Some(&[1]);
-    assert!(offers_after_retry(&retry) == [0, 43, 10, 51, 13, 16, 44].to_vec());
+    assert!(our_offers_after(&retry) == [0, 43, 10, 51, 13, 16, 44].to_vec());
 }
 
 #[test]
 fn limits() {
-    assert!(client_hello(&fields(&[2; 32], &[97; 255], X25519)).is_some());
-    assert!(client_hello(&fields(&[2; 32], &[97; 255], SECP256R1)).is_some());
-    assert!(client_hello(&fields(&[2; 33], &[97; 255], X25519)).is_none());
-    assert!(client_hello(&fields(&[], &[97; 256], X25519)).is_none());
-    assert!(client_hello(&fields(&[], &[], X25519)).is_none());
+    assert!(client_hello(&fields(&[2; 32], &[97; 255], &http(), X25519)).is_some());
+    assert!(client_hello(&fields(&[2; 32], &[97; 255], &http(), SECP256R1)).is_some());
+    assert!(client_hello(&fields(&[2; 33], &[97; 255], &http(), X25519)).is_none());
+    assert!(client_hello(&fields(&[], &[97; 256], &http(), X25519)).is_none());
+    assert!(client_hello(&fields(&[], &[], &http(), X25519)).is_none());
 }
 
 fn retry<'a>(group: Option<Group>, cookie: Option<&'a [u8]>) -> RetryRequest<'a> {
@@ -118,7 +118,8 @@ fn retry<'a>(group: Option<Group>, cookie: Option<&'a [u8]>) -> RetryRequest<'a>
 // Section 4.1.2: a new key exactly if the server asked for one, and for that group.
 #[test]
 fn keys_after_a_request() {
-    let first = fields(&[], b"server", X25519);
+    let names = http();
+    let first = fields(&[], b"server", &names, X25519);
     let asked = retry(Some(Group::Secp256r1), None);
     assert!(second_client_hello(&first, &asked, Some(SECP256R1)).is_some());
     assert!(second_client_hello(&first, &asked, Some(X25519)).is_none());
@@ -131,14 +132,15 @@ fn keys_after_a_request() {
     assert!(second_client_hello(&first, &retry(None, None), None).is_none());
     assert!(second_client_hello(&first, &retry(None, None), Some(X25519)).is_none());
     // The other way round.
-    let other = fields(&[], b"server", SECP256R1);
+    let other = fields(&[], b"server", &names, SECP256R1);
     assert!(second_client_hello(&other, &retry(Some(Group::X25519), None), Some(X25519)).is_some());
 }
 
 // Section 4.1.2: with a cookie alone, the message is the first one with cookie at its end, and other lengths.
 #[test]
 fn only_a_cookie() {
-    let first = fields(&[2; 32], b"server", X25519);
+    let names = http();
+    let first = fields(&[2; 32], b"server", &names, X25519);
     let hello = client_hello(&first).unwrap();
     let second = second_client_hello(&first, &retry(None, Some(&[7])), None).unwrap();
     assert!(hello.len() > 83 && second.len() == hello.len() + 7);
@@ -151,12 +153,13 @@ fn only_a_cookie() {
 // The extensions have at most 2^16 - 1 bytes. The program that `whole` is from gives the same lengths.
 #[test]
 fn long_cookies() {
-    let first = fields(&[], b"a", X25519);
+    let names = http();
+    let first = fields(&[], b"a", &names, X25519);
     let longest = second_client_hello(&first, &retry(None, Some(&super::zeros(65421))), None).unwrap();
     assert!(longest.len() == 65586);
     assert!(longest[..4].to_vec() == [1, 1, 0, 46].to_vec());
     assert!(second_client_hello(&first, &retry(None, Some(&super::zeros(65422))), None).is_none());
-    let other = fields(&[], &[97; 255], X25519);
+    let other = fields(&[], &[97; 255], &names, X25519);
     let asked = Some(Group::Secp256r1);
     assert!(second_client_hello(&other, &retry(asked, Some(&super::zeros(65134))), Some(SECP256R1)).is_some());
     assert!(second_client_hello(&other, &retry(asked, Some(&super::zeros(65135))), Some(SECP256R1)).is_none());
@@ -167,7 +170,7 @@ fn long_cookies() {
 // The frame goes back through `next_message`, and the first record holds it.
 #[test]
 fn frame() {
-    let hello = client_hello(&fields(&[], b"server", X25519)).unwrap();
+    let hello = client_hello(&fields(&[], b"server", &http(), X25519)).unwrap();
     match next_message(&hello) {
         Ok(Some((message, rest))) => {
             assert!(message.kind == 1);

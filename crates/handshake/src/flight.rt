@@ -1,9 +1,10 @@
 //! The messages of the server from EncryptedExtensions to Finished, and the client's Finished (RFC 8446, sections 4.3 and 4.4).
 
 use crate::buffer::{append, copied, joined};
+use crate::machine::same_name;
 use crate::signature::is_signed;
 use crate::spans::spans;
-use crate::wire::{hashed, keyed, same_secret, sealed};
+use crate::wire::{hashed, keyed, same_secret, sealed, with_change};
 use crate::{Chain, Client, Counts, Half, LeafKey, Stage, Step, Turn};
 use tls13::{AlertDescription, ContentType, Message, Secret};
 
@@ -23,15 +24,26 @@ fn heard(now: &Client, stage: Stage, whole: &[u8], step: Option<Step>) -> Turn
     }
 }
 
+/// The protocol that the server chose, if it chose one.
+#[total]
+fn chosen(name: Option<&[u8]>) -> Option<Vec<u8>>
+    ensures { result ≡ specs.owned name }
+{
+    match name {
+        Some(name) => return Some(copied(name)),
+        None => return None,
+    }
+}
+
 /// Section 4.3.1.
 #[total]
 pub fn on_settings(now: &Client, master: &Secret, message: &Message) -> Result<Turn, AlertDescription>
     ensures { result ≡ specs.on_settings now.now master.now message.now }
 {
-    match tls13::encrypted_extensions(&now.offers, message.body) {
+    match tls13::encrypted_extensions(&now.offers, &now.protocols, message.body) {
         Err(alert) => return Err(alert),
         Ok(settings) => {
-            let stage = Stage::Certificates(same_secret(master), settings.http1);
+            let stage = Stage::Certificates(same_secret(master), chosen(settings.protocol));
             return Ok(heard(now, stage, message.whole, None));
         }
     }
@@ -42,10 +54,10 @@ pub fn on_settings(now: &Client, master: &Secret, message: &Message) -> Result<T
 pub fn on_certificate(
     now: &Client,
     master: &Secret,
-    http1: bool,
+    protocol: &Option<Vec<u8>>,
     message: &Message,
 ) -> Result<Turn, AlertDescription>
-    ensures { result ≡ specs.on_certificate now.now master.now http1 message.now }
+    ensures { result ≡ specs.on_certificate now.now master.now protocol.now message.now }
 {
     if message.body.len() > 131_072 {
         return Err(AlertDescription::InternalError);
@@ -54,7 +66,7 @@ pub fn on_certificate(
         Err(alert) => return Err(alert),
         Ok(entries) => {
             let chain = Chain { body: copied(message.body), entries: spans(&entries, 4) };
-            let stage = Stage::Judging(same_secret(master), http1);
+            let stage = Stage::Judging(same_secret(master), same_name(protocol));
             return Ok(heard(now, stage, message.whole, Some(Step::Judge(chain))));
         }
     }
@@ -65,11 +77,11 @@ pub fn on_certificate(
 pub fn on_signature(
     now: &Client,
     master: &Secret,
-    http1: bool,
+    protocol: &Option<Vec<u8>>,
     key: &LeafKey,
     message: &Message,
 ) -> Result<Turn, AlertDescription>
-    ensures { result ≡ specs.on_signature now.now master.now http1 key.now message.now }
+    ensures { result ≡ specs.on_signature now.now master.now protocol.now key.now message.now }
 {
     match tls13::certificate_verify(message.body) {
         Err(alert) => return Err(alert),
@@ -78,7 +90,7 @@ pub fn on_signature(
             if !is_signed(key, signed.scheme, &content, signed.signature) {
                 return Err(AlertDescription::DecryptError);
             }
-            let stage = Stage::Finish(same_secret(master), http1);
+            let stage = Stage::Finish(same_secret(master), same_name(protocol));
             return Ok(heard(now, stage, message.whole, None));
         }
     }
@@ -122,17 +134,17 @@ fn application_keys(master: &Secret, log: &[u8]) -> Option<(Half, Half)>
     Some((keyed(theirs), keyed(ours)))
 }
 
-/// The server's Finished is good: the client's goes out with the keys of the handshake, and both directions get the keys for
-/// application data.
+/// The server's Finished is good: the client's goes out with the keys of the handshake, after the change_cipher_spec if that is
+/// still due, and both directions get the keys for application data.
 #[total]
 fn completed(
     counts: Counts,
     write: &Half,
     master: &Secret,
-    http1: bool,
+    protocol: &Option<Vec<u8>>,
     before: Vec<u8>,
 ) -> Result<Turn, AlertDescription>
-    ensures { result ≡ specs.completed counts write.now master.now http1 before }
+    ensures { result ≡ specs.completed counts write.now master.now protocol.now before }
 {
     let Some(mine) = own_finished(write, master, &before) else { return Err(AlertDescription::InternalError) };
     let Some(bytes) = sealed(write, ContentType::Handshake, &mine) else {
@@ -145,12 +157,12 @@ fn completed(
     append(&mut log, &mine);
     Ok(Turn {
         stage: Stage::Open,
-        counts,
+        counts: Counts { change_due: false, ..counts },
         offers: None,
         log: Some(log),
         read: Some(read),
         write: Some(write),
-        step: Some(Step::Complete(bytes, http1)),
+        step: Some(Step::Complete(with_change(counts.change_due, bytes), same_name(protocol))),
     })
 }
 
@@ -158,13 +170,13 @@ fn completed(
 pub fn on_finished(
     now: &Client,
     master: &Secret,
-    http1: bool,
+    protocol: &Option<Vec<u8>>,
     message: &Message,
 ) -> Result<Turn, AlertDescription>
-    ensures { result ≡ specs.on_finished now.now master.now http1 message.now }
+    ensures { result ≡ specs.on_finished now.now master.now protocol.now message.now }
 {
     if let Some(alert) = finished_problem(&now.read, &now.log, master, message.body) {
         return Err(alert);
     }
-    completed(now.counts, &now.write, master, http1, joined(&now.log, message.whole))
+    completed(now.counts, &now.write, master, protocol, joined(&now.log, message.whole))
 }

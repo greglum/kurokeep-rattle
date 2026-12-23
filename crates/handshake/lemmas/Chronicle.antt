@@ -1,0 +1,151 @@
+-- What the transcript is, told from the calls alone: from what came and from what they asked to send.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.handshake.specs.Exchange use log_after_retry, second_hello_message
+from Rattle.handshake.specs.Lemmas.History use Event, after, call, sent_by
+from Rattle.handshake.specs.Lemmas.Notes use Noting, notes_in
+from Rattle.handshake.specs.Wire use Connection, plain_flight, sealed, with_change
+from Rattle.handshake.types use Asked, Effect, Half, Look, Stage, Step
+from Rattle.tls13.specs.Messages use message_of, next_message
+from Rattle.tls13.specs.Reading use Slice
+from Rattle.tls13.types use ContentType, Message, RetryRequest
+from std.Path use ◌∙◌
+
+-- ---- What is noted
+
+pub data Entry : Type 0 where
+  -- The content of a handshake record that came, after it was opened.
+  Piece : (content : List ℕ) → Entry
+  -- The transcript with one more message, or two: the one that the step used, and that the next steps go on from.
+  Log : (log : List ℕ) → Entry
+
+abbrev pub log_entry : Option (List ℕ) → List Entry
+log_entry None = []
+log_entry (Some log) = Entry.Log log ∷ []
+
+abbrev pub chronicle : Noting Entry
+chronicle now (Look.Rest _) = []
+chronicle now (Look.Refuse _) = []
+chronicle now (Look.Message _ turn) = log_entry turn.log
+chronicle now (Look.Record _ (Effect.Fragment _ content)) = Entry.Piece content ∷ []
+chronicle now (Look.Record _ (Effect.Skip _)) = []
+chronicle now (Look.Record _ (Effect.Idle _)) = []
+chronicle now (Look.Record _ (Effect.Deliver _)) = []
+chronicle now (Look.Record _ Effect.Drain) = []
+chronicle now (Look.Record _ (Effect.Stop _)) = []
+chronicle now Look.Renew = []
+
+-- The pieces one after the other, the oldest first. The newest entry comes first in the list, here and in every list below.
+abbrev pub pieces_of : List Entry → List ℕ
+pieces_of [] = []
+pieces_of (Entry.Piece newest ∷ before) = pieces_of before ++ newest
+pieces_of (Entry.Log _ ∷ before) = pieces_of before
+
+-- The newest transcript. At the start it is `begins`.
+abbrev pub log_of : (begins : List ℕ) → List Entry → List ℕ
+log_of begins [] = begins
+log_of begins (Entry.Piece _ ∷ before) = log_of begins before
+log_of begins (Entry.Log log ∷ before) = log
+
+-- The content of all handshake records that came with these calls.
+abbrev pub heard_in : (first : Connection) → List Event → List ℕ
+heard_in first events = pieces_of (notes_in chronicle first events)
+
+-- The transcript after these calls. The connection has it only until the handshake is complete: `Remembered`. This is what the
+-- theorems speak of.
+abbrev pub transcript : (first : Connection) → List Event → List ℕ
+transcript first events = log_of first.log (notes_in chronicle first events)
+
+-- What the connection has of it, by the stage.
+abbrev pub Remembered : Stage → (log transcript : List ℕ) → Type 0
+Remembered (Stage.FirstHello _) log transcript = log ≡ transcript
+Remembered (Stage.SecondHello _ _ _) log transcript = log ≡ transcript
+Remembered (Stage.Settings _) log transcript = log ≡ transcript
+Remembered (Stage.Certificates _ _) log transcript = log ≡ transcript
+Remembered (Stage.Judging _ _) log transcript = log ≡ transcript
+Remembered (Stage.Signature _ _ _) log transcript = log ≡ transcript
+Remembered (Stage.Finish _ _) log transcript = log ≡ transcript
+Remembered Stage.Open log transcript = log ≡ []
+Remembered Stage.Drained log transcript = log ≡ []
+Remembered (Stage.Ended _) log transcript = log ≡ []
+
+-- ---- Messages
+
+abbrev pub joined : List (List ℕ) → List ℕ
+joined [] = []
+joined (newest ∷ before) = joined before ++ newest
+
+-- Exactly one handshake message, with its type and length.
+abbrev pub IsMessage : (whole : List ℕ) → Type 0
+IsMessage whole =
+  (message : Message) × (rest : Slice) × (tail : List ℕ) × (next_message (whole ++ tail) ≡ Ok (Some (message, rest)))
+    × (message.whole.now ≡ whole)
+
+abbrev pub AllMessages : List (List ℕ) → Type 0
+AllMessages [] = ⊤
+AllMessages (one ∷ before) = IsMessage one × AllMessages before
+
+-- ---- What was sent
+
+-- One of the calls asked to send these bytes.
+pub data Sends (first : Connection) : List Event → (bytes : List ℕ) → Type 0 where
+  this : (event : Event) (before : List Event) (bytes : List ℕ) → sent_by (call (after first before) event).1 ≡ bytes
+      → Sends first (event ∷ before) bytes
+  earlier : (event : Event) (before : List Event) (bytes : List ℕ) → Sends first before bytes → Sends first (event ∷ before) bytes
+
+-- One of the calls returned this step.
+pub data Gave (first : Connection) : List Event → Step → Type 0 where
+  this : (event : Event) (before : List Event) (step : Step) → (call (after first before) event).1 ≡ step
+      → Gave first (event ∷ before) step
+  earlier : (event : Event) (before : List Event) (step : Step) → Gave first before step → Gave first (event ∷ before) step
+
+-- How the transcript begins, and what came for it: with the first ClientHello alone; or, after a HelloRetryRequest, with
+-- message_hash of the first ClientHello, the request, and the second ClientHello, which has the fields of the first and which a
+-- call sent, with a change_cipher_spec before it if one was due.
+pub data Front (first : Connection) (hello : List ℕ) (events : List Event) : (front taken : List ℕ) → Type 0 where
+  direct : Front first hello events hello []
+  again : (asked : Asked) (retry : RetryRequest) (request second bytes : List ℕ) (due : Bool) → first.stage ≡ Stage.FirstHello asked
+      → IsMessage request → second_hello_message asked first.protocols retry ≡ Some second
+      → plain_flight (length second) 0x0303 second ≡ Some bytes → Sends first events (with_change due bytes)
+      → Front first hello events (log_after_retry retry.suite hello request second) request
+
+-- The client's Finished(20), which a call sent, with a change_cipher_spec before it if one was due.
+abbrev pub Own : (first : Connection) → List Event → (own : List ℕ) → Type 0
+Own first events own =
+  (write : Half) × (body bytes : List ℕ) × (due : Bool) × (own ≡ message_of 20 body) × (sealed write ContentType.Handshake own ≡ Some bytes)
+    × Sends first events (with_change due bytes)
+
+-- ---- What the transcript is
+
+-- Before the client's Finished. `stream` is all that came, and `pending` is what of it was not read yet.
+abbrev pub Running : (first : Connection) (hello : List ℕ) → List Event → (log pending stream : List ℕ) → Type 0
+Running first hello events log pending stream =
+  (front taken : List ℕ) × (heard : List (List ℕ)) × Front first hello events front taken × AllMessages heard
+    × (log ≡ front ++ joined heard) × (stream ≡ taken ++ (joined heard ++ pending))
+
+-- After it: the messages of the handshake, `heard`, are in the transcript, with the client's Finished after them. Later ones
+-- are not.
+abbrev pub Finished : (first : Connection) (hello : List ℕ) → List Event → (log pending stream : List ℕ) → Type 0
+Finished first hello events log pending stream =
+  (front taken : List ℕ) × (heard late : List (List ℕ)) × (own : List ℕ) × Front first hello events front taken
+    × AllMessages heard × AllMessages late × Own first events own × (log ≡ (front ++ joined heard) ++ own)
+    × (stream ≡ taken ++ (joined heard ++ (joined late ++ pending)))
+
+abbrev pub Told : (first : Connection) (hello : List ℕ) → List Event → Stage → (log pending stream : List ℕ) → Type 0
+Told first hello events (Stage.FirstHello asked) log pending stream =
+  (first.stage ≡ Stage.FirstHello asked) × (log ≡ hello) × (stream ≡ pending)
+Told first hello events (Stage.SecondHello _ _ _) log pending stream =
+  (taken : List ℕ) × Front first hello events log taken × (stream ≡ taken ++ pending)
+Told first hello events (Stage.Settings _) log pending stream = Running first hello events log pending stream
+Told first hello events (Stage.Certificates _ _) log pending stream = Running first hello events log pending stream
+Told first hello events (Stage.Judging _ _) log pending stream = Running first hello events log pending stream
+Told first hello events (Stage.Signature _ _ _) log pending stream = Running first hello events log pending stream
+Told first hello events (Stage.Finish _ _) log pending stream = Running first hello events log pending stream
+Told first hello events Stage.Open log pending stream = Finished first hello events log pending stream
+Told first hello events Stage.Drained log pending stream = Finished first hello events log pending stream
+Told first hello events (Stage.Ended _) log pending stream =
+  (rest : List ℕ) × (Running first hello events log rest stream ⊎ Finished first hello events log rest stream)

@@ -1,0 +1,126 @@
+-- How many records carry one handshake message.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.handshake.specs.Late use updated
+from Rattle.handshake.specs.Lemmas.Fitting use Fits, look-fits
+from Rattle.handshake.specs.Lemmas.History use Event, after
+from Rattle.handshake.specs.Lemmas.Moves use Turned
+from Rattle.handshake.specs.Lemmas.Notes use Noting, call-keeps, noted, notes_in
+from Rattle.handshake.specs.Lemmas.Seen use Seen, Took, look-seen
+from Rattle.handshake.specs.Lemmas.Sent use start-is
+from Rattle.handshake.specs.Look use look
+from Rattle.handshake.specs.Machine use act, advance, asked_with_keys
+from Rattle.handshake.specs.Start use start
+from Rattle.handshake.specs.Wire use Connection
+from Rattle.handshake.types use Effect, Half, Limits, Look, Opening, Step, Turn
+from Rattle.tls13.specs.Records use is_empty
+from Rattle.tls13.types use Message
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub data Part : Type 0 where
+  -- A record came with a part of a handshake message.
+  Came : Part
+  -- A message was whole. `clean` says that no bytes came after it: if some did, its last record also carries the next one.
+  Whole : (clean : Bool) → Part
+
+abbrev pub part : Noting Part
+part now (Look.Rest _) = []
+part now (Look.Refuse _) = []
+part now (Look.Message size _) = Part.Whole (is_empty (drop size now.pending)) ∷ []
+part now (Look.Record _ (Effect.Fragment _ _)) = Part.Came ∷ []
+part now (Look.Record _ (Effect.Skip _)) = []
+part now (Look.Record _ (Effect.Idle _)) = []
+part now (Look.Record _ (Effect.Deliver _)) = []
+part now (Look.Record _ Effect.Drain) = []
+part now (Look.Record _ (Effect.Stop _)) = []
+part now Look.Renew = []
+
+-- The records that carry the message that is waited for.
+abbrev pub parts_of : List Part → ℕ
+parts_of [] = 0
+parts_of (Part.Came ∷ before) = suc (parts_of before)
+parts_of (Part.Whole clean ∷ before) = cond clean 0 1
+
+-- Bytes of a message wait only if some record brought them.
+abbrev Holds : Limits → List Part → Connection → Type 0
+Holds limits parts now =
+  (now.limits ≡ limits) × (now.counts.fragments ≡ parts_of parts) × (parts_of parts ≤ limits.fragments)
+    × ((length now.pending ≡ 0) ⊎ (1 ≤ limits.fragments))
+
+turn-holds : (limits : Limits) (parts : List Part) (now : Connection) (message : Message) (size : ℕ) (turn : Turn)
+    → Turned now message turn → (1 ≤ size) × (size ≤ length now.pending) → Holds limits parts now
+    → Holds limits (part now (Look.Message size turn) ++ parts) (act now (Look.Message size turn)).0
+turn-holds limits parts now message size turn turned (one, inside) (same, counted, few, waits) =
+    (same, refl, few_now (is_empty (drop size now.pending)), inr some)
+  where
+    some : 1 ≤ limits.fragments
+    some = go waits
+      where
+        go : (length now.pending ≡ 0) ⊎ (1 ≤ limits.fragments) → 1 ≤ limits.fragments
+        go (inl none) = absurd (omega only (none, one, inside))
+        go (inr more) = more
+    few_now : (clean : Bool) → cond clean 0 1 ≤ limits.fragments
+    few_now true = omega
+    few_now false = some
+
+took-holds : (limits : Limits) (parts : List Part) (now : Connection) (size : ℕ) (effect : Effect) → Took now effect
+    → Holds limits parts now
+    → Holds limits (part now (Look.Record size effect) ++ parts) (act now (Look.Record size effect)).0
+took-holds limits parts now size effect Took.skips holds = holds
+took-holds limits parts now size effect (Took.idles _) holds = holds
+took-holds limits parts now size effect (Took.gathers content less _) (same, counted, few, waits) =
+    let more : suc now.counts.fragments ≤ limits.fragments =
+        subst (λ (l : Limits). suc now.counts.fragments ≤ l.fragments) same less in
+    (same, omega only counted, omega only (more, counted), inr (omega only more))
+took-holds limits parts now size effect (Took.delivers _ _ _) holds = holds
+took-holds limits parts now size effect (Took.drains _ _) holds = holds
+took-holds limits parts now size effect (Took.stops _ _) (same, counted, few, _) = (same, counted, few, inl refl)
+
+look-holds : (limits : Limits) (parts : List Part) (now : Connection) (found : Look) → Seen now found → Fits now found
+    → Holds limits parts now → Holds limits (part now found ++ parts) (act now found).0
+look-holds limits parts now found (Seen.waits _ _ _) fits holds = holds
+look-holds limits parts now found (Seen.asks _ _ _) fits holds = holds
+look-holds limits parts now found (Seen.drained _) fits holds = holds
+look-holds limits parts now found (Seen.ended _ _) fits holds = holds
+look-holds limits parts now found (Seen.refuses _) fits (same, counted, few, _) = (same, counted, few, inl refl)
+look-holds limits parts now found (Seen.hears message _ turn _ turned) fits holds =
+    turn-holds limits parts now message (length message.whole.now) turn turned fits holds
+look-holds limits parts now found (Seen.takes _ size effect _ _ took) fits holds = took-holds limits parts now size effect took holds
+look-holds limits parts now found (Seen.renews _ _) fits (same, counted, few, waits) = go (updated now.write true)
+  where
+    go : (made : Option (Half × List ℕ)) → Holds limits parts (asked_with_keys now made).0
+    go None = (same, counted, few, inl refl)
+    go (Some _) = (same, counted, few, waits)
+
+step-holds : (limits : Limits) (parts : List Part) (now next : Connection) (told : Option Step) → advance now ≡ (next, told)
+    → Holds limits parts now → Holds limits (noted part now parts) next
+unfolding advance
+step-holds limits parts now next told is holds =
+    subst (λ (it : Connection × Option Step). Holds limits (noted part now parts) it.0) is
+      (look-holds limits parts now (look now) (look-seen now) (look-fits now) holds)
+
+events-hold : (limits : Limits) (first : Connection) → Holds limits [] first → (events : List Event)
+    → Holds limits (notes_in part first events) (after first events)
+events-hold limits first starts [] = starts
+events-hold limits first starts (event ∷ before) =
+    (call-keeps part (Holds limits) (after first before) event
+      (λ parts now next is holds. step-holds limits parts now next None is holds)
+      (λ parts now next step is _ holds. step-holds limits parts now next (Some step) is holds)
+      (λ _ _ _ holds. holds) (λ _ _ _ holds. holds) (λ _ _ _ (same, counted, few, _). (same, counted, few, inl refl))
+      (λ _ _ _ _ _ _ holds. holds)
+      (notes_in part first before) (events-hold limits first starts before)).0
+
+-- After any calls the connection has counted the records that carry the message that is waited for, and they are no more than the
+-- limit. One more is refused: `fragments-refused` in Table.antt.
+pub fragments-counted : (opening : Opening) (limits : Limits) (first : Connection) (bytes : List ℕ)
+    → start opening limits ≡ Ok (first, bytes) → (events : List Event)
+    → ((after first events).limits ≡ limits) × ((after first events).counts.fragments ≡ parts_of (notes_in part first events))
+        × (parts_of (notes_in part first events) ≤ limits.fragments)
+fragments-counted opening limits first bytes is events =
+    let (_, _, same, _) = start-is opening limits first bytes is in
+    let (one, two, three, _) = events-hold limits first (subst (Holds limits []) (sym same) (refl, refl, omega, inl refl)) events in
+    (one, two, three)

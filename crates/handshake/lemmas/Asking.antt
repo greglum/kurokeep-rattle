@@ -1,0 +1,125 @@
+-- The server is asked for new keys by itself: when, how, and how often.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.handshake.specs.Late use key_update_message, updated
+from Rattle.handshake.specs.Lemmas.History use Event, after
+from Rattle.handshake.specs.Lemmas.Moves use Turned
+from Rattle.handshake.specs.Lemmas.Notes use call-keeps, noted, notes_in
+from Rattle.handshake.specs.Lemmas.Reads use AskedOnce, Mark, asked_mark, asks_of, keys_mark, mark, opened_with
+from Rattle.handshake.specs.Lemmas.Seen use Seen, Took, look-seen
+from Rattle.handshake.specs.Lemmas.Settling use settle-next
+from Rattle.handshake.specs.Look use look
+from Rattle.handshake.specs.Machine use act, advance, asked_for_keys, asked_with_keys, go_on, settle
+from Rattle.handshake.specs.Usage use is_half_used, should_ask
+from Rattle.handshake.specs.Wire use Connection, has_keys
+from Rattle.handshake.types use Effect, Half, Look, Stage, Step, Turn
+from Rattle.tls13.types use Message
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- When
+
+-- Once half of the records that the server's keys allow were read, the next `receive` or `judge` asks for new ones, if this client
+-- may still send and didn't ask for them yet. It does so before it reads any more. `asked_for_keys` sends one KeyUpdate that asks
+-- (`key_update_message true`) and changes the keys for writing, or, if there is no number left for it, ends the connection.
+pub asks-in-time : (now : Connection) → now.stage ≡ Stage.Open → is_half_used now.read ≡ true → has_keys now.write ≡ true
+    → now.counts.asked ≡ false → settle now ≡ asked_for_keys now
+unfolding advance look
+asks-in-time now stage half may fresh = settle-next now ∙ ap (λ found. go_on settle (act now found)) looks
+  where
+    due : should_ask now ≡ true
+    due = rw (fresh, half, may)
+    looks : look now ≡ Look.Renew
+    looks = rw (stage, due)
+
+-- ---- How often
+
+abbrev Fresh : List Mark → Connection → Type 0
+Fresh marks now = AskedOnce marks × (asks_of marks ≤ cond now.counts.asked 1 0)
+
+one-or-none : (asked : Bool) (count : ℕ) → count ≤ cond asked 1 0 → count ≤ 1
+one-or-none true count less = less
+one-or-none false count less = omega only less
+
+unasked : (now : Connection) → should_ask now ≡ true → now.counts.asked ≡ false
+unasked now due = go now.counts.asked (is_half_used now.read && has_keys now.write) due
+  where
+    go : (asked rest : Bool) → (not asked && rest) ≡ true → asked ≡ false
+    go false rest is = refl
+    go true rest is = absurd (cc only is)
+
+opened-fresh : (read : Half) (now : Connection) (marks : List Mark) → Fresh marks now → Fresh (opened_with read ++ marks) now
+opened-fresh Half.Plain now marks fresh = fresh
+opened-fresh Half.Shut now marks fresh = fresh
+opened-fresh (Half.Keyed _ _ _) now marks (once, less) = ((one-or-none now.counts.asked (asks_of marks) less, once), less)
+
+-- The turn has new keys for reading, or it doesn't, and then it asked neither more nor less.
+turn-fresh : (now : Connection) (message : Message) (size : ℕ) (turn : Turn) (marks : List Mark) → Turned now message turn
+    → Fresh marks now → Fresh (keys_mark turn.read ++ marks) (act now (Look.Message size turn)).0
+turn-fresh now message size turn marks turned (once, less) = go turn turned
+  where
+    kept : asks_of marks ≤ cond (now.counts.asked && true) 1 0
+    kept = go2 now.counts.asked less
+      where
+        go2 : (asked : Bool) → asks_of marks ≤ cond asked 1 0 → asks_of marks ≤ cond (asked && true) 1 0
+        go2 true l = l
+        go2 false l = l
+    go : (turn : Turn) → Turned now message turn → Fresh (keys_mark turn.read ++ marks) (act now (Look.Message size turn)).0
+    go turn (Turned.asks_again _ _ _ _ _ _ _) = (once, kept)
+    go turn (Turned.agrees _ _ _ _ _ _ _ _ _ _) = ((omega, once), omega)
+    go turn (Turned.settles _ _ _ _) = (once, kept)
+    go turn (Turned.shows _ _ _ _) = (once, kept)
+    go turn (Turned.proves _ _ _ _ _ _ _) = (once, kept)
+    go turn (Turned.finishes _ _ _ _ _ _ _ _ _ _) = ((omega, once), omega)
+    go turn (Turned.ticket _) = (once, kept)
+    go turn (Turned.rekeys _ _ _) = ((omega, once), omega)
+    go turn (Turned.answers _ _ _ _ _ _) = ((omega, once), omega)
+
+look-fresh : (now : Connection) (found : Look) (marks : List Mark) → Seen now found → Fresh marks now
+    → Fresh (mark now found ++ marks) (act now found).0
+look-fresh now found marks (Seen.waits _ _ _) fresh = fresh
+look-fresh now found marks (Seen.asks _ _ _) fresh = fresh
+look-fresh now found marks (Seen.drained _) fresh = fresh
+look-fresh now found marks (Seen.ended _ _) fresh = fresh
+look-fresh now found marks (Seen.refuses _) fresh = fresh
+look-fresh now found marks (Seen.hears message _ turn _ turned) fresh =
+    turn-fresh now message (length message.whole.now) turn marks turned fresh
+look-fresh now found marks (Seen.takes _ size effect _ _ took) fresh = go effect took
+  where
+    go : (effect : Effect) → Took now effect → Fresh (mark now (Look.Record size effect) ++ marks) (act now (Look.Record size effect)).0
+    go effect Took.skips = fresh
+    go effect (Took.idles _) = opened-fresh now.read now marks fresh
+    go effect (Took.gathers _ _ _) = opened-fresh now.read now marks fresh
+    go effect (Took.delivers _ _ _) = opened-fresh now.read now marks fresh
+    go effect (Took.drains _ _) = opened-fresh now.read now marks fresh
+    go effect (Took.stops _ _) = opened-fresh now.read now marks fresh
+look-fresh now found marks (Seen.renews _ due) (once, less) = go (updated now.write true)
+  where
+    none : asks_of marks ≤ 0
+    none = subst (λ asked. asks_of marks ≤ cond asked 1 0) (unasked now due) less
+    go : (made : Option (Half × List ℕ)) → Fresh (asked_mark made ++ marks) (asked_with_keys now made).0
+    go None = (once, less)
+    go (Some _) = ((omega only none, once), omega only none)
+
+step-fresh : (marks : List Mark) (now next : Connection) (told : Option Step) → advance now ≡ (next, told) → Fresh marks now
+    → Fresh (noted mark now marks) next
+unfolding advance
+step-fresh marks now next told is fresh =
+    subst (λ (it : Connection × Option Step). Fresh (noted mark now marks) it.0) is
+      (look-fresh now (look now) marks (look-seen now) fresh)
+
+events-fresh : (first : Connection) (events : List Event) → Fresh (notes_in mark first events) (after first events)
+events-fresh first [] = (_, omega)
+events-fresh first (event ∷ before) =
+    (call-keeps mark Fresh (after first before) event
+      (λ marks now next is fresh. step-fresh marks now next None is fresh)
+      (λ marks now next step is _ fresh. step-fresh marks now next (Some step) is fresh)
+      (λ _ _ _ fresh. fresh) (λ _ _ _ fresh. fresh) (λ _ _ _ fresh. fresh) (λ _ _ _ _ _ _ fresh. fresh)
+      (notes_in mark first before) (events-fresh first before)).0
+
+-- Through any calls: between two times that the keys for reading were set there is at most one `Asked`.
+pub asked-once : (first : Connection) (events : List Event) → AskedOnce (notes_in mark first events)
+asked-once first events = (events-fresh first events).0

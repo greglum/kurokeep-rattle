@@ -6,7 +6,8 @@ from RattleGenerated.Prelude use
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 from Rattle.handshake.specs.Lemmas.Walk use Use, Walk
-from Rattle.handshake.specs.Wire use keyed, made, plain_flight, sealed, stepped
+from Rattle.handshake.specs.Late use key_update_message
+from Rattle.handshake.specs.Wire use change_record, keyed, made, plain_flight, sealed, stepped
 from Rattle.handshake.types use Half
 from Rattle.tls13.specs.Alerts use alert_of
 from Rattle.tls13.specs.Reading use then
@@ -18,6 +19,8 @@ from std.Path use subst, sym, ◌∙◌
 pub data Item : Type 0 where
   -- A ClientHello in records without protection, with this version in their headers.
   Hello : (version : ℕ) (message : List ℕ) → Item
+  -- The change_cipher_spec of the compatibility mode: one record without protection, which takes no number.
+  Change : Item
   -- One record of application data.
   Data : (content : List ℕ) → Item
   -- One record with this alert. Nothing is sent after it.
@@ -57,9 +60,16 @@ last_put (Half.Keyed old keys sequence, sent, epoch, earlier) message secret =
   then (sealed (Half.Keyed old keys sequence) ContentType.Handshake message) (λ more.
     Some (keyed secret, sent ++ more, suc epoch, (epoch, sequence, usage_limit keys) ∷ earlier))
 
+abbrev pub change_put : Written → Option Written
+change_put (Half.Plain, sent, epoch, earlier) = Some (Half.Plain, sent ++ change_record, epoch, earlier)
+change_put (Half.Shut, _, _, _) = None
+change_put (Half.Keyed old keys sequence, sent, epoch, earlier) =
+  Some (Half.Keyed old keys sequence, sent ++ change_record, epoch, earlier)
+
 -- `sealed` gives nothing for application data without keys.
 abbrev pub put : Written → Item → Option Written
 put it (Item.Hello version message) = hello_put it version message
+put it Item.Change = change_put it
 put it (Item.Data content) =
   then (sealed it.0 ContentType.ApplicationData content) (λ more. Some (stepped it.0, it.1 ++ more, it.2, used_with it.0 it.2 it.3))
 put it (Item.Alert alert) =
@@ -74,21 +84,44 @@ abbrev pub write_all : List Item → Option Written
 write_all [] = Some (Half.Plain, [], 0, [])
 write_all (item ∷ before) = then (write_all before) (λ it. put it item)
 
--- What was sent, in order: hellos and alerts, then one Finished(20), and only after it anything else. `finished` says whether
--- the Finished is there.
-pub data Orderly : (finished : Bool) → List Item → Type 0 where
-  nothing_yet : Orderly false []
-  a_hello : (version : ℕ) (message : List ℕ) (before : List Item) → Orderly false before
-      → Orderly false (Item.Hello version message ∷ before)
-  the_keys : (secret : Secret) (before : List Item) → Orderly false before → Orderly false (Item.First secret ∷ before)
-  the_finished : (body : List ℕ) (secret : Secret) (before : List Item) → Orderly false before
-      → Orderly true (Item.Last (message_of 20 body) secret ∷ before)
-  some_data : (content : List ℕ) (before : List Item) → Orderly true before → Orderly true (Item.Data content ∷ before)
-  an_update : (message : List ℕ) (secret : Secret) (before : List Item) → Orderly true before
-      → Orderly true (Item.Last message secret ∷ before)
-  an_alert : (finished : Bool) (alert : AlertDescription) (before : List Item) → Orderly finished before
-      → Orderly finished (Item.Alert alert ∷ before)
-  a_stop : (finished : Bool) (before : List Item) → Orderly finished before → Orderly finished (Item.Stop ∷ before)
+-- How far the handshake got, by what was sent: nothing, the first ClientHello, the second one too, or the Finished.
+pub data Progress : Type 0 where
+  Nothing : Progress
+  First : Progress
+  Second : Progress
+  Done : Progress
+
+abbrev pub is_finished : Progress → Bool
+is_finished Progress.Nothing = false
+is_finished Progress.First = false
+is_finished Progress.Second = false
+is_finished Progress.Done = true
+
+abbrev pub change_if : (due : Bool) → List Item → List Item
+change_if due before = cond due (Item.Change ∷ before) before
+
+-- What was sent, in order. `compatible` says that the session id isn't empty, and `due` that the change_cipher_spec is still to be
+-- sent. There is one place for it: immediately before the second flight, which is the second ClientHello if there is one, and
+-- otherwise the Finished(20). Only after the one Finished comes anything else. An alert may come at any time.
+pub data Orderly (compatible : Bool) : Progress → (due : Bool) → List Item → Type 0 where
+  nothing_yet : Orderly compatible Progress.Nothing compatible []
+  the_hello : (message : List ℕ) (due : Bool) (before : List Item) → Orderly compatible Progress.Nothing due before
+      → Orderly compatible Progress.First due (Item.Hello 0x0301 message ∷ before)
+  the_second : (message : List ℕ) (due : Bool) (before : List Item) → Orderly compatible Progress.First due before
+      → Orderly compatible Progress.Second false (Item.Hello 0x0303 message ∷ change_if due before)
+  the_keys : (secret : Secret) (progress : Progress) (due : Bool) (before : List Item) → is_finished progress ≡ false
+      → Orderly compatible progress due before → Orderly compatible progress due (Item.First secret ∷ before)
+  the_finished : (body : List ℕ) (secret : Secret) (progress : Progress) (due : Bool) (before : List Item)
+      → is_finished progress ≡ false → Orderly compatible progress due before
+      → Orderly compatible Progress.Done false (Item.Last (message_of 20 body) secret ∷ change_if due before)
+  some_data : (content : List ℕ) (due : Bool) (before : List Item) → Orderly compatible Progress.Done due before
+      → Orderly compatible Progress.Done due (Item.Data content ∷ before)
+  an_update : (ask : Bool) (secret : Secret) (due : Bool) (before : List Item) → Orderly compatible Progress.Done due before
+      → Orderly compatible Progress.Done due (Item.Last (key_update_message ask) secret ∷ before)
+  an_alert : (progress : Progress) (due : Bool) (alert : AlertDescription) (before : List Item)
+      → Orderly compatible progress due before → Orderly compatible progress due (Item.Alert alert ∷ before)
+  a_stop : (progress : Progress) (due : Bool) (before : List Item) → Orderly compatible progress due before
+      → Orderly compatible progress due (Item.Stop ∷ before)
 
 -- ---- The numbers
 
@@ -118,6 +151,13 @@ put-walks (Half.Plain, sent, epoch, earlier) next (Item.Hello version message) i
       subst (λ (n : Written). Walk n.0 n.2 n.3) same walk
 put-walks (Half.Shut, sent, epoch, earlier) next (Item.Hello version message) is walk = absurd (cc only is)
 put-walks (Half.Keyed _ _ _, sent, epoch, earlier) next (Item.Hello version message) is walk = absurd (cc only is)
+put-walks (Half.Plain, sent, epoch, earlier) next Item.Change is walk =
+    let same : (Half.Plain, sent ++ change_record, epoch, earlier) ≡ next = cc only is in
+    subst (λ (n : Written). Walk n.0 n.2 n.3) same walk
+put-walks (Half.Shut, sent, epoch, earlier) next Item.Change is walk = absurd (cc only is)
+put-walks (Half.Keyed old keys sequence, sent, epoch, earlier) next Item.Change is walk =
+    let same : (Half.Keyed old keys sequence, sent ++ change_record, epoch, earlier) ≡ next = cc only is in
+    subst (λ (n : Written). Walk n.0 n.2 n.3) same walk
 put-walks it next (Item.Data content) is walk = go (sealed it.0 ContentType.ApplicationData content) refl is
   where
     go : (found : Option (List ℕ)) → sealed it.0 ContentType.ApplicationData content ≡ found
@@ -178,6 +218,7 @@ abbrev pub alerts : List Item → ℕ
 alerts [] = 0
 alerts (Item.Alert _ ∷ before) = suc (alerts before)
 alerts (Item.Hello _ _ ∷ before) = alerts before
+alerts (Item.Change ∷ before) = alerts before
 alerts (Item.Data _ ∷ before) = alerts before
 alerts (Item.First _ ∷ before) = alerts before
 alerts (Item.Last _ _ ∷ before) = alerts before
@@ -232,6 +273,12 @@ written-quiet (item ∷ before) it is = go item (write_all before) (written-quie
           to (Half.Plain, sent ++ bytes, epoch, earlier) it (alerts before) e (quiet (Half.Plain, sent, epoch, earlier) refl)
     go (Item.Hello version message) (Some (Half.Shut, sent, epoch, earlier)) quiet e = absurd (cc only e)
     go (Item.Hello version message) (Some (Half.Keyed _ _ _, sent, epoch, earlier)) quiet e = absurd (cc only e)
+    go Item.Change (Some (Half.Plain, sent, epoch, earlier)) quiet e =
+      to (Half.Plain, sent ++ change_record, epoch, earlier) it (alerts before) e (quiet (Half.Plain, sent, epoch, earlier) refl)
+    go Item.Change (Some (Half.Shut, sent, epoch, earlier)) quiet e = absurd (cc only e)
+    go Item.Change (Some (Half.Keyed old keys sequence, sent, epoch, earlier)) quiet e =
+      to (Half.Keyed old keys sequence, sent ++ change_record, epoch, earlier) it (alerts before) e
+        (quiet (Half.Keyed old keys sequence, sent, epoch, earlier) refl)
     go (Item.Data content) (Some old) quiet e = more (sealed old.0 ContentType.ApplicationData content) refl e
       where
         more : (found : Option (List ℕ)) → sealed old.0 ContentType.ApplicationData content ≡ found

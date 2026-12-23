@@ -11,12 +11,13 @@ from Rattle.handshake.specs.Lemmas.Seen use Seen, look-seen
 from Rattle.handshake.specs.Lemmas.Settling use settle-next
 from Rattle.handshake.specs.Look use look
 from Rattle.handshake.specs.Machine use
-    act, advance, end_of_stream, given, go_on, judge, judged, misplaced, misplaced_step, over, receive, settle, truncated
+    act, advance, asked_with_keys, end_of_stream, given, go_on, is_reading, judge, judged, misplaced, misplaced_step, over, receive, settle, truncated
 from Rattle.handshake.specs.Outgoing use canceled, changed, close, closing, is_done, may_send, pieces, send, sent, update_keys
 from Rattle.handshake.specs.Late use updated
 from Rattle.handshake.specs.Wire use Connection
 from Rattle.handshake.types use Effect, Ending, Half, Look, Stage, Step, Turn, Verdict
 from Rattle.tls13.types use Message, Secret
+from std.List use append-nil
 from std.Path use ap, subst, ◌∙◌
 
 -- ---- Once it is over, it stays so
@@ -30,12 +31,15 @@ unfolding advance
 ended-settles now ending is = settle-next now ∙ ap (λ found. go_on settle (act now found)) (ended-looks now ending is)
 
 ended-given : (now : Connection) (ending : Ending) (bytes : List ℕ) → now.stage ≡ Stage.Ended ending → given now bytes ≡ now
-ended-given now ending bytes is = rw is
+ended-given now ending bytes is =
+    ap (λ (r : Bool). record now { inbox = now.inbox ++ take (cond r (82181 - length now.inbox) 0) bytes }) (ap is_reading is)
+      ∙ ap (λ inbox. record now { inbox = inbox }) (append-nil now.inbox)
 
 pub ended-stays : (now : Connection) (ending : Ending) (event : Event) → now.stage ≡ Stage.Ended ending
     → call now event ≡ (now, Step.Fatal ending [])
 unfolding receive judge send update_keys close end_of_stream
-ended-stays now ending (Event.Received bytes) is = ap settle (ended-given now ending bytes is) ∙ ended-settles now ending is
+ended-stays now ending (Event.Received bytes) is =
+    ap settle (ended-given now ending bytes is) ∙ ended-settles now ending is
 ended-stays now ending (Event.Judged verdict) is = rw is
 ended-stays now ending (Event.Sending content) is = rw is
 ended-stays now ending (Event.Updating ask) is = rw is
@@ -62,32 +66,37 @@ EndsIf (now, Some step) = Ends (now, step)
 
 turn-ends : (now : Connection) (message : Message) (size : ℕ) (turn : Turn) → Turned now message turn
     → EndsIf (act now (Look.Message size turn))
-turn-ends now message size turn (Turned.asks_again _ _ _ _ _ _) = _
-turn-ends now message size turn (Turned.agrees _ _ _ _ _ _ _) = _
-turn-ends now message size turn (Turned.settles _ _ _) = _
+turn-ends now message size turn (Turned.asks_again _ _ _ _ _ _ _) = _
+turn-ends now message size turn (Turned.agrees _ _ _ _ _ _ _ _ _ _) = _
+turn-ends now message size turn (Turned.settles _ _ _ _) = _
 turn-ends now message size turn (Turned.shows _ _ _ _) = _
 turn-ends now message size turn (Turned.proves _ _ _ _ _ _ _) = _
 turn-ends now message size turn (Turned.finishes _ _ _ _ _ _ _ _ _ _) = _
-turn-ends now message size turn (Turned.ticket _ _) = _
-turn-ends now message size turn (Turned.rekeys _ _ _ _) = _
-turn-ends now message size turn (Turned.answers _ _ _ _ _ _ _) = _
+turn-ends now message size turn (Turned.ticket _) = _
+turn-ends now message size turn (Turned.rekeys _ _ _) = _
+turn-ends now message size turn (Turned.answers _ _ _ _ _ _) = _
 
 effect-ends : (now : Connection) (size : ℕ) (effect : Effect) → EndsIf (act now (Look.Record size effect))
 effect-ends now size (Effect.Skip _) = _
 effect-ends now size (Effect.Idle _) = _
-effect-ends now size (Effect.Fragment _) = _
+effect-ends now size (Effect.Fragment _ _) = _
 effect-ends now size (Effect.Deliver _) = _
 effect-ends now size Effect.Drain = _
 effect-ends now size (Effect.Stop _) = refl
 
 look-ends : (now : Connection) (found : Look) → Seen now found → EndsIf (act now found)
-look-ends now found (Seen.waits _ _) = _
+look-ends now found (Seen.waits _ _ _) = _
 look-ends now found (Seen.asks _ _ _) = _
 look-ends now found (Seen.drained _) = _
 look-ends now found (Seen.ended ending is) = is
 look-ends now found (Seen.refuses _) = refl
 look-ends now found (Seen.hears message _ turn _ turned) = turn-ends now message (length message.whole.now) turn turned
-look-ends now found (Seen.takes size effect _) = effect-ends now size effect
+look-ends now found (Seen.takes _ size effect _ _ _) = effect-ends now size effect
+look-ends now found (Seen.renews _ _) = go (updated now.write true)
+  where
+    go : (made : Option (Half × List ℕ)) → EndsIf ((asked_with_keys now made).0, Some (asked_with_keys now made).1)
+    go None = refl
+    go (Some _) = _
 
 settle-fatal : (now : Connection) → Ends (settle now)
 unfolding advance
@@ -119,12 +128,12 @@ judge-ends : (now : Connection) (verdict : Verdict) → Ends (judge now verdict)
 unfolding judge
 judge-ends now verdict = go now.stage
   where
-    answered : (master : Secret) (http1 : Bool) (verdict : Verdict) → Ends (judged now master http1 verdict)
-    answered master http1 (Verdict.Accepted key) = settle-fatal (record now { stage = Stage.Signature master http1 key })
-    answered master http1 (Verdict.Refused _) = refl
+    answered : (master : Secret) (protocol : Option (List ℕ)) (verdict : Verdict) → Ends (judged now master protocol verdict)
+    answered master protocol (Verdict.Accepted key) = settle-fatal (record now { stage = Stage.Signature master protocol key })
+    answered master protocol (Verdict.Refused _) = refl
     go : (stage : Stage)
         → Ends (elim stage [
-              Stage.Judging master http1 ↦ judged now master http1 verdict
+              Stage.Judging master protocol ↦ judged now master protocol verdict
             | Stage.FirstHello _ ↦ misplaced now
             | Stage.SecondHello _ _ _ ↦ misplaced now
             | Stage.Settings _ ↦ misplaced now
@@ -139,7 +148,7 @@ judge-ends now verdict = go now.stage
     go (Stage.SecondHello _ _ _) = misplaced-ends now
     go (Stage.Settings _) = misplaced-ends now
     go (Stage.Certificates _ _) = misplaced-ends now
-    go (Stage.Judging master http1) = answered master http1 verdict
+    go (Stage.Judging master protocol) = answered master protocol verdict
     go (Stage.Signature _ _ _) = misplaced-ends now
     go (Stage.Finish _ _) = misplaced-ends now
     go Stage.Open = misplaced-ends now

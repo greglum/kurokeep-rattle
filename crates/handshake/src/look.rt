@@ -5,6 +5,7 @@ use crate::buffer::copied;
 use crate::exchange::{on_first_hello, on_second_hello};
 use crate::flight::{on_certificate, on_finished, on_settings, on_signature};
 use crate::late::{on_key_update, on_ticket};
+use crate::usage::should_ask;
 use crate::{Arrived, Client, Counts, Effect, Half, Limits, Look, Stage, Step, Turn};
 use tls13::{AlertDescription, ContentType, Message, RecordType};
 
@@ -35,21 +36,21 @@ fn on_message(now: &Client, message: &Message, last: bool) -> Result<Turn, Alert
             }
             return Err(AlertDescription::UnexpectedMessage);
         }
-        Stage::Certificates(master, http1) => {
+        Stage::Certificates(master, protocol) => {
             if message.kind == 11 {
-                return on_certificate(now, master, *http1, message);
+                return on_certificate(now, master, protocol, message);
             }
             return Err(AlertDescription::UnexpectedMessage);
         }
-        Stage::Signature(master, http1, key) => {
+        Stage::Signature(master, protocol, key) => {
             if message.kind == 15 {
-                return on_signature(now, master, *http1, key, message);
+                return on_signature(now, master, protocol, key, message);
             }
             return Err(AlertDescription::UnexpectedMessage);
         }
-        Stage::Finish(master, http1) => {
+        Stage::Finish(master, protocol) => {
             if message.kind == 20 && last {
-                return on_finished(now, master, *http1, message);
+                return on_finished(now, master, protocol, message);
             }
             return Err(AlertDescription::UnexpectedMessage);
         }
@@ -169,6 +170,17 @@ fn idled(limits: Limits, counts: Counts) -> Result<Effect, AlertDescription>
     Ok(Effect::Idle(Counts { idle_records: counts.idle_records + 1, ..counts }))
 }
 
+/// One record more that carries a part of the handshake message that is waited for.
+#[total]
+fn gathered(limits: Limits, counts: Counts, content: Vec<u8>) -> Result<Effect, AlertDescription>
+    ensures { result ≡ specs.gathered limits counts content }
+{
+    if counts.fragments >= limits.fragments {
+        return Err(AlertDescription::UnexpectedMessage);
+    }
+    Ok(Effect::Fragment(Counts { fragments: counts.fragments + 1, ..counts }, content))
+}
+
 #[total]
 fn skipped(limits: Limits, counts: Counts, opened: bool) -> Result<Effect, AlertDescription>
     ensures { result ≡ specs.skipped limits counts opened }
@@ -228,7 +240,7 @@ fn effect_of(
     ensures { result ≡ specs.effect_of limits counts opened clean arrived }
 {
     match arrived {
-        Arrived::Handshake(content) => return Ok(Effect::Fragment(content)),
+        Arrived::Handshake(content) => return gathered(limits, counts, content),
         other => {
             if !clean {
                 return Err(AlertDescription::UnexpectedMessage);
@@ -237,14 +249,14 @@ fn effect_of(
                 Arrived::ChangeCipherSpec => return skipped(limits, counts, opened),
                 Arrived::Alert(content) => return on_alert(limits, counts, opened, &content),
                 Arrived::Content(content) => return on_content(limits, counts, opened, content),
-                Arrived::Handshake(content) => return Ok(Effect::Fragment(content)),
+                Arrived::Handshake(content) => return gathered(limits, counts, content),
             }
         }
     }
 }
 
 #[total]
-fn is_open(stage: &Stage) -> bool
+pub fn is_open(stage: &Stage) -> bool
     ensures { result ≡ specs.is_open stage.now }
 {
     match stage {
@@ -298,6 +310,12 @@ pub fn look(now: &Client) -> Look
         Stage::Ended(ending) => return Look::Rest(Step::Fatal(*ending, Vec::new())),
         Stage::Drained => return Look::Rest(Step::Closed),
         Stage::Judging(_, _) => return Look::Rest(Step::NeedVerdict),
+        Stage::Open => {
+            if should_ask(now) {
+                return Look::Renew;
+            }
+            return on_input(now);
+        }
         _ => return on_input(now),
     }
 }

@@ -7,7 +7,7 @@ It is not a TLS client yet. There is no state machine: nothing here decides whic
 keys are in use. It also doesn't look inside certificates or verify signatures.
 
 It offers the suites TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384 and TLS_CHACHA20_POLY1305_SHA256, the groups
-x25519 and secp256r1, and the protocol "http/1.1". The arithmetic of the two groups is not here: the caller gives public
+x25519 and secp256r1, and the application protocols that the caller names (ALPN). The arithmetic of the two groups is not here: the caller gives public
 keys and the shared secret as bytes.
 
 ## What it promises
@@ -62,26 +62,29 @@ ClientHello after a HelloRetryRequest.
 
 ### Handshake messages (section 4)
 
-- `client_hello(fields)` is the whole ClientHello. `ClientFields` has the random value, the `session_id`, the name of the
-  server and one public key, a `KeyShare`: 32 bytes for x25519, or the 65 bytes of an uncompressed point for secp256r1. The
-  message offers both groups, with a key only for the one of `fields.share`. Use x25519 there unless there is a reason not
-  to. It is `None` if `session_id` has more than 32 bytes, or if `name` has none or more than 255. `client_offers()` has the
-  numbers of its extensions and `client_groups()` its groups.
+- `client_hello(fields)` is the whole ClientHello. `ClientFields` has the random value, the `session_id`, the `name` of the
+  server, the `protocols` to offer, the best one first, and one public key, a `KeyShare`: 32 bytes for x25519, or the 65 bytes of
+  an uncompressed point for secp256r1. The message offers both groups, with a key only for the one of `fields.share`. Use x25519
+  there unless there is a reason not to. Without a `name`, for a server that is known by an IP address, there is no server_name
+  (RFC 6066, section 3). Without `protocols` there is no application_layer_protocol_negotiation. It is `None` if `session_id` has
+  more than 32 bytes, if `name` or one of the protocols has none or more than 255, or if the extensions would have more than
+  2^16 - 1 bytes. `client_offers(fields)` has the numbers of its extensions and `client_groups()` its groups.
 - `server_hello(offered, body)` is `Chosen` with the suite and the server's public key, or `Retry` with a `RetryRequest`:
   the suite, the group if one was asked for, and the cookie if one was sent. `Offered` says what the ClientHello had: the
   numbers of its extensions, its `session_id`, its groups, and the groups that it had a key for.
 - `second_client_hello(first, retry, share)` is the ClientHello that answers a HelloRetryRequest (section 4.1.2). It is made
   from the same fields as the first one. If a group was asked for, `share` has to be a key for it, and replaces the first
   one. If none was, `share` has to be `None`. A cookie is added at the end. Nothing else changes. It is `None` if the
-  request asks for neither a group nor a cookie, which `server_hello` never returns, if `share` doesn't fit, or if the cookie is so long that the extensions have more than 2^16 - 1 bytes. `offers_after_retry(retry)`
+  request asks for neither a group nor a cookie, which `server_hello` never returns, if `share` doesn't fit, or if the cookie is so long that the extensions have more than 2^16 - 1 bytes. `offers_after_retry(fields, retry)`
   has the numbers of its extensions.
 - `server_hello_after_retry(offered, retry, body)` reads the ServerHello after that. Its suite and its group have to be
   those of the HelloRetryRequest.
 - `finished(verify_data)` and `key_update_message(requested)` are the other messages that a client sends.
 - `next_message(input)` takes the first message from the input: `Ok(None)` if some of it is missing, and an error if
   its length is over 2^17. That limit is not in the RFC. It bounds what a caller has to keep.
-- `encrypted_extensions(offered, body)`, `certificate(offered, body)`, `certificate_verify(body)` and
-  `key_update(body)` read the messages of these names. `finished_problem(traffic, transcript, body)` says what is wrong
+- `encrypted_extensions(offered, protocols, body)`, `certificate(offered, body)`, `certificate_verify(body)` and
+  `key_update(body)` read the messages of these names. `ServerSettings::protocol` is the protocol that the server chose, one of
+  `protocols`, or `None` if it said nothing. `finished_problem(traffic, transcript, body)` says what is wrong
   with the server's Finished, if anything, and `ticket_problem(body)` the same for a NewSessionTicket. Tickets are not
   used.
 - `signed_content(transcript)` has the bytes that the signature in CertificateVerify has to be of.
@@ -89,7 +92,9 @@ ClientHello after a HelloRetryRequest.
 - `alert(description)`, `read_alert(content)` and `is_fatal(description)` are for alerts (section 6). `AlertDescription` has
   every alert that a client can send, also those that the caller decides on, such as `unknown_ca` and
   `certificate_expired`. `alert` gives the level 1 to `close_notify` and `user_canceled`, and 2 to all others. When reading,
-  only these two are not fatal, whatever level was sent, and an unknown alert is fatal.
+  only these two are not fatal, and an unknown alert is fatal. The level decides nothing about an error: section 6 says that "the
+  "level" field can safely be ignored". The two closing alerts mean the same with the levels 1 and 2. With any other level they
+  are refused with `illegal_parameter`, because that isn't an `AlertLevel`.
 
 ## What the caller must do
 
@@ -129,7 +134,10 @@ Every decoder takes one whole body. If it ends too early, or something follows i
 | An extension that the client didn't send (but a cookie may come in a HelloRetryRequest) | `unsupported_extension` |
 | An extension that may not be in this message, by the table of section 4.2 | `illegal_parameter` |
 | The same extension twice in one list | `illegal_parameter` |
-| Another protocol than "http/1.1" in EncryptedExtensions | `illegal_parameter` |
+| A protocol in EncryptedExtensions that wasn't offered | `illegal_parameter` |
+| An answer about the protocol that doesn't have exactly one name of 1 to 255 bytes | `decode_error` |
+| An alert that isn't 2 bytes | `decode_error` |
+| close_notify or user_canceled with a level that is neither 1 nor 2 | `illegal_parameter` |
 | In EncryptedExtensions: `server_name` or `early_data` that isn't empty, or `supported_groups` that isn't a list of at least one group | `decode_error` |
 | A Certificate with a request context | `illegal_parameter` |
 | A Certificate with no certificate in it | `decode_error` |
@@ -145,12 +153,14 @@ Every decoder takes one whole body. If it ends too early, or something follows i
 Some of these are choices, because the RFC names no alert or leaves it open:
 
 - An extension that comes twice is `illegal_parameter`. The RFC forbids it but names no alert.
+- A protocol that wasn't offered is `illegal_parameter`. RFC 7301 names no alert for a client.
+- An error alert with a level that isn't in the enum is still that error, and ends the connection.
 - The table of section 4.2 is taken with one more entry, `record_size_limit` (RFC 8449). It is recognized in
   EncryptedExtensions only, because a published trace has it there. `client_hello` doesn't send it, so for this client it is
   refused anyway. If a caller says that it was offered, its data is handed on and not checked. In a NewSessionTicket it counts
   as unknown and is ignored.
 - In EncryptedExtensions the data of four extensions is checked: `server_name` and `early_data` are empty, `supported_groups`
-  is a list, and `application_layer_protocol_negotiation` has the one protocol. The data of any other extension that a caller
+  is a list, and `application_layer_protocol_negotiation` has one of the protocols that were offered. The data of any other extension that a caller
   says was offered is handed on in `ServerSettings` and not checked. `client_hello` offers no other one that may be there.
 - A ServerHello with the version 0x0300, a downgrade sentinel and no `supported_versions` is `illegal_parameter`. Section 4.1.3
   asks for that alert, and appendix D.5 for `protocol_version`. The sentinel is looked at first.
@@ -194,21 +204,26 @@ what every `&[u8]` is.
 | No list with a repeated extension passes | `duplicate-refused` in [Frames](lemmas/Frames.antt) |
 | The contents of single extensions (`-sound` only) | [Contents](lemmas/Contents.antt) |
 | What an accepted EncryptedExtensions must be, with the protocol. And KeyUpdate | `encrypted-accepted`, `key_update-written`, `key_update-sound` in [Whole](lemmas/Whole.antt) |
+| The protocol that `encrypted_extensions` returns is one of those that were offered, and that means that it is in the list | `protocol-offered`, `offered-listed` in [Whole](lemmas/Whole.antt) |
 | What an accepted Certificate must be: no context, at least one entry, and only extensions that may be there. And CertificateVerify, with its scheme | `certificate-accepted`, `certificate_verify-accepted` in [Certificates](lemmas/Certificates.antt) |
 | The fields of Certificate and CertificateVerify, before they are judged | [Messages](lemmas/Messages.antt) |
 | When a Finished is accepted, and exactly when it is `decode_error` or `decrypt_error` | `finished-accepted`, `finished-decode_error`, `finished-decrypt_error` in [Finished](lemmas/Finished.antt) |
 | NewSessionTicket | `ticket-written`, `ticket-sound`, `ticket-accepted` in [Tickets](lemmas/Tickets.antt) |
-| What `client_hello` writes. The second ClientHello is the first one but for `key_share` and `cookie` | `client_hello-written`, `second-client_hello` in [ClientHello](lemmas/ClientHello.antt) |
+| What `client_hello` writes, if the fields fit and the names of the protocols have at most 65149 bytes. And whatever it returns is that | `client_hello-written`, `first-client_hello` in [ClientHello](lemmas/ClientHello.antt) |
+| The numbers of the extensions are `client_offers` | `numbers-first` in [ClientHello](lemmas/ClientHello.antt) |
+| The second ClientHello is the first one but for `key_share` and `cookie` | `second-client_hello` in [ClientHello](lemmas/ClientHello.antt) |
+| Without a name neither ClientHello has a server_name, and without protocols the first has no list of them | `address-nameless`, `address-nameless-after_retry`, `protocols-absent` in [ClientHello](lemmas/ClientHello.antt) |
 | An alert that is written is read back, and its level | `alert-read`, `alert-level`, `closing-level` in [Alerts](lemmas/Alerts.antt) |
+| What the level of an alert does: nothing for an error, nothing between 1 and 2 for the closing alerts, and with another level these two are refused | `error-any_level`, `closing-both_levels`, `closing-bad_level`, `bad_level-ends` in [Alerts](lemmas/Alerts.antt) |
 
 ClientHello is only encoded here. Its definition is proved to be what the code writes, and there is no decoder to
 compare it with. For `parse_header` there is no theorem like these: that it is strict rests on the definition and the tests
-alone. It hands on the version and the size, whatever the version is. `read_alert` ignores the level.
+alone. It hands on the version and the size, whatever the version is.
 
 ## Checked
 
 - `bazel build //crates/tls13:all` exits 0 with no axioms.
-- `bazel test //crates/tls13:tls13_test` runs 177 tests. Each file in `src/tests/` says where its values come from.
+- `bazel test //crates/tls13:tls13_test` runs 186 tests. Each file in `src/tests/` says where its values come from.
   - RFC 8448, section 3, byte for byte: every secret, key, IV and `verify_data`, every record opened and made again,
     and every message of the server. `vectors/tls13/rfc8448.json` has them.
   - RFC 8448, section 5: the transcript hash and the secrets after a HelloRetryRequest. The request is
@@ -229,7 +244,7 @@ alone. It hands on the version and the size, whatever the version is. `read_aler
   fail. Among them: another label in a key derivation, a nonce without the sequence number, an inner plaintext that is
   handed on without the scan for the padding, a record one byte over the limit, no look at the downgrade sentinels, an
   extension that comes twice, and another alert than the right one. If a definition is changed together with the code, the
-  theorems fail.
+  theorems fail. This was tried again for the level of an alert and for a protocol that wasn't offered.
 
 ## Not here
 
@@ -250,6 +265,8 @@ alone. It hands on the version and the size, whatever the version is. `read_aler
 - **The key exchange.** What section 4.2.8.2 and section 7.4.2 ask of the server's public key and of the shared secret is
   for the caller to check. See "What the caller must do".
 - **The name.** `client_hello` doesn't check that it is a DNS name.
+- **Memory.** A search for an extension that comes twice goes over the list 64 times, with a table of 1024 bytes on the stack each
+  time. That it is small is a property of the source.
 - **Timing.** This is a property of how the source is written, and no contract covers it. The key schedule has no branch
   on a secret, and Finished is compared with `ct::equal`. These things do depend on what is received:
   - `unprotect` returns early if the header is wrong or the AEAD refuses. The scan for the padding then reads every byte

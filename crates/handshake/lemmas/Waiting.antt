@@ -1,0 +1,98 @@
+-- When the machine asks for more, less than one record and less than one message waits, and the next call takes all of up to 2^16
+-- bytes.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.handshake.specs.Lemmas.Framing use inbox-small, pending-small
+from Rattle.handshake.specs.Lemmas.Moves use Turned
+from Rattle.handshake.specs.Lemmas.Seen use Seen, look-seen
+from Rattle.handshake.specs.Lemmas.Settling use quiet-less, settle-next
+from Rattle.handshake.specs.Look use look
+from Rattle.handshake.specs.Late use updated
+from Rattle.handshake.specs.Machine use act, advance, asked_with_keys, given, go_on, is_reading, receive, room, settle, work
+from Rattle.handshake.specs.Wire use Connection
+from Rattle.handshake.types use Effect, Half, Look, Step, Turn
+from Rattle.tls13.types use Message
+from native.List use take_of_length-le
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev Small : Connection → Type 0
+Small now = (is_reading now.stage ≡ true) × (length now.inbox < 16645) × (length now.pending < 131076)
+
+abbrev SmallIf : Connection × Option Step → Type 0
+SmallIf (now, None) = ⊤
+SmallIf (now, Some step) = step ≡ Step.NeedMore → Small now
+
+turn-small : (now : Connection) (message : Message) (size : ℕ) (turn : Turn) → Turned now message turn
+    → SmallIf (act now (Look.Message size turn))
+turn-small now message size turn (Turned.asks_again _ _ _ _ _ _ _) = λ is. absurd (cc only is)
+turn-small now message size turn (Turned.agrees _ _ _ _ _ _ _ _ _ _) = _
+turn-small now message size turn (Turned.settles _ _ _ _) = _
+turn-small now message size turn (Turned.shows _ _ _ _) = λ is. absurd (cc only is)
+turn-small now message size turn (Turned.proves _ _ _ _ _ _ _) = _
+turn-small now message size turn (Turned.finishes _ _ _ _ _ _ _ _ _ _) = λ is. absurd (cc only is)
+turn-small now message size turn (Turned.ticket _) = _
+turn-small now message size turn (Turned.rekeys _ _ _) = _
+turn-small now message size turn (Turned.answers _ _ _ _ _ _) = λ is. absurd (cc only is)
+
+look-small : (now : Connection) (found : Look) → Seen now found → SmallIf (act now found)
+look-small now found (Seen.waits reading message one) =
+    λ _. (reading, inbox-small now.inbox one, pending-small now.pending message)
+look-small now found (Seen.asks _ _ _) = λ is. absurd (cc only is)
+look-small now found (Seen.drained _) = λ is. absurd (cc only is)
+look-small now found (Seen.ended _ _) = λ is. absurd (cc only is)
+look-small now found (Seen.refuses _) = λ is. absurd (cc only is)
+look-small now found (Seen.hears message _ turn _ turned) = turn-small now message (length message.whole.now) turn turned
+look-small now found (Seen.takes _ size effect _ _ _) = go effect
+  where
+    go : (effect : Effect) → SmallIf (act now (Look.Record size effect))
+    go (Effect.Skip _) = _
+    go (Effect.Idle _) = _
+    go (Effect.Fragment _ _) = _
+    go (Effect.Deliver _) = λ is. absurd (cc only is)
+    go Effect.Drain = λ is. absurd (cc only is)
+    go (Effect.Stop _) = λ is. absurd (cc only is)
+look-small now found (Seen.renews _ _) = go (updated now.write true)
+  where
+    go : (made : Option (Half × List ℕ)) → SmallIf ((asked_with_keys now made).0, Some (asked_with_keys now made).1)
+    go None = λ is. absurd (cc only is)
+    go (Some _) = λ is. absurd (cc only is)
+
+settle-small : (fuel : ℕ) (now : Connection) → work now < fuel → (settle now).1 ≡ Step.NeedMore → Small (settle now).0
+unfolding advance
+settle-small zero now less is = absurd omega
+settle-small (suc fuel) now less is =
+    subst (λ (it : Connection × Step). Small it.0) (sym (settle-next now))
+      (go (advance now) refl (look-small now (look now) (look-seen now)) (λ next. settle-small fuel next)
+        (sym (ap (λ (it : Connection × Step). it.1) (settle-next now)) ∙ is))
+  where
+    go : (found : Connection × Option Step) → advance now ≡ found → SmallIf found
+        → ((next : Connection) → work next < fuel → (settle next).1 ≡ Step.NeedMore → Small (settle next).0)
+        → (go_on settle found).1 ≡ Step.NeedMore → Small (go_on settle found).0
+    go (next, Some step) at small more e = small e
+    go (next, None) at small more e =
+      let fewer = quiet-less now next at in more next (omega only (less, fewer)) e
+
+received-small : (now : Connection) (bytes : List ℕ) → (receive now bytes).1 ≡ Step.NeedMore → Small (receive now bytes).0
+unfolding receive
+received-small now bytes is = settle-small (suc (work (given now bytes))) (given now bytes) omega is
+
+-- When `receive` asks for more, less than a record of 5 + 16640 bytes waits, and less than a message of 4 + 131072.
+pub receive-small : (now : Connection) (bytes : List ℕ) → (receive now bytes).1 ≡ Step.NeedMore
+    → (length (receive now bytes).0.inbox < 16645) × (length (receive now bytes).0.pending < 131076)
+receive-small now bytes is = let (_, inbox, pending) = received-small now bytes is in (inbox, pending)
+
+-- And then the next call takes all that it is given, up to 2^16 bytes. So a caller that reads at most that much at a time, and only
+-- after `NeedMore`, never has bytes left over.
+pub receive-takes-all : (now : Connection) (bytes more : List ℕ) → (receive now bytes).1 ≡ Step.NeedMore → length more ≤ 65536
+    → (receive (receive now bytes).0 more).2 ≡ length more
+unfolding receive
+receive-takes-all now bytes more is few =
+    let next = (receive now bytes).0 in
+    let (reading, small, _) = received-small now bytes is in
+    let wide : length more ≤ room next =
+        subst (λ r. length more ≤ cond r (82181 - length next.inbox) 0) (sym reading) (omega only (small, few)) in
+    ap length (take_of_length-le more {i = room next} wide)

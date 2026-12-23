@@ -1,0 +1,167 @@
+//! What a client may leave out of its ClientHello or choose: the name of the server and the protocols. The rules are those of
+//! section 3 of RFC 6066 and section 3 of RFC 7301. The bytes are handwritten from the structures there.
+
+use super::{bytes, has_part, is_alert, joined, zeros};
+use crate::*;
+
+fn names(list: &[&[u8]]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for &name in list {
+        out.push(name.to_vec());
+    }
+    out
+}
+
+fn with<'a>(name: Option<&'a [u8]>, protocols: &'a [Vec<u8>]) -> ClientFields<'a> {
+    ClientFields { random: &[1; 32], session_id: &[], name, protocols, share: KeyShare::X25519([3; 32]) }
+}
+
+// ClientHello: 2 + 32 + 1 + 8 + 2 bytes, and then the length of the extensions. Each has its number and its length. This
+// gives the numbers, in their order.
+fn numbers(hello: &[u8]) -> Vec<u16> {
+    let mut out = Vec::new();
+    let mut rest = &hello[(4 + 45 + 2).min(hello.len())..];
+    while rest.len() >= 4 {
+        out.push(256 * rest[0] as u16 + rest[1] as u16);
+        let size = 4 + 256 * rest[2] as usize + rest[3] as usize;
+        assert!(size <= rest.len());
+        rest = &rest[size.min(rest.len())..];
+    }
+    assert!(rest.is_empty());
+    out
+}
+
+fn are_offers(fields: &ClientFields, expect: &[u16]) -> bool {
+    let hello = client_hello(fields).unwrap();
+    numbers(&hello) == expect.to_vec() && client_offers(fields) == expect.to_vec()
+}
+
+// "Literal IPv4 and IPv6 addresses are not permitted in "HostName"." So without a name there is no server_name (0), and
+// without a protocol there is no application_layer_protocol_negotiation (16).
+#[test]
+fn what_is_offered() {
+    let (none, http) = (names(&[]), names(&[b"http/1.1"]));
+    assert!(are_offers(&with(Some(b"server"), &http), &[0, 43, 10, 51, 13, 16]));
+    assert!(are_offers(&with(Some(b"server"), &none), &[0, 43, 10, 51, 13]));
+    assert!(are_offers(&with(None, &http), &[43, 10, 51, 13, 16]));
+    assert!(are_offers(&with(None, &none), &[43, 10, 51, 13]));
+}
+
+// The same after a HelloRetryRequest: section 4.1.2 of RFC 8446 lets only key_share and cookie change.
+#[test]
+fn what_is_offered_again() {
+    let none = names(&[]);
+    let retry = RetryRequest { suite: Suite::Aes128GcmSha256, group: None, cookie: Some(&[7]) };
+    let fields = with(None, &none);
+    let hello = second_client_hello(&fields, &retry, None).unwrap();
+    assert!(numbers(&hello) == [43, 10, 51, 13, 44].to_vec());
+    assert!(offers_after_retry(&fields, &retry) == [43, 10, 51, 13, 44].to_vec());
+}
+
+// ProtocolNameList: its length, and each name with its own.
+#[test]
+fn protocols_as_bytes() {
+    let two = names(&[b"postgresql", b"h2"]);
+    let hello = client_hello(&with(None, &two)).unwrap();
+    assert!(has_part(&hello, b"00100010000e0a706f737467726573716c026832"));
+}
+
+// opaque ProtocolName<1..2^8-1>. And 2^16 - 1 bytes for all extensions.
+#[test]
+fn limits_of_the_protocols() {
+    let long = zeros(255);
+    let short = names(&[&long]);
+    assert!(client_hello(&with(None, &short)).is_some());
+    let longer = zeros(256);
+    assert!(client_hello(&with(None, &names(&[&longer]))).is_none());
+    assert!(client_hello(&with(None, &names(&[b""]))).is_none());
+    assert!(client_hello(&with(None, &names(&[b"h2", b""]))).is_none());
+    // 254 of 256 bytes each make 65024, and the other extensions with the name have 100. 256 make 65536.
+    let mut many = Vec::new();
+    for _ in 0..254 {
+        many.push(zeros(255));
+    }
+    assert!(client_hello(&with(Some(b"server"), &many)).is_some());
+    many.push(zeros(255));
+    many.push(zeros(255));
+    assert!(client_hello(&with(Some(b"server"), &many)).is_none());
+}
+
+/// Whether the answer is this protocol.
+fn chooses(protocols: &[Vec<u8>], body: &[u8], expect: &[u8]) -> bool {
+    match encrypted_extensions(&[16], protocols, &bytes(body)) {
+        Ok(settings) => match settings.protocol {
+            Some(name) => name.to_vec() == expect.to_vec(),
+            None => false,
+        },
+        Err(_) => false,
+    }
+}
+
+// Section 3.2 of RFC 7301: a server selects one that the client supports. The first, the last, and then others: a name that
+// wasn't offered, one with another last letter, the start of one, and one with more behind it.
+#[test]
+fn choices() {
+    let two = names(&[b"postgresql", b"h2"]);
+    assert!(chooses(&two, b"00110010000d000b0a706f737467726573716c", b"postgresql"));
+    assert!(chooses(&two, b"0009001000050003026832", b"h2"));
+    let refused = |body: &[u8]| is_alert(encrypted_extensions(&[16], &two, &bytes(body)), AlertDescription::IllegalParameter);
+    assert!(refused(b"000f0010000b000908687474702f312e31"));
+    assert!(refused(b"0009001000050003026833"));
+    assert!(refused(b"00080010000400020168"));
+    assert!(refused(b"000a00100006000403683263"));
+    assert!(encrypted_extensions(&[16], &two, &bytes(b"0000")).is_ok());
+}
+
+// An answer to an extension that wasn't sent is "unsupported_extension" (section 4.2 of RFC 8446).
+#[test]
+fn answers_to_nothing() {
+    let none = names(&[]);
+    let offers = client_offers(&with(None, &none));
+    let (one, two) = (bytes(b"000400000000"), bytes(b"000f0010000b000908687474702f312e31"));
+    let name = encrypted_extensions(&offers, &none, &one);
+    assert!(is_alert(name, AlertDescription::UnsupportedExtension));
+    let protocol = encrypted_extensions(&offers, &none, &two);
+    assert!(is_alert(protocol, AlertDescription::UnsupportedExtension));
+}
+
+/// A ticket with empty extensions of these numbers.
+fn ticket(numbers: &[u16]) -> Vec<u8> {
+    let mut list = Vec::new();
+    for &number in numbers {
+        for byte in number.to_be_bytes() {
+            list.push(byte);
+        }
+        list.push(0);
+        list.push(0);
+    }
+    let start = joined(&bytes(b"000000010000000200000101"), &((list.len() % 65536) as u16).to_be_bytes());
+    joined(&start, &list)
+}
+
+// Numbers that nobody knows. The search takes 1024 of them at a time: at the ends of such a group, the same place in two
+// groups, and the same number with others between.
+#[test]
+fn repeated_numbers() {
+    let twice = Some(AlertDescription::IllegalParameter);
+    assert!(ticket_problem(&ticket(&[34, 1023, 1024, 2047, 2048, 65535])) == None);
+    assert!(ticket_problem(&ticket(&[34, 34 + 1024, 34 + 2048, 34 + 63 * 1024])) == None);
+    assert!(ticket_problem(&ticket(&[34, 1058, 34])) == twice);
+    assert!(ticket_problem(&ticket(&[1023, 1024, 1023])) == twice);
+    assert!(ticket_problem(&ticket(&[1024, 1023, 1024])) == twice);
+    assert!(ticket_problem(&ticket(&[65535, 34, 65535])) == twice);
+    assert!(ticket_problem(&ticket(&[64512, 64512])) == twice);
+}
+
+// As many as fit: 16383 numbers from 256 on, and then the last is the first again.
+#[test]
+fn the_most_extensions() {
+    let mut numbers = Vec::new();
+    for i in 0..16383u16 {
+        numbers.push(256 + i);
+    }
+    assert!(ticket_problem(&ticket(&numbers)) == None);
+    numbers.pop();
+    numbers.push(256);
+    assert!(ticket_problem(&ticket(&numbers)) == Some(AlertDescription::IllegalParameter));
+}

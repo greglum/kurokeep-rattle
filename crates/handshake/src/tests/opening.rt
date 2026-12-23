@@ -1,0 +1,187 @@
+//! The ClientHello that `start` makes, read field by field after RFC 8446, sections 4, 4.1.2 and 5.1. The numbers and the order
+//! of the fields are copied from the RFC's text, and nothing here uses the functions or specs that write the message.
+//!
+//! The public key for x25519 is a COMPUTED value, by the Python package cryptography 51.0.1.
+
+use super::{begun_with, bytes, counting};
+use crate::*;
+
+/// Reads bytes from the front.
+#[derive(Drop)]
+struct Reader<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    fn bytes(&mut self, count: usize) -> &'a [u8] {
+        let rest = self.rest;
+        if count > rest.len() {
+            panic!();
+        }
+        self.rest = &rest[count..];
+        &rest[..count]
+    }
+
+    /// A number of one, two or three bytes.
+    fn number(&mut self, size: usize) -> usize {
+        let mut out = 0usize;
+        for &byte in self.bytes(size) {
+            out = (out % 65536) * 256 + byte as usize;
+        }
+        out
+    }
+
+    /// A vector: its length in `size` bytes, and then so many bytes.
+    fn vector(&mut self, size: usize) -> Reader<'a> {
+        let count = self.number(size);
+        Reader { rest: self.bytes(count) }
+    }
+
+    fn is_done(&self) -> bool {
+        self.rest.len() == 0
+    }
+}
+
+fn names(one: &[u8], two: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    out.push(one.to_vec());
+    out.push(two.to_vec());
+    out
+}
+
+/// Checks every field up to the extensions, and returns those.
+fn extensions<'a>(record: &'a [u8], session_id: &[u8]) -> Reader<'a> {
+    let mut record = Reader { rest: record };
+    // struct { ContentType type; ProtocolVersion legacy_record_version; uint16 length; opaque fragment[length]; } TLSPlaintext;
+    // handshake(22), and 0x0301 is allowed for an initial ClientHello.
+    assert!(record.number(1) == 22);
+    assert!(record.number(2) == 0x0301);
+    let mut handshake = record.vector(2);
+    assert!(record.is_done());
+    // struct { HandshakeType msg_type; uint24 length; ClientHello } Handshake; client_hello(1)
+    assert!(handshake.number(1) == 1);
+    let mut hello = handshake.vector(3);
+    assert!(handshake.is_done());
+    // ProtocolVersion legacy_version = 0x0303;
+    assert!(hello.number(2) == 0x0303);
+    // Random random;
+    assert!(*hello.bytes(32) == counting(0)[..]);
+    // opaque legacy_session_id<0..32>;
+    assert!(*hello.vector(1).rest == *session_id);
+    // CipherSuite cipher_suites<2..2^16-2>; appendix B.4: TLS_AES_128_GCM_SHA256 {0x13,0x01}, TLS_AES_256_GCM_SHA384
+    // {0x13,0x02}, TLS_CHACHA20_POLY1305_SHA256 {0x13,0x03}
+    let mut suites = hello.vector(2);
+    assert!(suites.number(2) == 0x1301 && suites.number(2) == 0x1302 && suites.number(2) == 0x1303);
+    assert!(suites.is_done());
+    // opaque legacy_compression_methods<1..2^8-1>: "exactly one byte, set to zero"
+    let mut methods = hello.vector(1);
+    assert!(methods.number(1) == 0 && methods.is_done());
+    // Extension extensions<8..2^16-1>;
+    let list = hello.vector(2);
+    assert!(hello.is_done());
+    list
+}
+
+/// struct { ExtensionType extension_type; opaque extension_data<0..2^16-1>; } Extension; the next one has this number.
+fn next<'a>(list: &mut Reader<'a>, number: usize) -> Reader<'a> {
+    assert!(list.number(2) == number);
+    list.vector(2)
+}
+
+/// The four extensions that every ClientHello of this client has.
+fn four(list: &mut Reader) {
+    // supported_versions(43): ProtocolVersion versions<2..254>; 0x0304 is TLS 1.3.
+    let mut content = next(list, 43);
+    let mut versions = content.vector(1);
+    assert!(versions.number(2) == 0x0304 && versions.is_done() && content.is_done());
+    // supported_groups(10): NamedGroup named_group_list<2..2^16-1>; x25519(0x001D), secp256r1(0x0017)
+    let mut content = next(list, 10);
+    let mut groups = content.vector(2);
+    assert!(groups.number(2) == 0x001D && groups.number(2) == 0x0017 && groups.is_done() && content.is_done());
+    // key_share(51): KeyShareEntry client_shares<0..2^16-1>; NamedGroup group; opaque key_exchange<1..2^16-1>;
+    let mut content = next(list, 51);
+    let mut shares = content.vector(2);
+    assert!(shares.number(2) == 0x001D);
+    assert!(*shares.vector(2).rest == bytes(b"358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd166254")[..]);
+    assert!(shares.is_done() && content.is_done());
+    // signature_algorithms(13): SignatureScheme supported_signature_algorithms<2..2^16-2>; ecdsa_secp256r1_sha256(0x0403),
+    // ecdsa_secp384r1_sha384(0x0503), ed25519(0x0807), rsa_pss_rsae_sha256(0x0804), rsa_pss_rsae_sha384(0x0805),
+    // rsa_pss_rsae_sha512(0x0806), and for certificates only rsa_pkcs1_sha256(0x0401), rsa_pkcs1_sha384(0x0501),
+    // rsa_pkcs1_sha512(0x0601)
+    let mut content = next(list, 13);
+    let mut schemes = content.vector(2);
+    for scheme in [0x0403, 0x0503, 0x0807, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601] {
+        assert!(schemes.number(2) == scheme);
+    }
+    assert!(schemes.is_done() && content.is_done());
+}
+
+#[test]
+fn hello_for_a_name() {
+    let session_id = counting(100);
+    let (_, record) = begun_with(
+        Server::Name(b"db.example"),
+        &names(b"postgresql", b"http/1.1"),
+        &session_id,
+        standard_limits(),
+    )
+    .ok()
+    .unwrap();
+    let mut list = extensions(&record, &session_id);
+    // server_name(0), RFC 6066, section 3: ServerName server_name_list<1..2^16-1>; NameType host_name(0); HostName<1..2^16-1>
+    let mut content = next(&mut list, 0);
+    let mut servers = content.vector(2);
+    assert!(servers.number(1) == 0 && *servers.vector(2).rest == *b"db.example");
+    assert!(servers.is_done() && content.is_done());
+    four(&mut list);
+    // application_layer_protocol_negotiation(16), RFC 7301, section 3.1: ProtocolName protocol_name_list<2..2^16-1>, each
+    // opaque ProtocolName<1..2^8-1>
+    let mut content = next(&mut list, 16);
+    let mut protocols = content.vector(2);
+    assert!(*protocols.vector(1).rest == *b"postgresql" && *protocols.vector(1).rest == *b"http/1.1");
+    assert!(protocols.is_done() && content.is_done());
+    assert!(list.is_done());
+}
+
+// "Literal IPv4 and IPv6 addresses are not permitted in "HostName"" (RFC 6066, section 3): there is no server_name. Without
+// protocols there is no list of them.
+#[test]
+fn hello_for_an_address() {
+    let (_, record) = begun_with(Server::Address, &[], b"", standard_limits()).ok().unwrap();
+    let mut list = extensions(&record, b"");
+    four(&mut list);
+    assert!(list.is_done());
+}
+
+fn fault(server: Server, protocols: &[Vec<u8>], session_id: &[u8]) -> Option<StartFault> {
+    match begun_with(server, protocols, session_id, standard_limits()) {
+        Ok(_) => None,
+        Err(fault) => Some(fault),
+    }
+}
+
+fn long(count: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for _ in 0..count {
+        out.push(b'p');
+    }
+    out
+}
+
+#[test]
+fn openings_that_are_refused() {
+    assert!(fault(Server::Name(b"192.0.2.1"), &[], b"") == Some(StartFault::BadName));
+    assert!(fault(Server::Name(b""), &[], b"") == Some(StartFault::BadName));
+    assert!(fault(Server::Address, &[], &long(32)) == None);
+    assert!(fault(Server::Address, &[], &long(33)) == Some(StartFault::BadSessionId));
+    // A name of a protocol has from 1 to 255 bytes.
+    assert!(fault(Server::Address, &names(b"h2", b""), b"") == Some(StartFault::BadProtocol));
+    assert!(fault(Server::Address, &names(b"h2", &long(255)), b"") == None);
+    assert!(fault(Server::Address, &names(b"h2", &long(256)), b"") == Some(StartFault::BadProtocol));
+    // 257 names of 255 bytes don't fit into one extension.
+    let mut many = Vec::new();
+    for _ in 0..257 {
+        many.push(long(255));
+    }
+    assert!(fault(Server::Address, &many, b"") == Some(StartFault::BadProtocol));
+}

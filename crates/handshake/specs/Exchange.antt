@@ -6,7 +6,7 @@ from RattleGenerated.Prelude use
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 from Rattle.handshake.specs.Start use fields_of
-from Rattle.handshake.specs.Wire use Connection, hashed, keyed, plain_flight
+from Rattle.handshake.specs.Wire use Connection, hashed, keyed, plain_flight, with_change
 from Rattle.handshake.types use Asked, Counts, Half, Retried, Scalars, Stage, Step, Turn
 from Rattle.p256.specs.Schemes use ecdh
 from Rattle.p256.specs.Signing use public_key
@@ -71,37 +71,37 @@ abbrev pub share_for : Scalars → Group → Option KeyShare
 share_for scalars Group.X25519 = Some (KeyShare.X25519 (x25519 scalars.x25519 base_point))
 share_for scalars Group.Secp256r1 = then (public_key scalars.p256) (λ key. Some (KeyShare.Secp256r1 key))
 
-unfoldable pub second_hello_message : Asked → RetryRequest → Option (List ℕ)
-second_hello_message asked request =
+unfoldable pub second_hello_message : Asked → (protocols : List (List ℕ)) → RetryRequest → Option (List ℕ)
+second_hello_message asked protocols request =
   elim request.group [
-      None ↦ second_client_hello (fields_of asked) request None
+      None ↦ second_client_hello (fields_of asked protocols) request None
     | Some group ↦
-      then (share_for asked.scalars group) (λ share. second_client_hello (fields_of asked) request (Some share))
+      then (share_for asked.scalars group) (λ share. second_client_hello (fields_of asked protocols) request (Some share))
   ]
 
 -- The transcript after a HelloRetryRequest: message_hash, the request, and the second ClientHello.
 abbrev pub log_after_retry : Suite → (first request hello : List ℕ) → List ℕ
 log_after_retry suite first request hello = (message_hash_of suite first ++ request) ++ hello
 
-abbrev pub asked_again : Counts → Asked → RetryRequest → (first whole hello : List ℕ) → (bytes : Option (List ℕ))
-    → Result Turn AlertDescription
-asked_again counts asked request first whole hello None = Err AlertDescription.InternalError
-asked_again counts asked request first whole hello (Some bytes) =
+abbrev pub asked_again : Counts → Asked → (protocols : List (List ℕ)) → RetryRequest → (first whole hello : List ℕ)
+    → (bytes : Option (List ℕ)) → Result Turn AlertDescription
+asked_again counts asked protocols request first whole hello None = Err AlertDescription.InternalError
+asked_again counts asked protocols request first whole hello (Some bytes) =
   Ok (record {
     stage = Stage.SecondHello asked.session_id asked.scalars (record { suite = request.suite; group = request.group });
-    counts = counts;
-    offers = Some (offers_after_retry request);
+    counts = record counts { change_due = false };
+    offers = Some (offers_after_retry (fields_of asked protocols) request);
     log = Some (log_after_retry request.suite first whole hello);
     read = None;
     write = None;
-    step = Some (Step.Send bytes);
+    step = Some (Step.Send (with_change counts.change_due bytes));
   })
 
-unfoldable pub retried : Counts → Asked → RetryRequest → (first whole : List ℕ) → Result Turn AlertDescription
-retried counts asked request first whole =
-  elim (second_hello_message asked request) [
+unfoldable pub retried : Counts → Asked → (protocols : List (List ℕ)) → RetryRequest → (first whole : List ℕ) → Result Turn AlertDescription
+retried counts asked protocols request first whole =
+  elim (second_hello_message asked protocols request) [
       None ↦ Err AlertDescription.InternalError
-    | Some hello ↦ asked_again counts asked request first whole hello (plain_flight (length hello) 0x0303 hello)
+    | Some hello ↦ asked_again counts asked protocols request first whole hello (plain_flight (length hello) 0x0303 hello)
   ]
 
 -- What the ClientHellos offered. The first one has a key for x25519 only.
@@ -117,7 +117,8 @@ abbrev pub answered_first : Connection → Asked → Message → Result Answer A
 answered_first now asked message (Err alert) = Err alert
 answered_first now asked message (Ok (Answer.Chosen suite share)) =
   agreed now.counts asked.scalars suite share (now.log ++ message.whole.now)
-answered_first now asked message (Ok (Answer.Retry request)) = retried now.counts asked request now.log message.whole.now
+answered_first now asked message (Ok (Answer.Retry request)) =
+  retried now.counts asked now.protocols request now.log message.whole.now
 
 unfoldable pub on_first_hello : Connection → Asked → Message → Result Turn AlertDescription
 on_first_hello now asked message =

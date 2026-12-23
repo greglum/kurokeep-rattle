@@ -7,7 +7,6 @@ from RattleGenerated.Prelude use
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 from Rattle.core.specs.Numbers.Bits use big_endian
 from Rattle.tls13.specs.Extensions use among, extension_list, extensions_problem, found, has_duplicate
-from Rattle.tls13.specs.ClientHello use http_1_1
 from Rattle.tls13.specs.Reading use
     Slice, all, all_of, and_then, number, or_decode_error, ref, same_bytes, split, then, unless, vector, vector_of
 from Rattle.tls13.specs.Records use is_empty
@@ -56,12 +55,18 @@ protocol_name content =
       (then (vector 1 names.0.now) (λ name. cond (is_empty name.1.now && not (is_empty name.0.now)) (Some name.0) None))
       None)
 
--- Whether the server chose "http/1.1". Any other name is one that the client didn't offer.
-unfoldable pub chosen_protocol : Option Slice → Result Bool AlertDescription
-chosen_protocol None = Ok false
-chosen_protocol (Some content) =
+abbrev pub is_offered : (names : List (List ℕ)) → (name : List ℕ) → Bool
+is_offered [] name = false
+is_offered (x ∷ xs) name = same_bytes x name || is_offered xs name
+
+-- The protocol that the server chose. A server "will only select a protocol if the client supports it" (section 3.2 of
+-- RFC 7301), which names no alert for a client. A name that wasn't offered is a field that is "inconsistent with other fields",
+-- so it is "illegal_parameter" (section 6.2).
+unfoldable pub chosen_protocol : (protocols : List (List ℕ)) → Option Slice → Result (Option Slice) AlertDescription
+chosen_protocol protocols None = Ok None
+chosen_protocol protocols (Some content) =
   and_then (or_decode_error (protocol_name content.now))
-    (λ name. cond (same_bytes name.now http_1_1) (Ok true) (Err AlertDescription.IllegalParameter))
+    (λ name. cond (is_offered protocols name.now) (Ok (Some name)) (Err AlertDescription.IllegalParameter))
 
 -- server_name: "The "extension_data" field of this extension SHALL be empty" (RFC 6066, section 3). early_data: "struct {}
 -- Empty", in every message but a NewSessionTicket (section 4.2.10).
@@ -82,17 +87,19 @@ groups_problem (Some content) =
 
 -- What the data of the extensions must be. These four are looked at: server_name (0), supported_groups (10), early_data (42)
 -- and application_layer_protocol_negotiation (16). The data of any other one is only handed on.
-unfoldable pub settings : List Extension → Result ServerSettings AlertDescription
-settings list =
+unfoldable pub settings : (protocols : List (List ℕ)) → List Extension → Result ServerSettings AlertDescription
+settings protocols list =
   unless (empty_problem (found list 0))
     (unless (groups_problem (found list 10))
       (unless (empty_problem (found list 42))
-        (and_then (chosen_protocol (found list 16)) (λ http1. Ok (record { http1 = http1; extensions = list })))))
+        (and_then (chosen_protocol protocols (found list 16))
+          (λ protocol. Ok (record { protocol = protocol; extensions = list })))))
 
-unfoldable pub encrypted_extensions : (offered body : List ℕ) → Result ServerSettings AlertDescription
-encrypted_extensions offered body =
+unfoldable pub encrypted_extensions : (offered : List ℕ) (protocols : List (List ℕ)) (body : List ℕ)
+    → Result ServerSettings AlertDescription
+encrypted_extensions offered protocols body =
   and_then (or_decode_error (whole_list body)) (λ list.
-    unless (extensions_problem Place.InEncryptedExtensions offered list) (settings list))
+    unless (extensions_problem Place.InEncryptedExtensions offered list) (settings protocols list))
 
 -- ---- Section 4.4.2: Certificate
 

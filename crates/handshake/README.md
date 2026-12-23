@@ -9,15 +9,19 @@ Each function is proved equal to a table of transitions in `specs/`. Theorems ab
 
 | Function | What it does |
 | --- | --- |
-| `start(opening, limits)` | the state, and the record with the first ClientHello. Refuses a name that isn't a host name, a session id over 32 bytes, and a secp256r1 key that is zero or too large |
-| `receive(state, bytes)` | takes bytes from the server, in pieces of any size, and returns one step |
+| `start(opening, limits)` | the state, and the records with the first ClientHello. Refuses a name that isn't a host name, protocols that can't be sent, a session id over 32 bytes, and a secp256r1 key that is zero or too large |
+| `receive(state, bytes)` | takes bytes from the server, in pieces of any size, and returns one step and how many of the bytes it took |
 | `judge(state, verdict)` | the caller's answer about the server's certificates, and the step after it |
 | `send(state, content)` | application data in records |
 | `update_keys(state, ask)` | new keys for sending, and with `ask` a request that the server changes its own |
 | `close(state)` | close_notify. After it nothing is sent, and the server's data is still read. During the handshake it ends the connection |
 | `end_of_stream(state)` | the caller says that the stream from the server ended |
+| `records_left(&state)` | how many more records each direction allows. It changes nothing |
 | `is_host_name(name)` | whether a name may go into `server_name` |
 | `standard_limits()` | the limits below |
+
+`Opening` has the server, `Server::Name(host_name)` or `Server::Address` for an IP address, the names of the application
+protocols to offer, which may be none, the random bytes, the session id and the two private keys.
 
 Each call takes the state and gives back the next one. A `Step` is one of these:
 
@@ -26,15 +30,17 @@ Each call takes the state and gives back the next one. A `Step` is one of these:
 | `NeedMore` | read more from the server and call `receive` |
 | `Send(bytes)` | send them |
 | `Judge(chain)` | judge the certificates and call `judge`. The entries are ranges of `chain.body` |
-| `NeedVerdict` | call `judge` first |
-| `Complete(bytes, http1)` | send the bytes, which are the client's Finished. The handshake is complete. The flag says that the server chose "http/1.1" |
+| `NeedVerdict` | call `judge` first. None of the bytes were taken |
+| `Complete(bytes, protocol)` | send the bytes, which end with the client's Finished. The handshake is complete. The name is that of the protocol that the server chose, one of those that were offered, or `None` if it said nothing about it |
 | `Content(bytes)` | application data, at least one byte |
 | `Closed` | the server sent close_notify, and nothing more will come |
 | `Misplaced` | the call doesn't fit the state, and changed nothing |
 | `Fatal(ending, bytes)` | the connection is over. Send the bytes, if there are any: they are the alert |
 
-**One call of `receive` returns one step.** What came after it is kept. So call `receive` again with no bytes until it returns
-`NeedMore`, and read from the server only then.
+**One call of `receive` returns one step, and the number of bytes that it took** from the front of its input. What it took and
+didn't use yet is kept. So call `receive` again, with the bytes that were not taken, until it returns `NeedMore` and all are taken.
+Read from the server only then. After `NeedMore` a call takes all of up to 65536 bytes. So a caller that reads no more than that at
+a time, and only then, never has bytes left over. While a verdict is due, and after `Closed` or `Fatal`, it takes none.
 
 The traffic keys stay inside the state. Nothing hands them out.
 
@@ -48,9 +54,25 @@ What brings the connection no further is counted. One more than the limit is `un
 | NewSessionTicket messages in the whole connection | 32 |
 | KeyUpdate messages since the last application data | 8 |
 | empty records of application data and `user_canceled` alerts since the last application data | 32 |
+| records that carry one handshake message, or a part of it. At least 1 | 256 |
 
 A handshake message may have 2^17 bytes (a limit of `tls13`). A longer one is `internal_error` as soon as its header is there.
-A key protects as many records as `tls13::usage_limit` says, in both directions.
+A record that ends one message and begins another counts for both. A key protects as many records as `tls13::usage_limit` says, in
+both directions.
+
+### Memory
+
+After `Complete` a connection holds the keys and traffic secrets of both directions, the counts and limits, the numbers of the
+extensions, the names of the protocols that were offered, and two buffers. It has no transcript, no private key and no master
+secret any more. At any time at most 82181 bytes of records wait in the first buffer, and fewer than 147721 bytes of messages in the
+second one. These are bytes that wait. A buffer can hold as many again that are used and not dropped yet, and a vector may have
+reserved more than it holds.
+
+A buffer costs a constant number of steps for each byte, over its whole life. This is an argument and not a theorem. A `put` with no
+bytes moves nothing. Used bytes are dropped only when they are at least as many as those that wait, so each byte that is moved is
+paid for by one that was used, and that one is gone then. The rest of a `put` adds the new bytes at the end, and a vector that doubles does
+that in constant time for each byte on average. Reading the front of a buffer is a different matter: each step looks at the message
+that waits, but only at its header until it is whole.
 
 ## What the caller must do
 
@@ -59,12 +81,14 @@ A key protects as many records as `tls13::usage_limit` says, in both directions.
   the signatures of a chain, and advises against SHA-1. The key in the verdict must be the key of the first certificate. Nothing here reads a certificate.
 - **Give fresh random bytes** for each connection: `random`, both private keys, and the session id if there is one. Nothing here
   can see that they are fresh.
-- **Not read while a verdict is due.** After `Judge`, bytes that are given to `receive` are kept without a limit.
+- **Keep the bytes that were not taken,** and give them again. `receive` says how many it took.
 - **Send what a step says, in order,** before the bytes of a later step. The proofs are about the bytes that the calls return.
 - **Call `end_of_stream`** when the stream ends. That tells a good ending (`Closed`) from a cut one (`Truncated`).
 - **Call `close`** before it closes its side of the stream.
-- **Ask for new keys in time.** `send` changes its own keys before they are worn. A server that doesn't change its keys is
-  refused with `internal_error` at the limit, and `update_keys(state, true)` asks it to.
+- **Watch a server that doesn't change its keys,** if a connection reads very much. `send` changes the client's own keys before they
+  are worn. When half of the records that the server's keys allow were read, `receive` returns a `Send` with one KeyUpdate that
+  asks the server for new ones. If it doesn't change them, it is refused with `internal_error` at the limit. `records_left` says how
+  far that is.
 - **Wipe memory** if it needs that. Nothing here erases secrets, keys or plaintexts after use. When a connection ends, its
   secrets are dropped and not overwritten.
 
@@ -104,6 +128,9 @@ Those of the messages themselves are in the README of [tls13](../tls13). These a
 | A record without protection once there are keys, other than change_cipher_spec | `unexpected_message` |
 | A change_cipher_spec that isn't the one byte 1, that is protected, or that comes after the server's Finished | `unexpected_message` |
 | More than a limit in `Limits` | `unexpected_message` |
+| A protocol that wasn't offered | `illegal_parameter` |
+| close_notify or user_canceled with a level that is neither 1 nor 2 | `illegal_parameter` |
+| A HelloRetryRequest with a cookie that is too long for a second ClientHello | `internal_error` |
 | A handshake message or an alert in a record with no content, with or without protection. `tls13` refuses it | `unexpected_message` |
 | An x25519 result of zeros, or a point that isn't on P-256 | `illegal_parameter` |
 | A signature that is wrong, or whose scheme doesn't fit the key | `decrypt_error` |
@@ -117,17 +144,25 @@ The RFC leaves these open, or they are stricter than it asks:
 - A scheme that doesn't fit the key is `decrypt_error`, like a wrong signature.
 - After user_canceled a close_notify should follow. Until then the connection goes on, and the alert is counted as idle.
 - A close_notify during the handshake ends the connection as `Theirs(0)`, because the handshake can't be completed.
+- An alert that says it is only a warning ends the connection like any other error: section 6 says that the level "can safely be
+  ignored". close_notify and user_canceled with the level "fatal" mean the same as with the level "warning".
+- One record too many for a message is `unexpected_message`, like the other limits. The RFC names no alert. `internal_error` is for
+  what is "unrelated to the peer", and this isn't.
 - An alert between the parts of a message is refused with `unexpected_message`, and not read.
 - A KeyUpdate that asks for one is answered at once, and with one KeyUpdate for each request. If `close` was called, there is no
   answer.
 - `send` puts a KeyUpdate before the record that would leave less than two numbers of a key. Those two are for a KeyUpdate and
   an alert.
 - The server's close_notify doesn't stop this client from sending. It stays open until `close` (section 6.1).
-- This client sends no change_cipher_spec. The session id is an input, so the caller decides about the compatibility mode of
-  appendix D.4. With a session id, this client does not do all that the appendix describes.
-- "http/1.1" is always offered. A server that doesn't answer it is accepted, and `Complete` says so.
+- The session id is an input, so the caller decides about the compatibility mode of appendix D.4. If it isn't empty, one
+  change_cipher_spec goes immediately before the second flight: before the second ClientHello if there is one, and otherwise
+  before the client's Finished. If the handshake ends with an alert before that, none is sent.
+- The server is asked for new keys once for each of its keys, when half of the records were read. A request that the caller made with
+  `update_keys(state, true)` isn't counted, so there can be one of each.
+- A server that doesn't answer the offer of protocols is accepted, and `Complete` says so.
 - A name has at most 253 bytes and labels of 1 to 63 letters, digits and hyphens. There is no hyphen at either end of a label and
-  no dot at the end. The last label isn't a number, so an IPv4 address is refused.
+  no dot at the end. The last label isn't a number, so an IPv4 address is refused. For an address use `Server::Address`: then there
+  is no server_name.
 - The two numbers of an ECDSA signature must be in strict DER. A signature that isn't is `decrypt_error`.
 - The secp256r1 private key is checked at `start`, though it is used only after a HelloRetryRequest.
 
@@ -139,24 +174,40 @@ They can be imported as `Rattle.handshake.specs.Lemmas.NAME`. Unless the table s
 
 | What | Theorem |
 | --- | --- |
-| **The server has proved who it is.** If a call returns `Content`, then: the caller had accepted a chain with a key; the CertificateVerify was good under that key, over the transcript at the time of that verdict; and the server's Finished was right for the transcript that followed. That transcript is the one of this connection, and the keys of the handshake come from its first part | `content-proved` in [Evidence](lemmas/Evidence.antt) |
+| **The server has proved who it is.** If a call returns `Content`, then: an earlier call returned `Judge` with the certificates that were the last message of the transcript at that time; the caller accepted them with a key; the CertificateVerify was good under that key, over that transcript; and the server's Finished was right for the transcript that followed. That transcript is the one of this connection. The keys of the handshake come from the part of it that ends with a ServerHello, and from the shared secret of the client's own private key and the key share in that ServerHello | `content-proved` in [Evidence](lemmas/Evidence.antt) |
 | The same if a call returns `Complete`. The keys that it sets are the application keys for the transcript up to the server's Finished | `complete-proved` in [Evidence](lemmas/Evidence.antt) |
 | The same whenever `may_send` holds. Without it, `send` and `update_keys` do nothing | `sending-proved` in [Evidence](lemmas/Evidence.antt) |
 | The certificates in `Judge` are the last message of the transcript | `judge-shows` in [Evidence](lemmas/Evidence.antt) |
-| **What is sent.** All bytes that the calls ask to send are, in order: ClientHellos in handshake records, then one Finished, and only after it application data and KeyUpdates. An alert can come at any point, there is at most one, and nothing follows it. Once there are keys, nothing goes out without them | `all-sent` in [Sent](lemmas/Sent.antt) |
+| **The protocol** in `Complete` is one of those that the caller gave to `start` | `chosen-offered` in [Named](lemmas/Named.antt) |
+| **For an address** there is no server_name in the first ClientHello, nor in the second one, whatever the server asks for | `address-first`, `address-second` in [Named](lemmas/Named.antt) |
+| **What is sent.** All bytes that the calls ask to send are, in order: a ClientHello, perhaps a second one, one Finished(20) under the keys of the handshake, and after it only records with application data and KeyUpdates. If there is a session id, one change_cipher_spec comes immediately before the second ClientHello, or before the Finished if there is no second ClientHello, and nowhere else. An alert can come at any point, there is at most one, and nothing follows it. Once there are keys, nothing goes out without them, but for that change_cipher_spec | `all-sent` in [Sent](lemmas/Sent.antt) |
 | **No number is used twice for sending.** Every number is below the usage limit of its key, and no two records with the same key have the same number | `all-sent` in [Sent](lemmas/Sent.antt) |
-| The same for the records that are opened. This is for any connection that has no keys for reading yet | `all-read` in [Reads](lemmas/Reads.antt) |
+| The number of change_cipher_spec records in such a list is 1 if there is a session id and none is due any more, and otherwise 0 | `changes-are` in [Changes](lemmas/Changes.antt) |
+| No number is used twice for reading, and each is below the limit. This is for any connection that has no keys for reading yet | `all-read` in [Reads](lemmas/Reads.antt) |
+| **The server is asked for new keys** at the next step if half of what its keys allow was read, this client may send, and it didn't ask yet. If there is no number left for the KeyUpdate, the connection ends. This is for any state that is open | `asks-in-time` in [Asking](lemmas/Asking.antt) |
+| It is asked at most once between two changes of its keys. This is for any connection | `asked-once` in [Asking](lemmas/Asking.antt) |
 | **After a fatal step** every later call, whatever it is, returns a fatal step with the same ending and no bytes, and leaves the state as it is | `poisoned` in [Poisoned](lemmas/Poisoned.antt) |
-| **Exactly `unexpected_message`** for a message out of order, a CertificateRequest, a second HelloRetryRequest, and application data before the server's Finished, with and without protection. This is for every state, also those that can't be reached | `out_of_order-refused`, `certificate_request-refused`, `second_retry-refused`, `early_data-refused`, `plain_data-refused` in [Table](lemmas/Table.antt) |
+| **Exactly `unexpected_message`** for a message out of order, a CertificateRequest, a second HelloRetryRequest, application data before the server's Finished, with and without protection, and one record too many for a message. This is for every state that reads, also those that can't be reached | `out_of_order-refused`, `certificate_request-refused`, `second_retry-refused`, `early_data-refused`, `plain_data-refused`, `fragments-refused` in [Table](lemmas/Table.antt) |
+| **The count of the records of one message** is what its name says, and never more than the limit | `fragments-counted` in [Counting](lemmas/Counting.antt) |
 | **The transcript** is the first ClientHello and then the handshake messages of the server up to its Finished, whole and in the order in which they came, and then the client's Finished. After a HelloRetryRequest it begins with `message_hash` of the first ClientHello, the request, and the second ClientHello. The contents of all handshake records that came are the request, these messages, those after the handshake, and what still waits | `transcript-is` in [Transcript](lemmas/Transcript.antt) |
-| When `receive` returns `NeedMore`, less than 16,645 bytes of records and less than 131,076 bytes of messages wait. This is for any state | `receive-small` in [Bounded](lemmas/Bounded.antt) |
+| The connection has that transcript until the handshake is complete. Once it is open or over, it has none | `transcript-kept` in [Transcript](lemmas/Transcript.antt) |
+| **What waits is bounded.** After any calls, at every stage: at most 82181 bytes of records and fewer than 147721 bytes of messages | `always-bounded` in [Bounded](lemmas/Bounded.antt) |
+| While a verdict is due, `receive` takes nothing and changes nothing. This is for any state | `judging-takes-nothing` in [Bounded](lemmas/Bounded.antt) |
+| When `receive` returns `NeedMore`, fewer than 16,645 bytes of records and fewer than 131,076 bytes of messages wait, and the next call takes all of up to 65536 bytes. This is for any state | `receive-small`, `receive-takes-all` in [Waiting](lemmas/Waiting.antt) |
 
 ### What the theorems don't say
 
+- The transcript of the evidence theorems, `transcript first events`, is told from the calls: it is what the steps of the machine
+  made of the messages. The connection doesn't keep it after the handshake. `transcript-is` says what it is in terms of the bytes that
+  came and that were sent.
+- `KeysFrom` says that the key share is one that `server_hello` reads in that ServerHello, for some offer. It doesn't say that the
+  offer is the one of this connection. That the shared secret is known to nobody else isn't said either: it rests on the key
+  exchange.
 - "The same key" means that the keys were not changed in between. That two changes give different key bytes isn't proved. It rests
   on the key derivation.
 - The refusals in [Table](lemmas/Table.antt) are about a message or a record that is the next thing to be looked at. While a
-  verdict is due, nothing is looked at, so the refusal comes after it. Application data under protection has to be opened first: a
+  verdict is due, nothing is looked at, so the refusal comes after it. If the connection is open and a request for new keys is due,
+  that goes first, and the refusal comes with the next call. Application data under protection has to be opened first: a
   record that can't be opened is `bad_record_mac`.
 - When the connection is over, `transcript-is` tells what the transcript was at the end, and that more may have come.
 - `message_hash` is made with the suite of the HelloRetryRequest. That the later ServerHello has the same suite is a theorem of
@@ -167,15 +218,23 @@ They can be imported as `Rattle.handshake.specs.Lemmas.NAME`. Unless the table s
 ## Checked
 
 - `bazel build //crates/handshake:all` exits 0 with no axioms.
-- `bazel test //crates/handshake:handshake_test` runs 48 tests. Each file in `src/tests/` says where its values come from.
+- `bazel test //crates/handshake:handshake_test` runs 80 tests. Each file in `src/tests/` says where its values come from.
   - RFC 8448, section 3 and section 5: the server's records go in as they are printed. The client's Finished, the records with
     application data and the close_notify come out byte for byte, and the keys are those of the RFC.
-  - Five whole handshakes with a server written in Python, which shares nothing with this crate. They have each suite, each kind
+  - Six whole handshakes with a server written in Python, which shares nothing with this crate. They have each suite, each kind
     of key, both groups, a HelloRetryRequest with and without a new group, tickets, KeyUpdate in both directions, messages cut
     into pieces, and bytes that come one at a time.
+  - Handshakes with an address, with a protocol that is the second one offered, and with none.
+  - The ClientHello, read field by field after the structures in RFC 8446, with code that shares nothing with what writes it.
+  - Messages in many records and records with several messages, a cookie of 20000 bytes, KeyUpdates that come together, a server that
+    closes first, and keys that are half worn.
   - Refusals: each test asks for the exact alert and its exact record.
-- The build refuses broken bodies. In 36 functions one value was changed, and each time the proof of that function failed.
-  10 changes were made in a definition and in the code together, and each made a theorem fail.
+- The build refuses broken bodies. For the rules about the buffer, the verdict, new keys, the records of one message, the
+  change_cipher_spec, addresses, the transcript and the private keys, 8 values were changed in the code alone, and each time the
+  proof of that function failed. 11 changes were made in a definition and in the code together, and each made a proof in `lemmas/`
+  fail. An earlier version of this crate was checked like this in 36 functions, and with 10 changes in a definition and the code.
+- The bytes of the change_cipher_spec record are given by a definition. No theorem says that they are the right ones: that rests on
+  the definition and the tests.
 
 What the tests with RFC 8448 leave out:
 
@@ -183,7 +242,7 @@ What the tests with RFC 8448 leave out:
   one is built in the test. The second one is replaced in the transcript by the RFC's.
 - **CertificateVerify.** The RFC's certificate has an RSA key with 1024 bits, and the crate [rsa](../rsa) refuses keys below 2048
   bits. So the test steps over this message, and another test shows that this crate refuses it with `decrypt_error`. Signatures of
-  each kind are checked in the five other handshakes.
+  each kind are checked in the six other handshakes.
 
 ## Not here
 
@@ -192,7 +251,6 @@ What the tests with RFC 8448 leave out:
 - **Certificates.** Whether a chain is good is the caller's verdict.
 - Pre-shared keys, resumption and 0-RTT. Tickets are dropped.
 - Client certificates, and authentication after the handshake.
-- Other protocols in ALPN than "http/1.1".
 
 ## Not proved
 

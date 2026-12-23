@@ -8,69 +8,79 @@ from RattleGenerated.Prelude use
 from Rattle.handshake.specs.Flight use application_keys, own_finished
 from Rattle.handshake.specs.Late use updated
 from Rattle.handshake.specs.Lemmas.Account use
-    Book, HasKeys, book-alert, book-finished, book-hello, book-keys, book-pieces, book-stop, book-update
+    Book, HasKeys, book-alert, book-finished, book-keys, book-pieces, book-second, book-stop,
+    book-update
 from Rattle.handshake.specs.Lemmas.History use Event, call, sent_by, settle-ends
-from Rattle.handshake.specs.Lemmas.Moves use Turned, is_hello
+from Rattle.handshake.specs.Lemmas.Moves use Agrees, Turned
+from Rattle.handshake.specs.Lemmas.Writing use Progress, is_finished
 from Rattle.handshake.specs.Lemmas.Seen use Seen, Took, look-seen
 from Rattle.handshake.specs.Look use look
 from Rattle.handshake.specs.Machine use
-    act, advance, end_of_stream, fail, fault_alert, given, is_reading, judge, judged, misplaced, misplaced_step, receive,
+    act, advance, asked_with_keys, end_of_stream, fail, fault_alert, given, judge, judged, misplaced, misplaced_step, receive,
     settle, truncated
 from Rattle.handshake.specs.Outgoing use
-    canceled, changed, close, closing, has_keys, is_done, is_sending, may_send, pieces, send, sent, update_keys
-from Rattle.handshake.specs.Wire use Connection, hashed, keyed, sealed
-from Rattle.handshake.types use Effect, Ending, Half, Look, Stage, Step, Turn, Verdict
+    canceled, changed, close, closing, is_done, is_sending, may_send, pieces, send, sent, update_keys
+from Rattle.handshake.specs.Wire use Connection, has_keys, hashed, keyed, sealed, with_change
+from Rattle.handshake.types use Effect, Ending, Half, Look, Scalars, Stage, Step, Turn, Verdict
 from Rattle.tls13.specs.Messages use message_of
 from Rattle.tls13.specs.Reading use then
 from Rattle.tls13.specs.Schedule use c_ap_traffic, derived, digest_bytes, finished_digest, s_ap_traffic, suite_of
-from Rattle.tls13.types use AlertDescription, ContentType, Digest, Message, Secret
+from Rattle.tls13.types use AlertDescription, ContentType, Digest, KeyShare, Message, Secret, Suite
 from std.List use append-nil
 from std.Path use ap, subst, sym, ◌∙◌
 
--- Whether the Finished was sent, by the stage. There are no keys before the ServerHello.
-abbrev pub Phase : Stage → (write : Half) → (finished : Bool) → Type 0
-Phase (Stage.FirstHello _) write finished = (write ≡ Half.Plain) × (finished ≡ false)
-Phase (Stage.SecondHello _ _ _) write finished = (write ≡ Half.Plain) × (finished ≡ false)
-Phase (Stage.Settings _) write finished = finished ≡ false
-Phase (Stage.Certificates _ _) write finished = finished ≡ false
-Phase (Stage.Judging _ _) write finished = finished ≡ false
-Phase (Stage.Signature _ _ _) write finished = finished ≡ false
-Phase (Stage.Finish _ _) write finished = finished ≡ false
-Phase Stage.Open write finished = finished ≡ true
-Phase Stage.Drained write finished = finished ≡ true
-Phase (Stage.Ended _) write finished = ⊤
+-- How far the handshake got, by the stage. There are no keys before the ServerHello.
+abbrev pub Phase : Stage → (write : Half) → Progress → Type 0
+Phase (Stage.FirstHello _) write progress = (write ≡ Half.Plain) × (progress ≡ Progress.First)
+Phase (Stage.SecondHello _ _ _) write progress = (write ≡ Half.Plain) × (progress ≡ Progress.Second)
+Phase (Stage.Settings _) write progress = is_finished progress ≡ false
+Phase (Stage.Certificates _ _) write progress = is_finished progress ≡ false
+Phase (Stage.Judging _ _) write progress = is_finished progress ≡ false
+Phase (Stage.Signature _ _ _) write progress = is_finished progress ≡ false
+Phase (Stage.Finish _ _) write progress = is_finished progress ≡ false
+Phase Stage.Open write progress = progress ≡ Progress.Done
+Phase Stage.Drained write progress = progress ≡ Progress.Done
+Phase (Stage.Ended _) write progress = ⊤
 
 -- These bytes are all that was sent, by an orderly list.
-abbrev pub Account : Stage → (write : Half) → (sent : List ℕ) → Type 0
-Account stage write bytes = (finished : Bool) × Book write bytes finished × Phase stage write finished
+abbrev Account : (compatible : Bool) → Stage → (write : Half) → (due : Bool) (sent : List ℕ) → Type 0
+Account compatible stage write due bytes =
+  (progress : Progress) × Book compatible write bytes progress due × Phase stage write progress
 
-abbrev After : (bytes : List ℕ) → Connection × Step → Type 0
-After bytes (next, step) = Account next.stage next.write (bytes ++ sent_by step)
+abbrev pub Accounted : (compatible : Bool) → Connection → (sent : List ℕ) → Type 0
+Accounted compatible now bytes = Account compatible now.stage now.write now.counts.change_due bytes
 
-abbrev AfterIf : (bytes : List ℕ) → Connection × Option Step → Type 0
-AfterIf bytes (next, None) = Account next.stage next.write bytes
-AfterIf bytes (next, Some step) = After bytes (next, step)
+abbrev After : (compatible : Bool) (bytes : List ℕ) → Connection × Step → Type 0
+After compatible bytes (next, step) = Accounted compatible next (bytes ++ sent_by step)
 
-quietly : (stage : Stage) (write : Half) (bytes : List ℕ) → Account stage write bytes → Account stage write (bytes ++ [])
-quietly stage write bytes account = subst (λ b. Account stage write b) (sym (append-nil bytes)) account
+abbrev AfterIf : (compatible : Bool) (bytes : List ℕ) → Connection × Option Step → Type 0
+AfterIf compatible bytes (next, None) = Accounted compatible next bytes
+AfterIf compatible bytes (next, Some step) = After compatible bytes (next, step)
 
--- The same as before at another stage of the handshake, or with other counts.
-moved : (one two : Stage) (write : Half) (bytes : List ℕ) → ((finished : Bool) → Phase one write finished → Phase two write finished)
-    → Account one write bytes → Account two write bytes
-moved one two write bytes to (finished, book, phase) = (finished, book, to finished phase)
+quietly : (compatible : Bool) (stage : Stage) (write : Half) (due : Bool) (bytes : List ℕ)
+    → Account compatible stage write due bytes → Account compatible stage write due (bytes ++ [])
+quietly compatible stage write due bytes account =
+    subst (λ b. Account compatible stage write due b) (sym (append-nil bytes)) account
 
-at : (now : Connection) (stage : Stage) (bytes : List ℕ) → now.stage ≡ stage → Account now.stage now.write bytes
-    → Account stage now.write bytes
-at now stage bytes is account = subst (λ s. Account s now.write bytes) is account
+same : (compatible : Bool) (now : Connection) (bytes : List ℕ) → Accounted compatible now bytes
+    → Accounted compatible now (bytes ++ [])
+same compatible now bytes account = quietly compatible now.stage now.write now.counts.change_due bytes account
 
-pub failed : (now : Connection) (alert : AlertDescription) (bytes : List ℕ) → Account now.stage now.write bytes
-    → After bytes (fail now alert)
-failed now alert bytes (finished, book, _) = (finished, book-alert now.write alert bytes finished book, _)
+at : (compatible : Bool) (now : Connection) (stage : Stage) (bytes : List ℕ) → now.stage ≡ stage
+    → Accounted compatible now bytes → Account compatible stage now.write now.counts.change_due bytes
+at compatible now stage bytes is account =
+    subst (λ s. Account compatible s now.write now.counts.change_due bytes) is account
 
-stopped : (now : Connection) (ending : Ending) (bytes : List ℕ) → Account now.stage now.write bytes
-    → Account (Stage.Ended ending) Half.Shut (bytes ++ [])
-stopped now ending bytes (finished, book, _) =
-    quietly (Stage.Ended ending) Half.Shut bytes (finished, book-stop now.write bytes finished book, _)
+failed : (compatible : Bool) (now : Connection) (alert : AlertDescription) (bytes : List ℕ) → Accounted compatible now bytes
+    → After compatible bytes (fail now alert)
+failed compatible now alert bytes (progress, book, _) =
+    (progress, book-alert compatible progress now.counts.change_due now.write alert bytes book, _)
+
+stopped : (compatible : Bool) (now : Connection) (ending : Ending) (bytes : List ℕ) → Accounted compatible now bytes
+    → Account compatible (Stage.Ended ending) Half.Shut now.counts.change_due (bytes ++ [])
+stopped compatible now ending bytes (progress, book, _) =
+    quietly compatible (Stage.Ended ending) Half.Shut now.counts.change_due bytes
+      (progress, book-stop compatible progress now.counts.change_due now.write bytes book, _)
 
 -- ---- One step
 
@@ -103,84 +113,115 @@ own-keys master log keys is =
     go (Some t) None e = absurd (cc only e)
     go (Some t) (Some o) e = (t, o, cc only e)
 
-hello-account : (stage : Stage) (write : Half) (ours master : Secret) (bytes : List ℕ)
-    → is_hello stage → Account stage write bytes
-    → Account (Stage.Settings master) (keyed ours) bytes
-hello-account (Stage.FirstHello _) write ours master bytes _ (finished, book, (plain, early)) =
-    (false, book-keys ours bytes (subst (Book Half.Plain bytes) early (subst (λ w. Book w bytes finished) plain book)), refl)
-hello-account (Stage.SecondHello _ _ _) write ours master bytes _ (finished, book, (plain, early)) =
-    (false, book-keys ours bytes (subst (Book Half.Plain bytes) early (subst (λ w. Book w bytes finished) plain book)), refl)
-hello-account (Stage.Settings _) write ours master bytes none _ = absurd none
-hello-account (Stage.Certificates _ _) write ours master bytes none _ = absurd none
-hello-account (Stage.Judging _ _) write ours master bytes none _ = absurd none
-hello-account (Stage.Signature _ _ _) write ours master bytes none _ = absurd none
-hello-account (Stage.Finish _ _) write ours master bytes none _ = absurd none
-hello-account Stage.Open write ours master bytes none _ = absurd none
-hello-account Stage.Drained write ours master bytes none _ = absurd none
-hello-account (Stage.Ended _) write ours master bytes none _ = absurd none
+hello-account : (compatible : Bool) (now : Connection) (message : Message) (scalars : Scalars) (suite : Suite)
+    (share : KeyShare) (ours master : Secret) (bytes : List ℕ) → Agrees now message scalars suite share now.stage
+    → Accounted compatible now bytes
+    → Account compatible (Stage.Settings master) (keyed ours) now.counts.change_due bytes
+hello-account compatible now message scalars suite share ours master bytes agrees account = go now.stage agrees account
+  where
+    due : Bool
+    due = now.counts.change_due
+    keys : (progress : Progress) → is_finished progress ≡ false → now.write ≡ Half.Plain
+        → Book compatible now.write bytes progress due
+        → Account compatible (Stage.Settings master) (keyed ours) due bytes
+    keys progress early plain book =
+      (progress, book-keys compatible progress due ours bytes early (subst (λ w. Book compatible w bytes progress due) plain book), early)
+    go : (stage : Stage) → Agrees now message scalars suite share stage → Account compatible stage now.write due bytes
+        → Account compatible (Stage.Settings master) (keyed ours) due bytes
+    go (Stage.FirstHello _) _ (progress, book, (plain, is)) = keys progress (ap is_finished is) plain book
+    go (Stage.SecondHello _ _ _) _ (progress, book, (plain, is)) = keys progress (ap is_finished is) plain book
+    go (Stage.Settings _) none _ = absurd none
+    go (Stage.Certificates _ _) none _ = absurd none
+    go (Stage.Judging _ _) none _ = absurd none
+    go (Stage.Signature _ _ _) none _ = absurd none
+    go (Stage.Finish _ _) none _ = absurd none
+    go Stage.Open none _ = absurd none
+    go Stage.Drained none _ = absurd none
+    go (Stage.Ended _) none _ = absurd none
 
-turn-account : (now : Connection) (message : Message) (size : ℕ) (turn : Turn) (bytes : List ℕ) → Turned now message turn
-    → Account now.stage now.write bytes → AfterIf bytes (act now (Look.Message size turn))
-turn-account now message size turn bytes (Turned.asks_again asked request second more is made) account =
-    let (finished, book, (plain, early)) = at now (Stage.FirstHello asked) bytes is account in
-    let first : Book Half.Plain bytes false = subst (Book Half.Plain bytes) early (subst (λ w. Book w bytes finished) plain book) in
-    (false, subst (λ w. Book w (bytes ++ more) false) (sym plain) (book-hello 0x0303 second bytes more made first), (plain, refl))
-turn-account now message size turn bytes (Turned.agrees suite secret master theirs ours is keys) account =
-    hello-account now.stage now.write ours master bytes is account
-turn-account now message size turn bytes (Turned.settles master http1 is) account =
-    at now (Stage.Settings master) bytes is account
-turn-account now message size turn bytes (Turned.shows master http1 entries is) account =
-    quietly (Stage.Judging master http1) now.write bytes (at now (Stage.Certificates master http1) bytes is account)
-turn-account now message size turn bytes (Turned.proves master http1 key it is read holds) account =
-    at now (Stage.Signature master http1 key) bytes is account
-turn-account now message size turn bytes (Turned.finishes master http1 mine more keys is good own made new) account =
-    let (finished, book, early) = at now (Stage.Finish master http1) bytes is account in
+turn-account : (compatible : Bool) (now : Connection) (message : Message) (size : ℕ) (turn : Turn) (bytes : List ℕ)
+    → Turned now message turn → Accounted compatible now bytes → AfterIf compatible bytes (act now (Look.Message size turn))
+turn-account compatible now message size turn bytes (Turned.asks_again asked request second more is from made) account =
+    let (progress, book, (plain, is_first)) = at compatible now (Stage.FirstHello asked) bytes is account in
+    let due = now.counts.change_due in
+    let first : Book compatible Half.Plain bytes Progress.First due =
+        subst (λ p. Book compatible Half.Plain bytes p due) is_first (subst (λ w. Book compatible w bytes progress due) plain book) in
+    (Progress.Second,
+      subst (λ w. Book compatible w (bytes ++ with_change due more) Progress.Second false) (sym plain)
+        (book-second compatible due second bytes more made first),
+      (plain, refl))
+turn-account compatible now message size turn bytes (Turned.agrees scalars suite share secret master theirs ours is both keys) account =
+    hello-account compatible now message scalars suite share ours master bytes is account
+turn-account compatible now message size turn bytes (Turned.settles master settings is _) account =
+    at compatible now (Stage.Settings master) bytes is account
+turn-account compatible now message size turn bytes (Turned.shows master protocol entries is) account =
+    quietly compatible (Stage.Judging master protocol) now.write now.counts.change_due bytes
+      (at compatible now (Stage.Certificates master protocol) bytes is account)
+turn-account compatible now message size turn bytes (Turned.proves master protocol key it is read holds) account =
+    at compatible now (Stage.Signature master protocol key) bytes is account
+turn-account compatible now message size turn bytes (Turned.finishes master protocol mine more keys is good own made new) account =
+    let (progress, book, early) = at compatible now (Stage.Finish master protocol) bytes is account in
     let (body, same) = own-finished now.write master (now.log ++ message.whole.now) mine own in
     let (theirs, ours, both) = own-keys master (now.log ++ message.whole.now) keys new in
-    let done : Book (keyed ours) (bytes ++ more) true =
-        book-finished now.write body bytes more ours (own-has now.write master (now.log ++ message.whole.now) mine own)
-          (ap (sealed now.write ContentType.Handshake) (sym same) ∙ made) (subst (Book now.write bytes) early book) in
-    (true, subst (λ w. Book w (bytes ++ more) true) (sym (ap (λ (k : Half × Half). k.1) both)) done, refl)
-turn-account now message size turn bytes (Turned.ticket counts is) account = at now Stage.Open bytes is account
-turn-account now message size turn bytes (Turned.rekeys counts read is turned) account = at now Stage.Open bytes is account
-turn-account now message size turn bytes (Turned.answers counts read write more is turned made) account =
-    let (finished, book, done) = at now Stage.Open bytes is account in
-    (true, book-update now.write write false bytes more made (subst (Book now.write bytes) done book), refl)
+    let sent = bytes ++ with_change now.counts.change_due more in
+    let done : Book compatible (keyed ours) sent Progress.Done false =
+        book-finished compatible progress now.counts.change_due now.write body bytes more ours early
+          (own-has now.write master (now.log ++ message.whole.now) mine own)
+          (ap (sealed now.write ContentType.Handshake) (sym same) ∙ made) book in
+    (Progress.Done, subst (λ w. Book compatible w sent Progress.Done false) (sym (ap (λ (k : Half × Half). k.1) both)) done, refl)
+turn-account compatible now message size turn bytes (Turned.ticket is) account = at compatible now Stage.Open bytes is account
+turn-account compatible now message size turn bytes (Turned.rekeys read is turned) account =
+    at compatible now Stage.Open bytes is account
+turn-account compatible now message size turn bytes (Turned.answers read write more is turned made) account =
+    let (progress, book, done) = at compatible now Stage.Open bytes is account in
+    (Progress.Done, book-update compatible now.counts.change_due now.write write false bytes more made
+      (subst (λ p. Book compatible now.write bytes p now.counts.change_due) done book), refl)
 
-took-account : (now : Connection) (size : ℕ) (effect : Effect) (bytes : List ℕ) → Took now effect
-    → Account now.stage now.write bytes → AfterIf bytes (act now (Look.Record size effect))
-took-account now size effect bytes (Took.skips _) account = account
-took-account now size effect bytes (Took.idles _ _) account = account
-took-account now size effect bytes (Took.gathers _ _) account = account
-took-account now size effect bytes (Took.delivers _ _ _) account = quietly now.stage now.write bytes account
-took-account now size effect bytes (Took.drains is _) account =
-    quietly Stage.Drained now.write bytes (at now Stage.Open bytes is account)
-took-account now size effect bytes (Took.stops number _) account = stopped now (Ending.Theirs number) bytes account
+took-account : (compatible : Bool) (now : Connection) (size : ℕ) (effect : Effect) (bytes : List ℕ) → Took now effect
+    → Accounted compatible now bytes → AfterIf compatible bytes (act now (Look.Record size effect))
+took-account compatible now size effect bytes Took.skips account = account
+took-account compatible now size effect bytes (Took.idles _) account = account
+took-account compatible now size effect bytes (Took.gathers _ _ _) account = account
+took-account compatible now size effect bytes (Took.delivers _ _ _) account = same compatible now bytes account
+took-account compatible now size effect bytes (Took.drains is _) account =
+    quietly compatible Stage.Drained now.write now.counts.change_due bytes (at compatible now Stage.Open bytes is account)
+took-account compatible now size effect bytes (Took.stops number _) account =
+    stopped compatible now (Ending.Theirs number) bytes account
 
-look-account : (now : Connection) (found : Look) (bytes : List ℕ) → Seen now found → Account now.stage now.write bytes
-    → AfterIf bytes (act now found)
-look-account now found bytes (Seen.waits _ _) account = quietly now.stage now.write bytes account
-look-account now found bytes (Seen.asks _ _ _) account = quietly now.stage now.write bytes account
-look-account now found bytes (Seen.drained _) account = quietly now.stage now.write bytes account
-look-account now found bytes (Seen.ended _ _) account = quietly now.stage now.write bytes account
-look-account now found bytes (Seen.refuses alert) account = failed now alert bytes account
-look-account now found bytes (Seen.hears message _ turn _ turned) account =
-    turn-account now message (length message.whole.now) turn bytes turned account
-look-account now found bytes (Seen.takes size effect took) account = took-account now size effect bytes took account
+look-account : (compatible : Bool) (now : Connection) (found : Look) (bytes : List ℕ) → Seen now found
+    → Accounted compatible now bytes → AfterIf compatible bytes (act now found)
+look-account compatible now found bytes (Seen.waits _ _ _) account = same compatible now bytes account
+look-account compatible now found bytes (Seen.asks _ _ _) account = same compatible now bytes account
+look-account compatible now found bytes (Seen.drained _) account = same compatible now bytes account
+look-account compatible now found bytes (Seen.ended _ _) account = same compatible now bytes account
+look-account compatible now found bytes (Seen.refuses alert) account = failed compatible now alert bytes account
+look-account compatible now found bytes (Seen.hears message _ turn _ turned) account =
+    turn-account compatible now message (length message.whole.now) turn bytes turned account
+look-account compatible now found bytes (Seen.takes _ size effect _ _ took) account =
+    took-account compatible now size effect bytes took account
+look-account compatible now found bytes (Seen.renews is _) account = go (updated now.write true) refl
+  where
+    go : (made : Option (Half × List ℕ)) → updated now.write true ≡ made → After compatible bytes (asked_with_keys now made)
+    go None made = failed compatible now AlertDescription.InternalError bytes account
+    go (Some (next, more)) made =
+      let (progress, book, done) = at compatible now Stage.Open bytes is account in
+      let after = book-update compatible now.counts.change_due now.write next true bytes more made
+            (subst (λ p. Book compatible now.write bytes p now.counts.change_due) done book) in
+      subst (λ s. Account compatible s next now.counts.change_due (bytes ++ more)) (sym is) (Progress.Done, after, refl)
 
-settle-account : (bytes : List ℕ) (now : Connection) → Account now.stage now.write bytes → After bytes (settle now)
+settle-account : (compatible : Bool) (bytes : List ℕ) (now : Connection) → Accounted compatible now bytes → After compatible bytes (settle now)
 unfolding advance
-settle-account bytes =
-    settle-ends (λ now. Account now.stage now.write bytes) (After bytes)
-      (λ now next is account. subst (AfterIf bytes) is (look-account now (look now) bytes (look-seen now) account))
-      (λ now next step is account. subst (AfterIf bytes) is (look-account now (look now) bytes (look-seen now) account))
-      (λ now account. quietly now.stage now.write bytes account)
+settle-account compatible bytes =
+    settle-ends (λ now. Accounted compatible now bytes) (After compatible bytes)
+      (λ now next is account. subst (AfterIf compatible bytes) is (look-account compatible now (look now) bytes (look-seen now) account))
+      (λ now next step is account. subst (AfterIf compatible bytes) is (look-account compatible now (look now) bytes (look-seen now) account))
+      (λ now account. same compatible now bytes account)
 
 -- ---- One call
 
-misplaced-account : (now : Connection) (bytes : List ℕ) → Account now.stage now.write bytes → After bytes (misplaced now)
-misplaced-account now bytes account =
-    subst (λ more. Account now.stage now.write (bytes ++ more)) (sym (nothing now.stage)) (quietly now.stage now.write bytes account)
+misplaced-account : (compatible : Bool) (now : Connection) (bytes : List ℕ) → Accounted compatible now bytes → After compatible bytes (misplaced now)
+misplaced-account compatible now bytes account =
+    subst (λ more. Accounted compatible now (bytes ++ more)) (sym (nothing now.stage)) (same compatible now bytes account)
   where
     nothing : (stage : Stage) → sent_by (misplaced_step stage) ≡ []
     nothing (Stage.FirstHello _) = refl
@@ -194,30 +235,20 @@ misplaced-account now bytes account =
     nothing Stage.Drained = refl
     nothing (Stage.Ended _) = refl
 
-given-account : (now : Connection) (more bytes : List ℕ) → Account now.stage now.write bytes
-    → Account (given now more).stage (given now more).write bytes
-given-account now more bytes account = go (is_reading now.stage)
-  where
-    go : (reading : Bool)
-        → Account (cond reading (record now { inbox = now.inbox ++ more }) now).stage
-            (cond reading (record now { inbox = now.inbox ++ more }) now).write bytes
-    go true = account
-    go false = account
-
-judge-account : (now : Connection) (verdict : Verdict) (bytes : List ℕ) → Account now.stage now.write bytes
-    → After bytes (judge now verdict)
+judge-account : (compatible : Bool) (now : Connection) (verdict : Verdict) (bytes : List ℕ) → Accounted compatible now bytes
+    → After compatible bytes (judge now verdict)
 unfolding judge
-judge-account now verdict bytes account = go now.stage refl
+judge-account compatible now verdict bytes account = go now.stage refl
   where
-    answered : (master : Secret) (http1 : Bool) → now.stage ≡ Stage.Judging master http1 → (verdict : Verdict)
-        → After bytes (judged now master http1 verdict)
-    answered master http1 is (Verdict.Accepted key) =
-      settle-account bytes (record now { stage = Stage.Signature master http1 key })
-        (at now (Stage.Judging master http1) bytes is account)
-    answered master http1 is (Verdict.Refused fault) = failed now (fault_alert fault) bytes account
+    answered : (master : Secret) (protocol : Option (List ℕ)) → now.stage ≡ Stage.Judging master protocol → (verdict : Verdict)
+        → After compatible bytes (judged now master protocol verdict)
+    answered master protocol is (Verdict.Accepted key) =
+      settle-account compatible bytes (record now { stage = Stage.Signature master protocol key })
+        (at compatible now (Stage.Judging master protocol) bytes is account)
+    answered master protocol is (Verdict.Refused fault) = failed compatible now (fault_alert fault) bytes account
     go : (stage : Stage) → now.stage ≡ stage
-        → After bytes (elim stage [
-              Stage.Judging master http1 ↦ judged now master http1 verdict
+        → After compatible bytes (elim stage [
+              Stage.Judging master protocol ↦ judged now master protocol verdict
             | Stage.FirstHello _ ↦ misplaced now
             | Stage.SecondHello _ _ _ ↦ misplaced now
             | Stage.Settings _ ↦ misplaced now
@@ -228,25 +259,25 @@ judge-account now verdict bytes account = go now.stage refl
             | Stage.Drained ↦ misplaced now
             | Stage.Ended _ ↦ misplaced now
           ])
-    go (Stage.FirstHello _) is = misplaced-account now bytes account
-    go (Stage.SecondHello _ _ _) is = misplaced-account now bytes account
-    go (Stage.Settings _) is = misplaced-account now bytes account
-    go (Stage.Certificates _ _) is = misplaced-account now bytes account
-    go (Stage.Judging master http1) is = answered master http1 is verdict
-    go (Stage.Signature _ _ _) is = misplaced-account now bytes account
-    go (Stage.Finish _ _) is = misplaced-account now bytes account
-    go Stage.Open is = misplaced-account now bytes account
-    go Stage.Drained is = misplaced-account now bytes account
-    go (Stage.Ended _) is = misplaced-account now bytes account
+    go (Stage.FirstHello _) is = misplaced-account compatible now bytes account
+    go (Stage.SecondHello _ _ _) is = misplaced-account compatible now bytes account
+    go (Stage.Settings _) is = misplaced-account compatible now bytes account
+    go (Stage.Certificates _ _) is = misplaced-account compatible now bytes account
+    go (Stage.Judging master protocol) is = answered master protocol is verdict
+    go (Stage.Signature _ _ _) is = misplaced-account compatible now bytes account
+    go (Stage.Finish _ _) is = misplaced-account compatible now bytes account
+    go Stage.Open is = misplaced-account compatible now bytes account
+    go Stage.Drained is = misplaced-account compatible now bytes account
+    go (Stage.Ended _) is = misplaced-account compatible now bytes account
 
-stream-account : (now : Connection) (bytes : List ℕ) → Account now.stage now.write bytes → After bytes (end_of_stream now)
+stream-account : (compatible : Bool) (now : Connection) (bytes : List ℕ) → Accounted compatible now bytes → After compatible bytes (end_of_stream now)
 unfolding end_of_stream
-stream-account now bytes account = go now.stage
+stream-account compatible now bytes account = go now.stage
   where
-    cut : After bytes (truncated now)
-    cut = stopped now Ending.Truncated bytes account
+    cut : After compatible bytes (truncated now)
+    cut = stopped compatible now Ending.Truncated bytes account
     go : (stage : Stage)
-        → After bytes (elim stage [
+        → After compatible bytes (elim stage [
               Stage.Ended _ ↦ misplaced now
             | Stage.Drained ↦ (now, Step.Closed)
             | Stage.Judging _ _ ↦ truncated now
@@ -266,67 +297,68 @@ stream-account now bytes account = go now.stage
     go (Stage.Signature _ _ _) = cut
     go (Stage.Finish _ _) = cut
     go Stage.Open = cut
-    go Stage.Drained = quietly now.stage now.write bytes account
-    go (Stage.Ended _) = misplaced-account now bytes account
+    go Stage.Drained = same compatible now bytes account
+    go (Stage.Ended _) = misplaced-account compatible now bytes account
 
 -- Only after the Finished may the caller send.
-sending : (stage : Stage) (keys finished : Bool) (write : Half) → (is_sending stage && keys) ≡ true → Phase stage write finished
-    → (finished ≡ true) × ((next : Half) → Phase stage next true)
-sending (Stage.FirstHello _) keys finished write is phase = absurd (cc only is)
-sending (Stage.SecondHello _ _ _) keys finished write is phase = absurd (cc only is)
-sending (Stage.Settings _) keys finished write is phase = absurd (cc only is)
-sending (Stage.Certificates _ _) keys finished write is phase = absurd (cc only is)
-sending (Stage.Judging _ _) keys finished write is phase = absurd (cc only is)
-sending (Stage.Signature _ _ _) keys finished write is phase = absurd (cc only is)
-sending (Stage.Finish _ _) keys finished write is phase = absurd (cc only is)
-sending Stage.Open keys finished write is phase = (phase, λ _. refl)
-sending Stage.Drained keys finished write is phase = (phase, λ _. refl)
-sending (Stage.Ended _) keys finished write is phase = absurd (cc only is)
+sending : (stage : Stage) (keys : Bool) (progress : Progress) (write : Half) → (is_sending stage && keys) ≡ true → Phase stage write progress
+    → (progress ≡ Progress.Done) × ((next : Half) → Phase stage next Progress.Done)
+sending (Stage.FirstHello _) keys progress write is phase = absurd (cc only is)
+sending (Stage.SecondHello _ _ _) keys progress write is phase = absurd (cc only is)
+sending (Stage.Settings _) keys progress write is phase = absurd (cc only is)
+sending (Stage.Certificates _ _) keys progress write is phase = absurd (cc only is)
+sending (Stage.Judging _ _) keys progress write is phase = absurd (cc only is)
+sending (Stage.Signature _ _ _) keys progress write is phase = absurd (cc only is)
+sending (Stage.Finish _ _) keys progress write is phase = absurd (cc only is)
+sending Stage.Open keys progress write is phase = (phase, λ _. refl)
+sending Stage.Drained keys progress write is phase = (phase, λ _. refl)
+sending (Stage.Ended _) keys progress write is phase = absurd (cc only is)
 
 -- What a call does that may send.
-when-sending : (now : Connection) (bytes : List ℕ) (one other : Connection × Step) → Account now.stage now.write bytes
-    → (Book now.write bytes true → ((next : Half) → Phase now.stage next true) → After bytes one) → After bytes other
-    → After bytes (cond (may_send now) one other)
-when-sending now bytes one other (finished, book, phase) first second = go (may_send now) refl
+when-sending : (compatible : Bool) (now : Connection) (bytes : List ℕ) (one other : Connection × Step) → Accounted compatible now bytes
+    → (Book compatible now.write bytes Progress.Done now.counts.change_due → ((next : Half) → Phase now.stage next Progress.Done) → After compatible bytes one) → After compatible bytes other
+    → After compatible bytes (cond (may_send now) one other)
+when-sending compatible now bytes one other (progress, book, phase) first second = go (may_send now) refl
   where
-    go : (may : Bool) → may_send now ≡ may → After bytes (cond may one other)
+    go : (may : Bool) → may_send now ≡ may → After compatible bytes (cond may one other)
     go true is =
-      let (done, any) = sending now.stage (has_keys now.write) finished now.write is phase in
-      first (subst (Book now.write bytes) done book) any
+      let (done, any) = sending now.stage (has_keys now.write) progress now.write is phase in
+      first (subst (λ p. Book compatible now.write bytes p now.counts.change_due) done book) any
     go false is = second
 
-pub call-account : (now : Connection) (event : Event) (bytes : List ℕ) → Account now.stage now.write bytes
-    → After bytes (call now event)
+pub call-account : (compatible : Bool) (now : Connection) (event : Event) (bytes : List ℕ) → Accounted compatible now bytes
+    → After compatible bytes (call now event)
 unfolding receive send update_keys close
-call-account now (Event.Received more) bytes account =
-    settle-account bytes (given now more) (given-account now more bytes account)
-call-account now (Event.Judged verdict) bytes account = judge-account now verdict bytes account
-call-account now (Event.Sending content) bytes account =
-    when-sending now bytes (sent now (pieces (length content) now.write content)) (misplaced now) account
-      (λ book any. go (pieces (length content) now.write content) refl book any) (misplaced-account now bytes account)
+call-account compatible now (Event.Received more) bytes account =
+    settle-account compatible bytes (given now more) account
+call-account compatible now (Event.Judged verdict) bytes account = judge-account compatible now verdict bytes account
+call-account compatible now (Event.Sending content) bytes account =
+    when-sending compatible now bytes (sent now (pieces (length content) now.write content)) (misplaced now) account
+      (λ book any. go (pieces (length content) now.write content) refl book any) (misplaced-account compatible now bytes account)
   where
-    go : (made : Option (Half × List ℕ)) → pieces (length content) now.write content ≡ made → Book now.write bytes true
-        → ((next : Half) → Phase now.stage next true) → After bytes (sent now made)
+    go : (made : Option (Half × List ℕ)) → pieces (length content) now.write content ≡ made → Book compatible now.write bytes Progress.Done now.counts.change_due
+        → ((next : Half) → Phase now.stage next Progress.Done) → After compatible bytes (sent now made)
     go None is book any =
-      failed (record now { write = Half.Shut }) AlertDescription.InternalError bytes
-        (true, book-stop now.write bytes true book, any Half.Shut)
+      failed compatible (record now { write = Half.Shut }) AlertDescription.InternalError bytes
+        (Progress.Done, book-stop compatible Progress.Done now.counts.change_due now.write bytes book, any Half.Shut)
     go (Some (next, more)) is book any =
-      (true, book-pieces (length content) now.write next content bytes more is book, any next)
-call-account now (Event.Updating ask) bytes account =
-    when-sending now bytes (changed now (updated now.write ask)) (misplaced now) account
-      (λ book any. go (updated now.write ask) refl book any) (misplaced-account now bytes account)
+      (Progress.Done, book-pieces compatible now.counts.change_due (length content) now.write next content bytes more is book, any next)
+call-account compatible now (Event.Updating ask) bytes account =
+    when-sending compatible now bytes (changed now (updated now.write ask)) (misplaced now) account
+      (λ book any. go (updated now.write ask) refl book any) (misplaced-account compatible now bytes account)
   where
-    go : (made : Option (Half × List ℕ)) → updated now.write ask ≡ made → Book now.write bytes true
-        → ((next : Half) → Phase now.stage next true) → After bytes (changed now made)
-    go None is book any = failed now AlertDescription.InternalError bytes account
-    go (Some (next, more)) is book any = (true, book-update now.write next ask bytes more is book, any next)
-call-account now Event.Closing bytes account =
-    when-sending now bytes (closing now) (cond (is_done now.stage) (misplaced now) (canceled now)) account
-      (λ book any. (true, book-alert now.write AlertDescription.CloseNotify bytes true book, any Half.Shut))
+    go : (made : Option (Half × List ℕ)) → updated now.write ask ≡ made → Book compatible now.write bytes Progress.Done now.counts.change_due
+        → ((next : Half) → Phase now.stage next Progress.Done) → After compatible bytes (changed now made)
+    go None is book any = failed compatible now AlertDescription.InternalError bytes account
+    go (Some (next, more)) is book any = (Progress.Done, book-update compatible now.counts.change_due now.write next ask bytes more is book, any next)
+call-account compatible now Event.Closing bytes account =
+    when-sending compatible now bytes (closing now) (cond (is_done now.stage) (misplaced now) (canceled now)) account
+      (λ book any. (Progress.Done,
+        book-alert compatible Progress.Done now.counts.change_due now.write AlertDescription.CloseNotify bytes book, any Half.Shut))
       (go (is_done now.stage))
   where
-    go : (done : Bool) → After bytes (cond done (misplaced now) (canceled now))
-    go true = misplaced-account now bytes account
-    go false = let (finished, book, _) = account in
-      (finished, book-alert now.write AlertDescription.CloseNotify bytes finished book, _)
-call-account now Event.StreamEnded bytes account = stream-account now bytes account
+    go : (done : Bool) → After compatible bytes (cond done (misplaced now) (canceled now))
+    go true = misplaced-account compatible now bytes account
+    go false = let (progress, book, _) = account in
+      (progress, book-alert compatible progress now.counts.change_due now.write AlertDescription.CloseNotify bytes book, _)
+call-account compatible now Event.StreamEnded bytes account = stream-account compatible now bytes account

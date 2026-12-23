@@ -3,28 +3,61 @@
 use crate::buffer::{Buffer, copied};
 use crate::name::is_host_name;
 use crate::wire::plain_flight;
-use crate::{Asked, Client, Counts, Half, Limits, Opening, Scalars, Stage, StartFault};
+use crate::{Asked, Client, Counts, Half, Limits, Opening, Scalars, Server, Stage, StartFault};
 use tls13::{ClientFields, KeyShare};
 
-/// Limits for a client that has no reason to choose others: 4 change_cipher_spec records, 32 tickets, and between two pieces of
-/// application data 8 KeyUpdates and 32 idle records.
+/// Limits for a client that has no reason to choose others: 4 change_cipher_spec records, 32 tickets, between two pieces of
+/// application data 8 KeyUpdates and 32 idle records, and 256 records for one handshake message. A message has at most 4 + 2^17
+/// bytes, so a server can send any in records of 513 bytes.
 #[total]
 pub fn standard_limits() -> Limits
     ensures { result ≡ specs.standard_limits }
 {
-    Limits { change_cipher_specs: 4, tickets: 32, key_updates: 8, idle_records: 32 }
+    Limits { change_cipher_specs: 4, tickets: 32, key_updates: 8, idle_records: 32, fragments: 256 }
+}
+
+#[total]
+fn borrowed(name: &Option<Vec<u8>>) -> Option<&[u8]>
+    ensures { result ≡ specs.borrowed name.now }
+{
+    match name {
+        Some(name) => return Some(name),
+        None => return None,
+    }
 }
 
 /// The fields of both ClientHellos. The key is the one for x25519.
 #[total]
-pub fn fields_of<'a>(asked: &'a Asked) -> ClientFields<'a>
-    ensures { result ≡ specs.fields_of asked.now }
+pub fn fields_of<'a>(asked: &'a Asked, protocols: &'a [Vec<u8>]) -> ClientFields<'a>
+    ensures { result ≡ specs.fields_of asked.now protocols.now }
 {
     ClientFields {
         random: &asked.random,
         session_id: &asked.session_id,
-        name: &asked.name,
+        name: borrowed(&asked.name),
+        protocols,
         share: KeyShare::X25519(x25519::public_key(&asked.scalars.x25519)),
+    }
+}
+
+/// The name for server_name.
+#[total]
+fn name_of(server: Server) -> Option<Vec<u8>>
+    ensures { result ≡ specs.name_of server }
+{
+    match server {
+        Server::Name(name) => return Some(copied(name)),
+        Server::Address => return None,
+    }
+}
+
+#[total]
+fn is_server(server: Server) -> bool
+    ensures { result ≡ specs.is_server server }
+{
+    match server {
+        Server::Name(name) => return is_host_name(name),
+        Server::Address => return true,
     }
 }
 
@@ -35,19 +68,34 @@ fn asked_with(opening: &Opening) -> Asked
     Asked {
         random: *opening.random,
         session_id: copied(opening.session_id),
-        name: copied(opening.name),
+        name: name_of(opening.server),
         scalars: Scalars { x25519: *opening.x25519, p256: *opening.p256 },
     }
 }
 
 /// The state after a ClientHello with these bytes and these extensions was sent.
 #[total]
-pub fn waiting_with(limits: Limits, asked: Asked, offers: Vec<u16>, hello: Vec<u8>) -> Client
-    ensures { result ≡ specs.waiting_with limits asked offers hello }
+pub fn waiting_with(
+    limits: Limits,
+    asked: Asked,
+    protocols: Vec<Vec<u8>>,
+    offers: Vec<u16>,
+    hello: Vec<u8>,
+) -> Client
+    ensures { result ≡ specs.waiting_with limits asked protocols offers hello }
 {
     Client {
         limits,
-        counts: Counts { change_cipher_specs: 0, tickets: 0, key_updates: 0, idle_records: 0 },
+        counts: Counts {
+            change_cipher_specs: 0,
+            tickets: 0,
+            key_updates: 0,
+            idle_records: 0,
+            fragments: 0,
+            asked: false,
+            change_due: asked.session_id.len() > 0,
+        },
+        protocols,
         offers,
         inbox: Buffer::new(),
         pending: Buffer::new(),
@@ -58,27 +106,28 @@ pub fn waiting_with(limits: Limits, asked: Asked, offers: Vec<u16>, hello: Vec<u
     }
 }
 
+/// Copies of these names.
 #[total]
-fn first_offers() -> Vec<u16>
-    ensures { result ≡ specs.first_offers }
+fn same_names(names: &[Vec<u8>]) -> Vec<Vec<u8>>
+    ensures { result ≡ names.now }
 {
     let mut out = Vec::new();
-    for &number in tls13::client_offers().iter() {
-        out.push(number);
+    for name in names {
+        out.push(copied(name));
     }
     out
 }
 
 /// Starts a connection: its state, and the first record to send. It has a ClientHello with the suites
 /// TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384 and TLS_CHACHA20_POLY1305_SHA256, the groups x25519 and secp256r1 with a key
-/// for x25519, and "http/1.1".
+/// for x25519, the name of the server if it has one, and the protocols if there are any.
 ///
 /// The random bytes in `opening` must be fresh for each connection and known to nobody else. Nothing here can check that.
 #[total]
 pub fn start(opening: &Opening, limits: Limits) -> Result<(Client, Vec<u8>), StartFault>
     ensures { result ≡ specs.start opening.now limits }
 {
-    if !is_host_name(opening.name) {
+    if !is_server(opening.server) {
         return Err(StartFault::BadName);
     }
     if opening.session_id.len() > 32 {
@@ -88,7 +137,10 @@ pub fn start(opening: &Opening, limits: Limits) -> Result<(Client, Vec<u8>), Sta
         return Err(StartFault::BadKey);
     }
     let asked = asked_with(opening);
-    let Some(hello) = tls13::client_hello(&fields_of(&asked)) else { return Err(StartFault::BadName) };
-    let Some(bytes) = plain_flight(0x0301, &hello) else { return Err(StartFault::BadName) };
-    Ok((waiting_with(limits, asked, first_offers(), hello), bytes))
+    let protocols = same_names(opening.protocols);
+    let fields = fields_of(&asked, &protocols);
+    let Some(hello) = tls13::client_hello(&fields) else { return Err(StartFault::BadProtocol) };
+    let Some(bytes) = plain_flight(0x0301, &hello) else { return Err(StartFault::BadProtocol) };
+    let offers = tls13::client_offers(&fields);
+    Ok((waiting_with(limits, asked, protocols, offers, hello), bytes))
 }

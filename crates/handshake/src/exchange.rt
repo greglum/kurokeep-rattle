@@ -3,7 +3,7 @@
 
 use crate::buffer::{append, copied, joined};
 use crate::start::fields_of;
-use crate::wire::{hashed, keyed, plain_flight};
+use crate::wire::{hashed, keyed, plain_flight, with_change};
 use crate::{Asked, Client, Counts, Half, Retried, Scalars, Stage, Step, Turn};
 use tls13::{AlertDescription, Answer, Digest, Group, KeyShare, Message, Offered, RetryRequest, Secret, Suite};
 
@@ -83,30 +83,32 @@ fn share_for(scalars: &Scalars, group: Group) -> Option<KeyShare>
 
 /// The second ClientHello.
 #[total]
-fn second_hello_message(asked: &Asked, request: &RetryRequest) -> Option<Vec<u8>>
-    ensures { result ≡ specs.second_hello_message asked.now request.now }
+fn second_hello_message(asked: &Asked, protocols: &[Vec<u8>], request: &RetryRequest) -> Option<Vec<u8>>
+    ensures { result ≡ specs.second_hello_message asked.now protocols.now request.now }
 {
     match request.group {
-        None => return tls13::second_client_hello(&fields_of(asked), request, None),
+        None => return tls13::second_client_hello(&fields_of(asked, protocols), request, None),
         Some(group) => {
             let Some(share) = share_for(&asked.scalars, group) else { return None };
-            return tls13::second_client_hello(&fields_of(asked), request, Some(share));
+            return tls13::second_client_hello(&fields_of(asked, protocols), request, Some(share));
         }
     }
 }
 
-/// Section 4.1.4: the answer to a HelloRetryRequest.
+/// Section 4.1.4: the answer to a HelloRetryRequest. It is the second flight, so the change_cipher_spec comes before it if one is
+/// due.
 #[total]
 fn retried(
     counts: Counts,
     asked: &Asked,
+    protocols: &[Vec<u8>],
     request: &RetryRequest,
     first: &[u8],
     whole: &[u8],
 ) -> Result<Turn, AlertDescription>
-    ensures { result ≡ specs.retried counts asked.now request.now first.now whole.now }
+    ensures { result ≡ specs.retried counts asked.now protocols.now request.now first.now whole.now }
 {
-    let Some(hello) = second_hello_message(asked, request) else { return Err(AlertDescription::InternalError) };
+    let Some(hello) = second_hello_message(asked, protocols, request) else { return Err(AlertDescription::InternalError) };
     let Some(bytes) = plain_flight(0x0303, &hello) else { return Err(AlertDescription::InternalError) };
     let mut log = message_hash(request.suite, first);
     append(&mut log, whole);
@@ -117,12 +119,12 @@ fn retried(
             asked.scalars,
             Retried { suite: request.suite, group: request.group },
         ),
-        counts,
-        offers: Some(tls13::offers_after_retry(request)),
+        counts: Counts { change_due: false, ..counts },
+        offers: Some(tls13::offers_after_retry(&fields_of(asked, protocols), request)),
         log: Some(log),
         read: None,
         write: None,
-        step: Some(Step::Send(bytes)),
+        step: Some(Step::Send(with_change(counts.change_due, bytes))),
     })
 }
 
@@ -142,7 +144,9 @@ pub fn on_first_hello(now: &Client, asked: &Asked, message: &Message) -> Result<
         Ok(Answer::Chosen(suite, share)) => {
             return agreed(now.counts, &asked.scalars, suite, &share, joined(&now.log, message.whole));
         }
-        Ok(Answer::Retry(request)) => return retried(now.counts, asked, &request, &now.log, message.whole),
+        Ok(Answer::Retry(request)) => {
+            return retried(now.counts, asked, &now.protocols, &request, &now.log, message.whole);
+        }
     }
 }
 

@@ -15,12 +15,14 @@ mod outgoing;
 mod signature;
 mod spans;
 mod start;
+mod usage;
 mod wire;
 
 pub use machine::{end_of_stream, judge, receive};
 pub use name::is_host_name;
 pub use outgoing::{close, send, update_keys};
 pub use start::{standard_limits, start};
+pub use usage::records_left;
 
 use buffer::Buffer;
 use tls13::{AlertDescription, Group, Keys, Secret, Suite};
@@ -36,25 +38,46 @@ pub struct Limits {
     pub key_updates: u32,
     /// Empty records of application data and `user_canceled` alerts since the last application data.
     pub idle_records: u32,
+    /// Records that carry one handshake message, or a part of it. At least 1.
+    pub fragments: u32,
 }
 
-/// What was counted of each of these.
+/// What was counted of each of these, and what is done only once.
 #[derive(Copy, Clone)]
 struct Counts {
     change_cipher_specs: u32,
     tickets: u32,
     key_updates: u32,
     idle_records: u32,
+    /// The records so far that carry a part of the handshake message that is waited for.
+    fragments: u32,
+    /// Whether the server was asked to change the keys that it uses now, because half of their records were read.
+    asked: bool,
+    /// Whether the change_cipher_spec of the compatibility mode is still to be sent.
+    change_due: bool,
+}
+
+/// Who the server should be.
+#[derive(Copy, Clone)]
+pub enum Server<'a> {
+    /// A DNS name in ASCII, without a dot at its end. It goes into server_name.
+    Name(&'a [u8]),
+    /// An IP address. "Literal IPv4 and IPv6 addresses are not permitted in "HostName"" (RFC 6066, section 3), so there is no
+    /// server_name. The address isn't needed here: the caller compares it with the certificate when it judges that.
+    Address,
 }
 
 /// What the caller decides about a connection.
 #[derive(Copy, Clone)]
 pub struct Opening<'a> {
-    /// The name of the server: a DNS name in ASCII, without a dot at its end.
-    pub name: &'a [u8],
+    pub server: Server<'a>,
+    /// The names of the application protocols to offer (ALPN), the best one first, such as "http/1.1" or "postgresql". Each has
+    /// from 1 to 255 bytes. If there are none, nothing is said about protocols.
+    pub protocols: &'a [Vec<u8>],
     /// 32 fresh random bytes.
     pub random: &'a [u8; 32],
-    /// legacy_session_id: empty, or up to 32 fresh random bytes for the compatibility mode of appendix D.4.
+    /// legacy_session_id: empty, or up to 32 fresh random bytes for the compatibility mode of appendix D.4. If it isn't empty,
+    /// a change_cipher_spec is sent before the second flight.
     pub session_id: &'a [u8],
     /// The private keys, 32 fresh random bytes each. That for secp256r1 is used only if the server asks for that group.
     pub x25519: &'a [u8; 32],
@@ -66,6 +89,8 @@ pub struct Opening<'a> {
 pub enum StartFault {
     /// The name isn't a host name.
     BadName,
+    /// The name of a protocol is empty or has more than 255 bytes, or all of them don't fit into one extension.
+    BadProtocol,
     /// The session id has more than 32 bytes.
     BadSessionId,
     /// `p256` is zero or not below the order of the group. Take other random bytes.
@@ -84,7 +109,8 @@ struct Scalars {
 struct Asked {
     random: [u8; 32],
     session_id: Vec<u8>,
-    name: Vec<u8>,
+    /// `None` for an IP address.
+    name: Option<Vec<u8>>,
     scalars: Scalars,
 }
 
@@ -164,17 +190,17 @@ pub enum Ending {
 /// What a call comes to.
 #[derive(Drop)]
 pub enum Step {
-    /// Everything that came is used, or is a part of a record or a message. Read more and call `receive`.
+    /// All the bytes that were taken are used, or are a part of a record or a message. Read more and call `receive`.
     NeedMore,
     /// Send these bytes. There may be none.
     Send(Vec<u8>),
     /// Judge these certificates and call `judge`.
     Judge(Chain),
-    /// `receive` waits for `judge`.
+    /// `receive` took none of the bytes, because it waits for `judge`.
     NeedVerdict,
     /// Send these bytes, the client's Finished. The handshake is complete, and application data may be sent and will come.
-    /// The flag says that the server chose "http/1.1". If not, it said nothing about a protocol.
-    Complete(Vec<u8>, bool),
+    /// The name is that of the protocol that the server chose, one of `Opening::protocols`. `None` if it said nothing about it.
+    Complete(Vec<u8>, Option<Vec<u8>>),
     /// Application data, at least one byte.
     Content(Vec<u8>),
     /// The server sent close_notify. Nothing more will come.
@@ -205,14 +231,14 @@ enum Stage {
     SecondHello(Vec<u8>, Scalars, Retried),
     /// EncryptedExtensions. The secret is the master secret, here and below.
     Settings(Secret),
-    /// Certificate. The flag says whether the server chose "http/1.1", here and below.
-    Certificates(Secret, bool),
+    /// Certificate. The name is that of the protocol that the server chose, here and below.
+    Certificates(Secret, Option<Vec<u8>>),
     /// The caller's verdict.
-    Judging(Secret, bool),
+    Judging(Secret, Option<Vec<u8>>),
     /// CertificateVerify, by this key.
-    Signature(Secret, bool, LeafKey),
+    Signature(Secret, Option<Vec<u8>>, LeafKey),
     /// The server's Finished.
-    Finish(Secret, bool),
+    Finish(Secret, Option<Vec<u8>>),
     /// Application data, and the messages that may come after the handshake.
     Open,
     /// Nothing: the server has closed its side.
@@ -225,13 +251,16 @@ enum Stage {
 pub struct Client {
     limits: Limits,
     counts: Counts,
+    /// The protocols that were offered.
+    protocols: Vec<Vec<u8>>,
     /// The numbers of the extensions in the last ClientHello.
     offers: Vec<u16>,
     /// What came and is not a whole record yet, or was not looked at.
     inbox: Buffer,
     /// The handshake bytes from records that are not a whole message yet, or were not looked at.
     pending: Buffer,
-    /// The transcript of section 4.4.1: the messages of the handshake one after the other.
+    /// The transcript of section 4.4.1: the messages of the handshake one after the other. It is empty once the handshake is
+    /// complete or the connection is over.
     log: Vec<u8>,
     read: Half,
     write: Half,
@@ -267,7 +296,7 @@ enum Effect {
     /// A record that says nothing.
     Idle(Counts),
     /// Bytes of handshake messages.
-    Fragment(Vec<u8>),
+    Fragment(Counts, Vec<u8>),
     /// Application data.
     Deliver(Vec<u8>),
     /// close_notify after the handshake.
@@ -287,6 +316,17 @@ enum Look {
     Message(usize, Turn),
     /// A record with this many bytes.
     Record(usize, Effect),
+    /// Half of the records that the keys for reading allow were read, so the server is asked for new ones.
+    Renew,
+}
+
+/// How many more records each direction allows (RFC 8446, section 5.5). `None` if it has no keys.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct RecordsLeft {
+    /// Records from the server with the keys that it uses now. At 0 the next one ends the connection.
+    pub read: Option<u64>,
+    /// Records to the server. `send` changes the keys before this is 0.
+    pub write: Option<u64>,
 }
 
 #[cfg(test)]

@@ -2,8 +2,10 @@
 //! 6.1).
 
 use crate::buffer::{append, front, joined, past};
+use crate::late::updated;
 use crate::machine::{alert_record, fail, misplaced, over};
-use crate::wire::{rotated, sealed, stepped};
+use crate::usage::has_keys;
+use crate::wire::{sealed, stepped};
 use crate::{Client, Ending, Half, Stage, Step};
 use tls13::{AlertDescription, ContentType};
 
@@ -17,16 +19,6 @@ fn is_worn(write: &Half) -> bool
         Half::Keyed(_, keys, sequence) => return *sequence >= tls13::usage_limit(keys) - 2,
         _ => return false,
     }
-}
-
-/// The next keys, and the KeyUpdate that says so with the old ones.
-#[total]
-fn updated(write: &Half, ask: bool) -> Option<(Half, Vec<u8>)>
-    ensures { result ≡ specs.updated write.now ask }
-{
-    let Some(bytes) = sealed(write, ContentType::Handshake, &tls13::key_update_message(ask)) else { return None };
-    let Some(next) = rotated(write) else { return None };
-    Some((next, bytes))
 }
 
 /// One record of application data, with a KeyUpdate before it if the keys are worn.
@@ -75,10 +67,7 @@ fn may_send(now: &Client) -> bool
         Stage::Drained => {}
         _ => return false,
     }
-    match &now.write {
-        Half::Keyed(_, _, _) => return true,
-        _ => return false,
-    }
+    has_keys(&now.write)
 }
 
 /// Application data in records, for `Step::Send`. If the keys have protected as many records as they should, there is a
@@ -92,20 +81,20 @@ pub fn send(now: Client, content: &[u8]) -> (Client, Step)
     if !may_send(&now) {
         return misplaced(now);
     }
-    let Client { limits, counts, offers, inbox, pending, log, read, write, stage } = now;
+    let Client { limits, counts, protocols, offers, inbox, pending, log, read, write, stage } = now;
     match pieces(write, content) {
         Some((write, bytes)) => {
-            return (Client { limits, counts, offers, inbox, pending, log, read, write, stage }, Step::Send(bytes));
+            return (Client { limits, counts, protocols, offers, inbox, pending, log, read, write, stage }, Step::Send(bytes));
         }
         None => {
-            let now = Client { limits, counts, offers, inbox, pending, log, read, write: Half::Shut, stage };
+            let now = Client { limits, counts, protocols, offers, inbox, pending, log, read, write: Half::Shut, stage };
             return fail(now, AlertDescription::InternalError);
         }
     }
 }
 
-/// Changes the keys for sending. With `ask` the server is asked to change its own as well: do that before the server has sent
-/// as many records as `tls13::usage_limit` allows, because this client reads no more than that.
+/// Changes the keys for sending. With `ask` the server is asked to change its own as well. `receive` does that by itself
+/// when half of the records that the server's keys allow were read.
 #[total]
 pub fn update_keys(now: Client, ask: bool) -> (Client, Step)
     ensures { result ≡ specs.update_keys now ask }

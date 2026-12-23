@@ -6,16 +6,15 @@ from RattleGenerated.Prelude use
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 from Rattle.tls13.specs.Extensions use extensions_of, extensions_problem, found
-from Rattle.tls13.specs.ClientHello use http_1_1
 from Rattle.tls13.specs.Lemmas.Contents use groups-sound, empty_none, protocol-sound
 from Rattle.tls13.specs.Lemmas.Inside use bytes_vector, found_bytes
 from Rattle.tls13.specs.Lemmas.Exact use ExtensionFits, empty_is, extensions-sound, extensions-written
 from Rattle.tls13.specs.Lemmas.Frames use Passed, extensions-passed
 from Rattle.tls13.specs.Lemmas.Lists use Bytes, Each
-from Rattle.tls13.specs.Lemmas.Steps use and_then_ok, cond_ok, cond_true, decode_ok, equal_number, then_is, then_some, unless_ok
+from Rattle.tls13.specs.Lemmas.Steps use and_then_ok, cond_ok, cond_true, decode_ok, equal_number, same_bytes_is, then_is, then_some, unless_ok
 from Rattle.tls13.specs.Lemmas.Written use vector-sound-2, vector-written-2
 from Rattle.tls13.specs.Messages use
-    chosen_protocol, encrypted_extensions, groups_problem, key_update, key_update_of, empty_problem, protocol_name, settings,
+    chosen_protocol, encrypted_extensions, groups_problem, is_offered, key_update, key_update_of, empty_problem, protocol_name, settings,
     whole_list
 from Rattle.tls13.specs.Reading use Slice, or_decode_error, ref, same_bytes, vector, vector_of
 from Rattle.tls13.specs.Records use is_empty
@@ -49,40 +48,46 @@ whole-sound body list bytes h =
       front ∙ ap (λ l. vector_of 2 content.0.now ++ l) end ∙ append-nil (vector_of 2 content.0.now) ∙ ap (vector_of 2) whole)
 
 -- What the extensions of a server mean, and how they are written.
-abbrev pub Settings : ServerSettings → Type 0
-Settings it =
+abbrev pub Settings : (protocols : List (List ℕ)) → ServerSettings → Type 0
+Settings protocols it =
   ((content : Slice) → found it.extensions 0 ≡ Some content → content.now ≡ [])
     × ((content : Slice) → found it.extensions 10 ≡ Some content
       → (groups : List ℕ) × (content.now ≡ vector_of 2 groups) × (2 ≤ length groups) × (length groups % 2 ≡ 0))
     × ((content : Slice) → found it.extensions 42 ≡ Some content → content.now ≡ [])
-    × (it.http1 ≡ false → found it.extensions 16 ≡ None)
-    × (it.http1 ≡ true
-      → (content : Slice) × (found it.extensions 16 ≡ Some content) × (content.now ≡ vector_of 2 (vector_of 1 http_1_1)))
+    × (it.protocol ≡ None → found it.extensions 16 ≡ None)
+    × ((name : Slice) → it.protocol ≡ Some name
+      → (content : Slice) × (found it.extensions 16 ≡ Some content) × (content.now ≡ vector_of 2 (vector_of 1 name.now))
+        × (is_offered protocols name.now ≡ true))
 
-chosen : (o : Option Slice) (http1 : Bool) → ((content : Slice) → o ≡ Some content → Bytes content.now) → chosen_protocol o ≡ Ok http1
-    → (http1 ≡ false → o ≡ None)
-      × (http1 ≡ true → (content : Slice) × (o ≡ Some content) × (content.now ≡ vector_of 2 (vector_of 1 http_1_1)))
+chosen : (protocols : List (List ℕ)) (o name : Option Slice) → ((content : Slice) → o ≡ Some content → Bytes content.now)
+    → chosen_protocol protocols o ≡ Ok name
+    → (name ≡ None → o ≡ None)
+      × ((it : Slice) → name ≡ Some it
+        → (content : Slice) × (o ≡ Some content) × (content.now ≡ vector_of 2 (vector_of 1 it.now))
+          × (is_offered protocols it.now ≡ true))
 unfolding chosen_protocol
-chosen None http1 _ h = ((λ _. refl), (λ is. absurd (cc only (h, is))))
-chosen (Some content) http1 bytes h =
-    let (name, _, next) = and_then_ok (or_decode_error (protocol_name content.now)) _ http1 h in
-    let (_, last) = cond_ok (same_bytes name.now http_1_1) _ _ http1 next in
-    let is : true ≡ http1 = cc only last in
-    ((λ no_http. absurd (cc only (is, no_http))),
-      (λ _. (content, refl, protocol-sound content (bytes content refl) (h ∙ ap Ok (sym is)))))
+chosen protocols None name _ h = ((λ _. refl), (λ it is. absurd (cc only (h, is))))
+chosen protocols (Some content) name bytes h =
+    let (one, made, written, known) = protocol-sound protocols content name (bytes content refl) h in
+    ((λ none. absurd (cc only (made, none))),
+      (λ it is.
+        let same : one ≡ it = cc only (made, is) in
+        (content, refl,
+          subst (λ (it : Slice). content.now ≡ vector_of 2 (vector_of 1 it.now)) same written,
+          subst (λ (it : Slice). is_offered protocols it.now ≡ true) same known)))
 
-settings_are : (list : List Extension) (it : ServerSettings) → Bytes (extensions_of list) → settings list ≡ Ok it
-    → (it.extensions ≡ list) × Settings it
+settings_are : (protocols : List (List ℕ)) (list : List Extension) (it : ServerSettings) → Bytes (extensions_of list)
+    → settings protocols list ≡ Ok it → (it.extensions ≡ list) × Settings protocols it
 unfolding settings
-settings_are list it bytes h =
+settings_are protocols list it bytes h =
     let (names, e1) = unless_ok (empty_problem (found list 0)) _ it h in
     let (groups, e2) = unless_ok (groups_problem (found list 10)) _ it e1 in
     let (early, e2b) = unless_ok (empty_problem (found list 42)) _ it e2 in
-    let (http1, chose, e3) = and_then_ok (chosen_protocol (found list 16)) _ it e2b in
-    let made : ServerSettings = record { http1 = http1; extensions = list } in
+    let (name, chose, e3) = and_then_ok (chosen_protocol protocols (found list 16)) _ it e2b in
+    let made : ServerSettings = record { protocol = name; extensions = list } in
     let same : made ≡ it = cc only e3 in
-    let (no_choice, choice) = chosen (found list 16) http1 (λ content there. found_bytes list 16 content bytes there) chose in
-    subst (λ (it : ServerSettings). (it.extensions ≡ list) × Settings it) same
+    let (no_choice, choice) = chosen protocols (found list 16) name (λ content there. found_bytes list 16 content bytes there) chose in
+    subst (λ (it : ServerSettings). (it.extensions ≡ list) × Settings protocols it) same
       (refl,
         ((λ content there. empty_none content (sym (ap empty_problem there) ∙ names)),
           (λ content there. groups-sound content (found_bytes list 10 content bytes there) (sym (ap groups_problem there) ∙ groups)),
@@ -90,22 +95,59 @@ settings_are list it bytes h =
           no_choice, choice))
 
 -- EncryptedExtensions that is accepted is the encoding of its extensions, which are all asked for and in their place. The
--- answers to server_name and early_data are empty, supported_groups is a list of groups, and "http/1.1" was chosen exactly if
--- `http1` says so.
-pub encrypted-accepted : (offered body : List ℕ) (it : ServerSettings) → Bytes body → encrypted_extensions offered body ≡ Ok it
+-- answers to server_name and early_data are empty, supported_groups is a list of groups, and `protocol` is the one name in the
+-- answer about the protocol, which was offered, or `None` if there was no answer.
+pub encrypted-accepted : (offered : List ℕ) (protocols : List (List ℕ)) (body : List ℕ) (it : ServerSettings) → Bytes body
+    → encrypted_extensions offered protocols body ≡ Ok it
     → ListFits it.extensions × (body ≡ vector_of 2 (extensions_of it.extensions))
-      × Passed Place.InEncryptedExtensions offered it.extensions × Settings it
+      × Passed Place.InEncryptedExtensions offered it.extensions × Settings protocols it
 unfolding encrypted_extensions
-encrypted-accepted offered body it bytes h =
+encrypted-accepted offered protocols body it bytes h =
     let (list, got, e0) = and_then_ok (or_decode_error (whole_list body)) _ it h in
     let (fits, whole) = whole-sound body list bytes (decode_ok (whole_list body) list got) in
     let (clean, e1) = unless_ok (extensions_problem Place.InEncryptedExtensions offered list) _ it e0 in
-    let (same, good) = settings_are list it (bytes_vector 2 (extensions_of list) (subst Bytes whole bytes)) e1 in
+    let (same, good) = settings_are protocols list it (bytes_vector 2 (extensions_of list) (subst Bytes whole bytes)) e1 in
     let (fits2, whole2, clean2) =
         subst (λ (list : List Extension). ListFits list × (body ≡ vector_of 2 (extensions_of list))
             × Passed Place.InEncryptedExtensions offered list) (sym same)
           (fits, whole, extensions-passed Place.InEncryptedExtensions offered list clean) in
     (fits2, whole2, clean2, good)
+
+-- The same for the name of the protocol alone, and for any list of numbers: it is one of those that were offered.
+pub protocol-offered : (offered : List ℕ) (protocols : List (List ℕ)) (body : List ℕ) (it : ServerSettings) (name : Slice)
+    → encrypted_extensions offered protocols body ≡ Ok it → it.protocol ≡ Some name → is_offered protocols name.now ≡ true
+unfolding encrypted_extensions settings chosen_protocol
+protocol-offered offered protocols body it name h is =
+    let (list, _, e0) = and_then_ok (or_decode_error (whole_list body)) _ it h in
+    let (_, e1) = unless_ok (extensions_problem Place.InEncryptedExtensions offered list) _ it e0 in
+    let (_, e2) = unless_ok (empty_problem (found list 0)) _ it e1 in
+    let (_, e3) = unless_ok (groups_problem (found list 10)) _ it e2 in
+    let (_, e4) = unless_ok (empty_problem (found list 42)) _ it e3 in
+    let (chosen_name, chose, e5) = and_then_ok (chosen_protocol protocols (found list 16)) _ it e4 in
+    let made : ServerSettings = record { protocol = chosen_name; extensions = list } in
+    let same : made ≡ it = cc only e5 in
+    go (found list 16) chosen_name chose (ap (λ (it : ServerSettings). it.protocol) same ∙ is)
+  where
+    go : (o chosen_name : Option Slice) → chosen_protocol protocols o ≡ Ok chosen_name → chosen_name ≡ Some name
+        → is_offered protocols name.now ≡ true
+    go None chosen_name e named = absurd (cc only (e, named))
+    go (Some content) chosen_name e named =
+      let (one, _, next) = and_then_ok (or_decode_error (protocol_name content.now)) _ chosen_name e in
+      let (known, last) = cond_ok (is_offered protocols one.now) _ _ chosen_name next in
+      let same : one ≡ name = cc only (last, named) in
+      subst (λ (it : Slice). is_offered protocols it.now ≡ true) same known
+
+-- `is_offered` says that the name is in the list.
+pub offered-listed : (names : List (List ℕ)) (name : List ℕ) → is_offered names name ≡ true
+    → (before after : List (List ℕ)) × (names ≡ before ++ (name ∷ after))
+offered-listed [] name h = absurd (cc only h)
+offered-listed (x ∷ xs) name h = go (same_bytes x name) refl (offered-listed xs name) h
+  where
+    go : (here : Bool) → same_bytes x name ≡ here
+        → (is_offered xs name ≡ true → (before after : List (List ℕ)) × (xs ≡ before ++ (name ∷ after)))
+        → (here || is_offered xs name) ≡ true → (before after : List (List ℕ)) × ((x ∷ xs) ≡ before ++ (name ∷ after))
+    go true is more e = ([], xs, ap (λ n. n ∷ xs) (same_bytes_is x name is))
+    go false is more e = let (before, after, same) = more e in (x ∷ before, after, ap (λ l. x ∷ l) same)
 
 -- ---- KeyUpdate
 

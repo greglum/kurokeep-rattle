@@ -8,6 +8,7 @@ from RattleGenerated.Prelude use
 from Rattle.handshake.specs.Exchange use on_first_hello, on_second_hello
 from Rattle.handshake.specs.Flight use on_certificate, on_finished, on_settings, on_signature
 from Rattle.handshake.specs.Late use on_key_update, on_ticket
+from Rattle.handshake.specs.Usage use should_ask
 from Rattle.handshake.specs.Wire use Connection
 from Rattle.handshake.types use Arrived, Counts, Effect, Half, Limits, Look, Stage, Step, Turn
 from Rattle.tls13.specs.Alerts use read_alert
@@ -34,10 +35,10 @@ on_message now message last =
     | Stage.SecondHello session_id scalars before ↦
       if_fits (eqb message.kind 2 && last) (on_second_hello now session_id scalars before message)
     | Stage.Settings master ↦ if_fits (eqb message.kind 8) (on_settings now master message)
-    | Stage.Certificates master http1 ↦ if_fits (eqb message.kind 11) (on_certificate now master http1 message)
+    | Stage.Certificates master protocol ↦ if_fits (eqb message.kind 11) (on_certificate now master protocol message)
     | Stage.Judging _ _ ↦ Err AlertDescription.UnexpectedMessage
-    | Stage.Signature master http1 key ↦ if_fits (eqb message.kind 15) (on_signature now master http1 key message)
-    | Stage.Finish master http1 ↦ if_fits (eqb message.kind 20 && last) (on_finished now master http1 message)
+    | Stage.Signature master protocol key ↦ if_fits (eqb message.kind 15) (on_signature now master protocol key message)
+    | Stage.Finish master protocol ↦ if_fits (eqb message.kind 20 && last) (on_finished now master protocol message)
     | Stage.Open ↦
       cond (eqb message.kind 4) (on_ticket now message) (if_fits (eqb message.kind 24 && last) (on_key_update now message))
     | Stage.Drained ↦ Err AlertDescription.UnexpectedMessage
@@ -53,7 +54,7 @@ arrival inbox =
     (and_then (read_header (take 5 inbox)) (λ header.
       cond (ltb (length inbox) (5 + header.size)) (Ok None) (Ok (Some (header.record_type, 5 + header.size)))))
 
--- "a record of type change_cipher_spec consisting of the single byte value 0x01"
+-- An "unencrypted record of type change_cipher_spec consisting of the single byte value 0x01"
 abbrev pub change_cipher_spec : (body : List ℕ) → Result Arrived AlertDescription
 change_cipher_spec body = cond (same_bytes body [ 1 ]) (Ok Arrived.ChangeCipherSpec) (Err AlertDescription.UnexpectedMessage)
 
@@ -117,10 +118,16 @@ on_content limits counts is_open content =
   cond is_open (cond (is_empty content) (idled limits counts) (Ok (Effect.Deliver content)))
     (Err AlertDescription.UnexpectedMessage)
 
+-- One record more that carries a part of the handshake message that is waited for.
+abbrev pub gathered : Limits → Counts → (content : List ℕ) → Result Effect AlertDescription
+gathered limits counts content =
+  cond (ltb counts.fragments limits.fragments)
+    (Ok (Effect.Fragment (record counts { fragments = counts.fragments + 1 }) content)) (Err AlertDescription.UnexpectedMessage)
+
 -- "Handshake messages MUST NOT be interleaved with other record types. That is, if a handshake message is split over two or
 -- more records, there MUST NOT be any other records between them." `clean` says that no part of a message waits.
 unfoldable pub effect_of : Limits → Counts → (is_open clean : Bool) → Arrived → Result Effect AlertDescription
-effect_of limits counts is_open clean (Arrived.Handshake content) = Ok (Effect.Fragment content)
+effect_of limits counts is_open clean (Arrived.Handshake content) = gathered limits counts content
 effect_of limits counts is_open clean Arrived.ChangeCipherSpec =
   cond clean (skipped limits counts is_open) (Err AlertDescription.UnexpectedMessage)
 effect_of limits counts is_open clean (Arrived.Alert content) =
@@ -179,7 +186,7 @@ look now =
     | Stage.Judging _ _ ↦ Look.Rest Step.NeedVerdict
     | Stage.Signature _ _ _ ↦ on_input now
     | Stage.Finish _ _ ↦ on_input now
-    | Stage.Open ↦ on_input now
+    | Stage.Open ↦ cond (should_ask now) Look.Renew (on_input now)
     | Stage.Drained ↦ Look.Rest Step.Closed
     | Stage.Ended ending ↦ Look.Rest (Step.Fatal ending [])
   ]

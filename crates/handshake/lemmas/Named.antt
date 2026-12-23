@@ -1,0 +1,200 @@
+-- The protocol of `Complete` is one of those that the caller offered, and for an address no server_name is sent.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.handshake.specs.Exchange use second_hello_message, share_for
+from Rattle.handshake.specs.Flight use owned
+from Rattle.handshake.specs.Late use updated
+from Rattle.handshake.specs.Lemmas.History use Event, after, call
+from Rattle.handshake.specs.Lemmas.Moves use Turned
+from Rattle.handshake.specs.Lemmas.Notes use Last, Noting, call-keeps, notes_in
+from Rattle.handshake.specs.Lemmas.Seen use Seen, Took, look-seen
+from Rattle.handshake.specs.Lemmas.Sent use first_fields, start-is
+from Rattle.handshake.specs.Look use look
+from Rattle.handshake.specs.Machine use act, advance, asked_with_keys
+from Rattle.handshake.specs.Start use asked_with, borrowed, name_of, start
+from Rattle.handshake.specs.Wire use Connection, plain_flight
+from Rattle.handshake.types use Effect, Half, Limits, Look, Opening, Server, Stage, Step, Turn
+from Rattle.tls13.specs.ClientHello use Written, client_hello_message, first_extensions, second_client_hello
+from Rattle.tls13.specs.Lemmas.ClientHello use
+    address-nameless, data_of, first-client_hello, second-client_hello
+from Rattle.tls13.specs.Lemmas.Whole use offered-listed, protocol-offered
+from Rattle.tls13.specs.Messages use is_offered
+from Rattle.tls13.specs.Reading use Slice, then
+from Rattle.tls13.types use ClientFields, Group, KeyShare, Message, RetryRequest
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The protocol
+
+-- If there is a name, it is one of these.
+abbrev pub OneOf : (protocols : List (List ℕ)) → Option (List ℕ) → Type 0
+OneOf protocols None = ⊤
+OneOf protocols (Some name) = is_offered protocols name ≡ true
+
+abbrev At : (protocols : List (List ℕ)) → Stage → Type 0
+At protocols (Stage.FirstHello _) = ⊤
+At protocols (Stage.SecondHello _ _ _) = ⊤
+At protocols (Stage.Settings _) = ⊤
+At protocols (Stage.Certificates _ protocol) = OneOf protocols protocol
+At protocols (Stage.Judging _ protocol) = OneOf protocols protocol
+At protocols (Stage.Signature _ protocol _) = OneOf protocols protocol
+At protocols (Stage.Finish _ protocol) = OneOf protocols protocol
+At protocols Stage.Open = ⊤
+At protocols Stage.Drained = ⊤
+At protocols (Stage.Ended _) = ⊤
+
+abbrev Says : (protocols : List (List ℕ)) → Option Step → Type 0
+Says protocols None = ⊤
+Says protocols (Some (Step.Complete _ protocol)) = OneOf protocols protocol
+Says protocols (Some Step.NeedMore) = ⊤
+Says protocols (Some (Step.Send _)) = ⊤
+Says protocols (Some (Step.Judge _)) = ⊤
+Says protocols (Some Step.NeedVerdict) = ⊤
+Says protocols (Some (Step.Content _)) = ⊤
+Says protocols (Some Step.Closed) = ⊤
+Says protocols (Some Step.Misplaced) = ⊤
+Says protocols (Some (Step.Fatal _ _)) = ⊤
+
+abbrev Holds : (protocols : List (List ℕ)) → List ⊤ → Connection → Type 0
+Holds protocols notes now = (now.protocols ≡ protocols) × At protocols now.stage
+
+abbrev Goes : (protocols : List (List ℕ)) → Connection × Option Step → Type 0
+Goes protocols it = Holds protocols [] it.0 × Says protocols it.1
+
+turn-goes : (protocols : List (List ℕ)) (now : Connection) (message : Message) (size : ℕ) (turn : Turn)
+    → Turned now message turn → Holds protocols [] now → Goes protocols (act now (Look.Message size turn))
+turn-goes protocols now message size turn turned (same, has) = go turn turned
+  where
+    at : (stage : Stage) → now.stage ≡ stage → At protocols stage
+    at stage is = subst (At protocols) is has
+    named : (it : Option Slice) → ((name : Slice) → it ≡ Some name → is_offered now.protocols name.now ≡ true)
+        → OneOf protocols (owned it)
+    named None offers = _
+    named (Some name) offers = subst (λ (p : List (List ℕ)). is_offered p name.now ≡ true) same (offers name refl)
+    go : (turn : Turn) → Turned now message turn → Goes protocols (act now (Look.Message size turn))
+    go turn (Turned.asks_again _ _ _ _ _ _ _) = ((same, _), _)
+    go turn (Turned.agrees _ _ _ _ _ _ _ _ _ _) = ((same, _), _)
+    go turn (Turned.settles _ settings _ read) =
+      ((same, named settings.protocol
+        (λ name is. protocol-offered now.offers now.protocols message.body.now settings name read is)), _)
+    go turn (Turned.shows master protocol _ is) = ((same, at (Stage.Certificates master protocol) is), _)
+    go turn (Turned.proves master protocol key _ is _ _) = ((same, at (Stage.Signature master protocol key) is), _)
+    go turn (Turned.finishes master protocol _ _ _ is _ _ _ _) = ((same, _), at (Stage.Finish master protocol) is)
+    go turn (Turned.ticket _) = ((same, _), _)
+    go turn (Turned.rekeys _ _ _) = ((same, _), _)
+    go turn (Turned.answers _ _ _ _ _ _) = ((same, _), _)
+
+look-goes : (protocols : List (List ℕ)) (now : Connection) (found : Look) → Seen now found → Holds protocols [] now
+    → Goes protocols (act now found)
+look-goes protocols now found (Seen.waits _ _ _) holds = (holds, _)
+look-goes protocols now found (Seen.asks _ _ _) holds = (holds, _)
+look-goes protocols now found (Seen.drained _) holds = (holds, _)
+look-goes protocols now found (Seen.ended _ _) holds = (holds, _)
+look-goes protocols now found (Seen.refuses _) (same, _) = ((same, _), _)
+look-goes protocols now found (Seen.hears message _ turn _ turned) holds =
+    turn-goes protocols now message (length message.whole.now) turn turned holds
+look-goes protocols now found (Seen.takes _ size effect _ _ _) (same, has) = go effect
+  where
+    go : (effect : Effect) → Goes protocols (act now (Look.Record size effect))
+    go (Effect.Skip _) = ((same, has), _)
+    go (Effect.Idle _) = ((same, has), _)
+    go (Effect.Fragment _ _) = ((same, has), _)
+    go (Effect.Deliver _) = ((same, has), _)
+    go Effect.Drain = ((same, _), _)
+    go (Effect.Stop _) = ((same, _), _)
+look-goes protocols now found (Seen.renews _ _) (same, has) = go (updated now.write true)
+  where
+    go : (made : Option (Half × List ℕ)) → Goes protocols ((asked_with_keys now made).0, Some (asked_with_keys now made).1)
+    go None = ((same, _), _)
+    go (Some _) = ((same, has), _)
+
+step-goes : (protocols : List (List ℕ)) (now next : Connection) (told : Option Step) → advance now ≡ (next, told)
+    → Holds protocols [] now → Goes protocols (next, told)
+unfolding advance
+step-goes protocols now next told is holds = subst (Goes protocols) is (look-goes protocols now (look now) (look-seen now) holds)
+
+abbrev nothing : Noting ⊤
+nothing now found = []
+
+call-goes : (protocols : List (List ℕ)) (first : Connection) (before : List Event) (event : Event)
+    → Holds protocols (notes_in nothing first before) (after first before)
+    → Holds protocols (notes_in nothing first (event ∷ before)) (after first (event ∷ before))
+        × Last nothing (Holds protocols) (notes_in nothing first (event ∷ before)) (call (after first before) event)
+call-goes protocols first before event holds =
+    call-keeps nothing (Holds protocols) (after first before) event
+      (λ _ now next is had. (step-goes protocols now next None is had).0)
+      (λ _ now next step is _ had. (step-goes protocols now next (Some step) is had).0)
+      (λ _ _ _ had. had) (λ _ _ _ had. had) (λ _ _ _ (same, _). (same, _))
+      (λ _ _ _ _ _ stage (same, has). (same, subst (At protocols) stage has))
+      (notes_in nothing first before) holds
+
+events-go : (protocols : List (List ℕ)) (first : Connection) → Holds protocols [] first → (events : List Event)
+    → Holds protocols (notes_in nothing first events) (after first events)
+events-go protocols first starts [] = starts
+events-go protocols first starts (event ∷ before) =
+    (call-goes protocols first before event (events-go protocols first starts before)).0
+
+-- If the handshake completes with a protocol, it is in the list that the caller gave to `start`.
+pub chosen-offered : (opening : Opening) (limits : Limits) (first : Connection) (bytes : List ℕ)
+    → start opening limits ≡ Ok (first, bytes) → (before : List Event) (event : Event) (sent name : List ℕ)
+    → (call (after first before) event).1 ≡ Step.Complete sent (Some name)
+    → (before after : List (List ℕ)) × (opening.protocols.now ≡ before ++ (name ∷ after))
+chosen-offered opening limits first bytes is before event sent name told =
+    let (_, _, same, _) = start-is opening limits first bytes is in
+    let protocols = opening.protocols.now in
+    let starts : Holds protocols [] first = subst (Holds protocols []) (sym same) (refl, _) in
+    let last = (call-goes protocols first before event (events-go protocols first starts before)).1 in
+    let (near, _, holds, _, goes) =
+        subst (λ s. Last nothing (Holds protocols) (notes_in nothing first (event ∷ before))
+            ((call (after first before) event).0, s)) told last in
+    offered-listed protocols name
+      (step-goes protocols near (after first (event ∷ before)) (Some (Step.Complete sent (Some name))) goes holds).1
+
+-- ---- The address
+
+-- For an address the first ClientHello, whose records `start` gives, has no server_name(0).
+pub address-first : (opening : Opening) (limits : Limits) (first : Connection) (bytes : List ℕ)
+    → start opening limits ≡ Ok (first, bytes) → opening.server ≡ Server.Address
+    → (hello : List ℕ) × (list : List Written) × (hello ≡ client_hello_message (first_fields opening) list)
+        × (data_of list 0 ≡ None) × (plain_flight (length hello) 0x0301 hello ≡ Some bytes)
+address-first opening limits first bytes is address =
+    let (hello, from, _, made) = start-is opening limits first bytes is in
+    let fields = first_fields opening in
+    (hello, first_extensions fields.name fields.protocols.now fields.share, first-client_hello fields hello from,
+      ap (λ s. data_of (first_extensions (borrowed (name_of s)) fields.protocols.now fields.share) 0) address
+        ∙ address-nameless fields.protocols.now fields.share, made)
+
+-- And the second one has none, whatever the server asks for. `Front.again` in Chronicle.antt says that this is what is sent.
+pub address-second : (opening : Opening) (retry : RetryRequest) (second : List ℕ) → opening.server ≡ Server.Address
+    → second_hello_message (asked_with opening) opening.protocols.now retry ≡ Some second
+    → (list : List Written) × (second ≡ client_hello_message (first_fields opening) list) × (data_of list 0 ≡ None)
+unfolding second_hello_message second_client_hello
+address-second opening retry second address = go retry.group
+  where
+    fields : ClientFields
+    fields = first_fields opening
+    unnamed : fields.name ≡ None
+    unnamed = ap (λ s. borrowed (name_of s)) address
+    with : (share : Option KeyShare) → second_client_hello fields retry share ≡ Some second
+        → (list : List Written) × (second ≡ client_hello_message fields list) × (data_of list 0 ≡ None)
+    with share is =
+      let (list, same, (_, kept, _, _), _, _) = second-client_hello fields retry share second is in
+      (list, same,
+        kept 0 (λ e. absurd (omega only e)) (λ e. absurd (omega only e))
+          ∙ ap (λ name. data_of (first_extensions name fields.protocols.now fields.share) 0) unnamed
+          ∙ address-nameless fields.protocols.now fields.share)
+    from_share : (share : Option KeyShare) → then share (λ share. second_client_hello fields retry (Some share)) ≡ Some second
+        → (list : List Written) × (second ≡ client_hello_message fields list) × (data_of list 0 ≡ None)
+    from_share None is = absurd (cc only is)
+    from_share (Some share) is = with (Some share) is
+    go : (group : Option Group) → elim group [
+              None ↦ second_client_hello fields retry None
+            | Some group ↦
+              then (share_for (asked_with opening).scalars group) (λ share. second_client_hello fields retry (Some share))
+          ] ≡ Some second
+        → (list : List Written) × (second ≡ client_hello_message fields list) × (data_of list 0 ≡ None)
+    go None is = with None is
+    go (Some group) is = from_share (share_for (asked_with opening).scalars group) is

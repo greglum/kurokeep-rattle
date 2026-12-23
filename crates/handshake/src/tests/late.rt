@@ -1,0 +1,158 @@
+//! After the handshake: alerts, KeyUpdate, half-closed connections, and keys that wear out.
+//!
+//! COMPUTED values, not published ones. A server written in Python made them, which shares nothing with this crate. Its key
+//! schedule and records use the hash functions of Python and an AEAD of its own, and give the values of RFC 8448. Its keys and
+//! signatures are from the Python package cryptography 51.0.1. The keys were made for these tests only.
+
+use super::{at, begun, bytes, is_content, is_fatal, is_send, quiet, refuses, stays_over, told};
+use crate::*;
+
+fn is_ended(now: Client, input: &[u8], number: u8) -> bool {
+    let (now, step) = told(now, &bytes(input));
+    is_fatal(&step, Ending::Theirs(number), b"") && stays_over(now, Ending::Theirs(number))
+}
+
+// Section 5.1: "a record with an Alert type MUST contain exactly one message". An alert in two parts isn't put together, and two
+// alerts aren't taken apart.
+#[test]
+fn alerts_that_are_split_or_joined() {
+    assert!(refuses(at(0), b"150303000102150303000128", AlertDescription::DecodeError, b"15030300020232"));
+    assert!(refuses(at(5), b"1703030012d009d40cc172a2050c0285631cbca8a1e79b1703030012081a665b7cf53083e4acee15d03974161618", AlertDescription::DecodeError, b"1703030013a797941c3e1a31f4d4f0403fd9915c3b652220"));
+    assert!(refuses(at(0), b"150303000402280100", AlertDescription::DecodeError, b"15030300020232"));
+    assert!(refuses(at(5), b"1703030015d01cb7244719368756665f07c3d8cf52b305471268", AlertDescription::DecodeError, b"1703030013a797941c3e1a31f4d4f0403fd9915c3b652220"));
+    assert!(refuses(at(5), b"1703030015d334b40c4732bbcf24ff3e0d87657fdbdeda35cdc6", AlertDescription::DecodeError, b"1703030013a797941c3e1a31f4d4f0403fd9915c3b652220"));
+}
+
+// Section 6: "the severity is implicit in the type of alert being sent, and the "level" field can safely be ignored". Error
+// alerts end the connection with any level. close_notify and user_canceled mean the same with the levels 1 and 2, and no other
+// number is an AlertLevel.
+#[test]
+fn levels_of_alerts() {
+    assert!(is_ended(at(0), b"15030300020128", 40));
+    assert!(is_ended(at(5), b"1703030013d234a3a5add45300ca0fee60f75aa1ac3abaee", 40));
+    assert!(is_ended(at(5), b"1703030013d134a39f9ba6eb7bc5bc69aa910c8ccf915acf", 40));
+    // close_notify with the level "fatal"
+    let (_, step) = told(at(5), &bytes(b"1703030013d31ca31dfd2e856da7e7c89bdfc096cf84040d"));
+    let Step::Closed = step else { panic!() };
+    // user_canceled with the level "fatal", and then data
+    let input = bytes(b"1703030013d346a3a8e832d6746ccb290e883ac55a823e4b17030300156c6efec3452e9c29b6e6dda919d0fa8ecb0b5a17fa");
+    let (_, step) = told(at(5), &input);
+    assert!(is_content(&step, b"data"));
+    assert!(refuses(at(5), b"1703030013d11ca38fd972553fad3acde8645b5f72b6bbcc", AlertDescription::IllegalParameter, b"1703030013a78a94c9bffe832b9568b7658082fabd3f2838"));
+    assert!(refuses(at(5), b"1703030013d21ca3b5ef00ed44a2894a22020d72111d5bed", AlertDescription::IllegalParameter, b"1703030013a78a94c9bffe832b9568b7658082fabd3f2838"));
+    assert!(refuses(at(5), b"1703030013d246a300fa1cbe5d69a5abb755f721841b61ab", AlertDescription::IllegalParameter, b"1703030013a78a94c9bffe832b9568b7658082fabd3f2838"));
+    assert!(refuses(at(0), b"1503030002ff00", AlertDescription::IllegalParameter, b"1503030002022f"));
+}
+
+// The server has closed its side. This client may still send, change its keys, and close.
+#[test]
+fn sending_after_the_server_closed() {
+    let (now, step) = told(at(5), &bytes(b"1703030013d01ca327cb5c3d16a8544f51b996bbac2fe42c"));
+    let Step::Closed = step else { panic!() };
+    let (now, step) = send(now, b"the rest");
+    assert!(is_send(&step, b"1703030019d1cde4d5fa45b999ec9e13972c1a5478c7bd56cb253382ce85"));
+    let (now, step) = update_keys(now, false);
+    assert!(is_send(&step, b"17030300162be07f885ca575c4411bb32be595ecbc0decd961a7ec"));
+    let (now, step) = send(now, b"more");
+    assert!(is_send(&step, b"1703030015b11070eee899918945707032f99b3bc0b9a976636b"));
+    // Nothing that comes now is taken.
+    let (now, step, taken) = receive(now, b"more");
+    let Step::Closed = step else { panic!() };
+    assert!(taken == 0);
+    let (_, step) = close(now);
+    assert!(is_send(&step, b"1703030013d847c2c9fd49caa6d03dd8f712d7be6e039766"));
+}
+
+#[test]
+fn ticket_and_key_update_in_one_record() {
+    let (_, step) = told(at(5), &bytes(b"1703030028d51cb62a52e3d7e87674343029eccb893cf0181a299dd449b0b5d80ecaec72d0be00146aea1141cd1703030019fcd8478c26763fa78d05402fdc65cc856bbc33404454b9b249"));
+    assert!(is_content(&step, b"new keys"));
+}
+
+#[test]
+fn key_update_in_two_records() {
+    let (now, step) = told(at(5), &bytes(b"1703030013c91ca035935fa09568ddfc08d1205239c4d96e1703030014080e8bb4146860ed21a8b6a2ed1ef14d411962cf1703030019fcd8478c26763fa78d05402fdc65cc856bbc33404454b9b249"));
+    assert!(is_send(&step, b"1703030016bda581f48836a39d0e0fcdfe4bc13f518715565335d2"));
+    let (_, step) = told(now, &[]);
+    assert!(is_content(&step, b"new keys"));
+}
+
+// Each of two requests has its own answer, under the keys of its time.
+#[test]
+fn two_key_updates_at_once() {
+    let (now, step) = told(at(5), &bytes(b"1703030016c91cb62553f54795d983ea6703cfc2cf655ac04d7fc117030300168abd30ad4c050eaddb54593e2790597efc10f3104a261703030019d124cf60ace130efa3d3e130b631b4e14b3d243a4a697bfc1e"));
+    assert!(is_send(&step, b"1703030016bda581f48836a39d0e0fcdfe4bc13f518715565335d2"));
+    let (now, step) = told(now, &[]);
+    assert!(is_send(&step, b"1703030016c47f028aff504c43dcacc55060cd7f486c4d5fc90fab"));
+    let (now, step) = told(now, &[]);
+    assert!(is_content(&step, b"new keys"));
+    let (_, step) = send(now, b"mine");
+    assert!(is_send(&step, b"170303001527be886e6abb9ae0d0ab84a12eff1b22d05baf2a0b"));
+}
+
+/// The state after the handshake, when so many records were read with the first keys of the server.
+fn after_reading(count: u64) -> Client {
+    let mut now = at(5);
+    now.read = match now.read {
+        Half::Keyed(secret, keys, _) => Half::Keyed(secret, keys, count),
+        _ => panic!(),
+    };
+    now
+}
+
+fn left(now: &Client) -> (Option<u64>, Option<u64>) {
+    let left = records_left(now);
+    (left.read, left.write)
+}
+
+// AES-GCM keys protect 23726566 records. After half of them the server is asked to change its keys, once.
+#[test]
+fn new_keys_are_asked_for() {
+    let now = after_reading(11863283);
+    assert!(left(&now) == (Some(11863283), Some(23726566)));
+    let (now, step) = told(now, &bytes(b"17030300149858e01e6bb8edf61d283a7f3a31080bea4926031703030016a969103d589caf8db637c5f75896dfd0c9c85d88235c1703030014e6ca5fbbc47855098b17cd14e920cc4c430cf379"));
+    assert!(is_send(&step, b"1703030016bda581f489365e1237293f09028d179671d90d0e0fb7"));
+    // The data that came is next, and there is no second request.
+    let (now, step) = told(now, &[]);
+    assert!(is_content(&step, b"one"));
+    assert!(left(&now) == (Some(11863282), Some(23726566)));
+    // The server's KeyUpdate, which asks for nothing, and data with its new keys.
+    let (now, step) = told(now, &[]);
+    assert!(is_content(&step, b"two"));
+    assert!(left(&now) == (Some(23726565), Some(23726566)));
+    // Those wear out too, and then it is asked again.
+    let mut now = now;
+    now.read = match now.read {
+        Half::Keyed(secret, keys, _) => Half::Keyed(secret, keys, 11863283),
+        _ => panic!(),
+    };
+    let (now, step) = told(now, &[]);
+    assert!(is_send(&step, b"1703030016c47f028afe50406e6c159eed4e4ae4d7c2c86de8965c"));
+    quiet(now, &[]);
+}
+
+// One record before the half nothing is asked. The record that reaches it is handed over first.
+#[test]
+fn no_new_keys_before_the_half() {
+    let now = quiet(after_reading(11863282), &[]);
+    let (now, step) = told(now, &bytes(b"1703030014a33420651533ea8f84a7a8019a5323cb5e274e7717030300148341ea1e94813b833a3a7715b69fbd64ef91488d"));
+    assert!(is_content(&step, b"one"));
+    let (now, step) = told(now, &[]);
+    assert!(is_send(&step, b"1703030016bda581f489365e1237293f09028d179671d90d0e0fb7"));
+    let (_, step) = told(now, &[]);
+    assert!(is_content(&step, b"two"));
+}
+
+// After `close` nothing may be sent, so nothing is asked.
+#[test]
+fn no_new_keys_after_close() {
+    let (now, _) = close(after_reading(11863283));
+    assert!(left(&now) == (Some(11863283), None));
+    quiet(now, &[]);
+}
+
+#[test]
+fn no_records_without_keys() {
+    assert!(left(&begun(b"", standard_limits()).0) == (None, None));
+    assert!(left(&at(1)) == (Some(23726566), Some(23726566)));
+}

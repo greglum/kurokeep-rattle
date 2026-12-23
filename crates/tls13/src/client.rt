@@ -5,27 +5,40 @@ use crate::record::append;
 use crate::write::{message, with_size8, with_size16};
 use crate::{ClientFields, Group, KeyShare, RetryRequest};
 
-/// The numbers of the extensions that `client_hello` writes: server_name, supported_versions, supported_groups,
-/// key_share, signature_algorithms and application_layer_protocol_negotiation.
 #[total]
-pub fn client_offers() -> [u16; 6]
-    ensures { result ≡ specs.client_offers }
+fn add_numbers(out: &mut Vec<u16>, fields: &ClientFields)
+    ensures { out.new ≡ out.old ++ specs.client_offers fields.now }
 {
-    [0, 43, 10, 51, 13, 16]
-}
-
-/// The numbers of the extensions that `second_client_hello` writes: with cookie (44) if the server sent one.
-#[total]
-pub fn offers_after_retry(retry: &RetryRequest) -> Vec<u16>
-    ensures { result ≡ specs.offers_after_retry retry.now }
-{
-    let mut out = Vec::new();
-    out.push(0);
+    if fields.name.is_some() {
+        out.push(0);
+    }
     out.push(43);
     out.push(10);
     out.push(51);
     out.push(13);
-    out.push(16);
+    if fields.protocols.len() > 0 {
+        out.push(16);
+    }
+}
+
+/// The numbers of the extensions that `client_hello` writes: server_name if there is a name, supported_versions,
+/// supported_groups, key_share, signature_algorithms, and application_layer_protocol_negotiation if there are protocols.
+#[total]
+pub fn client_offers(fields: &ClientFields) -> Vec<u16>
+    ensures { result ≡ specs.client_offers fields.now }
+{
+    let mut out = Vec::new();
+    add_numbers(&mut out, fields);
+    out
+}
+
+/// The numbers of the extensions that `second_client_hello` writes: with cookie (44) if the server sent one.
+#[total]
+pub fn offers_after_retry(fields: &ClientFields, retry: &RetryRequest) -> Vec<u16>
+    ensures { result ≡ specs.offers_after_retry fields.now retry.now }
+{
+    let mut out = Vec::new();
+    add_numbers(&mut out, fields);
     if retry.cookie.is_some() {
         out.push(44);
     }
@@ -51,12 +64,14 @@ fn extension_with(number: u16, content: &[u8]) -> Vec<u8>
     out
 }
 
-/// Section 3 of RFC 6066.
+/// Section 3 of RFC 6066. Nothing for a server that is known by its address: "Literal IPv4 and IPv6 addresses are not
+/// permitted in "HostName"."
 #[total]
-fn server_name(name: &[u8]) -> Vec<u8>
-    requires { length name.now ≤ 255 }
-    ensures { result ≡ specs.extension_with (0, specs.server_name name.now) }
+fn server_name(name: Option<&[u8]>) -> Vec<u8>
+    requires { specs.name_fits name ≡ true }
+    ensures { result ≡ specs.entries_of (specs.name_entries name) }
 {
+    let Some(name) = name else { return Vec::new() };
     let mut entry = Vec::new();
     entry.push(0);
     append(&mut entry, &with_size16(name));
@@ -75,19 +90,62 @@ fn key_share(share: &KeyShare) -> Vec<u8>
     extension_with(51, &with_size16(&entry))
 }
 
+/// Whether each of these names has from 1 to 255 bytes.
+#[total]
+fn names_fit(names: &[Vec<u8>]) -> bool
+    ensures { result ≡ specs.names_fit names.now }
+{
+    let mut i: usize = 0;
+    while i < names.len() {
+        let size = names[i].len();
+        if size < 1 || size > 255 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The names, each with its length.
+#[total]
+fn names_written(names: &[Vec<u8>]) -> Vec<u8>
+    requires { specs.names_fit names.now ≡ true }
+    ensures { result ≡ specs.names_of names.now }
+{
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    while i < names.len() {
+        append(&mut out, &with_size8(&names[i]));
+        i += 1;
+    }
+    out
+}
+
+/// Section 3.1 of RFC 7301. Nothing if there are no names.
+#[total]
+fn protocol_names(names: &[Vec<u8>]) -> Vec<u8>
+    requires { specs.protocols_fit names.now ≡ true }
+    ensures { result ≡ specs.entries_of (specs.protocol_entries names.now) }
+{
+    if names.len() == 0 {
+        return Vec::new();
+    }
+    extension_with(16, &with_size16(&names_written(names)))
+}
+
 /// The extensions of the first ClientHello.
 #[total]
-fn client_extensions(name: &[u8], share: &KeyShare) -> Vec<u8>
-    requires { length name.now ≤ 255 }
-    ensures { result ≡ specs.entries_of (specs.first_extensions name.now share.now) }
-    ensures short { length result ≤ 500 }
+fn client_extensions(name: Option<&[u8]>, protocols: &[Vec<u8>], share: &KeyShare) -> Vec<u8>
+    requires { specs.name_fits name ≡ true }
+    requires protocols { specs.protocols_fit protocols.now ≡ true }
+    ensures { result ≡ specs.entries_of (specs.first_extensions name protocols.now share.now) }
 {
     let mut out = server_name(name);
     append(&mut out, &extension_with(43, &[2, 3, 4]));
     append(&mut out, &extension_with(10, &[0, 4, 0, 29, 0, 23]));
     append(&mut out, &key_share(share));
     append(&mut out, &extension_with(13, &with_size16(&[4, 3, 5, 3, 8, 7, 8, 4, 8, 5, 8, 6, 4, 1, 5, 1, 6, 1])));
-    append(&mut out, &extension_with(16, &with_size16(&with_size8(b"http/1.1"))));
+    append(&mut out, &protocol_names(protocols));
     out
 }
 
@@ -107,26 +165,52 @@ fn cookie_extension(cookie: Option<&[u8]>) -> Option<Vec<u8>>
     Some(extension_with(44, &with_size16(cookie)))
 }
 
+#[total]
+fn name_fits(name: Option<&[u8]>) -> bool
+    ensures { result ≡ specs.name_fits name }
+{
+    let Some(name) = name else { return true };
+    name.len() >= 1 && name.len() <= 255
+}
+
+/// The list has at most 2^16 - 3 bytes, so that it fits in its extension.
+#[total]
+fn protocols_fit(names: &[Vec<u8>]) -> bool
+    ensures { result ≡ specs.protocols_fit names.now }
+{
+    if !names_fit(names) {
+        return false;
+    }
+    names_written(names).len() <= 65533
+}
+
+#[total]
+fn fields_fit(fields: &ClientFields) -> bool
+    ensures { result ≡ specs.fields_fit fields.now }
+{
+    if fields.session_id.len() > 32 {
+        return false;
+    }
+    if !name_fits(fields.name) {
+        return false;
+    }
+    protocols_fit(fields.protocols)
+}
+
 /// A ClientHello with these fields, this key share and this cookie.
 #[total]
 fn hello_with(fields: &ClientFields, share: &KeyShare, cookie: Option<&[u8]>) -> Option<Vec<u8>>
     ensures {
         result
             ≡ specs.hello_with fields.now
-                (specs.with_cookie cookie (specs.first_extensions fields.now.name.now share.now)) cookie
+                (specs.with_cookie cookie (specs.first_extensions fields.now.name fields.now.protocols.now share.now)) cookie
     }
 {
-    if fields.session_id.len() > 32 {
-        return None;
-    }
-    if fields.name.len() < 1 {
-        return None;
-    }
-    if fields.name.len() > 255 {
+    if !fields_fit(fields) {
         return None;
     }
     let Some(last) = cookie_extension(cookie) else { return None };
-    let mut extensions = client_extensions(fields.name, share);
+    let mut extensions = client_extensions(fields.name, fields.protocols, share);
     append(&mut extensions, &last);
     if extensions.len() > 65535 {
         return None;
@@ -142,10 +226,11 @@ fn hello_with(fields: &ClientFields, share: &KeyShare, cookie: Option<&[u8]>) ->
 }
 
 /// Section 4.1.2: the ClientHello message, with its type and length. It offers the three suites (0x1301, 0x1302,
-/// 0x1303), TLS 1.3 only, x25519 and secp256r1, a key for the group of `fields.share`, and "http/1.1".
+/// 0x1303), TLS 1.3 only, x25519 and secp256r1, a key for the group of `fields.share`, and `fields.protocols`.
 ///
-/// `None` if `session_id` has more than 32 bytes, or `name` has none or more than 255. Nothing else is asked of the
-/// name: it should be a DNS name without a dot at its end, and no IP address (section 3 of RFC 6066).
+/// `None` if `session_id` has more than 32 bytes, if `name` or one of the protocols has none or more than 255, or if the
+/// protocols are so many that the extensions don't fit in 2^16 - 1 bytes. Nothing else is asked of the name: it should be a DNS
+/// name without a dot at its end, and no IP address (section 3 of RFC 6066).
 #[total]
 pub fn client_hello(fields: &ClientFields) -> Option<Vec<u8>>
     ensures { result ≡ specs.client_hello fields.now }

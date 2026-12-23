@@ -2,7 +2,13 @@
 
 mod flights;
 mod keys;
+mod late;
+mod limits;
 mod names;
+mod opening;
+mod pieces;
+mod protocols;
+mod pss_sha384;
 mod refused_flights;
 mod refused_records;
 mod rfc8448_retry;
@@ -28,17 +34,35 @@ fn counting(first: u8) -> [u8; 32] {
     out
 }
 
-/// A connection to server.example with these limits, and its first record. The random bytes are made up.
-fn begun(session_id: &[u8], limits: Limits) -> (Client, Vec<u8>) {
+/// A connection to this server that offers these protocols, and its first record. The random bytes are made up.
+fn begun_with(
+    server: Server,
+    protocols: &[Vec<u8>],
+    session_id: &[u8],
+    limits: Limits,
+) -> Result<(Client, Vec<u8>), StartFault> {
     let (random, x25519, p256) = (counting(0), counting(32), counting(64));
-    let opening =
-        Opening { name: b"server.example", random: &random, session_id, x25519: &x25519, p256: &p256 };
-    start(&opening, limits).ok().unwrap()
+    let opening = Opening { server, protocols, random: &random, session_id, x25519: &x25519, p256: &p256 };
+    start(&opening, limits)
+}
+
+/// A connection to server.example that offers http/1.1, and its first record.
+fn begun(session_id: &[u8], limits: Limits) -> (Client, Vec<u8>) {
+    let mut protocols = Vec::new();
+    protocols.push(b"http/1.1".to_vec());
+    begun_with(Server::Name(b"server.example"), &protocols, session_id, limits).ok().unwrap()
+}
+
+/// `receive`, when all the bytes have to be taken.
+fn told(now: Client, input: &[u8]) -> (Client, Step) {
+    let (now, step, taken) = receive(now, input);
+    assert!(taken == input.len());
+    (now, step)
 }
 
 /// Gives the client what came, `piece` bytes at a time, until it says something. Returns what is left of it as well.
 fn heard<'a>(now: Client, input: &'a [u8], piece: usize) -> (Client, Step, &'a [u8]) {
-    let (mut now, mut step) = receive(now, &[]);
+    let (mut now, mut step) = told(now, &[]);
     let mut rest = input;
     while rest.len() > 0 {
         match step {
@@ -46,7 +70,7 @@ fn heard<'a>(now: Client, input: &'a [u8], piece: usize) -> (Client, Step, &'a [
             other => return (now, other, rest),
         }
         let count = if piece < rest.len() { piece } else { rest.len() };
-        let (next, said) = receive(now, &rest[..count]);
+        let (next, said) = told(now, &rest[..count]);
         now = next;
         step = said;
         rest = &rest[count..];
@@ -76,9 +100,18 @@ fn is_content(step: &Step, expect: &[u8]) -> bool {
     }
 }
 
-fn is_complete(step: &Step, expect: &[u8], http1: bool) -> bool {
+/// Whether the handshake is complete with this protocol, and these bytes are to be sent.
+fn is_complete(step: &Step, expect: &[u8], protocol: Option<&[u8]>) -> bool {
     match step {
-        Step::Complete(made, chosen) => *made == bytes(expect) && *chosen == http1,
+        Step::Complete(made, chosen) => *made == bytes(expect) && is_name(chosen, protocol),
+        _ => false,
+    }
+}
+
+fn is_name(found: &Option<Vec<u8>>, expect: Option<&[u8]>) -> bool {
+    match (found, expect) {
+        (Some(found), Some(expect)) => found[..] == *expect,
+        (None, None) => true,
         _ => false,
     }
 }
@@ -100,14 +133,15 @@ fn is_fatal(step: &Step, ending: Ending, sent: &[u8]) -> bool {
 
 /// Whether every call says that the connection is over in this way, and sends nothing.
 fn stays_over(now: Client, ending: Ending) -> bool {
-    let (now, one) = receive(now, b"\x15\x03\x03\x00\x02\x02\x28");
-    let (now, two) = receive(now, &[]);
+    let (now, one, taken) = receive(now, b"\x15\x03\x03\x00\x02\x02\x28");
+    let (now, two, _) = receive(now, &[]);
     let (now, three) = judge(now, Verdict::Refused(ChainFault::Bad));
     let (now, four) = send(now, b"more");
     let (now, five) = update_keys(now, true);
     let (now, six) = close(now);
     let (_, seven) = end_of_stream(now);
-    is_fatal(&one, ending, b"")
+    taken == 0
+        && is_fatal(&one, ending, b"")
         && is_fatal(&two, ending, b"")
         && is_fatal(&three, ending, b"")
         && is_fatal(&four, ending, b"")
@@ -144,7 +178,7 @@ fn flight(which: usize) -> Vec<u8> {
 /// The state while the caller judges the certificates of that handshake.
 fn judging() -> Client {
     let now = quiet(quiet(begun(b"", standard_limits()).0, &flight(0)), &flight(1));
-    let (now, step) = receive(now, &flight(2));
+    let (now, step) = told(now, &flight(2));
     let Step::Judge(_) = step else { panic!() };
     now
 }
@@ -170,11 +204,11 @@ fn at(count: usize) -> Client {
     if count == 4 {
         return now;
     }
-    let (now, step) = receive(now, &flight(4));
+    let (now, step) = told(now, &flight(4));
     assert!(is_complete(
         &step,
         b"1703030035fbedfcd0cfe91636fe1c69019a33854cb2b5e1ae2254b95a6c159088d3b3b27bf2fa7ec8204ba7947ea8c3cd684ccaab57a3e74c42",
-        true,
+        Some(b"http/1.1"),
     ));
     now
 }

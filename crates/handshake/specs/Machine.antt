@@ -5,15 +5,18 @@ from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
-from Rattle.handshake.specs.Look use look
+from Rattle.handshake.specs.Late use updated
+from Rattle.handshake.specs.Look use is_open, look
 from Rattle.handshake.specs.Wire use Connection, sealed, stepped
 from Rattle.handshake.types use ChainFault, Counts, Effect, Ending, Half, Look, Stage, Step, Turn, Verdict
 from Rattle.tls13.specs.Alerts use alert_of
+from Rattle.tls13.specs.Hello use is_absent
+from Rattle.tls13.specs.Records use is_empty
 from Rattle.tls13.types use AlertDescription, ContentType, Secret
 
 abbrev pub over : Connection → Ending → Connection
 over now ending =
-  record now { inbox = []; pending = []; read = Half.Shut; write = Half.Shut; stage = Stage.Ended ending }
+  record now { inbox = []; pending = []; log = []; read = Half.Shut; write = Half.Shut; stage = Stage.Ended ending }
 
 abbrev pub or_nothing : Option (List ℕ) → List ℕ
 or_nothing None = []
@@ -29,15 +32,26 @@ abbrev pub kept : {A : Type 0} → Option A → A → A
 kept None old = old
 kept (Some new) old = new
 
+-- The counts after a handshake message. `clean` says that no more bytes wait: if there are any, the record that ended the message
+-- also carries the next one. The server is asked again only for other keys.
+abbrev pub renewed : Counts → (rekeyed clean : Bool) → Counts
+renewed counts rekeyed clean =
+  record counts { fragments = cond clean 0 1; asked = counts.asked && not rekeyed }
+
+-- The transcript is needed until the handshake is complete.
+abbrev pub remembered : Stage → (log : List ℕ) → List ℕ
+remembered stage log = cond (is_open stage) [] log
+
 abbrev pub turned : Connection → (size : ℕ) → Turn → Connection × Option Step
 turned now size turn =
   (record {
     limits = now.limits;
-    counts = turn.counts;
+    counts = renewed turn.counts (not (is_absent turn.read)) (is_empty (drop size now.pending));
+    protocols = now.protocols;
     offers = kept turn.offers now.offers;
     inbox = now.inbox;
     pending = drop size now.pending;
-    log = kept turn.log now.log;
+    log = remembered turn.stage (kept turn.log now.log);
     read = kept turn.read now.read;
     write = kept turn.write now.write;
     stage = turn.stage;
@@ -52,8 +66,8 @@ numbered now size counts = record now { inbox = drop size now.inbox; counts = co
 abbrev pub recorded : Connection → (size : ℕ) → Effect → Connection × Option Step
 recorded now size (Effect.Skip counts) = (used now size counts, None)
 recorded now size (Effect.Idle counts) = (numbered now size counts, None)
-recorded now size (Effect.Fragment content) =
-  (record (numbered now size now.counts) { pending = now.pending ++ content }, None)
+recorded now size (Effect.Fragment counts content) =
+  (record (numbered now size counts) { pending = now.pending ++ content }, None)
 recorded now size (Effect.Deliver content) =
   (numbered now size (record now.counts { key_updates = 0; idle_records = 0 }), Some (Step.Content content))
 recorded now size Effect.Drain =
@@ -61,11 +75,21 @@ recorded now size Effect.Drain =
 recorded now size (Effect.Stop number) =
   (over now (Ending.Theirs number), Some (Step.Fatal (Ending.Theirs number) []))
 
+-- The server is asked for new keys, with a KeyUpdate that changes those of this client too.
+abbrev pub asked_with_keys : Connection → Option (Half × List ℕ) → Connection × Step
+asked_with_keys now None = fail now AlertDescription.InternalError
+asked_with_keys now (Some (write, bytes)) =
+  (record now { write = write; counts = record now.counts { asked = true } }, Step.Send bytes)
+
+abbrev pub asked_for_keys : Connection → Connection × Step
+asked_for_keys now = asked_with_keys now (updated now.write true)
+
 abbrev pub act : Connection → Look → Connection × Option Step
 act now (Look.Rest step) = (now, Some step)
 act now (Look.Refuse alert) = ((fail now alert).0, Some (fail now alert).1)
 act now (Look.Message size turn) = turned now size turn
 act now (Look.Record size effect) = recorded now size effect
+act now Look.Renew = ((asked_for_keys now).0, Some (asked_for_keys now).1)
 
 unfoldable pub advance : Connection → Connection × Option Step
 advance now = act now (look now)
@@ -90,23 +114,29 @@ settle now = settle_in (suc (work now)) now
 
 -- ---- What the caller calls
 
+-- Not while a verdict is due, and not once nothing more can come.
 abbrev pub is_reading : Stage → Bool
 is_reading (Stage.FirstHello _) = true
 is_reading (Stage.SecondHello _ _ _) = true
 is_reading (Stage.Settings _) = true
 is_reading (Stage.Certificates _ _) = true
-is_reading (Stage.Judging _ _) = true
+is_reading (Stage.Judging _ _) = false
 is_reading (Stage.Signature _ _ _) = true
 is_reading (Stage.Finish _ _) = true
 is_reading Stage.Open = true
 is_reading Stage.Drained = false
 is_reading (Stage.Ended _) = false
 
-abbrev pub given : Connection → (bytes : List ℕ) → Connection
-given now bytes = cond (is_reading now.stage) (record now { inbox = now.inbox ++ bytes }) now
+-- How many bytes are taken: 82181 is a record of the greatest size, 5 + 2^14 + 256, and 2^16 more.
+abbrev pub room : Connection → ℕ
+room now = cond (is_reading now.stage) (82181 - length now.inbox) 0
 
-unfoldable pub receive : Connection → (bytes : List ℕ) → Connection × Step
-receive now bytes = settle (given now bytes)
+abbrev pub given : Connection → (bytes : List ℕ) → Connection
+given now bytes = record now { inbox = now.inbox ++ take (room now) bytes }
+
+-- The number is that of the bytes that were taken.
+unfoldable pub receive : Connection → (bytes : List ℕ) → Connection × Step × ℕ
+receive now bytes = ((settle (given now bytes)).0, (settle (given now bytes)).1, length (take (room now) bytes))
 
 -- A call that doesn't fit the state.
 abbrev pub misplaced_step : Stage → Step
@@ -132,14 +162,14 @@ fault_alert ChainFault.Expired = AlertDescription.CertificateExpired
 fault_alert ChainFault.Unknown = AlertDescription.CertificateUnknown
 fault_alert ChainFault.UnknownCa = AlertDescription.UnknownCa
 
-abbrev pub judged : Connection → Secret → (http1 : Bool) → Verdict → Connection × Step
-judged now master http1 (Verdict.Refused fault) = fail now (fault_alert fault)
-judged now master http1 (Verdict.Accepted key) = settle (record now { stage = Stage.Signature master http1 key })
+abbrev pub judged : Connection → Secret → Option (List ℕ) → Verdict → Connection × Step
+judged now master protocol (Verdict.Refused fault) = fail now (fault_alert fault)
+judged now master protocol (Verdict.Accepted key) = settle (record now { stage = Stage.Signature master protocol key })
 
 unfoldable pub judge : Connection → Verdict → Connection × Step
 judge now verdict =
   elim now.stage [
-      Stage.Judging master http1 ↦ judged now master http1 verdict
+      Stage.Judging master protocol ↦ judged now master protocol verdict
     | Stage.FirstHello _ ↦ misplaced now
     | Stage.SecondHello _ _ _ ↦ misplaced now
     | Stage.Settings _ ↦ misplaced now

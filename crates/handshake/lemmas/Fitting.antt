@@ -6,8 +6,9 @@ from RattleGenerated.Prelude use
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 from Rattle.handshake.specs.Look use
-    arrival, arrived, by_type, change_cipher_spec, effect_of, idled, is_change, is_open, look, looked, looked_at, on_alert,
+    arrival, arrived, by_type, change_cipher_spec, effect_of, idled, is_change, is_open, gathered, look, looked, looked_at, on_alert,
     on_content, on_input, on_message, on_number, on_record, skipped, unprotected, unsealed
+from Rattle.handshake.specs.Usage use should_ask
 from Rattle.handshake.specs.Wire use Connection
 from Rattle.handshake.types use Arrived, Counts, Effect, Half, Limits, Look, Stage, Step, Turn
 from Rattle.tls13.specs.Alerts use read_alert
@@ -68,7 +69,7 @@ arrived-holds (Half.Keyed secret keys sequence) kind bytes = go (is_change kind)
     go false = unprotected-holds keys sequence bytes
 
 abbrev pub Small : Effect → (size : ℕ) → Type 0
-Small (Effect.Fragment content) size = length content ≤ size
+Small (Effect.Fragment _ content) size = length content ≤ size
 Small (Effect.Skip _) size = ⊤
 Small (Effect.Idle _) size = ⊤
 Small (Effect.Deliver _) size = ⊤
@@ -125,10 +126,20 @@ skipped-small limits counts is_open size = go (not is_open && ltb counts.change_
     go true = _
     go false = _
 
+gathered-small : (limits : Limits) (counts : Counts) (content : List ℕ) (size : ℕ) → length content ≤ size
+    → AllSmall (gathered limits counts content) size
+gathered-small limits counts content size less = go (ltb counts.fragments limits.fragments)
+  where
+    go : (more : Bool)
+        → AllSmall (cond more (Ok (Effect.Fragment (record counts { fragments = counts.fragments + 1 }) content))
+            (Err AlertDescription.UnexpectedMessage)) size
+    go true = less
+    go false = _
+
 effect-small : (limits : Limits) (counts : Counts) (is_open clean : Bool) (it : Arrived) (size : ℕ) → Held it size
     → AllSmall (effect_of limits counts is_open clean it) size
 unfolding effect_of
-effect-small limits counts is_open clean (Arrived.Handshake content) size less = less
+effect-small limits counts is_open clean (Arrived.Handshake content) size less = gathered-small limits counts content size less
 effect-small limits counts is_open true Arrived.ChangeCipherSpec size _ = skipped-small limits counts is_open size
 effect-small limits counts is_open false Arrived.ChangeCipherSpec size _ = _
 effect-small limits counts is_open true (Arrived.Alert content) size _ = alert-small limits counts is_open content size
@@ -142,6 +153,7 @@ Fits now (Look.Rest _) = ⊤
 Fits now (Look.Refuse _) = ⊤
 Fits now (Look.Message size _) = (1 ≤ size) × (size ≤ length now.pending)
 Fits now (Look.Record size effect) = (5 ≤ size) × (size ≤ length now.inbox) × Small effect size
+Fits now Look.Renew = ⊤
 
 record-fits : (now : Connection) → Fits now (on_record now)
 unfolding on_record
@@ -208,7 +220,7 @@ look-fits now = go now.stage
         | Stage.Judging _ _ ↦ Look.Rest Step.NeedVerdict
         | Stage.Signature _ _ _ ↦ on_input now
         | Stage.Finish _ _ ↦ on_input now
-        | Stage.Open ↦ on_input now
+        | Stage.Open ↦ cond (should_ask now) Look.Renew (on_input now)
         | Stage.Drained ↦ Look.Rest Step.Closed
         | Stage.Ended ending ↦ Look.Rest (Step.Fatal ending [])
       ])
@@ -219,6 +231,10 @@ look-fits now = go now.stage
     go (Stage.Judging _ _) = _
     go (Stage.Signature _ _ _) = input-fits now
     go (Stage.Finish _ _) = input-fits now
-    go Stage.Open = input-fits now
+    go Stage.Open = asked (should_ask now)
+      where
+        asked : (ask : Bool) → Fits now (cond ask Look.Renew (on_input now))
+        asked true = _
+        asked false = input-fits now
     go Stage.Drained = _
     go (Stage.Ended _) = _
