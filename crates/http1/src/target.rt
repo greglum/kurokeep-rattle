@@ -1,59 +1,28 @@
 //! Host values and request targets (RFC 9112 Section 3.2).
 
-use crate::framing::{find_field, parse_content_length_range, Field};
-use crate::{lines, tokens, ByteRange, HeadError, Header, TargetForm, Version};
+use crate::address::{end_before, is_ipv6_range, port_range};
+use crate::framing::{find_field, Field};
+use crate::{tokens, ByteRange, HeadError, Header, TargetForm, Version};
 
 ghost { from Rattle.http1.specs.Rfc9112 use headers_ranges_valid };
 
-/// The end of the bytes in `bytes[start..end]` that come before the first `needle`.
+/// True when `bytes[start..end]` is a host name: unreserved bytes, and at least one.
 #[total]
-fn end_before(bytes: &[u8], start: usize, end: usize, needle: u8) -> usize
+fn is_host_name_range(bytes: &[u8], start: usize, end: usize) -> bool
     requires { (start ≤ end) × (end ≤ length bytes.now) }
-    ensures within { (start ≤ result) × (result ≤ end) }
-    ensures before {
-        specs.before needle (take (end - start) (drop start bytes.now))
-            ≡ take (result - start) (drop start bytes.now)
-    }
-    ensures after {
-        specs.from_first needle (take (end - start) (drop start bytes.now))
-            ≡ take (end - result) (drop result bytes.now)
-    }
-{
-    match lines::find_byte(bytes, start, end, needle) {
-        Some(i) => return i,
-        None => return end,
-    }
-}
-
-/// True when `bytes[start..end]` is a host: an address in brackets, or a name.
-#[total]
-fn is_host_range(bytes: &[u8], start: usize, end: usize, bracketed: bool) -> bool
-    requires { (start ≤ end) × (end ≤ length bytes.now) }
-    ensures { result ≡ specs.is_host bracketed (take (end - start) (drop start bytes.now)) }
+    ensures { result ≡ specs.is_host_name (take (end - start) (drop start bytes.now)) }
 {
     if start == end {
         return false;
     }
     let mut i: usize = start;
     'scan: while i < end {
-        if !tokens::is_host_byte(bracketed, bytes[i]) {
+        if !tokens::is_unreserved(bytes[i]) {
             return false;
         }
         i += 1;
     }
     true
-}
-
-/// True when `bytes[start..end]` is `1*DIGIT` below 65536.
-#[total]
-fn is_port_range(bytes: &[u8], start: usize, end: usize) -> bool
-    requires { (start ≤ end) × (end ≤ length bytes.now) }
-    ensures { result ≡ specs.is_port (take (end - start) (drop start bytes.now)) }
-{
-    match parse_content_length_range(bytes, start, end) {
-        Some(n) => return n < 65536,
-        None => return false,
-    }
 }
 
 /// True when `bytes[start..end]` is empty and may be, or is `":" port`.
@@ -68,7 +37,10 @@ fn is_port_part_range(bytes: &[u8], start: usize, end: usize, port_required: boo
     if bytes[start] != 58 {
         return false;
     }
-    is_port_range(bytes, start + 1, end)
+    match port_range(bytes, start + 1, end) {
+        Some(_) => return true,
+        None => return false,
+    }
 }
 
 /// True when `bytes[start..end]` is `uri-host [ ":" port ]`, with the port if it is required.
@@ -82,7 +54,7 @@ pub fn is_authority_range(bytes: &[u8], start: usize, end: usize, port_required:
     }
     if bytes[start] == 91 {
         let close = end_before(bytes, start + 1, end, 93);
-        if !is_host_range(bytes, start + 1, close, true) {
+        if !is_ipv6_range(bytes, start + 1, close) {
             return false;
         }
         if close == end {
@@ -91,10 +63,72 @@ pub fn is_authority_range(bytes: &[u8], start: usize, end: usize, port_required:
         return is_port_part_range(bytes, close + 1, end, port_required);
     }
     let host_end = end_before(bytes, start, end, 58);
-    if !is_host_range(bytes, start, host_end, false) {
+    if !is_host_name_range(bytes, start, host_end) {
         return false;
     }
     is_port_part_range(bytes, host_end, end, port_required)
+}
+
+/// The port in `bytes[start..end]`, which is empty or starts with the byte before a port.
+#[total]
+fn port_after_range(bytes: &[u8], start: usize, end: usize) -> Option<u16>
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures { result ≡ specs.port_after_host (take (end - start) (drop start bytes.now)) }
+{
+    if start == end {
+        return None;
+    }
+    port_range(bytes, start + 1, end)
+}
+
+/// The port in an authority, or `None` if it has none.
+#[total]
+pub fn authority_port(bytes: &[u8], authority: ByteRange) -> Option<u16>
+    requires { (authority.start ≤ authority.end) × (authority.end ≤ length bytes.now) }
+    ensures { result ≡ specs.authority_port (specs.slice_bytes bytes.now authority) }
+{
+    let start = authority.start;
+    let end = authority.end;
+    if start == end {
+        return None;
+    }
+    if bytes[start] == 91 {
+        let close = end_before(bytes, start + 1, end, 93);
+        if close == end {
+            return None;
+        }
+        return port_after_range(bytes, close + 1, end);
+    }
+    let host_end = end_before(bytes, start, end, 58);
+    port_after_range(bytes, host_end, end)
+}
+
+/// True unless the target names an authority and the Host field does not name the same one.
+#[total]
+pub fn host_agrees(bytes: &[u8], form: TargetForm, authority: ByteRange, headers: &[Header]) -> bool
+    requires {
+        (authority.start ≤ authority.end) × (authority.end ≤ length bytes.now)
+        × headers_ranges_valid (length bytes.now) headers.now
+    }
+    ensures {
+        result ≡ specs.host_agrees form (specs.slice_bytes bytes.now authority)
+            (specs.header_slices bytes.now headers.now)
+    }
+{
+    match form {
+        TargetForm::Origin => return true,
+        TargetForm::Absolute => {}
+        TargetForm::Authority => {}
+        TargetForm::Asterisk => return true,
+    }
+    match find_field(bytes, headers, b"host") {
+        Field::FieldAbsent => return false,
+        Field::FieldOnce(value) => {
+            let named = &bytes[authority.start..authority.end];
+            return tokens::range_eq_ignore_ascii_case(bytes, value.start, value.end, named);
+        }
+        Field::FieldRepeated => return false,
+    }
 }
 
 /// What is wrong with the Host fields, if anything (RFC 9112 Section 3.2).

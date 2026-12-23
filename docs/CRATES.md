@@ -27,7 +27,7 @@ takes from files under `vectors/`, skipped ones included, as its run reported (s
 | [`rsa`](../crates/rsa/README.md) | L1 | Signature verification, PKCS#1 v1.5 and PSS with SHA-256, SHA-384 and SHA-512, equals the specification for every input; the expected PKCS#1 block is built and compared, never parsed; modular exponentiation is proved equal to s^e mod n | RFC 8017, sections 5.2.2, 8.1.2, 8.2.2 and 9.1.2 | `ct`, `sha256`, `sha512` | 89 | not in the runner | Security, timing (public inputs only), key quality; there is no signing or decryption |
 | [`random`](../crates/random/README.md) | L1 | The fill loop around the kernel call: `Ok` means every byte came from the replies in order; each error matches its cause; at most 128 stalled reads | `getrandom(2)`, flags 0 | none | 10 | none | That the kernel's bytes are random; the one-line system call itself; `fill` and `array` have no contracts |
 | [`der`](../crates/der/README.md) | L2 | A strict DER reader: a reading is right exactly when the input is the canonical encoding followed by the rest, so an input has at most one reading and what was read writes back to the same bytes; typed readers for INTEGER, BOOLEAN, NULL, BIT STRING, OBJECT IDENTIFIER, strings, times, SEQUENCE, SET OF order and context tags | X.690 (DER), RFC 5280 section 4.1.2.5 for times | `utf8` | 96 | not in the runner | Timing, that the written rules match X.690 (compared by hand and by tests), contents of constructed values, DEFAULT omission |
-| [`http1`](../crates/http1/README.md) | L4 | Head, chunk-line and trailer parsers and one chunked-body step against a written grammar; request target form and Host rules; response framing by request kind; no input has two accepted readings; no accepted head mixes `Content-Length` and `Transfer-Encoding` | RFC 9110 and 9112 | none | 24 | not in the runner | Timing, allocation failure, agreement of the grammar with the text of the RFCs |
+| [`http1`](../crates/http1/README.md) | L4 | Head, chunk-line and trailer parsers and one chunked-body step against a written grammar; request target form, Host rules and agreement of Host with the target; response framing by request kind; size and count errors pinned to their causes; no input has two accepted readings; no accepted head mixes `Content-Length` and `Transfer-Encoding` | RFC 9110 and 9112 | none | 34 | not in the runner | Timing, allocation failure, agreement of the grammar with the text of the RFCs |
 | [`vecrun`](../crates/vecrun/README.md) | test tool | Nothing of its own: it has no contracts beyond the bounds that its calls need | none | the crates above except `http1` | none | runs them | Everything about its own input handling |
 | `m0_echo` | toolchain check | Nothing beyond memory safety: a TCP echo server that shows the toolchain works | none | none | none | none | What the server does; it has no contracts and no README |
 
@@ -49,8 +49,7 @@ its 5 traces.
 
 | State | Crates |
 | --- | --- |
-| Reviewed, fixes applied | `hex`, `utf8`, `base64`, `sha256`, `chacha20poly1305`, `ct`, `kdf`, `x25519`, `sha512`, `json` (second review clean), `p256`, `ed25519`, `random` (clean) |
-| Second review found open items | `http1` |
+| Reviewed, fixes applied | `hex`, `utf8`, `base64`, `sha256`, `chacha20poly1305`, `ct`, `kdf`, `x25519`, `sha512`, `json` (second review clean), `p256`, `ed25519`, `random` (clean), `http1` (two reviews; policy in DECISIONS D8) |
 | Reviewed, fixes open | `rsa` (no defect in the verification logic or contracts; tests and notes open), `aes_gcm` (no specification or correctness defect; tag comparison hardening and tests open), `der` (no parsing defect; documentation, one specification bound and tests open) |
 | Not yet reviewed | `vecrun` (review running) |
 

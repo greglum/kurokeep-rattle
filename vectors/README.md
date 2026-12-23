@@ -91,10 +91,10 @@ Total: 53 JSON files, 6,658 cases (6,310 machine-verified, 348 not machine-verif
 | `hmac/hmac-sha512.json` | RFC 4231 Section 4 (Test Cases 1-7, HMAC-SHA-512) | BSD-2-Clause (IETF TLP / BCP 78) | 7 | machine-verified |
 | `http1/chunked.json` | RFC 9112 Section 7.1 (HTTP/1.1 Chunked Transfer Coding grammar and decoding rules) | BSD-2-Clause (IETF TLP / BCP 78) | 16 | not machine-verified |
 | `http1/smuggling.json` | RFC 9112 Sections 2.2, 5.1, 5.2, 6.1, 6.3, and 11.2 (HTTP/1.1 Message Framing and Request Smuggling Rules) | BSD-2-Clause (IETF TLP / BCP 78) | 21 | not machine-verified |
-| `http1/chunk-lines.json` | Rules of RFC 9112 Sections 2.2, 7.1 and 7.1.1 (chunk lines) | BSD-2-Clause (IETF Trust Legal Provisions / BCP 78) | 14 | not machine-verified |
-| `http1/request-targets.json` | Rules of RFC 9112 Section 3.2, RFC 9110 Sections 4 and 9, and RFC 3986 Sections 2 and 3 (Host values and request targets) | BSD-2-Clause (IETF Trust Legal Provisions / BCP 78) | 35 | not machine-verified |
-| `http1/requests.json` | Rules of RFC 9112 Sections 2, 5, 6 and 7 and RFC 9110 Sections 5 and 8 (request fields and framing) | BSD-2-Clause (IETF Trust Legal Provisions / BCP 78) | 22 | not machine-verified |
-| `http1/responses.json` | Rules of RFC 9112 Sections 2, 4 and 6 and RFC 9110 Section 15 (response heads) | BSD-2-Clause (IETF Trust Legal Provisions / BCP 78) | 32 | not machine-verified |
+| `http1/chunk-lines.json` | Rules of RFC 9112 Sections 2.2, 7.1 and 7.1.1 and RFC 9110 Section 5.6 (chunk lines) | BSD-2-Clause (IETF Trust Legal Provisions / BCP 78) | 31 | not machine-verified |
+| `http1/request-targets.json` | Rules of RFC 9112 Section 3.2, RFC 9110 Sections 4 and 9, and RFC 3986 Sections 2 and 3 (Host values and request targets) | BSD-2-Clause (IETF Trust Legal Provisions / BCP 78) | 47 | not machine-verified |
+| `http1/requests.json` | Rules of RFC 9112 Sections 2, 3.2, 5, 6 and 7, RFC 9110 Sections 5 and 8, RFC 3986 Section 3.2 and RFC 6874 Section 2 (request fields and framing) | BSD-2-Clause (IETF Trust Legal Provisions / BCP 78) | 49 | not machine-verified |
+| `http1/responses.json` | Rules of RFC 9112 Sections 2, 4 and 6 and RFC 9110 Section 15 (response heads) | BSD-2-Clause (IETF Trust Legal Provisions / BCP 78) | 37 | not machine-verified |
 | `http1/trailers.json` | Rules of RFC 9112 Sections 2.2, 5 and 7.1.2 and RFC 9110 Section 6.5.1 (trailer sections) | BSD-2-Clause (IETF Trust Legal Provisions / BCP 78) | 27 | not machine-verified |
 | `json/jsontestsuite.json` | JSONTestSuite `test_parsing` (`y_*` accept and `n_*` reject cases, commit `1ef36fa0`) | MIT (`json/LICENSE-JSONTestSuite`) | 283 | not machine-verified |
 | `json/rfc8259.json` | RFC 8259 Sections 2-8 and 13 (JSON examples and grammar edge cases) | BSD-2-Clause (IETF TLP / BCP 78) | 28 | not machine-verified |

@@ -1,7 +1,7 @@
 //! HTTP/1.1 request heads.
 
 use crate::{
-    framing, heads, target, ByteRange, Framing, HeadError, HeadResult, Header, Limits, TargetForm, Version,
+    framing, heads, target, tokens, ByteRange, Framing, HeadError, HeadResult, Header, Limits, TargetForm, Version,
 };
 
 ghost { from Rattle.http1.specs.Rfc9112 use headers_ranges_valid };
@@ -48,6 +48,14 @@ fn check_request(
         Ok(d) => d,
         Err(e) => return Err(e),
     };
+    match declared {
+        Some(_) => {
+            if tokens::range_eq(bytes, method.start, method.end, b"CONNECT") {
+                return Err(HeadError::ContentInConnect);
+            }
+        }
+        None => {}
+    }
     if let Some(e) = target::host_error(bytes, version, headers) {
         return Err(e);
     }
@@ -55,6 +63,9 @@ fn check_request(
         Some(found) => found,
         None => return Err(HeadError::InvalidTarget),
     };
+    if !target::host_agrees(bytes, form, authority, headers) {
+        return Err(HeadError::HostMismatch);
+    }
     match declared {
         Some(f) => return Ok((f, form, authority)),
         None => return Ok((Framing::NoBody, form, authority)),
@@ -69,8 +80,9 @@ pub fn parse_request_head(bytes: &[u8], limits: Limits) -> HeadResult
         (method : types.ByteRange) → (target : types.ByteRange) → (form : types.TargetForm)
             → (authority : types.ByteRange) → (version : types.Version)
             → (headers : List types.Header) → (head_length : ℕ) → (framing : types.Framing)
+            → (port : Option ℕ)
             → result ≡ types.HeadResult.Complete
-                method target form authority version headers head_length framing →
+                method target form authority version headers head_length framing port →
                 (head_length ≤ length bytes.now)
                 × specs.range_valid head_length method
                 × specs.range_valid head_length target
@@ -87,6 +99,7 @@ pub fn parse_request_head(bytes: &[u8], limits: Limits) -> HeadResult
                     (specs.header_slices bytes.now headers)
                     framing
                     form
+                × (port ≡ specs.authority_port (specs.slice_bytes bytes.now authority))
     }
     ensures invalid {
         (err : types.HeadError) → result ≡ types.HeadResult.Invalid err →
@@ -112,6 +125,13 @@ pub fn parse_request_head(bytes: &[u8], limits: Limits) -> HeadResult
             → specs.refusal limits n (length hs) (specs.error_of (specs.check_request m t v hs)) ≡ Some err
             → result ≡ types.HeadResult.Invalid err
     }
+    ensures full {
+        (rest : List ℕ) → (m : List ℕ) → (t : List ℕ) → (v : types.Version)
+            → (hs : List (List ℕ × List ℕ))
+            → limits.head_bytes ≤ length bytes.now → rest ≢ []
+            → specs.RequestLines (take limits.head_bytes bytes.now ++ rest) m t v hs
+            → result ≡ types.HeadResult.Invalid types.HeadTooLarge
+    }
 {
     match heads::read_request_head(bytes, limits) {
         heads::RawRequest::MoreRequest => return HeadResult::Incomplete,
@@ -127,6 +147,7 @@ pub fn parse_request_head(bytes: &[u8], limits: Limits) -> HeadResult
                     headers,
                     head_length,
                     framing,
+                    port: target::authority_port(bytes, authority),
                 },
                 Err(e) => return HeadResult::Invalid(e),
             }

@@ -1,0 +1,89 @@
+-- IP addresses in brackets, and ports (RFC 3986 Sections 3.2.2 and 3.2.3).
+
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.http1.specs.Rfc9112 use all_bytes, is_hexdig, parse_content_length
+
+-- The pieces of `text` between the `d` bytes. There is always one more piece than there are `d`s.
+abbrev pub with_first : ℕ → List (List ℕ) → List (List ℕ)
+with_first b [] = [ [ b ] ]
+with_first b (first ∷ rest) = (b ∷ first) ∷ rest
+
+abbrev pub split_on : ℕ → List ℕ → List (List ℕ)
+split_on _ [] = [ [] ]
+split_on d (b ∷ rest) = cond (eqb b d) ([] ∷ split_on d rest) (with_first b (split_on d rest))
+
+-- A decimal number of at most `most` digits and at most `limit`, with no zero in front of others.
+abbrev pub capped : ℕ → Option ℕ → Option ℕ
+capped _ None = None
+capped limit (Some n) = cond (leb n limit) (Some n) None
+
+abbrev pub short_decimal : ℕ → ℕ → List ℕ → Option ℕ
+short_decimal _ _ [] = None
+short_decimal most limit (b ∷ rest) =
+  cond (ltb most (length (b ∷ rest)) || (eqb b 48 && ltb 0 (length rest))) None
+    (capped limit (parse_content_length (b ∷ rest)))
+
+-- port, more strictly than Section 3.2.3: 1 to 5 digits, no leading zero, at most 65535.
+abbrev pub port_value : List ℕ → Option ℕ
+port_value digits = short_decimal 5 65535 digits
+
+abbrev pub is_some : Option ℕ → Bool
+is_some None = false
+is_some (Some _) = true
+
+-- dec-octet = 0 to 255 with no leading zero
+abbrev pub is_octet : List ℕ → Bool
+is_octet digits = is_some (short_decimal 3 255 digits)
+
+-- `count` numbers. IPv4address = dec-octet "." dec-octet "." dec-octet "." dec-octet
+abbrev pub are_octets : ℕ → List (List ℕ) → Bool
+are_octets count [] = eqb count 0
+are_octets count (first ∷ rest) = ltb 0 count && is_octet first && are_octets (count - 1) rest
+
+abbrev pub is_ipv4 : List ℕ → Bool
+is_ipv4 text = are_octets 4 (split_on 46 text)
+
+-- h16 = 1*4HEXDIG
+abbrev pub is_h16 : List ℕ → Bool
+is_h16 text = ltb 0 (length text) && leb (length text) 4 && all_bytes is_hexdig text
+
+-- How many 16-bit groups these pieces stand for, after `count` others, or None if one is not a
+-- group. An IPv4 address stands for two, and only the last piece of an address can be one.
+abbrev pub count_groups : Bool → ℕ → List (List ℕ) → Option ℕ
+count_groups _ count [] = Some count
+count_groups last count (piece ∷ rest) =
+  cond (is_h16 piece) (count_groups last (count + 1) rest)
+    (cond (last && eqb (length rest) 0 && is_ipv4 piece) (Some (count + 2)) None)
+
+-- The groups in a text that is empty or has ":" between them.
+abbrev pub groups_in : Bool → List ℕ → Option ℕ
+groups_in _ [] = Some 0
+groups_in last (b ∷ rest) = count_groups last 0 (split_on 58 (b ∷ rest))
+
+-- Where the first "::" is, counting from `at`.
+abbrev pub double_colon : ℕ → List ℕ → Option ℕ
+double_colon _ [] = None
+double_colon _ [ _ ] = None
+double_colon at (a ∷ b ∷ rest) = cond (eqb a 58 && eqb b 58) (Some at) (double_colon (at + 1) (b ∷ rest))
+
+abbrev pub exactly_eight : Option ℕ → Bool
+exactly_eight None = false
+exactly_eight (Some n) = eqb n 8
+
+abbrev pub at_most_seven : Option ℕ → Option ℕ → Bool
+at_most_seven None _ = false
+at_most_seven (Some _) None = false
+at_most_seven (Some m) (Some n) = leb (m + n) 7
+
+-- IPv6address, all nine forms of Section 3.2.2: eight groups, or at most seven around one "::". What
+-- follows the first "::" cannot hold a second, since no group is empty. There is no zone identifier
+-- (RFC 6874) and no IPvFuture.
+abbrev pub is_ipv6 : List ℕ → Bool
+is_ipv6 text =
+  elim (double_colon 0 text) [
+    None ↦ exactly_eight (groups_in true text)
+  | Some at ↦ at_most_seven (groups_in false (take at text)) (groups_in true (drop (at + 2) text))
+  ]

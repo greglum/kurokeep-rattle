@@ -6,7 +6,8 @@ from RattleGenerated.Prelude use
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 from Rattle.http1.specs.Rfc9112 use
-    all_bytes, eq_ci, header_values, is_alpha, is_digit, is_hexdig, name_host, parse_content_length
+    all_bytes, eq_ci, header_values, is_alpha, is_digit, is_hexdig, name_host
+from Rattle.http1.specs.Address use is_ipv6, is_some, port_value
 from Rattle.http1.types use
     Absolute, Asterisk, Authority, DuplicateHost, HeadError, Http10, Http11, InvalidHost, MissingHost,
     Origin, TargetForm, Version
@@ -51,28 +52,15 @@ from_first d (b ∷ rest) = cond (eqb b d) (b ∷ rest) (from_first d rest)
 abbrev pub is_unreserved : ℕ → Bool
 is_unreserved b = is_alpha b || is_digit b || eqb b 45 || eqb b 46 || eqb b 95 || eqb b 126
 
--- One byte of a host. In brackets: HEXDIG / ":" / ".". Otherwise: unreserved.
-abbrev pub is_host_byte : Bool → ℕ → Bool
-is_host_byte true b = is_hexdig b || eqb b 58 || eqb b 46
-is_host_byte false b = is_unreserved b
-
--- A host has at least one byte (RFC 9110 Section 4.2.1 refuses an empty one for http).
-abbrev pub is_host : Bool → List ℕ → Bool
-is_host _ [] = false
-is_host bracketed (b ∷ rest) = is_host_byte bracketed b && all_bytes (is_host_byte bracketed) rest
-
--- port = 1*DIGIT below 65536. RFC 3986 also allows an empty port, which this refuses.
-abbrev pub is_port : List ℕ → Bool
-is_port digits =
-  elim (parse_content_length digits) [
-    None ↦ false
-  | Some n ↦ ltb n 65536
-  ]
+-- A name has at least one byte (RFC 9110 Section 4.2.1 refuses an empty one for http).
+abbrev pub is_host_name : List ℕ → Bool
+is_host_name [] = false
+is_host_name (b ∷ rest) = is_unreserved b && all_bytes is_unreserved rest
 
 -- What may follow a host: nothing, unless a port is required, or ":" port.
 abbrev pub is_port_part : Bool → List ℕ → Bool
 is_port_part port_required [] = not port_required
-is_port_part _ (b ∷ digits) = eqb b 58 && is_port digits
+is_port_part _ (b ∷ digits) = eqb b 58 && is_some (port_value digits)
 
 -- What follows the "[" of an address in brackets, from the first "]" on.
 abbrev pub is_bracket_end : Bool → List ℕ → Bool
@@ -81,13 +69,27 @@ is_bracket_end port_required (_ ∷ rest) = is_port_part port_required rest
 
 -- uri-host [ ":" port ], more strictly than RFC 3986 Section 3.2.2: a name has only unreserved
 -- bytes, with no percent-escape and no sub-delims, so "," "@" "/" "%" and SP are all refused.
--- An address in brackets has only hex digits, ":" and ".". Its groups are not counted.
+-- Brackets hold an IPv6 address and nothing else.
 abbrev pub is_authority : Bool → List ℕ → Bool
 is_authority _ [] = false
 is_authority port_required (b ∷ rest) =
   cond (eqb b 91)
-    (is_host true (before 93 rest) && is_bracket_end port_required (from_first 93 rest))
-    (is_host false (before 58 (b ∷ rest)) && is_port_part port_required (from_first 58 (b ∷ rest)))
+    (is_ipv6 (before 93 rest) && is_bracket_end port_required (from_first 93 rest))
+    (is_host_name (before 58 (b ∷ rest)) && is_port_part port_required (from_first 58 (b ∷ rest)))
+
+-- The port in an authority, or None if it has none.
+abbrev pub port_after_host : List ℕ → Option ℕ
+port_after_host [] = None
+port_after_host (_ ∷ digits) = port_value digits
+
+abbrev pub port_after_bracket : List ℕ → Option ℕ
+port_after_bracket [] = None
+port_after_bracket (_ ∷ rest) = port_after_host rest
+
+abbrev pub authority_port : List ℕ → Option ℕ
+authority_port [] = None
+authority_port (b ∷ rest) =
+  cond (eqb b 91) (port_after_bracket (from_first 93 rest)) (port_after_host (from_first 58 (b ∷ rest)))
 
 -- RFC 9112 Section 3.2: HTTP/1.1 needs a Host field, no version may have two, and its value has
 -- to be uri-host [ ":" port ].
@@ -152,9 +154,23 @@ target_form method target =
       (cond (is_origin_form target) (Some Origin)
         (cond (is_absolute_form target) (Some Absolute) None)))
 
--- The authority that a target of this form names. It replaces the Host field (Section 3.2.2).
+-- The authority that a target of this form names.
 abbrev pub target_authority : TargetForm → List ℕ → List ℕ
 target_authority Origin _ = []
 target_authority Absolute target = absolute_authority target
 target_authority Authority target = target
 target_authority Asterisk _ = []
+
+-- A target that names an authority comes with one Host field that names the same one, byte for
+-- byte but for the case of ASCII letters. In Section 3.2.2 the target wins instead. Here the two may
+-- not differ at all, so `Host: a` does not go with `http://a:80/`.
+abbrev pub same_authority : List (List ℕ) → List ℕ → Bool
+same_authority [] _ = false
+same_authority [ value ] authority = eq_ci value authority
+same_authority (_ ∷ _ ∷ _) _ = false
+
+abbrev pub host_agrees : TargetForm → List ℕ → List (List ℕ × List ℕ) → Bool
+host_agrees Origin _ _ = true
+host_agrees Absolute authority hs = same_authority (header_values name_host hs) authority
+host_agrees Authority authority hs = same_authority (header_values name_host hs) authority
+host_agrees Asterisk _ _ = true

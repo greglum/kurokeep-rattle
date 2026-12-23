@@ -5,30 +5,44 @@ from RattleGenerated.Prelude use
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 from Rattle.http1.specs.Rfc9112 use
-    RequestLines, ResponseLines, ValidFieldLinesPrefix, has_crlf_crlf
+    RequestLines, ResponseLines, ValidFieldLinesPrefix, ValidRequestLine, ValidStatusLine, has_crlf_crlf
 from Rattle.http1.specs.BodyFraming use check_response, declared_framing, request_framing
-from Rattle.http1.specs.Target use host_error, target_form
+from Rattle.http1.specs.Target use
+    eq_bytes, host_agrees, host_error, method_connect, target_authority, target_form
 from Rattle.http1.types use
-    ConflictingFraming, DuplicateContentLength, DuplicateHost, ForbiddenTrailer, Framing, HeadError,
-    HeadTooLarge, InvalidContentLength, InvalidHost, InvalidStatusCode, InvalidTarget,
+    ConflictingFraming, ContentInConnect, DuplicateContentLength, DuplicateHost, ForbiddenTrailer, Framing, HeadError,
+    HeadTooLarge, HostMismatch, InvalidContentLength, InvalidHost, InvalidStatusCode, InvalidTarget,
     InvalidTransferEncoding, Limits, MissingHost, RequestKind, TargetForm, TooManyHeaders,
     TransferEncodingInHttp10, Version
 
+-- RFC 9110 Section 9.3.6: a CONNECT request has no content, so one that declares any is refused.
+abbrev pub allowed_framing :
+    Bool → Result (Option Framing) HeadError → Result (Option Framing) HeadError
+allowed_framing _ (Err e) = Err e
+allowed_framing _ (Ok None) = Ok None
+allowed_framing connect (Ok (Some framing)) =
+  cond connect (Err ContentInConnect) (Ok (Some framing))
+
 -- What is said of a request whose framing, Host and target were looked at. If several rules are
--- broken, the error is the first of the three.
+-- broken, the error is the first of these: framing, Host, target, and Host against target.
 abbrev pub request_verdict :
-    Result (Option Framing) HeadError → Option HeadError → Option TargetForm
+    Result (Option Framing) HeadError → Option HeadError → Option TargetForm → (TargetForm → Bool)
       → Result (Framing × TargetForm) HeadError
-request_verdict (Err e) _ _ = Err e
-request_verdict (Ok _) (Some e) _ = Err e
-request_verdict (Ok _) None None = Err InvalidTarget
-request_verdict (Ok declared) None (Some form) = Ok (request_framing declared, form)
+request_verdict (Err e) _ _ _ = Err e
+request_verdict (Ok _) (Some e) _ _ = Err e
+request_verdict (Ok _) None None _ = Err InvalidTarget
+request_verdict (Ok declared) None (Some form) agrees =
+  cond (agrees form) (Ok (request_framing declared, form)) (Err HostMismatch)
 
 -- What the fields of a request mean: its framing and the form of its target.
 abbrev pub check_request :
     List ℕ → List ℕ → Version → List (List ℕ × List ℕ) → Result (Framing × TargetForm) HeadError
 check_request method target ver hs =
-  request_verdict (declared_framing ver hs) (host_error ver hs) (target_form method target)
+  request_verdict
+    (allowed_framing (eq_bytes method method_connect) (declared_framing ver hs))
+    (host_error ver hs)
+    (target_form method target)
+    (λ form. host_agrees form (target_authority form target) hs)
 
 -- A request head within the limits, whatever its fields mean.
 abbrev pub RequestShape :
@@ -87,29 +101,53 @@ is_pinned MissingHost = true
 is_pinned DuplicateHost = true
 is_pinned InvalidHost = true
 is_pinned InvalidStatusCode = true
+is_pinned ContentInConnect = true
+is_pinned HostMismatch = true
 is_pinned ForbiddenTrailer = true
 is_pinned _ = false
 
--- Some part of the input holds as many fields as are allowed, and then not its last CRLF.
+-- `section` starts with more than `limits.headers` valid fields, each with its CRLF. Whatever comes
+-- after those is not looked at.
 abbrev pub TooManyFields : List ℕ → Limits → Type 0
-TooManyFields bs limits =
-  (start : ℕ) × (stop : ℕ) × (hs : List (List ℕ × List ℕ)) × (rem : List ℕ)
-  × (start ≤ stop) × (stop ≤ length bs) × (stop ≤ limits.head_bytes)
-  × ValidFieldLinesPrefix (take (stop - start) (drop start bs)) hs rem
-  × (length hs ≡ limits.headers)
-  × (rem ≢ [ 13, 10 ])
+TooManyFields section limits =
+  (hs : List (List ℕ × List ℕ)) × (rem : List ℕ)
+  × ValidFieldLinesPrefix section hs rem
+  × (limits.headers < length hs)
 
--- Why the lines of a head or trailer section were refused, before asking what they mean.
-abbrev pub LineFault : List ℕ → Limits → HeadError → Type 0
-LineFault bs limits e =
+-- Where the fields start: right after the start line of a head, and at once in a trailer section.
+abbrev pub AfterRequestLine : List ℕ → List ℕ → Type 0
+AfterRequestLine front section =
+  (line : List ℕ) × (method : List ℕ) × (target : List ℕ) × (ver : Version)
+  × ValidRequestLine line method target ver
+  × (front ≡ line ++ [ 13, 10 ] ++ section)
+
+abbrev pub AfterStatusLine : List ℕ → List ℕ → Type 0
+AfterStatusLine front section =
+  (line : List ℕ) × (ver : Version) × (status : ℕ) × (reason : List ℕ)
+  × ValidStatusLine line ver status reason
+  × (front ≡ line ++ [ 13, 10 ] ++ section)
+
+abbrev pub AtOnce : List ℕ → List ℕ → Type 0
+AtOnce front section = front ≡ section
+
+-- Why the lines of a head or trailer section were refused, before asking what they mean:
+--   * a line breaks the grammar, or
+--   * the first `limits.head_bytes` bytes are all there and hold no CRLF CRLF, or
+--   * within that many bytes there are more fields than `limits.headers`, counted from the first.
+abbrev pub LineFault : (List ℕ → List ℕ → Type 0) → List ℕ → Limits → HeadError → Type 0
+LineFault Starts bs limits e =
   (is_pinned e ≡ false)
   ⊎ ((e ≡ HeadTooLarge) × (limits.head_bytes ≤ length bs)
      × (has_crlf_crlf (take limits.head_bytes bs) ≡ false))
-  ⊎ ((e ≡ TooManyHeaders) × TooManyFields bs limits)
+  ⊎ ((e ≡ TooManyHeaders)
+     × ((stop : ℕ) × (section : List ℕ)
+        × (stop ≤ length bs) × (stop ≤ limits.head_bytes)
+        × Starts (take stop bs) section
+        × TooManyFields section limits))
 
 abbrev pub RequestFault : List ℕ → Limits → HeadError → Type 0
 RequestFault bs limits e =
-  LineFault bs limits e
+  LineFault AfterRequestLine bs limits e
   ⊎ ((n : ℕ) × (method : List ℕ) × (target : List ℕ) × (ver : Version) × (hs : List (List ℕ × List ℕ))
      × (n ≤ length bs)
      × RequestShape (take n bs) limits method target ver hs
@@ -117,7 +155,7 @@ RequestFault bs limits e =
 
 abbrev pub ResponseFault : RequestKind → List ℕ → Limits → HeadError → Type 0
 ResponseFault kind bs limits e =
-  LineFault bs limits e
+  LineFault AfterStatusLine bs limits e
   ⊎ ((n : ℕ) × (ver : Version) × (status : ℕ) × (reason : List ℕ) × (hs : List (List ℕ × List ℕ))
      × (n ≤ length bs)
      × ResponseShape (take n bs) limits ver status reason hs

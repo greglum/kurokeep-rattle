@@ -1,0 +1,270 @@
+-- Addresses and ports as ranges of an input: `take (end - start) (drop start bs)`.
+
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use has_some
+from native.List use drop-drop, drop-take, get_elem?, length-append, take-take
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.http1.specs.Rfc9112 use all_bytes, is_hexdig, parse_content_length
+from Rattle.http1.specs.Address use
+    are_octets, at_most_seven, capped, count_groups, double_colon, exactly_eight, groups_in,
+    is_h16, is_ipv4, is_ipv6, is_octet, short_decimal, split_on, with_first
+from Rattle.http1.specs.Target use before, from_first
+from Rattle.http1.specs.Lemmas.Slices use take_drop_empty, take_drop_step
+
+-- ---------------------------------------------------------------------------
+-- Decimal numbers
+-- ---------------------------------------------------------------------------
+
+pub decimal_long : (most limit : ℕ) (xs : List ℕ) → most < length xs → short_decimal most limit xs ≡ None
+decimal_long _ _ [] _ = refl
+decimal_long most limit (b ∷ rest) h =
+  let ht : ltb most (length (b ∷ rest)) ≡ true = grind only h in
+  ap (λ c. cond (c || (eqb b 48 && ltb 0 (length rest))) None (capped limit (parse_content_length (b ∷ rest)))) ht
+
+pub decimal_padded : (most limit : ℕ) (xs rest : List ℕ)
+    → xs ≡ 48 ∷ rest → 1 < length xs → short_decimal most limit xs ≡ None
+decimal_padded most limit xs rest e h =
+  let hr : 1 < length (48 ∷ rest) = subst (λ ys. 1 < length ys) e h in
+  let ht : ltb 0 (length rest) ≡ true = grind only hr in
+  ap (short_decimal most limit) e ∙ go (ltb most (length (48 ∷ rest))) (ltb 0 (length rest)) ht
+  where
+    go : (long more : Bool) → more ≡ true
+      → cond (long || (true && more)) None (capped limit (parse_content_length (48 ∷ rest))) ≡ None
+    go true _ _ = refl
+    go false true _ = refl
+    go false false hm = absurd (cc only hm)
+
+-- Neither too long nor padded.
+pub decimal_plain : (most limit : ℕ) (xs rest : List ℕ) (b : ℕ)
+    → xs ≡ b ∷ rest → length xs ≤ most → (b ≢ 48) ⊎ (length xs ≤ 1)
+    → short_decimal most limit xs ≡ capped limit (parse_content_length xs)
+decimal_plain most limit xs rest b e h hz =
+  let hl : length (b ∷ rest) ≤ most = subst (λ ys. length ys ≤ most) e h in
+  let h1 : ltb most (length (b ∷ rest)) ≡ false = grind only hl in
+  let h2 : (eqb b 48 && ltb 0 (length rest)) ≡ false =
+    elim hz [
+      inl hne ↦
+        let hb : eqb b 48 ≡ false = grind only hne in
+        ap (λ c. c && ltb 0 (length rest)) hb
+    | inr hs ↦
+        let hs2 : length (b ∷ rest) ≤ 1 = subst (λ ys. length ys ≤ 1) e hs in
+        let hr : ltb 0 (length rest) ≡ false = grind only hs2 in
+        and_no (eqb b 48) (ltb 0 (length rest)) hr
+    ] in
+  subst (λ ys. short_decimal most limit ys ≡ capped limit (parse_content_length ys)) (sym e)
+    (ap (λ c. cond (c || (eqb b 48 && ltb 0 (length rest))) None (capped limit (parse_content_length (b ∷ rest)))) h1
+      ∙ ap (λ c. cond c None (capped limit (parse_content_length (b ∷ rest)))) h2)
+  where
+    and_no : (x y : Bool) → y ≡ false → (x && y) ≡ false
+    and_no true _ hy = hy
+    and_no false _ _ = refl
+
+-- ---------------------------------------------------------------------------
+-- The pieces of a text
+-- ---------------------------------------------------------------------------
+
+-- What comes after a separator, if there is one.
+abbrev pub later_pieces : ℕ → List ℕ → List (List ℕ)
+later_pieces _ [] = []
+later_pieces d (_ ∷ rest) = split_on d rest
+
+pub split_first : (d : ℕ) (xs : List ℕ) → split_on d xs ≡ before d xs ∷ later_pieces d (from_first d xs)
+split_first _ [] = refl
+split_first d (b ∷ rest) =
+  let ih = split_first d rest in
+  elim (eqb b d) as (λ c.
+      cond c ([] ∷ split_on d rest) (with_first b (split_on d rest))
+        ≡ cond c [] (b ∷ before d rest) ∷ later_pieces d (cond c (b ∷ rest) (from_first d rest))) [
+    true ↦ refl
+  | false ↦ ap (with_first b) ih
+  ]
+
+-- The first piece of `here..end` is `here..stop`, and nothing or one separator follows it.
+pub split_last : (bs : List ℕ) (here end stop d : ℕ)
+    → before d (take (end - here) (drop here bs)) ≡ take (stop - here) (drop here bs)
+    → from_first d (take (end - here) (drop here bs)) ≡ take (end - stop) (drop stop bs)
+    → end ≤ stop
+    → split_on d (take (end - here) (drop here bs)) ≡ [ take (stop - here) (drop here bs) ]
+split_last bs here end stop d hb hf h =
+  let text = take (end - here) (drop here bs) in
+  split_first d text
+    ∙ ap (λ x. x ∷ later_pieces d (from_first d text)) hb
+    ∙ ap (λ xs. take (stop - here) (drop here bs) ∷ later_pieces d xs) (hf ∙ take_drop_empty bs stop end h)
+
+pub split_more : (bs : List ℕ) (here end stop d : ℕ)
+    → before d (take (end - here) (drop here bs)) ≡ take (stop - here) (drop here bs)
+    → from_first d (take (end - here) (drop here bs)) ≡ take (end - stop) (drop stop bs)
+    → stop < end → end ≤ length bs
+    → split_on d (take (end - here) (drop here bs))
+      ≡ take (stop - here) (drop here bs) ∷ split_on d (take (end - (stop + 1)) (drop (stop + 1) bs))
+split_more bs here end stop d hb hf hlt hend =
+  let text = take (end - here) (drop here bs) in
+  let (x, hx) = has_some bs stop (omega (hlt, hend)) in
+  split_first d text
+    ∙ ap (λ y. y ∷ later_pieces d (from_first d text)) hb
+    ∙ ap (λ xs. take (stop - here) (drop here bs) ∷ later_pieces d xs) (hf ∙ take_drop_step bs stop end hlt hx)
+
+-- ---------------------------------------------------------------------------
+-- IPv4
+-- ---------------------------------------------------------------------------
+
+and_out : (a c : Bool) → (a && false && c) ≡ false
+and_out true _ = refl
+and_out false _ = refl
+
+pub octets_bad : (count : ℕ) (text p : List ℕ)
+    → before 46 text ≡ p → is_octet p ≡ false → are_octets count (split_on 46 text) ≡ false
+octets_bad count text p hp h =
+  let rest = later_pieces 46 (from_first 46 text) in
+  ap (are_octets count) (split_first 46 text ∙ ap (λ x. x ∷ rest) hp)
+    ∙ ap (λ c. ltb 0 count && c && are_octets (count - 1) rest) h
+    ∙ and_out (ltb 0 count) (are_octets (count - 1) rest)
+
+pub octets_step : (count : ℕ) (p : List ℕ) (rest : List (List ℕ))
+    → 0 < count → is_octet p ≡ true → are_octets count (p ∷ rest) ≡ are_octets (count - 1) rest
+octets_step count p rest hpos h =
+  let ht : ltb 0 count ≡ true = grind only hpos in
+  ap (λ c. c && is_octet p && are_octets (count - 1) rest) ht
+    ∙ ap (λ c. c && are_octets (count - 1) rest) h
+
+-- No number is left to come, but there is always one more piece.
+pub octets_over : (text : List ℕ) → are_octets 0 (split_on 46 text) ≡ false
+octets_over text = ap (are_octets 0) (split_first 46 text)
+
+-- ---------------------------------------------------------------------------
+-- IPv6
+-- ---------------------------------------------------------------------------
+
+pub h16_is : (xs : List ℕ) → 0 < length xs → length xs ≤ 4 → is_h16 xs ≡ all_bytes is_hexdig xs
+h16_is xs h0 h4 =
+  let a : ltb 0 (length xs) ≡ true = grind only h0 in
+  let b : leb (length xs) 4 ≡ true = grind only h4 in
+  ap (λ c. c && leb (length xs) 4 && all_bytes is_hexdig xs) a ∙ ap (λ c. c && all_bytes is_hexdig xs) b
+
+pub h16_long : (xs : List ℕ) → 4 < length xs → is_h16 xs ≡ false
+h16_long xs h =
+  let b : leb (length xs) 4 ≡ false = grind only h in
+  ap (λ c. ltb 0 (length xs) && c && all_bytes is_hexdig xs) b ∙ and_out (ltb 0 (length xs)) (all_bytes is_hexdig xs)
+
+-- A group has at least one digit.
+pub h16_wide : (bs : List ℕ) (here stop : ℕ)
+    → here ≤ stop → is_h16 (take (stop - here) (drop here bs)) ≡ true → here < stop
+h16_wide bs here stop h hg =
+  let cmp : (here < stop) ⊎ (stop ≤ here) = omega in
+  elim cmp [
+    inl hlt ↦ hlt
+  | inr hle ↦ absurd (cc only (sym hg ∙ ap is_h16 (take_drop_empty bs here stop hle)))
+  ]
+
+pub groups_of : (last : Bool) (xs : List ℕ)
+    → 0 < length xs → groups_in last xs ≡ count_groups last 0 (split_on 58 xs)
+groups_of _ [] h = absurd (omega h)
+groups_of _ (_ ∷ _) _ = refl
+
+pub groups_step : (last : Bool) (count : ℕ) (p : List ℕ) (rest : List (List ℕ))
+    → is_h16 p ≡ true → count_groups last count (p ∷ rest) ≡ count_groups last (count + 1) rest
+groups_step last count p rest h =
+  ap (λ c. cond c (count_groups last (count + 1) rest)
+      (cond (last && eqb (length rest) 0 && is_ipv4 p) (Some (count + 2)) None)) h
+
+-- Nothing is left of the text, but a piece is still to come.
+pub groups_over : (last : Bool) (count : ℕ) → count_groups last count (split_on 58 []) ≡ None
+groups_over true _ = refl
+groups_over false _ = refl
+
+not_zero : (n : ℕ) → 0 < n → eqb n 0 ≡ false
+not_zero n h = grind only h
+
+some_piece : (p : List ℕ) (rest : List (List ℕ)) → eqb (length (p ∷ rest)) 0 ≡ false
+some_piece p rest = not_zero (length (p ∷ rest)) omega
+
+-- A piece that is no group ends the count, and only an IPv4 address at the end adds to it.
+pub groups_stop : (bs : List ℕ) (here end stop count : ℕ) (last : Bool)
+    → before 58 (take (end - here) (drop here bs)) ≡ take (stop - here) (drop here bs)
+    → from_first 58 (take (end - here) (drop here bs)) ≡ take (end - stop) (drop stop bs)
+    → stop ≤ end → end ≤ length bs
+    → is_h16 (take (stop - here) (drop here bs)) ≡ false
+    → count_groups last count (split_on 58 (take (end - here) (drop here bs)))
+      ≡ cond (last && eqb stop end && is_ipv4 (take (stop - here) (drop here bs))) (Some (count + 2)) None
+groups_stop bs here end stop count last hb hf hle hend h =
+  let p = take (stop - here) (drop here bs) in
+  let cmp : (stop < end) ⊎ (end ≤ stop) = omega in
+  elim cmp [
+    inl hlt ↦
+      let more = take (end - (stop + 1)) (drop (stop + 1) bs) in
+      let hsplit = split_more bs here end stop 58 hb hf hlt hend in
+      let hne : eqb stop end ≡ false = grind only hlt in
+      let hlen : eqb (length (split_on 58 more)) 0 ≡ false =
+        ap (λ xs. eqb (length xs) 0) (split_first 58 more)
+          ∙ some_piece (before 58 more) (later_pieces 58 (from_first 58 more)) in
+      ap (count_groups last count) hsplit
+        ∙ refused p (split_on 58 more) h
+        ∙ ap (λ c. cond (last && c && is_ipv4 p) (Some (count + 2)) None) (hlen ∙ sym hne)
+  | inr hge ↦
+      let hsplit = split_last bs here end stop 58 hb hf hge in
+      let heq : eqb stop end ≡ true = grind only (hge, hle) in
+      ap (count_groups last count) hsplit
+        ∙ refused p [] h
+        ∙ ap (λ c. cond (last && c && is_ipv4 p) (Some (count + 2)) None) (sym heq)
+  ]
+  where
+    refused : (p : List ℕ) (rest : List (List ℕ)) → is_h16 p ≡ false
+      → count_groups last count (p ∷ rest)
+        ≡ cond (last && eqb (length rest) 0 && is_ipv4 p) (Some (count + 2)) None
+    refused p rest hp =
+      ap (λ c. cond c (count_groups last (count + 1) rest)
+        (cond (last && eqb (length rest) 0 && is_ipv4 p) (Some (count + 2)) None)) hp
+
+pub colon_here : (base a b : ℕ) (rest xs : List ℕ)
+    → xs ≡ a ∷ (b ∷ rest) → (eqb a 58 && eqb b 58) ≡ true → double_colon base xs ≡ Some base
+colon_here base a b rest xs e h =
+  ap (double_colon base) e ∙ ap (λ c. cond c (Some base) (double_colon (base + 1) (b ∷ rest))) h
+
+pub colon_later : (base a b : ℕ) (rest xs : List ℕ)
+    → xs ≡ a ∷ (b ∷ rest) → (eqb a 58 && eqb b 58) ≡ false
+    → double_colon base xs ≡ double_colon (base + 1) (b ∷ rest)
+colon_later base a b rest xs e h =
+  ap (double_colon base) e ∙ ap (λ c. cond c (Some base) (double_colon (base + 1) (b ∷ rest))) h
+
+-- Two bytes of a range, and the rest of it.
+pub two_steps : (bs : List ℕ) (i end a b : ℕ)
+    → i + 1 < end → get_elem? bs i ≡ Some a → get_elem? bs (i + 1) ≡ Some b
+    → (take (end - i) (drop i bs) ≡ a ∷ (b ∷ take (end - ((i + 1) + 1)) (drop ((i + 1) + 1) bs)))
+      × (take (end - (i + 1)) (drop (i + 1) bs) ≡ b ∷ take (end - ((i + 1) + 1)) (drop ((i + 1) + 1) bs))
+two_steps bs i end a b h ha hb =
+  let h2 = take_drop_step bs (i + 1) end h hb in
+  (take_drop_step bs i end (omega h) ha ∙ ap (λ xs. a ∷ xs) h2, h2)
+
+pub ipv6_whole : (text : List ℕ) → double_colon 0 text ≡ None → is_ipv6 text ≡ exactly_eight (groups_in true text)
+ipv6_whole text h =
+  ap (λ r. elim r [
+      None ↦ exactly_eight (groups_in true text)
+    | Some at ↦ at_most_seven (groups_in false (take at text)) (groups_in true (drop (at + 2) text))
+    ]) h
+
+pub ipv6_split : (bs : List ℕ) (start end i : ℕ)
+    → start ≤ i → i + 2 ≤ end
+    → double_colon 0 (take (end - start) (drop start bs)) ≡ Some (i - start)
+    → is_ipv6 (take (end - start) (drop start bs))
+      ≡ at_most_seven (groups_in false (take (i - start) (drop start bs)))
+          (groups_in true (take (end - (i + 2)) (drop (i + 2) bs)))
+ipv6_split bs start end i h1 h2 h =
+  let text = take (end - start) (drop start bs) in
+  let k = i - start in
+  let hfront : take k text ≡ take k (drop start bs) =
+    take-take k (end - start) (drop start bs) ∙ ap (λ n. take n (drop start bs)) (omega (h1, h2)) in
+  let hsum : start + (k + 2) ≡ i + 2 = omega h1 in
+  let hleft : (end - start) - (k + 2) ≡ end - (i + 2) = omega h1 in
+  let hback : drop (k + 2) text ≡ take (end - (i + 2)) (drop (i + 2) bs) =
+    drop-take (k + 2) (end - start) (drop start bs)
+      ∙ ap (take ((end - start) - (k + 2))) (drop-drop (k + 2) start bs ∙ ap (λ n. drop n bs) hsum)
+      ∙ ap (λ n. take n (drop (i + 2) bs)) hleft in
+  ap (λ r. elim r [
+      None ↦ exactly_eight (groups_in true text)
+    | Some at ↦ at_most_seven (groups_in false (take at text)) (groups_in true (drop (at + 2) text))
+    ]) h
+    ∙ ap (λ xs. at_most_seven (groups_in false xs) (groups_in true (drop (k + 2) text))) hfront
+    ∙ ap (λ xs. at_most_seven (groups_in false (take k (drop start bs))) (groups_in true xs)) hback

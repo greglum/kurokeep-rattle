@@ -1,0 +1,263 @@
+//! IP addresses in brackets, and ports (RFC 3986 Sections 3.2.2 and 3.2.3).
+
+use crate::framing::parse_content_length_range;
+use crate::{lines, tokens};
+
+/// The end of the bytes in `bytes[start..end]` that come before the first `needle`.
+#[total]
+pub fn end_before(bytes: &[u8], start: usize, end: usize, needle: u8) -> usize
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures within { (start ≤ result) × (result ≤ end) }
+    ensures before {
+        specs.before needle (take (end - start) (drop start bytes.now))
+            ≡ take (result - start) (drop start bytes.now)
+    }
+    ensures after {
+        specs.from_first needle (take (end - start) (drop start bytes.now))
+            ≡ take (end - result) (drop result bytes.now)
+    }
+{
+    match lines::find_byte(bytes, start, end, needle) {
+        Some(i) => return i,
+        None => return end,
+    }
+}
+
+/// The decimal number in `bytes[start..end]`, if it is no more than `limit`.
+#[total]
+fn capped_range(bytes: &[u8], start: usize, end: usize, limit: u64) -> Option<u64>
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures value {
+        result ≡ specs.capped limit (specs.parse_content_length (take (end - start) (drop start bytes.now)))
+    }
+    ensures small { (n : ℕ) → result ≡ Some n → n ≤ limit }
+{
+    match parse_content_length_range(bytes, start, end) {
+        Some(n) => {
+            if n > limit {
+                return None;
+            }
+            return Some(n);
+        }
+        None => return None,
+    }
+}
+
+/// The number in `bytes[start..end]`, with at most `most` digits, no zero in front of others, and
+/// no more than `limit`.
+#[total]
+fn short_decimal_range(bytes: &[u8], start: usize, end: usize, most: usize, limit: u64) -> Option<u64>
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures value { result ≡ specs.short_decimal most limit (take (end - start) (drop start bytes.now)) }
+    ensures small { (n : ℕ) → result ≡ Some n → n ≤ limit }
+{
+    if start == end {
+        return None;
+    }
+    if end - start > most {
+        return None;
+    }
+    if end - start > 1 {
+        if bytes[start] == 48 {
+            return None;
+        }
+        return capped_range(bytes, start, end, limit);
+    }
+    capped_range(bytes, start, end, limit)
+}
+
+/// The port in `bytes[start..end]`: 1 to 5 digits, no zero in front of others, at most 65535.
+#[total]
+pub fn port_range(bytes: &[u8], start: usize, end: usize) -> Option<u16>
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures { result ≡ specs.port_value (take (end - start) (drop start bytes.now)) }
+{
+    match short_decimal_range(bytes, start, end, 5, 65535) {
+        Some(n) => return Some(n as u16),
+        None => return None,
+    }
+}
+
+/// True when `bytes[start..end]` is a number from 0 to 255 with no zero in front of others.
+#[total]
+fn is_octet_range(bytes: &[u8], start: usize, end: usize) -> bool
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures { result ≡ specs.is_octet (take (end - start) (drop start bytes.now)) }
+{
+    match short_decimal_range(bytes, start, end, 3, 255) {
+        Some(_) => return true,
+        None => return false,
+    }
+}
+
+/// True when `bytes[start..end]` is an IPv4 address: four such numbers with dots between them.
+#[total]
+fn is_ipv4_range(bytes: &[u8], start: usize, end: usize) -> bool
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures { result ≡ specs.is_ipv4 (take (end - start) (drop start bytes.now)) }
+{
+    let mut left: usize = 4;
+    let mut pos: usize = start;
+    'octets: while left > 0 {
+        let stop = end_before(bytes, pos, end, 46);
+        if !is_octet_range(bytes, pos, stop) {
+            return false;
+        }
+        if stop == end {
+            if left == 1 {
+                return true;
+            }
+            return false;
+        }
+        left -= 1;
+        pos = stop + 1;
+    }
+    false
+}
+
+/// True when `bytes[start..end]` is one 16-bit group: 1 to 4 hex digits.
+#[total]
+fn is_h16_range(bytes: &[u8], start: usize, end: usize) -> bool
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures { result ≡ specs.is_h16 (take (end - start) (drop start bytes.now)) }
+{
+    if start == end {
+        return false;
+    }
+    if end - start > 4 {
+        return false;
+    }
+    let mut i: usize = start;
+    'scan: while i < end {
+        if !tokens::is_hexdig(bytes[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// True when `bytes[pos..stop]` may be an IPv4 address in place of two groups, and is one.
+#[total]
+fn is_last_ipv4(bytes: &[u8], pos: usize, stop: usize, end: usize, last: bool) -> bool
+    requires { (pos ≤ stop) × (stop ≤ length bytes.now) }
+    ensures {
+        result ≡ (last && eqb stop end && specs.is_ipv4 (take (stop - pos) (drop pos bytes.now)))
+    }
+{
+    if !last {
+        return false;
+    }
+    if stop != end {
+        return false;
+    }
+    is_ipv4_range(bytes, pos, stop)
+}
+
+/// How many 16-bit groups `bytes[start..end]` stands for, or `None` if it is not groups with `:`
+/// between them. Only with `last` may an IPv4 address stand for the last two.
+#[total]
+fn groups_range(bytes: &[u8], start: usize, end: usize, last: bool) -> Option<usize>
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures { result ≡ specs.groups_in last (take (end - start) (drop start bytes.now)) }
+{
+    if start == end {
+        return Some(0);
+    }
+    let mut count: usize = 0;
+    let mut pos: usize = start;
+    'groups: while pos < end {
+        let stop = end_before(bytes, pos, end, 58);
+        if !is_h16_range(bytes, pos, stop) {
+            if is_last_ipv4(bytes, pos, stop, end, last) {
+                return Some(count + 2);
+            }
+            return None;
+        }
+        count += 1;
+        if stop == end {
+            return Some(count);
+        }
+        pos = stop + 1;
+    }
+    None
+}
+
+#[total]
+fn is_colon_pair(a: u8, b: u8) -> bool
+    ensures { result ≡ (eqb a 58 && eqb b 58) }
+{
+    a == 58 && b == 58
+}
+
+/// Where the first `::` in `bytes[start..end]` is.
+#[total]
+fn find_double_colon(bytes: &[u8], start: usize, end: usize) -> Option<usize>
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures found {
+        (i : ℕ) → result ≡ Some i →
+            (start ≤ i) × (i + 2 ≤ end)
+            × (specs.double_colon 0 (take (end - start) (drop start bytes.now)) ≡ Some (i - start))
+    }
+    ensures missing {
+        result ≡ None → specs.double_colon 0 (take (end - start) (drop start bytes.now)) ≡ None
+    }
+{
+    let mut i: usize = start;
+    'scan: while i < end {
+        if i + 1 == end {
+            return None;
+        }
+        if is_colon_pair(bytes[i], bytes[i + 1]) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// True for exactly eight groups.
+#[total]
+fn is_eight(groups: Option<usize>) -> bool
+    ensures { result ≡ specs.exactly_eight groups }
+{
+    match groups {
+        Some(n) => return n == 8,
+        None => return false,
+    }
+}
+
+/// True for at most seven groups in all, in front of a `::` and behind it.
+#[total]
+fn is_seven_at_most(front: Option<usize>, back: Option<usize>) -> bool
+    ensures { result ≡ specs.at_most_seven front back }
+{
+    let m = match front {
+        Some(m) => m,
+        None => return false,
+    };
+    let n = match back {
+        Some(n) => n,
+        None => return false,
+    };
+    if m > 7 {
+        return false;
+    }
+    n <= 7 - m
+}
+
+/// True when `bytes[start..end]` is an IPv6 address (RFC 3986 Section 3.2.2).
+#[total]
+pub fn is_ipv6_range(bytes: &[u8], start: usize, end: usize) -> bool
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures { result ≡ specs.is_ipv6 (take (end - start) (drop start bytes.now)) }
+{
+    match find_double_colon(bytes, start, end) {
+        Some(at) => {
+            let front = groups_range(bytes, start, at, false);
+            let back = groups_range(bytes, at + 2, end, true);
+            return is_seven_at_most(front, back);
+        }
+        None => return is_eight(groups_range(bytes, start, end, true)),
+    }
+}

@@ -1,0 +1,83 @@
+-- What the scan of extensions says where it stops, in terms of the bytes at an index.
+
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, take_next
+from native.List use drop-drop, drop_of_length-le, get_elem?, take-append-drop
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.http1.specs.Rfc9112 use all_bytes, has_crlf
+from Rattle.http1.specs.Lemmas.Scanning use is_line_byte
+from Rattle.http1.specs.Lemmas.Slices use take_drop_snoc
+from Rattle.http1.specs.Lemmas.ChunkSpec use all_line_no_crlf, has_crlf_snoc_13
+from Rattle.http1.specs.Lemmas.ExtScan use
+    ExtOk, Stuck, may_stop, run_append, run_cons, run_ext, run_is_line, step_ext, stuck_refutes
+from Rattle.http1.types use ExtStart, extensions-ExtState as ExtState
+
+pub rest_at : (bs : List ℕ) (start i : ℕ)
+    → start ≤ i → drop start bs ≡ take (i - start) (drop start bs) ++ drop i bs
+rest_at bs start i h =
+  let hsum : start + (i - start) ≡ i = omega h in
+  sym (take-append-drop (i - start) (drop start bs))
+    ∙ ap (λ xs. take (i - start) (drop start bs) ++ xs)
+        (drop-drop (i - start) start bs ∙ ap (λ k. drop k bs) hsum)
+
+-- One more byte.
+pub run_next : (bs : List ℕ) (start i b : ℕ) (s t : ExtState)
+    → start ≤ i → get_elem? bs i ≡ Some b
+    → run_ext ExtStart (take (i - start) (drop start bs)) ≡ Some s
+    → step_ext s b ≡ Some t
+    → run_ext ExtStart (take ((i + 1) - start) (drop start bs)) ≡ Some t
+run_next bs start i b s t hi hat hrun hstep =
+  let read = take (i - start) (drop start bs) in
+  ap (run_ext ExtStart) (take_drop_snoc bs start i hi hat)
+    ∙ run_append ExtStart read [ b ] s hrun
+    ∙ run_cons s t b [] hstep
+
+-- Stuck at `i`: no extensions and CRLF start at `start`, whatever comes later.
+pub refuse_at : (bs more e tail : List ℕ) (start i b : ℕ) (s : ExtState)
+    → start ≤ i → get_elem? bs i ≡ Some b
+    → run_ext ExtStart (take (i - start) (drop start bs)) ≡ Some s
+    → Stuck s b (drop (i + 1) bs ++ more)
+    → drop start bs ++ more ≡ e ++ [ 13, 10 ] ++ tail
+    → ExtOk e → ⊥
+refuse_at bs more e tail start i b s hi hat hrun hstuck heq (t, ht, hstop) =
+  let read = take (i - start) (drop start bs) in
+  let hbs : drop start bs ≡ read ++ (b ∷ drop (i + 1) bs) =
+    rest_at bs start i hi ∙ ap (λ xs. read ++ xs) (drop_next bs i hat) in
+  let heq2 : read ++ (b ∷ (drop (i + 1) bs ++ more)) ≡ e ++ (13 ∷ (10 ∷ tail)) =
+    sym (ap (λ xs. xs ++ more) hbs ∙ append_assoc read (b ∷ drop (i + 1) bs) more)
+      ∙ heq ∙ append_assoc e [ 13, 10 ] tail in
+  stuck_refutes read ExtStart s b (drop (i + 1) bs ++ more) e tail t hrun hstuck heq2 ht hstop
+
+-- A CR that no LF follows.
+pub cr_alone : (bs more : List ℕ) (i b c : ℕ) (s : ExtState)
+    → b ≡ 13 → get_elem? bs (i + 1) ≡ Some c → c ≢ 10
+    → Stuck s b (drop (i + 1) bs ++ more)
+cr_alone bs more i _ c _ h13 hat hne =
+  inr (inl (h13, (c, drop ((i + 1) + 1) bs ++ more, ap (λ xs. xs ++ more) (drop_next bs (i + 1) hat), hne)))
+
+-- The input ends before the CRLF does.
+pub no_crlf_at_end : (bs : List ℕ) (start i : ℕ) (s : ExtState)
+    → start ≤ i → length bs ≤ i
+    → run_ext ExtStart (take (i - start) (drop start bs)) ≡ Some s
+    → has_crlf (drop start bs) ≡ false
+no_crlf_at_end bs start i s hi hlen hrun =
+  let read = take (i - start) (drop start bs) in
+  let hbs : drop start bs ≡ read =
+    rest_at bs start i hi ∙ ap (λ xs. read ++ xs) (drop_of_length-le bs {i = i} hlen) ∙ append-nil read in
+  subst (λ xs. has_crlf xs ≡ false) (sym hbs) (all_line_no_crlf read (run_is_line ExtStart read s hrun))
+
+pub no_crlf_at_cr : (bs : List ℕ) (start i : ℕ) (s : ExtState)
+    → start ≤ i → length bs ≤ i + 1 → get_elem? bs i ≡ Some 13
+    → run_ext ExtStart (take (i - start) (drop start bs)) ≡ Some s
+    → has_crlf (drop start bs) ≡ false
+no_crlf_at_cr bs start i s hi hlen hat hrun =
+  let read = take (i - start) (drop start bs) in
+  let hend : drop i bs ≡ [ 13 ] =
+    drop_next bs i hat ∙ ap (λ xs. 13 ∷ xs) (drop_of_length-le bs {i = i + 1} hlen) in
+  let hbs : drop start bs ≡ read ++ [ 13 ] =
+    rest_at bs start i hi ∙ ap (λ xs. read ++ xs) hend in
+  subst (λ xs. has_crlf xs ≡ false) (sym hbs) (has_crlf_snoc_13 read (run_is_line ExtStart read s hrun))

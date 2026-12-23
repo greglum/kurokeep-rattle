@@ -53,3 +53,30 @@ The project uses Kurokeep's vocabulary. See [GLOSSARY.md](GLOSSARY.md).
 - **Whole-program deadlock.** See the concurrency section of [ARCHITECTURE.md](ARCHITECTURE.md).
 - **Floats.** JSON numbers are kept as their decimal text and converted to integers on
   demand. No `f64` appears in contracts.
+
+## D8. HTTP/1.1 parsing policy (2026-12-22)
+
+If two programs read one message differently, a request can be smuggled past the first of them. So
+`crates/http1` refuses what the RFCs let a recipient repair or ignore. Each line names the section
+that would allow the lenient reading.
+
+- Repeated Content-Length fields are refused even if the values are equal (RFC 9110 Section 8.6).
+- Whitespace before a colon is refused in responses as well as requests (RFC 9112 Section 5.1).
+- An empty port, as in `a:`, is refused (RFC 3986 Section 3.2.3).
+- IPv6 zone identifiers are refused (RFC 6874 Section 2).
+- Percent-encoded host names are refused (RFC 3986 Section 3.2.2).
+- An empty line before the request line is refused (RFC 9112 Section 2.2).
+- HTTP/1.x versions other than 1.0 and 1.1 are refused (RFC 9110 Section 2.5).
+- A Transfer-Encoding other than exactly `chunked` is refused (RFC 9112 Section 6.1).
+- Trailer fields on the forbidden list are refused, not dropped (RFC 9110 Section 6.5.1). For an
+  upstream's response, a caller may take `ForbiddenTrailer` to mean that the body is complete. It then
+  discards the trailers and does not reuse the connection. That is safe only because the error is
+  proved to have no other cause.
+- If the target names an authority, the Host field must be equal to it, apart from the case of ASCII
+  letters. RFC 9112 Section 3.2.2 would ignore Host. `Host: a` with `http://a:80/` is refused.
+- CONNECT with Content-Length or Transfer-Encoding is refused (RFC 9110 Section 9.3.6).
+
+The gateway never forwards the bytes of a chunk extension, or a trailer.
+
+One leniency is kept: a status line may end right after the status code. RFC 9112 Section 4 requires a
+space there, and some servers leave it out.

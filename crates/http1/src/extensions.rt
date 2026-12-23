@@ -1,0 +1,230 @@
+//! Chunk extensions, one byte at a time (RFC 9112 Section 7.1.1).
+
+use crate::{tokens, ChunkError};
+
+ghost { from native.List use get_elem? };
+ghost { from Rattle.http1.specs.Lemmas.ExtScan use ExtOk, may_stop, step_ext };
+
+/// What has been read of the extensions so far.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum ExtState {
+    /// Nothing yet, or a whole quoted value. The line may end here.
+    ExtStart,
+    /// Space after that, or after a token value. A `;` has to follow.
+    ExtSpace,
+    /// A `;`. A name has to follow.
+    ExtSemi,
+    /// Part of a name. The line may end here.
+    ExtName,
+    /// Space after a name. A `=` or a `;` has to follow.
+    ExtAfterName,
+    /// A `=`. A value has to follow.
+    ExtEquals,
+    /// Part of a token value. The line may end here.
+    ExtToken,
+    /// Inside a quoted value.
+    ExtQuoted,
+    /// After a backslash in a quoted value.
+    ExtEscape,
+}
+
+/// Where a chunk line ends.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum ExtResult {
+    ExtMore,
+    ExtBad(ChunkError),
+    /// The index of the CR in the line's CRLF.
+    ExtEnd(usize),
+}
+
+/// RFC 9110 Section 5.6.4: qdtext.
+#[total]
+fn is_qdtext(b: u8) -> bool
+    ensures { result ≡ specs.is_qdtext b }
+{
+    tokens::is_ows(b) || b == 33 || (b >= 35 && b <= 91) || (b >= 93 && b <= 126) || tokens::is_obs_text(b)
+}
+
+/// The state after one more byte, or `None` if the byte cannot come next.
+#[total]
+fn ext_step(state: ExtState, b: u8) -> Option<ExtState>
+    ensures { result ≡ step_ext state b }
+{
+    match state {
+        ExtState::ExtStart => {
+            if tokens::is_ows(b) {
+                return Some(ExtState::ExtSpace);
+            }
+            if b == 59 {
+                return Some(ExtState::ExtSemi);
+            }
+            return None;
+        }
+        ExtState::ExtSpace => {
+            if tokens::is_ows(b) {
+                return Some(ExtState::ExtSpace);
+            }
+            if b == 59 {
+                return Some(ExtState::ExtSemi);
+            }
+            return None;
+        }
+        ExtState::ExtSemi => {
+            if tokens::is_tchar(b) {
+                return Some(ExtState::ExtName);
+            }
+            if tokens::is_ows(b) {
+                return Some(ExtState::ExtSemi);
+            }
+            return None;
+        }
+        ExtState::ExtName => {
+            if tokens::is_tchar(b) {
+                return Some(ExtState::ExtName);
+            }
+            if tokens::is_ows(b) {
+                return Some(ExtState::ExtAfterName);
+            }
+            if b == 61 {
+                return Some(ExtState::ExtEquals);
+            }
+            if b == 59 {
+                return Some(ExtState::ExtSemi);
+            }
+            return None;
+        }
+        ExtState::ExtAfterName => {
+            if tokens::is_ows(b) {
+                return Some(ExtState::ExtAfterName);
+            }
+            if b == 61 {
+                return Some(ExtState::ExtEquals);
+            }
+            if b == 59 {
+                return Some(ExtState::ExtSemi);
+            }
+            return None;
+        }
+        ExtState::ExtEquals => {
+            if tokens::is_tchar(b) {
+                return Some(ExtState::ExtToken);
+            }
+            if tokens::is_ows(b) {
+                return Some(ExtState::ExtEquals);
+            }
+            if b == 34 {
+                return Some(ExtState::ExtQuoted);
+            }
+            return None;
+        }
+        ExtState::ExtToken => {
+            if tokens::is_tchar(b) {
+                return Some(ExtState::ExtToken);
+            }
+            if tokens::is_ows(b) {
+                return Some(ExtState::ExtSpace);
+            }
+            if b == 59 {
+                return Some(ExtState::ExtSemi);
+            }
+            return None;
+        }
+        ExtState::ExtQuoted => {
+            if b == 34 {
+                return Some(ExtState::ExtStart);
+            }
+            if b == 92 {
+                return Some(ExtState::ExtEscape);
+            }
+            if is_qdtext(b) {
+                return Some(ExtState::ExtQuoted);
+            }
+            return None;
+        }
+        ExtState::ExtEscape => {
+            if tokens::is_field_byte(b) {
+                return Some(ExtState::ExtQuoted);
+            }
+            return None;
+        }
+    }
+}
+
+/// True if the line may end in this state.
+#[total]
+fn may_end(state: ExtState) -> bool
+    ensures { result ≡ may_stop state }
+{
+    match state {
+        ExtState::ExtStart => return true,
+        ExtState::ExtSpace => return false,
+        ExtState::ExtSemi => return false,
+        ExtState::ExtName => return true,
+        ExtState::ExtAfterName => return false,
+        ExtState::ExtEquals => return false,
+        ExtState::ExtToken => return true,
+        ExtState::ExtQuoted => return false,
+        ExtState::ExtEscape => return false,
+    }
+}
+
+/// Read the extensions that start at `start`, and the CRLF after them.
+#[total]
+pub fn scan_extensions(bytes: &[u8], start: usize) -> ExtResult
+    requires { start ≤ length bytes.now }
+    ensures ended {
+        (i : ℕ) → result ≡ types.ExtEnd i →
+            (start ≤ i) × (i + 2 ≤ length bytes.now)
+            × ExtOk (take (i - start) (drop start bytes.now))
+            × (get_elem? bytes.now i ≡ Some 13)
+            × (get_elem? bytes.now (i + 1) ≡ Some 10)
+    }
+    ensures bad {
+        (err : types.ChunkError) → result ≡ types.ExtBad err →
+            (more : List ℕ) → (e : List ℕ) → (tail : List ℕ)
+                → drop start bytes.now ++ more ≡ e ++ [ 13, 10 ] ++ tail
+                → ExtOk e
+                → ⊥
+    }
+    ensures more {
+        result ≡ types.ExtMore → specs.has_crlf (drop start bytes.now) ≡ false
+    }
+    ensures cause {
+        (err : types.ChunkError) → result ≡ types.ExtBad err → err ≢ types.LineTooLong
+    }
+{
+    let len = bytes.len();
+    let mut state: ExtState = ExtState::ExtStart;
+    let mut i: usize = start;
+    'ext: while i < len {
+        let b = bytes[i];
+        if b == 13 {
+            if i + 1 == len {
+                return ExtResult::ExtMore;
+            }
+            if bytes[i + 1] != 10 {
+                return ExtResult::ExtBad(ChunkError::BareCr);
+            }
+            if may_end(state) {
+                return ExtResult::ExtEnd(i);
+            }
+            return ExtResult::ExtBad(ChunkError::InvalidExtension);
+        }
+        match ext_step(state, b) {
+            Some(next) => {
+                state = next;
+                i += 1;
+            }
+            None => {
+                if b == 10 {
+                    return ExtResult::ExtBad(ChunkError::BareLf);
+                }
+                if i == start {
+                    return ExtResult::ExtBad(ChunkError::InvalidSize);
+                }
+                return ExtResult::ExtBad(ChunkError::InvalidExtension);
+            }
+        }
+    }
+    ExtResult::ExtMore
+}

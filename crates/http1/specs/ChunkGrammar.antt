@@ -1,0 +1,61 @@
+-- A chunk line and its extensions (RFC 9112 Sections 7.1 and 7.1.1).
+
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.http1.specs.Rfc9112 use
+    all_bytes, is_field_byte, is_obs_text, is_ows, is_token, parse_chunk_size
+
+-- RFC 9110 Section 5.6.4: qdtext = HTAB / SP / %x21 / %x23-5B / %x5D-7E / obs-text, which is every
+-- field byte but the quote (34) and the backslash (92).
+abbrev pub is_qdtext : ℕ → Bool
+is_qdtext b = is_ows b || eqb b 33 || (leb 35 b && leb b 91) || (leb 93 b && leb b 126) || is_obs_text b
+
+-- What stands between the quotes: *( qdtext / quoted-pair ), where
+-- quoted-pair = "\" ( HTAB / SP / VCHAR / obs-text ).
+abbrev pub is_quoted_text : List ℕ → Bool
+is_quoted_text [] = true
+is_quoted_text [ b ] = is_qdtext b
+is_quoted_text (b ∷ c ∷ rest) =
+  cond (eqb b 92) (is_field_byte c && is_quoted_text rest) (is_qdtext b && is_quoted_text (c ∷ rest))
+
+-- chunk-ext-val = token / quoted-string, where quoted-string = DQUOTE *( qdtext / quoted-pair ) DQUOTE
+abbrev pub ValidExtValue : List ℕ → Type 0
+ValidExtValue value =
+  (is_token value ≡ true)
+  ⊎ ((text : List ℕ) × (is_quoted_text text ≡ true) × (value ≡ [ 34 ] ++ text ++ [ 34 ]))
+
+-- [ BWS "=" BWS chunk-ext-val ]
+abbrev pub ValidExtAssignment : List ℕ → Option (List ℕ) → Type 0
+ValidExtAssignment part None = part ≡ []
+ValidExtAssignment part (Some value) =
+  (bws1 : List ℕ) × (bws2 : List ℕ)
+  × (all_bytes is_ows bws1 ≡ true)
+  × (all_bytes is_ows bws2 ≡ true)
+  × ValidExtValue value
+  × (part ≡ bws1 ++ [ 61 ] ++ bws2 ++ value)
+
+-- chunk-ext = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] ), with these names and
+-- values.
+abbrev pub ValidExtensions : List ℕ → List (List ℕ × Option (List ℕ)) → Type 0
+ValidExtensions ext [] = ext ≡ []
+ValidExtensions ext ((name, value) ∷ rest) =
+  (bws1 : List ℕ) × (bws2 : List ℕ) × (part : List ℕ) × (tail : List ℕ)
+  × (all_bytes is_ows bws1 ≡ true)
+  × (all_bytes is_ows bws2 ≡ true)
+  × (is_token name ≡ true)
+  × ValidExtAssignment part value
+  × (ext ≡ bws1 ++ [ 59 ] ++ bws2 ++ name ++ part ++ tail)
+  × ValidExtensions tail rest
+
+abbrev pub ValidChunkExt : List ℕ → Type 0
+ValidChunkExt ext = (pairs : List (List ℕ × Option (List ℕ))) × ValidExtensions ext pairs
+
+-- RFC 9112 Section 7.1: chunk-size [ chunk-ext ] CRLF, of any length.
+abbrev pub ChunkLine : List ℕ → ℕ → Type 0
+ChunkLine line size =
+  (digits : List ℕ) × (ext : List ℕ)
+  × (parse_chunk_size digits ≡ Some size)
+  × ValidChunkExt ext
+  × (line ≡ digits ++ ext ++ [ 13, 10 ])

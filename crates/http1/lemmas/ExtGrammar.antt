@@ -1,0 +1,181 @@
+-- The scan of `ExtScan` takes exactly the extensions of RFC 9112 Section 7.1.1.
+
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.http1.specs.Rfc9112 use all_bytes, is_field_byte, is_hexdig, is_ows, is_tchar, is_token
+from Rattle.http1.specs.ChunkGrammar use
+    ValidChunkExt, ValidExtAssignment, ValidExtValue, ValidExtensions, is_qdtext, is_quoted_text
+from Rattle.http1.specs.Lemmas.Scanning use all_bytes_append, is_line_byte
+from Rattle.http1.specs.Lemmas.ExtScan use
+    ExtOk, may_stop, ok_head, run_append, run_cons, run_ext, run_is_line, run_split, step_ext
+from Rattle.http1.types use
+    ExtAfterName, ExtEquals, ExtEscape, ExtName, ExtQuoted, ExtSemi, ExtSpace, ExtStart, extensions-ExtState as ExtState,
+    ExtToken
+
+-- ---------------------------------------------------------------------------
+-- From the grammar to the scan
+-- ---------------------------------------------------------------------------
+
+run_stay : (p : ℕ → Bool) (s : ExtState) → ((b : ℕ) → p b ≡ true → step_ext s b ≡ Some s)
+    → (xs : List ℕ) → all_bytes p xs ≡ true → run_ext s xs ≡ Some s
+run_stay _ _ _ [] _ = refl
+run_stay p s hstep (b ∷ rest) h =
+  let hb : p b ≡ true = grind only h in
+  let hr : all_bytes p rest ≡ true = grind only h in
+  run_cons s s b rest (hstep b hb) ∙ run_stay p s hstep rest hr
+
+ows_not_tchar : (b : ℕ) → is_ows b ≡ true → is_tchar b ≡ false
+ows_not_tchar b h =
+  elim (is_tchar b) as (λ c. is_tchar b ≡ c → c ≡ false) [
+    true ↦ λ ht. absurd (grind only (h, ht))
+  | false ↦ λ _. refl
+  ] refl
+
+semi_ows : (b : ℕ) → is_ows b ≡ true → step_ext ExtSemi b ≡ Some ExtSemi
+semi_ows b h = rw (ows_not_tchar b h, h) refl
+
+equals_ows : (b : ℕ) → is_ows b ≡ true → step_ext ExtEquals b ≡ Some ExtEquals
+equals_ows b h = rw (ows_not_tchar b h, h) refl
+
+-- A state in which one extension has ended: the line may end, or space and a ";" may follow.
+abbrev Follows : ExtState → Type 0
+Follows s =
+  (may_stop s ≡ true)
+  × ((bws : List ℕ) → all_bytes is_ows bws ≡ true → run_ext s (bws ++ [ 59 ]) ≡ Some ExtSemi)
+
+space_then : (bws : List ℕ) → all_bytes is_ows bws ≡ true → run_ext ExtSpace (bws ++ [ 59 ]) ≡ Some ExtSemi
+space_then bws h =
+  run_append ExtSpace bws [ 59 ] ExtSpace
+    (run_stay is_ows ExtSpace (λ b hb. ap (λ c. cond c (Some ExtSpace) (cond (eqb b 59) (Some ExtSemi) None)) hb) bws h)
+
+after_name_then : (bws : List ℕ) (d : ℕ) (t : ExtState) → all_bytes is_ows bws ≡ true
+    → step_ext ExtAfterName d ≡ Some t → run_ext ExtAfterName (bws ++ [ d ]) ≡ Some t
+after_name_then bws d t h hd =
+  run_append ExtAfterName bws [ d ] ExtAfterName
+      (run_stay is_ows ExtAfterName (λ b hb. rw hb refl) bws h)
+    ∙ run_cons ExtAfterName t d [] hd
+
+follows_start : Follows ExtStart
+follows_start = (refl, go)
+  where
+    go : (bws : List ℕ) → all_bytes is_ows bws ≡ true → run_ext ExtStart (bws ++ [ 59 ]) ≡ Some ExtSemi
+    go [] _ = refl
+    go (b ∷ rest) h =
+      let hb : is_ows b ≡ true = grind only h in
+      let hr : all_bytes is_ows rest ≡ true = grind only h in
+      run_cons ExtStart ExtSpace b (rest ++ [ 59 ]) (rw hb refl) ∙ space_then rest hr
+
+name_then : (bws : List ℕ) (d : ℕ) (t : ExtState) → all_bytes is_ows bws ≡ true
+    → step_ext ExtName d ≡ Some t → step_ext ExtAfterName d ≡ Some t
+    → run_ext ExtName (bws ++ [ d ]) ≡ Some t
+name_then [] d t _ hd _ = run_cons ExtName t d [] hd
+name_then (b ∷ rest) d t h _ hd =
+  let hb : is_ows b ≡ true = grind only h in
+  let hr : all_bytes is_ows rest ≡ true = grind only h in
+  run_cons ExtName ExtAfterName b (rest ++ [ d ]) (rw (ows_not_tchar b hb, hb) refl)
+    ∙ after_name_then rest d t hr hd
+
+follows_name : Follows ExtName
+follows_name = (refl, λ bws h. name_then bws 59 ExtSemi h refl refl)
+
+follows_token : Follows ExtToken
+follows_token = (refl, go)
+  where
+    go : (bws : List ℕ) → all_bytes is_ows bws ≡ true → run_ext ExtToken (bws ++ [ 59 ]) ≡ Some ExtSemi
+    go [] _ = refl
+    go (b ∷ rest) h =
+      let hb : is_ows b ≡ true = grind only h in
+      let hr : all_bytes is_ows rest ≡ true = grind only h in
+      run_cons ExtToken ExtSpace b (rest ++ [ 59 ]) (rw (ows_not_tchar b hb, hb) refl) ∙ space_then rest hr
+
+-- A token, from a state in which one may start.
+run_token : (s t : ExtState) (xs : List ℕ)
+    → ((b : ℕ) → is_tchar b ≡ true → step_ext s b ≡ Some t)
+    → ((b : ℕ) → is_tchar b ≡ true → step_ext t b ≡ Some t)
+    → is_token xs ≡ true → run_ext s xs ≡ Some t
+run_token _ _ [] _ _ h = absurd (cc only h)
+run_token s t (b ∷ rest) hfirst hrest h =
+  let hb : is_tchar b ≡ true = grind only h in
+  let hr : all_bytes is_tchar rest ≡ true = grind only h in
+  run_cons s t b rest (hfirst b hb) ∙ run_stay is_tchar t hrest rest hr
+
+qdtext_step : (b : ℕ) → is_qdtext b ≡ true → step_ext ExtQuoted b ≡ Some ExtQuoted
+qdtext_step b h =
+  let h34 : eqb b 34 ≡ false = grind only h in
+  let h92 : eqb b 92 ≡ false = grind only h in
+  rw (h34, h92, h) refl
+
+run_quoted : (text : List ℕ) → is_quoted_text text ≡ true → run_ext ExtQuoted text ≡ Some ExtQuoted
+run_quoted [] _ = refl
+run_quoted [ b ] h = run_cons ExtQuoted ExtQuoted b [] (qdtext_step b h)
+run_quoted (b ∷ c ∷ rest) h =
+  elim (eqb b 92) as (λ e. eqb b 92 ≡ e
+      → cond e (is_field_byte c && is_quoted_text rest) (is_qdtext b && is_quoted_text (c ∷ rest)) ≡ true
+      → run_ext ExtQuoted (b ∷ c ∷ rest) ≡ Some ExtQuoted) [
+    true ↦ λ he hq.
+      let hc : is_field_byte c ≡ true = grind only hq in
+      let hr : is_quoted_text rest ≡ true = grind only hq in
+      let hb : b ≡ 92 = grind only he in
+      let hstep : step_ext ExtQuoted b ≡ Some ExtEscape = ap (step_ext ExtQuoted) hb in
+      run_cons ExtQuoted ExtEscape b (c ∷ rest) hstep
+        ∙ run_cons ExtEscape ExtQuoted c rest (rw hc refl) ∙ run_quoted rest hr
+  | false ↦ λ _ hq.
+      let hb : is_qdtext b ≡ true = grind only hq in
+      let hr : is_quoted_text (c ∷ rest) ≡ true = grind only hq in
+      run_cons ExtQuoted ExtQuoted b (c ∷ rest) (qdtext_step b hb) ∙ run_quoted (c ∷ rest) hr
+  ] refl h
+
+run_value : (value : List ℕ) → ValidExtValue value
+    → (s : ExtState) × (run_ext ExtEquals value ≡ Some s) × Follows s
+run_value value (inl h) =
+  (ExtToken, run_token ExtEquals ExtToken value (λ b hb. rw hb refl) (λ b hb. rw hb refl) h, follows_token)
+run_value value (inr (text, h, e)) =
+  let hrun : run_ext ExtQuoted (text ++ [ 34 ]) ≡ Some ExtStart =
+    run_append ExtQuoted text [ 34 ] ExtQuoted (run_quoted text h) in
+  (ExtStart, ap (run_ext ExtEquals) e ∙ run_cons ExtEquals ExtQuoted 34 (text ++ [ 34 ]) refl ∙ hrun, follows_start)
+
+run_assignment : (part : List ℕ) (value : Option (List ℕ)) → ValidExtAssignment part value
+    → (s : ExtState) × (run_ext ExtName part ≡ Some s) × Follows s
+run_assignment part None h = (ExtName, ap (run_ext ExtName) h, follows_name)
+run_assignment part (Some value) (bws1, bws2, h1, h2, hv, e) =
+  let (s, hs, hf) = run_value value hv in
+  let e2 : part ≡ (bws1 ++ [ 61 ]) ++ (bws2 ++ value) = grind only (append_assoc, e) in
+  (s,
+   ap (run_ext ExtName) e2
+     ∙ run_append ExtName (bws1 ++ [ 61 ]) (bws2 ++ value) ExtEquals (name_then bws1 61 ExtEquals h1 refl refl)
+     ∙ run_append ExtEquals bws2 value ExtEquals (run_stay is_ows ExtEquals equals_ows bws2 h2)
+     ∙ hs,
+   hf)
+
+run_extensions : (pairs : List (List ℕ × Option (List ℕ))) (ext : List ℕ) (s : ExtState)
+    → Follows s → ValidExtensions ext pairs
+    → (t : ExtState) × (run_ext s ext ≡ Some t) × (may_stop t ≡ true)
+run_extensions [] ext s hf h = (s, ap (run_ext s) h, hf.0)
+run_extensions ((name, value) ∷ pairs) ext s hf (bws1, bws2, part, tail, h1, h2, hn, hp, e, hrest) =
+  let (u, hu, hfu) = run_assignment part value hp in
+  let (t, ht, hstop) = run_extensions pairs tail u hfu hrest in
+  let e2 : ext ≡ (bws1 ++ [ 59 ]) ++ (bws2 ++ (name ++ (part ++ tail))) = grind only (append_assoc, e) in
+  (t,
+   ap (run_ext s) e2
+     ∙ run_append s (bws1 ++ [ 59 ]) (bws2 ++ (name ++ (part ++ tail))) ExtSemi (hf.1 bws1 h1)
+     ∙ run_append ExtSemi bws2 (name ++ (part ++ tail)) ExtSemi (run_stay is_ows ExtSemi semi_ows bws2 h2)
+     ∙ run_append ExtSemi name (part ++ tail) ExtName
+         (run_token ExtSemi ExtName name (λ b hb. rw hb refl) (λ b hb. rw hb refl) hn)
+     ∙ run_append ExtName part tail u hu
+     ∙ ht,
+   hstop)
+
+pub ext_scans : (ext : List ℕ) → ValidChunkExt ext → ExtOk ext
+ext_scans ext (pairs, h) = run_extensions pairs ext ExtStart follows_start h
+
+pub chunk_ext_is_line : (ext : List ℕ) → ValidChunkExt ext → all_bytes is_line_byte ext ≡ true
+chunk_ext_is_line ext h =
+  let (t, ht, _) = ext_scans ext h in
+  run_is_line ExtStart ext t ht
+
+pub chunk_ext_head : (b : ℕ) (rest : List ℕ) → ValidChunkExt (b ∷ rest) → is_hexdig b ≡ false
+chunk_ext_head b rest h = ok_head b rest (ext_scans (b ∷ rest) h)

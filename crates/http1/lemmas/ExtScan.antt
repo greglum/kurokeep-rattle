@@ -1,0 +1,188 @@
+-- The chunk extensions as a scan with one state per byte, and what a scan that ended says.
+
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.http1.specs.Rfc9112 use all_bytes, is_field_byte, is_hexdig, is_ows, is_tchar
+from Rattle.http1.specs.ChunkGrammar use is_qdtext
+from Rattle.http1.specs.Lemmas.Scanning use is_line_byte
+from Rattle.http1.types use
+    ExtAfterName, ExtEquals, ExtEscape, ExtName, ExtQuoted, ExtSemi, ExtSpace, ExtStart, extensions-ExtState as ExtState,
+    ExtToken
+
+abbrev pub step_ext : ExtState → ℕ → Option ExtState
+step_ext ExtStart b = cond (is_ows b) (Some ExtSpace) (cond (eqb b 59) (Some ExtSemi) None)
+step_ext ExtSpace b = cond (is_ows b) (Some ExtSpace) (cond (eqb b 59) (Some ExtSemi) None)
+step_ext ExtSemi b = cond (is_tchar b) (Some ExtName) (cond (is_ows b) (Some ExtSemi) None)
+step_ext ExtName b =
+  cond (is_tchar b) (Some ExtName)
+    (cond (is_ows b) (Some ExtAfterName)
+      (cond (eqb b 61) (Some ExtEquals) (cond (eqb b 59) (Some ExtSemi) None)))
+step_ext ExtAfterName b =
+  cond (is_ows b) (Some ExtAfterName) (cond (eqb b 61) (Some ExtEquals) (cond (eqb b 59) (Some ExtSemi) None))
+step_ext ExtEquals b =
+  cond (is_tchar b) (Some ExtToken) (cond (is_ows b) (Some ExtEquals) (cond (eqb b 34) (Some ExtQuoted) None))
+step_ext ExtToken b =
+  cond (is_tchar b) (Some ExtToken) (cond (is_ows b) (Some ExtSpace) (cond (eqb b 59) (Some ExtSemi) None))
+step_ext ExtQuoted b =
+  cond (eqb b 34) (Some ExtStart) (cond (eqb b 92) (Some ExtEscape) (cond (is_qdtext b) (Some ExtQuoted) None))
+step_ext ExtEscape b = cond (is_field_byte b) (Some ExtQuoted) None
+
+abbrev pub may_stop : ExtState → Bool
+may_stop ExtStart = true
+may_stop ExtSpace = false
+may_stop ExtSemi = false
+may_stop ExtName = true
+may_stop ExtAfterName = false
+may_stop ExtEquals = false
+may_stop ExtToken = true
+may_stop ExtQuoted = false
+may_stop ExtEscape = false
+
+abbrev pub run_ext : ExtState → List ℕ → Option ExtState
+run_ext s [] = Some s
+run_ext s (b ∷ rest) =
+  elim (step_ext s b) [
+    None ↦ None
+  | Some t ↦ run_ext t rest
+  ]
+
+-- The scan reads all of `xs` and may stop there.
+abbrev pub ExtOk : List ℕ → Type 0
+ExtOk xs = (t : ExtState) × (run_ext ExtStart xs ≡ Some t) × (may_stop t ≡ true)
+
+-- ---------------------------------------------------------------------------
+-- Runs
+-- ---------------------------------------------------------------------------
+
+-- The first step of a run, and the rest of it.
+pub run_split : (s : ExtState) (b : ℕ) (rest : List ℕ) (t : ExtState)
+    → run_ext s (b ∷ rest) ≡ Some t
+    → (u : ExtState) × (step_ext s b ≡ Some u) × (run_ext u rest ≡ Some t)
+run_split s b rest t h = go (step_ext s b) h
+  where
+    go : (r : Option ExtState) → elim r [ None ↦ None | Some u ↦ run_ext u rest ] ≡ Some t
+      → (u : ExtState) × (r ≡ Some u) × (run_ext u rest ≡ Some t)
+    go None hr = absurd (cc only hr)
+    go (Some u) hr = (u, refl, hr)
+
+pub run_cons : (s u : ExtState) (b : ℕ) (rest : List ℕ)
+    → step_ext s b ≡ Some u → run_ext s (b ∷ rest) ≡ run_ext u rest
+run_cons _ _ _ rest h = ap (λ r. elim r [ None ↦ None | Some v ↦ run_ext v rest ]) h
+
+pub run_append : (s : ExtState) (xs ys : List ℕ) (t : ExtState)
+    → run_ext s xs ≡ Some t → run_ext s (xs ++ ys) ≡ run_ext t ys
+run_append s [] ys t h =
+  let hs : s ≡ t = cc only h in
+  ap (λ u. run_ext u ys) hs
+run_append s (b ∷ rest) ys t h =
+  let (u, hu, hrest) = run_split s b rest t h in
+  run_cons s u b (rest ++ ys) hu ∙ run_append u rest ys t hrest
+
+-- ---------------------------------------------------------------------------
+-- What the scan never reads
+-- ---------------------------------------------------------------------------
+
+pub step_cr : (s : ExtState) → step_ext s 13 ≡ None
+step_cr ExtStart = refl
+step_cr ExtSpace = refl
+step_cr ExtSemi = refl
+step_cr ExtName = refl
+step_cr ExtAfterName = refl
+step_cr ExtEquals = refl
+step_cr ExtToken = refl
+step_cr ExtQuoted = refl
+step_cr ExtEscape = refl
+
+pub step_lf : (s : ExtState) → step_ext s 10 ≡ None
+step_lf ExtStart = refl
+step_lf ExtSpace = refl
+step_lf ExtSemi = refl
+step_lf ExtName = refl
+step_lf ExtAfterName = refl
+step_lf ExtEquals = refl
+step_lf ExtToken = refl
+step_lf ExtQuoted = refl
+step_lf ExtEscape = refl
+
+pub step_is_line : (s t : ExtState) (b : ℕ) → step_ext s b ≡ Some t → is_line_byte b ≡ true
+step_is_line s t b h =
+  let h13 : b ≢ 13 = λ e. absurd (cc only (sym h ∙ ap (step_ext s) e ∙ step_cr s)) in
+  let h10 : b ≢ 10 = λ e. absurd (cc only (sym h ∙ ap (step_ext s) e ∙ step_lf s)) in
+  grind only (h13, h10)
+
+pub run_is_line : (s : ExtState) (xs : List ℕ) (t : ExtState)
+    → run_ext s xs ≡ Some t → all_bytes is_line_byte xs ≡ true
+run_is_line _ [] _ _ = refl
+run_is_line s (b ∷ rest) t h =
+  let (u, hu, hrest) = run_split s b rest t h in
+  let hb = step_is_line s u b hu in
+  let ih = run_is_line u rest t hrest in
+  grind only (hb, ih)
+
+-- An extension does not start with a digit of the size before it.
+pub ok_head : (b : ℕ) (rest : List ℕ) → ExtOk (b ∷ rest) → is_hexdig b ≡ false
+ok_head b rest (t, h, _) =
+  let (u, hu, _) = run_split ExtStart b rest t h in
+  go (is_ows b) refl (eqb b 59) refl u hu
+  where
+    go : (o : Bool) → is_ows b ≡ o → (c : Bool) → eqb b 59 ≡ c
+      → (u : ExtState) → step_ext ExtStart b ≡ Some u → is_hexdig b ≡ false
+    go true ho _ _ _ _ = grind only ho
+    go false _ true hc _ _ = grind only hc
+    go false ho false hc u hu =
+      let hn : step_ext ExtStart b ≡ None = rw (ho, hc) refl in
+      absurd (cc only (sym hn ∙ hu))
+
+-- ---------------------------------------------------------------------------
+-- Why a scan stops for good
+-- ---------------------------------------------------------------------------
+
+-- In state `s`, `b` cannot be read, and `b` and what follows is not a CRLF at the end of the
+-- extensions.
+abbrev pub Stuck : ExtState → ℕ → List ℕ → Type 0
+Stuck s b after =
+  ((b ≢ 13) × (step_ext s b ≡ None))
+  ⊎ ((b ≡ 13) × ((c : ℕ) × (later : List ℕ) × (after ≡ c ∷ later) × (c ≢ 10)))
+  ⊎ ((b ≡ 13) × (may_stop s ≡ false))
+
+stuck_at_end : (s : ExtState) (b : ℕ) (after tail : List ℕ)
+    → b ∷ after ≡ 13 ∷ (10 ∷ tail) → may_stop s ≡ true → Stuck s b after → ⊥
+stuck_at_end _ _ _ _ heq _ (inl (hne, _)) = hne (cc only heq)
+stuck_at_end _ _ _ _ heq _ (inr (inl (_, (_, _, hafter, hne)))) = hne (cc only (heq, hafter))
+stuck_at_end _ _ _ _ _ hs (inr (inr (_, hno))) = cc only (sym hs ∙ hno)
+
+stuck_step : (s u : ExtState) (b : ℕ) (after : List ℕ)
+    → step_ext s b ≡ Some u → Stuck s b after → ⊥
+stuck_step _ _ _ _ hu (inl (_, hnone)) = absurd (cc only (sym hu ∙ hnone))
+stuck_step s _ _ _ hu (inr (inl (h13, _))) = absurd (cc only (sym hu ∙ ap (step_ext s) h13 ∙ step_cr s))
+stuck_step s _ _ _ hu (inr (inr (h13, _))) = absurd (cc only (sym hu ∙ ap (step_ext s) h13 ∙ step_cr s))
+
+-- If the scan is stuck after `seen`, no extensions and CRLF start with what it read.
+pub stuck_refutes : (seen : List ℕ) (s now : ExtState) (b : ℕ) (after e tail : List ℕ) (t : ExtState)
+    → run_ext s seen ≡ Some now → Stuck now b after
+    → seen ++ (b ∷ after) ≡ e ++ (13 ∷ (10 ∷ tail))
+    → run_ext s e ≡ Some t → may_stop t ≡ true → ⊥
+stuck_refutes [] s now b after [] tail t hnow hstuck heq ht hstop =
+  let hs : s ≡ now = cc only hnow in
+  let hs2 : s ≡ t = cc only ht in
+  stuck_at_end now b after tail heq (subst (λ x. may_stop x ≡ true) (sym hs2 ∙ hs) hstop) hstuck
+stuck_refutes [] s now b after (x ∷ e) tail t hnow hstuck heq ht _ =
+  let hs : s ≡ now = cc only hnow in
+  let hbx : x ≡ b = sym (cc only heq) in
+  let (u, hu, _) = run_split s x e t ht in
+  stuck_step now u b after (subst (λ y. step_ext now y ≡ Some u) hbx (subst (λ r. step_ext r x ≡ Some u) hs hu)) hstuck
+stuck_refutes (y ∷ seen) s now b after [] tail t hnow _ heq _ _ =
+  let hy : y ≡ 13 = cc only heq in
+  let (u, hu, _) = run_split s y seen now hnow in
+  absurd (cc only (sym hu ∙ ap (step_ext s) hy ∙ step_cr s))
+stuck_refutes (y ∷ seen) s now b after (x ∷ e) tail t hnow hstuck heq ht hstop =
+  let hyx : y ≡ x = cc only heq in
+  let hrest : seen ++ (b ∷ after) ≡ e ++ (13 ∷ (10 ∷ tail)) = cc only heq in
+  let (u, hu, hnow2) = run_split s y seen now hnow in
+  let (v, hv, ht2) = run_split s x e t ht in
+  let huv : v ≡ u = cc only (sym hv ∙ ap (step_ext s) (sym hyx) ∙ hu) in
+  stuck_refutes seen u now b after e tail t hnow2 hstuck hrest
+    (subst (λ r. run_ext r e ≡ Some t) huv ht2) hstop

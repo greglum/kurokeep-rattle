@@ -45,6 +45,26 @@ fn head_fields() {
 }
 
 #[test]
+fn head_bytes_after_cr() {
+    // The CR is byte 24. What comes after the limit is not looked at.
+    let head = b"GET / HTTP/1.1\r\nHost: a\rX";
+    assert!(refused_within(head, within(24, 9), HeadError::HeadTooLarge));
+    assert!(refused_within(head, within(25, 9), HeadError::BareCr));
+}
+
+#[test]
+fn count_and_syntax() {
+    // The line after the last field that is allowed is still read, so its fault comes first
+    let one = b"GET / HTTP/1.1\r\nHost: a\r\nNotAHeader\r\n\r\n";
+    assert!(refused_within(one, within(99, 1), HeadError::MissingColon));
+    assert!(refused_within(one, within(99, 2), HeadError::MissingColon));
+    // No line after that one is
+    let two = b"GET / HTTP/1.1\r\nHost: a\r\nX: y\r\nNotAHeader\r\n\r\n";
+    assert!(refused_within(two, within(99, 1), HeadError::TooManyHeaders));
+    assert!(refused_within(two, within(99, 2), HeadError::MissingColon));
+}
+
+#[test]
 fn response_head_bytes() {
     // 19 bytes
     let head = b"HTTP/1.1 200 OK\r\n\r\n";
@@ -95,4 +115,26 @@ fn chunk_line_bytes() {
     assert!(parse_chunk_header(b"0000000\r", limits) == too_long);
     // What comes after the line does not count
     assert!(parse_chunk_header(b"5\r\nhello world", limits) == ChunkResult::Chunk { size: 5, header_length: 3 });
+}
+
+#[test]
+fn chunked_steps() {
+    // A step gives the error of the line or section that it is at
+    let limits = within(8, 1);
+    match decode_chunk_step(ChunkedState::AtChunkLine, b"00000000", limits) {
+        ChunkedStep::BadChunk(e) => assert!(e == ChunkError::LineTooLong),
+        _ => assert!(false),
+    }
+    match decode_chunk_step(ChunkedState::AtTrailers, b"X: y\r\n12", limits) {
+        ChunkedStep::BadTrailer(e) => assert!(e == HeadError::HeadTooLarge),
+        _ => assert!(false),
+    }
+    match decode_chunk_step(ChunkedState::AtTrailers, b"TE:\r\n\r\n", limits) {
+        ChunkedStep::BadTrailer(e) => assert!(e == HeadError::ForbiddenTrailer),
+        _ => assert!(false),
+    }
+    match decode_chunk_step(ChunkedState::AtTrailers, b"A:\r\nB:\r\n\r\n", within(10, 1)) {
+        ChunkedStep::BadTrailer(e) => assert!(e == HeadError::TooManyHeaders),
+        _ => assert!(false),
+    }
 }

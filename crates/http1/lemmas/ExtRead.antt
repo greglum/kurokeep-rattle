@@ -1,0 +1,309 @@
+-- From a scan of `ExtScan` that may stop to the extensions of RFC 9112 Section 7.1.1.
+
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.http1.specs.Rfc9112 use all_bytes, is_field_byte, is_ows, is_tchar, is_token
+from Rattle.http1.specs.ChunkGrammar use
+    ValidChunkExt, ValidExtAssignment, ValidExtValue, is_qdtext, is_quoted_text
+from Rattle.http1.specs.Lemmas.Scanning use all_bytes_append
+from Rattle.http1.specs.Lemmas.ExtScan use ExtOk, may_stop, run_ext, run_split, step_ext
+from Rattle.http1.types use
+    ExtAfterName, ExtEquals, ExtEscape, ExtName, ExtQuoted, ExtSemi, ExtSpace, ExtStart, extensions-ExtState as ExtState,
+    ExtToken
+
+-- What was read, in each state. `Closed p`: any extensions may follow `p`.
+abbrev pub Closed : List ℕ → Type 0
+Closed p = (rest : List ℕ) → ValidChunkExt rest → ValidChunkExt (p ++ rest)
+
+abbrev pub Named : List ℕ → Type 0
+Named p =
+  (c : List ℕ) × (bws1 : List ℕ) × (bws2 : List ℕ) × (name : List ℕ)
+  × Closed c × (all_bytes is_ows bws1 ≡ true) × (all_bytes is_ows bws2 ≡ true) × (is_token name ≡ true)
+  × (p ≡ c ++ bws1 ++ [ 59 ] ++ bws2 ++ name)
+
+abbrev pub Assigned : List ℕ → Type 0
+Assigned p =
+  (q : List ℕ) × (bws1 : List ℕ) × (bws2 : List ℕ)
+  × Named q × (all_bytes is_ows bws1 ≡ true) × (all_bytes is_ows bws2 ≡ true)
+  × (p ≡ q ++ bws1 ++ [ 61 ] ++ bws2)
+
+abbrev pub Opened : List ℕ → Type 0
+Opened p =
+  (q : List ℕ) × (text : List ℕ)
+  × Assigned q × (is_quoted_text text ≡ true) × (p ≡ q ++ [ 34 ] ++ text)
+
+abbrev pub HasRead : ExtState → List ℕ → Type 0
+HasRead ExtStart p = Closed p
+HasRead ExtSpace p = (c : List ℕ) × (bws : List ℕ) × Closed c × (all_bytes is_ows bws ≡ true) × (p ≡ c ++ bws)
+HasRead ExtSemi p =
+  (c : List ℕ) × (bws1 : List ℕ) × (bws2 : List ℕ)
+  × Closed c × (all_bytes is_ows bws1 ≡ true) × (all_bytes is_ows bws2 ≡ true)
+  × (p ≡ c ++ bws1 ++ [ 59 ] ++ bws2)
+HasRead ExtName p = Named p
+HasRead ExtAfterName p = (q : List ℕ) × (bws : List ℕ) × Named q × (all_bytes is_ows bws ≡ true) × (p ≡ q ++ bws)
+HasRead ExtEquals p = Assigned p
+HasRead ExtToken p = (q : List ℕ) × (value : List ℕ) × Assigned q × (is_token value ≡ true) × (p ≡ q ++ value)
+HasRead ExtQuoted p = Opened p
+HasRead ExtEscape p = (q : List ℕ) × Opened q × (p ≡ q ++ [ 92 ])
+
+pub closed_nil : Closed []
+closed_nil _ h = h
+
+named_with : (p part rest : List ℕ) (value : Option (List ℕ))
+    → Named p → ValidExtAssignment part value → ValidChunkExt rest → ValidChunkExt ((p ++ part) ++ rest)
+named_with p part rest value (c, bws1, bws2, name, hc, h1, h2, hn, e) hp (pairs, hrest) =
+  let next = bws1 ++ [ 59 ] ++ bws2 ++ name ++ part ++ rest in
+  let h = hc next ((name, value) ∷ pairs, (bws1, bws2, part, rest, h1, h2, hn, hp, refl, hrest)) in
+  let e2 : c ++ next ≡ (p ++ part) ++ rest = grind only (append_assoc, e) in
+  subst ValidChunkExt e2 h
+
+pub named_closed : (p : List ℕ) → Named p → Closed p
+named_closed p h rest hrest =
+  subst (λ q. ValidChunkExt (q ++ rest)) (append-nil p) (named_with p [] rest None h refl hrest)
+
+pub assigned_closed : (p value : List ℕ) → Assigned p → ValidExtValue value → Closed (p ++ value)
+assigned_closed p value (q, bws1, bws2, hq, h1, h2, e) hv rest hrest =
+  let part = bws1 ++ [ 61 ] ++ bws2 ++ value in
+  let e2 : (q ++ part) ++ rest ≡ (p ++ value) ++ rest = grind only (append_assoc, e) in
+  subst ValidChunkExt e2 (named_with q part rest (Some value) hq (bws1, bws2, h1, h2, hv, refl) hrest)
+
+pub opened_closed : (p : List ℕ) → Opened p → Closed (p ++ [ 34 ])
+opened_closed p (q, text, hq, ht, e) =
+  let e2 : q ++ ([ 34 ] ++ text ++ [ 34 ]) ≡ p ++ [ 34 ] = grind only (append_assoc, e) in
+  subst Closed e2 (assigned_closed q ([ 34 ] ++ text ++ [ 34 ]) hq (inr (text, ht, refl)))
+
+-- Where the line may end, what was read is whole.
+pub stop_closed : (s : ExtState) (p : List ℕ) → may_stop s ≡ true → HasRead s p → Closed p
+stop_closed ExtStart _ _ h = h
+stop_closed ExtSpace _ h _ = absurd (cc only h)
+stop_closed ExtSemi _ h _ = absurd (cc only h)
+stop_closed ExtName p _ h = named_closed p h
+stop_closed ExtAfterName _ h _ = absurd (cc only h)
+stop_closed ExtEquals _ h _ = absurd (cc only h)
+stop_closed ExtToken p _ (q, value, hq, hv, e) = subst Closed (sym e) (assigned_closed q value hq (inl hv))
+stop_closed ExtQuoted _ h _ = absurd (cc only h)
+stop_closed ExtEscape _ h _ = absurd (cc only h)
+
+-- ---------------------------------------------------------------------------
+-- One more byte
+-- ---------------------------------------------------------------------------
+
+-- Which way a test in `step_ext` went.
+took : (c : Bool) (a b : Option ExtState) (t : ExtState)
+    → cond c a b ≡ Some t → ((c ≡ true) × (a ≡ Some t)) ⊎ ((c ≡ false) × (b ≡ Some t))
+took true _ _ _ h = inl (refl, h)
+took false _ _ _ h = inr (refl, h)
+
+is_byte : (b d : ℕ) → eqb b d ≡ true → [ b ] ≡ [ d ]
+is_byte b d h =
+  let e : b ≡ d = grind only h in
+  ap (λ x. [ x ]) e
+
+arrive : (t u : ExtState) (p : List ℕ) → Some u ≡ Some t → HasRead u p → HasRead t p
+arrive t u p e h =
+  let he : u ≡ t = cc only e in
+  subst (λ s. HasRead s p) he h
+
+ows_snoc : (xs : List ℕ) (b : ℕ) → all_bytes is_ows xs ≡ true → is_ows b ≡ true → all_bytes is_ows (xs ++ [ b ]) ≡ true
+ows_snoc xs b h hb = all_bytes_append is_ows xs [ b ] ∙ rw (h, hb) refl
+
+ows_one : (b : ℕ) → is_ows b ≡ true → all_bytes is_ows [ b ] ≡ true
+ows_one b h = rw h refl
+
+token_one : (b : ℕ) → is_tchar b ≡ true → is_token [ b ] ≡ true
+token_one b h = rw h refl
+
+token_snoc : (xs : List ℕ) (b : ℕ) → is_token xs ≡ true → is_tchar b ≡ true → is_token (xs ++ [ b ]) ≡ true
+token_snoc [] _ h _ = absurd (cc only h)
+token_snoc (x ∷ xs) b h hb = all_bytes_append is_tchar (x ∷ xs) [ b ] ∙ rw hb (grind only h)
+
+quoted_append : (xs ys : List ℕ)
+    → is_quoted_text xs ≡ true → is_quoted_text ys ≡ true → is_quoted_text (xs ++ ys) ≡ true
+quoted_append [] _ _ h = h
+quoted_append [ _ ] [] h _ = h
+quoted_append [ x ] (y ∷ ys) hx hy =
+  let hne : eqb x 92 ≡ false = grind only hx in
+  rw (hne, hx) hy
+quoted_append (x ∷ y ∷ xs) ys hx hy =
+  elim (eqb x 92) as (λ e.
+      cond e (is_field_byte y && is_quoted_text xs) (is_qdtext x && is_quoted_text (y ∷ xs)) ≡ true
+      → cond e (is_field_byte y && is_quoted_text (xs ++ ys)) (is_qdtext x && is_quoted_text (y ∷ (xs ++ ys))) ≡ true) [
+    true ↦ λ h.
+      let h1 : is_field_byte y ≡ true = grind only h in
+      let h2 : is_quoted_text xs ≡ true = grind only h in
+      rw (h1, quoted_append xs ys h2 hy) refl
+  | false ↦ λ h.
+      let h1 : is_qdtext x ≡ true = grind only h in
+      let h2 : is_quoted_text (y ∷ xs) ≡ true = grind only h in
+      let ih = quoted_append (y ∷ xs) ys h2 hy in
+      ap (λ c. c && is_quoted_text (y ∷ (xs ++ ys))) h1 ∙ ih
+  ] hx
+
+escaped : (b : ℕ) → is_field_byte b ≡ true → is_quoted_text [ 92, b ] ≡ true
+escaped b h = rw h refl
+
+equals_after : (p bws : List ℕ) (b : ℕ) → eqb b 61 ≡ true → all_bytes is_ows bws ≡ true
+    → Named p → HasRead ExtEquals ((p ++ bws) ++ [ b ])
+equals_after p bws b h hbws hn = (p, bws, [], hn, hbws, refl, grind only (append_assoc, append-nil, is_byte b 61 h))
+
+from_start : (c bws : List ℕ) (b : ℕ) (t : ExtState) → Closed c → all_bytes is_ows bws ≡ true
+    → step_ext ExtSpace b ≡ Some t → HasRead t ((c ++ bws) ++ [ b ])
+from_start c bws b t hc hbws h =
+  elim (took (is_ows b) (Some ExtSpace) (cond (eqb b 59) (Some ExtSemi) None) t h) [
+    inl (ho, e) ↦
+      arrive t ExtSpace ((c ++ bws) ++ [ b ]) e (c, bws ++ [ b ], hc, ows_snoc bws b hbws ho, append_assoc c bws [ b ])
+  | inr (_, h2) ↦
+      elim (took (eqb b 59) (Some ExtSemi) None t h2) [
+        inl (hs, e) ↦
+          arrive t ExtSemi ((c ++ bws) ++ [ b ]) e
+            (c, bws, [], hc, hbws, refl, grind only (append_assoc, append-nil, is_byte b 59 hs))
+      | inr (_, e) ↦ absurd (cc only e)
+      ]
+  ]
+
+from_semi : (p : List ℕ) (b : ℕ) (t : ExtState) → HasRead ExtSemi p
+    → step_ext ExtSemi b ≡ Some t → HasRead t (p ++ [ b ])
+from_semi p b t (c, bws1, bws2, hc, h1, h2, e0) h =
+  elim (took (is_tchar b) (Some ExtName) (cond (is_ows b) (Some ExtSemi) None) t h) [
+    inl (ht, e) ↦
+      arrive t ExtName (p ++ [ b ]) e
+        (c, bws1, bws2, [ b ], hc, h1, h2, token_one b ht, ap (λ xs. xs ++ [ b ]) e0)
+  | inr (_, h3) ↦
+      elim (took (is_ows b) (Some ExtSemi) None t h3) [
+        inl (ho, e) ↦
+          arrive t ExtSemi (p ++ [ b ]) e
+            (c, bws1, bws2 ++ [ b ], hc, h1, ows_snoc bws2 b h2 ho, grind only (append_assoc, e0))
+      | inr (_, e) ↦ absurd (cc only e)
+      ]
+  ]
+
+from_after_name : (q bws : List ℕ) (b : ℕ) (t : ExtState) → Named q → all_bytes is_ows bws ≡ true
+    → step_ext ExtAfterName b ≡ Some t → HasRead t ((q ++ bws) ++ [ b ])
+from_after_name q bws b t hq hbws h =
+  elim (took (is_ows b) (Some ExtAfterName) (cond (eqb b 61) (Some ExtEquals) (cond (eqb b 59) (Some ExtSemi) None)) t h) [
+    inl (ho, e) ↦
+      arrive t ExtAfterName ((q ++ bws) ++ [ b ]) e
+        (q, bws ++ [ b ], hq, ows_snoc bws b hbws ho, append_assoc q bws [ b ])
+  | inr (_, h2) ↦
+      elim (took (eqb b 61) (Some ExtEquals) (cond (eqb b 59) (Some ExtSemi) None) t h2) [
+        inl (he, e) ↦ arrive t ExtEquals ((q ++ bws) ++ [ b ]) e (equals_after q bws b he hbws hq)
+      | inr (_, h3) ↦
+          elim (took (eqb b 59) (Some ExtSemi) None t h3) [
+            inl (hs, e) ↦
+              arrive t ExtSemi ((q ++ bws) ++ [ b ]) e
+                (q, bws, [], named_closed q hq, hbws, refl, grind only (append_assoc, append-nil, is_byte b 59 hs))
+          | inr (_, e) ↦ absurd (cc only e)
+          ]
+      ]
+  ]
+
+from_name : (p : List ℕ) (b : ℕ) (t : ExtState) → Named p
+    → step_ext ExtName b ≡ Some t → HasRead t (p ++ [ b ])
+from_name p b t hp h =
+  elim (took (is_tchar b) (Some ExtName)
+      (cond (is_ows b) (Some ExtAfterName) (cond (eqb b 61) (Some ExtEquals) (cond (eqb b 59) (Some ExtSemi) None))) t h) [
+    inl (ht, e) ↦
+      let (c, bws1, bws2, name, hc, h1, h2, hn, e0) = hp in
+      arrive t ExtName (p ++ [ b ]) e
+        (c, bws1, bws2, name ++ [ b ], hc, h1, h2, token_snoc name b hn ht, grind only (append_assoc, e0))
+  | inr (_, h2) ↦
+      subst (λ xs. HasRead t (xs ++ [ b ])) (append-nil p) (from_after_name p [] b t hp refl h2)
+  ]
+
+from_equals : (p : List ℕ) (b : ℕ) (t : ExtState) → Assigned p
+    → step_ext ExtEquals b ≡ Some t → HasRead t (p ++ [ b ])
+from_equals p b t hp h =
+  elim (took (is_tchar b) (Some ExtToken) (cond (is_ows b) (Some ExtEquals) (cond (eqb b 34) (Some ExtQuoted) None)) t h) [
+    inl (ht, e) ↦ arrive t ExtToken (p ++ [ b ]) e (p, [ b ], hp, token_one b ht, refl)
+  | inr (_, h2) ↦
+      elim (took (is_ows b) (Some ExtEquals) (cond (eqb b 34) (Some ExtQuoted) None) t h2) [
+        inl (ho, e) ↦
+          let (q, bws1, bws2, hq, h1, hw, e0) = hp in
+          arrive t ExtEquals (p ++ [ b ]) e
+            (q, bws1, bws2 ++ [ b ], hq, h1, ows_snoc bws2 b hw ho, grind only (append_assoc, e0))
+      | inr (_, h3) ↦
+          elim (took (eqb b 34) (Some ExtQuoted) None t h3) [
+            inl (hq, e) ↦
+              arrive t ExtQuoted (p ++ [ b ]) e
+                (p, [], hp, refl, grind only (append_assoc, append-nil, is_byte b 34 hq))
+          | inr (_, e) ↦ absurd (cc only e)
+          ]
+      ]
+  ]
+
+from_token : (p : List ℕ) (b : ℕ) (t : ExtState) → HasRead ExtToken p
+    → step_ext ExtToken b ≡ Some t → HasRead t (p ++ [ b ])
+from_token p b t hp h =
+  elim (took (is_tchar b) (Some ExtToken) (cond (is_ows b) (Some ExtSpace) (cond (eqb b 59) (Some ExtSemi) None)) t h) [
+    inl (ht, e) ↦
+      let (q, value, hq, hv, e0) = hp in
+      arrive t ExtToken (p ++ [ b ]) e
+        (q, value ++ [ b ], hq, token_snoc value b hv ht, grind only (append_assoc, e0))
+  | inr (_, h2) ↦
+      subst (λ xs. HasRead t (xs ++ [ b ])) (append-nil p)
+        (from_start p [] b t (stop_closed ExtToken p refl hp) refl h2)
+  ]
+
+from_quoted : (p : List ℕ) (b : ℕ) (t : ExtState) → Opened p
+    → step_ext ExtQuoted b ≡ Some t → HasRead t (p ++ [ b ])
+from_quoted p b t hp h =
+  elim (took (eqb b 34) (Some ExtStart) (cond (eqb b 92) (Some ExtEscape) (cond (is_qdtext b) (Some ExtQuoted) None)) t h) [
+    inl (hq, e) ↦
+      arrive t ExtStart (p ++ [ b ]) e
+        (subst (λ xs. Closed (p ++ xs)) (sym (is_byte b 34 hq)) (opened_closed p hp))
+  | inr (_, h2) ↦
+      elim (took (eqb b 92) (Some ExtEscape) (cond (is_qdtext b) (Some ExtQuoted) None) t h2) [
+        inl (hb, e) ↦ arrive t ExtEscape (p ++ [ b ]) e (p, hp, ap (λ xs. p ++ xs) (is_byte b 92 hb))
+      | inr (_, h3) ↦
+          elim (took (is_qdtext b) (Some ExtQuoted) None t h3) [
+            inl (hd, e) ↦
+              let (q, text, hq, ht, e0) = hp in
+              arrive t ExtQuoted (p ++ [ b ]) e
+                (q, text ++ [ b ], hq, quoted_append text [ b ] ht hd, grind only (append_assoc, e0))
+          | inr (_, e) ↦ absurd (cc only e)
+          ]
+      ]
+  ]
+
+from_escape : (p : List ℕ) (b : ℕ) (t : ExtState) → HasRead ExtEscape p
+    → step_ext ExtEscape b ≡ Some t → HasRead t (p ++ [ b ])
+from_escape p b t (o, (q, text, hq, ht, e0), e1) h =
+  elim (took (is_field_byte b) (Some ExtQuoted) None t h) [
+    inl (hf, e) ↦
+      arrive t ExtQuoted (p ++ [ b ]) e
+        (q, text ++ [ 92, b ], hq, quoted_append text [ 92, b ] ht (escaped b hf),
+         grind only (append_assoc, e0, e1))
+  | inr (_, e) ↦ absurd (cc only e)
+  ]
+
+one_more : (s t : ExtState) (p : List ℕ) (b : ℕ)
+    → HasRead s p → step_ext s b ≡ Some t → HasRead t (p ++ [ b ])
+one_more ExtStart t p b hp h =
+  subst (λ xs. HasRead t (xs ++ [ b ])) (append-nil p) (from_start p [] b t hp refl h)
+one_more ExtSpace t p b (c, bws, hc, hbws, e) h =
+  subst (λ xs. HasRead t (xs ++ [ b ])) (sym e) (from_start c bws b t hc hbws h)
+one_more ExtSemi t p b hp h = from_semi p b t hp h
+one_more ExtName t p b hp h = from_name p b t hp h
+one_more ExtAfterName t p b (q, bws, hq, hbws, e) h =
+  subst (λ xs. HasRead t (xs ++ [ b ])) (sym e) (from_after_name q bws b t hq hbws h)
+one_more ExtEquals t p b hp h = from_equals p b t hp h
+one_more ExtToken t p b hp h = from_token p b t hp h
+one_more ExtQuoted t p b hp h = from_quoted p b t hp h
+one_more ExtEscape t p b hp h = from_escape p b t hp h
+
+read_all : (xs : List ℕ) (s t : ExtState) (p : List ℕ)
+    → HasRead s p → run_ext s xs ≡ Some t → may_stop t ≡ true → ValidChunkExt (p ++ xs)
+read_all [] s t p hp h hstop =
+  let hs : t ≡ s = sym (cc only h) in
+  stop_closed s p (subst (λ r. may_stop r ≡ true) hs hstop) hp [] ([], refl)
+read_all (b ∷ rest) s t p hp h hstop =
+  let (u, hu, hrest) = run_split s b rest t h in
+  subst ValidChunkExt (append_assoc p [ b ] rest)
+    (read_all rest u t (p ++ [ b ]) (one_more s u p b hp hu) hrest hstop)
+
+pub scan_is_ext : (ext : List ℕ) → ExtOk ext → ValidChunkExt ext
+scan_is_ext ext (t, h, hstop) = read_all ext ExtStart t [] closed_nil h hstop

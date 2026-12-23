@@ -1,8 +1,6 @@
 //! One chunk line of any length, and the CRLF after a chunk's data (RFC 9112 Section 7.1).
 
-use crate::{headers, tokens, ChunkCrlfResult, ChunkError, ChunkResult};
-
-ghost { from native.List use get_elem? };
+use crate::{extensions, tokens, ChunkCrlfResult, ChunkError, ChunkResult};
 
 /// Parse one `chunk-size [ chunk-ext ] CRLF` line, with no limit on its length.
 #[total]
@@ -54,59 +52,14 @@ pub fn scan_chunk_line(bytes: &[u8]) -> ChunkResult
         }
         return ChunkResult::Invalid(ChunkError::InvalidSize);
     }
-    let b = bytes[i];
-    if b == 13 {
-        if i + 1 == len {
-            return ChunkResult::Incomplete;
-        }
-        if bytes[i + 1] == 10 {
-            return ChunkResult::Chunk {
-                size,
-                header_length: i + 2,
-            };
-        }
-        return ChunkResult::Invalid(ChunkError::BareCr);
+    match extensions::scan_extensions(bytes, i) {
+        extensions::ExtResult::ExtMore => return ChunkResult::Incomplete,
+        extensions::ExtResult::ExtBad(e) => return ChunkResult::Invalid(e),
+        extensions::ExtResult::ExtEnd(end) => return ChunkResult::Chunk {
+            size,
+            header_length: end + 2,
+        },
     }
-    if b == 10 {
-        return ChunkResult::Invalid(ChunkError::BareLf);
-    }
-    let bws_end = headers::skip_leading_ows(bytes, i, len);
-    if bws_end == len {
-        return ChunkResult::Incomplete;
-    }
-    if bytes[bws_end] != 59 {
-        if bytes[bws_end] == 10 {
-            return ChunkResult::Invalid(ChunkError::BareLf);
-        }
-        if bytes[bws_end] == 13 {
-            return ChunkResult::Invalid(ChunkError::InvalidExtension);
-        }
-        return ChunkResult::Invalid(ChunkError::InvalidSize);
-    }
-    let mut j: usize = bws_end + 1;
-    'ext: while j < len {
-        let c = bytes[j];
-        if c == 13 {
-            if j + 1 == len {
-                return ChunkResult::Incomplete;
-            }
-            if bytes[j + 1] == 10 {
-                return ChunkResult::Chunk {
-                    size,
-                    header_length: j + 2,
-                };
-            }
-            return ChunkResult::Invalid(ChunkError::BareCr);
-        }
-        if c == 10 {
-            return ChunkResult::Invalid(ChunkError::BareLf);
-        }
-        if !tokens::is_field_byte(c) {
-            return ChunkResult::Invalid(ChunkError::InvalidExtension);
-        }
-        j += 1;
-    }
-    ChunkResult::Incomplete
 }
 
 /// Parse the mandatory `CRLF` terminating a chunk's data payload (RFC 9112 Section 7.1).
@@ -123,6 +76,9 @@ pub fn parse_chunk_crlf(bytes: &[u8]) -> ChunkCrlfResult
     ensures incomplete {
         result ≡ types.ChunkCrlfResult.Incomplete →
             (length bytes.now < 2) × (specs.has_crlf bytes.now ≡ false)
+    }
+    ensures cause {
+        (err : types.ChunkError) → result ≡ types.ChunkCrlfResult.Invalid err → err ≢ types.LineTooLong
     }
 {
     let len = bytes.len();
