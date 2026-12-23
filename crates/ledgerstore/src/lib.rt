@@ -1,0 +1,357 @@
+//! The spend ledger in PostgreSQL.
+//!
+//! The crate `ledger` decides, and this crate brings it the rows and writes back what it says. All of that is in total
+//! functions with contracts.
+//!
+//! **A gateway uses `Calls`.** It gives the right to dispatch a call only to whoever made the hold. `Store` is the same
+//! without that, for tests and for tools.
+
+#![targets("x86_64-linux")]
+
+mod calls;
+mod flights;
+mod labels;
+mod many;
+mod recourse;
+mod replies;
+mod results;
+mod row;
+mod sql;
+mod steps;
+mod store;
+mod table;
+mod text;
+
+pub use calls::{
+    Calls, DispatchSaid, Doubted, HoldSaid, Owned, Permit, ReleaseSaid, SettleSaid, TakeBackSaid, Unsent, needs_owner,
+    unusable,
+};
+pub use labels::{read_reason, read_state, reason_of, reason_text, spent_of, state_of, state_text, status_of};
+pub use recourse::{give_answer, next_job, react};
+pub use replies::{fate, nothing_seen, seen_in};
+pub use row::{cells, read_row};
+pub use steps::{advance, begin};
+pub use store::{Counts, Settings, Store};
+pub use text::{id_text, number_text, read_amount, read_id, read_number};
+
+use ledger::{
+    Admitted, AppLimit, Digest, Entry, Event, HoldError, Limits, PrincipalLimit, Reason, Report, Request, StepError,
+    Used, Window,
+};
+
+/// One value of a row, as the server writes it: NULL, or a text.
+pub type Cell = Option<Vec<u8>>;
+
+pub type Row = Vec<Cell>;
+
+/// The status of a row without what belongs to it, as in the column `state`.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum State {
+    IsReserved,
+    IsDispatched,
+    IsUnresolved,
+    IsSettled,
+    IsReleased,
+    IsOperatorReleased,
+}
+
+/// A row of the table, with the random number of the transaction that wrote it last.
+#[derive(Copy, Clone)]
+pub struct Stored {
+    pub entry: Entry,
+    pub written_by: u128,
+}
+
+// ---- What comes back
+
+/// What the last statement of a batch does with the transaction.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Ending {
+    /// Another batch follows in the same transaction.
+    StaysOpen,
+    /// The last statement is COMMIT, and the transaction may have written something.
+    Commits,
+    /// The last statement is ROLLBACK.
+    GivesUp,
+}
+
+/// Why the server refused a statement. After any of these the transaction can't write anything.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Trouble {
+    /// A deadlock or a serialization failure. Run the transaction again.
+    Conflicted,
+    /// A unique index has the key already.
+    Clashed,
+    /// A lock, a statement or an idle transaction took longer than the session allows.
+    TookTooLong,
+    Refused,
+}
+
+/// What the messages of a batch said so far.
+#[derive(Drop)]
+pub struct Seen {
+    /// The rows of each statement that ran to its end.
+    pub sets: Vec<Vec<Row>>,
+    /// The rows of the statement that is running.
+    pub rows: Vec<Row>,
+    /// Whether the command tag COMMIT came. A COMMIT of a failed transaction has the tag ROLLBACK.
+    pub committed: bool,
+    pub warned: bool,
+    pub trouble: Option<Trouble>,
+    pub ready: Option<pgwire::Status>,
+}
+
+/// How a batch ended. See `fate`.
+#[derive(Drop)]
+pub enum Fate {
+    Went(Vec<Vec<Row>>),
+    Undone(Trouble),
+    Lost,
+    Unknown,
+}
+
+/// What the row of `READ_BOOKS` says: see `ledger::admit`.
+#[derive(Copy, Clone)]
+pub struct Books {
+    pub taken: bool,
+    pub used: Used,
+    pub newest: Option<Entry>,
+}
+
+/// How long keys are good for, as the database remembers it. All are 0 if no window was ever announced.
+#[derive(Copy, Clone)]
+pub struct Retention {
+    /// The latest time that a deletion or a change of the window has read.
+    pub now: u64,
+    /// The longest `Window::past` that a hold uses, whatever it asks for.
+    pub current: u64,
+    /// The longest that was ever announced. Rows are kept for that.
+    pub longest: u64,
+    /// When `longest` last grew.
+    pub announced: u64,
+}
+
+// ---- What is sent
+
+/// A statement. Its text is in `sql`.
+#[derive(Copy, Clone)]
+pub enum Kind {
+    Begin,
+    Commit,
+    Rollback,
+    LockStartup,
+    PassGate,
+    CloseGate,
+    CloseGates,
+    LockInstance,
+    LockAlive,
+    RetireAlive,
+    RetireInstance,
+    LockApp,
+    LockPrincipal,
+    LockKeep,
+    LockApiKey,
+    LockEntry,
+    LockOpenOf,
+    LockAllOpen,
+    LockStale,
+    EnsureTotal,
+    LockTotal,
+    ReadClock,
+    ReadKnown,
+    ReadAlive,
+    ReadInstanceOf,
+    ReadLimits,
+    ReadBooks,
+    ReadEntry,
+    ReadNewest,
+    ReadReport,
+    InsertEntry,
+    UpdateEntry,
+    SuspendEntries,
+    ReleaseEntries,
+    UpdateTotal,
+    RegisterInstance,
+    StartInstance,
+    TouchRetention,
+    AnnounceWindow,
+    AdoptWindow,
+    ForgetEntries,
+    PutAppLimit,
+    DropAppLimit,
+    PutPrincipalLimit,
+    DropPrincipalLimit,
+    PutKeyLimit,
+    DropKeyLimit,
+    PutKeepLimit,
+    DropKeepLimit,
+}
+
+#[derive(Drop)]
+pub struct Command {
+    pub kind: Kind,
+    pub params: Vec<Cell>,
+}
+
+/// Statements that are sent together, and answered in one round trip.
+#[derive(Drop)]
+pub struct Flight {
+    pub commands: Vec<Command>,
+    pub ending: Ending,
+}
+
+// ---- Operations
+
+/// What the store is asked to do. Each is one transaction.
+#[derive(Copy, Clone)]
+pub enum Job {
+    Hold(Request, Window),
+    /// The request id, and what happened.
+    Apply(u128, Event),
+    /// After a hold or a `Dispatch` whose commit is unknown: the app, the request id, and the number of that transaction.
+    /// It releases the hold, but not if another transaction has dispatched it. The app is needed after a hold: its row is
+    /// not visible before the commit, so only the lock of the app waits for it.
+    Undo(Option<u128>, u128, u128),
+    /// The app, as above, and the request id. It waits for every transaction that has a lock on them, and then reads
+    /// the row.
+    Look(Option<u128>, u128),
+    Register(u128),
+    Reconcile(u128, Reason),
+    ReconcileAll(u128, Reason),
+    /// Whether an instance is alive. After `InstanceRetired` this says which of two things is wrong.
+    AskAlive(u128),
+    /// The age in seconds.
+    ReleaseStale(u64),
+    /// The grace period, and the most rows to delete.
+    Forget(u64, u32),
+    /// The `Window::past` that holds are to use. The first one counts at once, so announce it before the first hold. From
+    /// a longer one on rows are kept longer, and holds use it after `Adopt`. Any other changes nothing.
+    Announce(u64),
+    /// The grace period. Holds use the longest window that was announced, if all of it and the grace have passed since.
+    /// If not, nothing changes yet.
+    Adopt(u64),
+    /// The app, the principal and the digest of the key.
+    Newest(u128, u128, Digest),
+    Find(u128),
+    /// The app and the month.
+    Report(u128, u64),
+    /// `None` takes the limit away.
+    LimitApp(u128, Option<AppLimit>),
+    LimitPrincipal(u128, u128, Option<PrincipalLimit>),
+    LimitKey(u128, Option<u64>),
+    LimitKeep(Option<u64>),
+}
+
+/// The answer to a job.
+#[derive(Copy, Clone)]
+pub enum Outcome {
+    Held(Result<Admitted, HoldError>),
+    /// For `Apply` and `Undo`: the row as it is now, or why it did not change.
+    Applied(Result<Entry, StepError>),
+    /// For `Register` and `ReconcileAll`. False if the id was used before: nothing happened, and it takes another id.
+    Started(bool),
+    /// `Some(false)` if the instance was retired. `None` if it was never registered: a fault of the gateway.
+    Alive(Option<bool>),
+    /// How many holds are unresolved now.
+    Reconciled(u64),
+    /// How many holds were released.
+    Released(u64),
+    /// How many rows were deleted.
+    Forgotten(u64),
+    /// For `Announce` and `Adopt`: how it is now.
+    Windows(Retention),
+    Found(Option<Stored>),
+    Reported(Report),
+    LimitSet,
+    /// `admit` would refuse every hold under this limit, or the window is over `MAX_AMOUNT`. Nothing was written.
+    LimitRefused,
+}
+
+/// Where a job is: what the batch that is on its way will bring.
+#[derive(Copy, Clone)]
+pub enum Stage {
+    Opened,
+    /// Whether the instance is alive, the limits, the time, and the longest window that the hold may use.
+    BooksAsked(bool, Limits, u64, u64),
+    Inserting(Entry),
+    /// The instance and the row of a call that is to be dispatched.
+    RowAsked,
+    /// The answer, if the first statement wrote a row.
+    Checking(Outcome),
+    Finishing(Outcome),
+    /// The time.
+    StaleAsked(u64),
+    Counting,
+}
+
+/// What to do next.
+#[derive(Drop)]
+pub enum Move {
+    Fly(Flight, Stage),
+    /// The transaction is over, and this is its answer.
+    Reply(Outcome),
+    /// The rows are not what this store wrote. Close the connection.
+    Fault,
+}
+
+// ---- When something goes wrong
+
+/// How one attempt at a transaction ended.
+#[derive(Copy, Clone)]
+pub enum Attempt {
+    Answered(Outcome),
+    /// The server refused a statement. Nothing was written.
+    Rejected(Trouble),
+    /// The connection ended before a COMMIT was sent, or there was none. Nothing was written.
+    CutOff,
+    /// A COMMIT was sent, and nobody knows what became of it.
+    Doubtful,
+}
+
+/// Whether a commit of this job may have arrived without anyone knowing.
+#[derive(Copy, Clone)]
+pub enum Doubt {
+    Clear,
+    /// The number of the transaction in doubt.
+    About(u128),
+}
+
+/// Why nothing was done.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Why {
+    /// There was no connection, or each one ended, or every attempt met a conflict.
+    NotReached,
+    /// A lock or a statement took longer than the session allows.
+    TooSlow,
+    /// The server refused a statement. The schema is not this one, or a role lacks a right, or a rule of the tables was
+    /// about to be broken.
+    ServerRefused,
+    /// Only from `Calls::run`: this job is for whoever owns the row. Use `hold`, `dispatch`, `release` or `take_back`.
+    NeedsOwner,
+}
+
+/// What the store says in the end.
+#[derive(Copy, Clone)]
+pub enum Answer {
+    /// The transaction is committed, or it has decided that there is nothing to write.
+    Done(Outcome),
+    /// Only for a `Dispatch` whose commit was unknown: **send nothing**. The hold was then released, or this is why not.
+    Withdrawn(Result<Entry, StepError>),
+    /// Only for the start of an instance: nobody knows whether this id is registered now. Never use it. Draw another one.
+    TakeNewId,
+    /// Nothing was written.
+    NotDone(Why),
+    /// Nobody knows whether the transaction with this number was committed. For a hold and a `Dispatch`: send nothing, and
+    /// run `Undo` with this number until it answers.
+    InDoubt(u128),
+}
+
+/// What to do after an attempt.
+#[derive(Copy, Clone)]
+pub enum Reaction {
+    Finish(Answer),
+    Repeat(Doubt),
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,172 @@
+//! What the server's messages say about the statements of one batch, and about its transaction.
+
+use pgclient::{End, Event, Report};
+use pgwire::Status;
+
+use crate::text::same;
+use crate::{Ending, Fate, Row, Seen, Trouble};
+
+/// What an SQLSTATE means for a transaction that got it.
+#[total]
+fn trouble_of(code: &[u8]) -> Trouble
+    ensures { result ≡ specs.trouble_of code.now }
+{
+    if same(code, b"40001") || same(code, b"40P01") {
+        return Trouble::Conflicted;
+    }
+    if same(code, b"23505") {
+        return Trouble::Clashed;
+    }
+    if same(code, b"55P03") || same(code, b"57014") || same(code, b"25P03") || same(code, b"25P04") {
+        return Trouble::TookTooLong;
+    }
+    Trouble::Refused
+}
+
+#[total]
+fn trouble_in(report: &Report) -> Trouble
+    ensures { result ≡ specs.trouble_in report.now }
+{
+    match &report.code {
+        Some(code) => return trouble_of(code),
+        None => return Trouble::Refused,
+    }
+}
+
+/// Whether a notice is only for information. A WARNING during a COMMIT is not: PostgreSQL commits and warns if it
+/// was told to stop waiting for a synchronous standby.
+#[total]
+fn is_harmless(report: &Report) -> bool
+    ensures { result ≡ specs.is_harmless report.now }
+{
+    match &report.severity {
+        Some(severity) => return !same(severity, b"WARNING"),
+        None => return false,
+    }
+}
+
+#[total]
+pub fn nothing_seen() -> Seen
+    ensures { result ≡ specs.nothing_seen }
+{
+    Seen { sets: Vec::new(), rows: Vec::new(), committed: false, warned: false, trouble: None, ready: None }
+}
+
+/// Takes one message more. The rows of a statement are complete when its command tag comes.
+#[total]
+fn see(seen: Seen, event: Event) -> Seen
+    ensures { result ≡ specs.see seen event }
+{
+    let mut seen = seen;
+    match event {
+        Event::Row(row) => seen.rows.push(row),
+        Event::Completed(tag) => {
+            if same(&tag, b"COMMIT") {
+                seen.committed = true;
+            }
+            let rows = std::mem::replace(&mut seen.rows, Vec::new());
+            seen.sets.push(rows);
+        }
+        Event::Failed(report) => {
+            // The first error says why. After it the server skips the rest of the batch.
+            if seen.trouble.is_none() {
+                seen.trouble = Some(trouble_in(&report));
+            }
+        }
+        Event::Noticed(report) => {
+            if !is_harmless(&report) {
+                seen.warned = true;
+            }
+        }
+        Event::Ready(status) => seen.ready = Some(status),
+        _ => {}
+    }
+    seen
+}
+
+#[total]
+pub fn seen_in(events: Vec<Event>) -> Seen
+    ensures { result ≡ specs.seen_in events }
+{
+    let mut seen = nothing_seen();
+    for event in events {
+        seen = see(seen, event);
+    }
+    seen
+}
+
+#[total]
+fn is_status(ready: Option<Status>, wanted: Status) -> bool
+    ensures { result ≡ specs.is_status ready wanted }
+{
+    match (ready, wanted) {
+        (Some(Status::Idle), Status::Idle) => return true,
+        (Some(Status::InTransaction), Status::InTransaction) => return true,
+        (Some(Status::InFailedTransaction), Status::InFailedTransaction) => return true,
+        _ => return false,
+    }
+}
+
+/// The state of the session after a batch that went well.
+#[total]
+fn leaves(ending: Ending) -> Status
+    ensures { result ≡ specs.leaves ending }
+{
+    match ending {
+        Ending::StaysOpen => return Status::InTransaction,
+        Ending::Commits => return Status::Idle,
+        Ending::GivesUp => return Status::Idle,
+    }
+}
+
+/// What is known of a transaction if the connection is over, or if what came makes no sense.
+#[total]
+fn cut(ending: Ending) -> Fate
+    ensures { result ≡ specs.cut ending }
+{
+    match ending {
+        Ending::Commits => return Fate::Unknown,
+        _ => return Fate::Lost,
+    }
+}
+
+/// Whether the messages prove that a COMMIT was done. Without a COMMIT there is nothing to prove.
+#[total]
+fn proves(seen: &Seen, ending: Ending) -> bool
+    ensures { result ≡ specs.proves seen.now ending }
+{
+    match ending {
+        Ending::Commits => return seen.committed && !seen.warned,
+        _ => return true,
+    }
+}
+
+/// How a batch of this many statements ended.
+///
+/// - `Went`: every statement ran. If the batch has a COMMIT, its transaction is committed.
+/// - `Undone`: the server refused a statement, and nothing of the transaction is or will be written.
+/// - `Lost`: the connection is over, and no COMMIT was sent. So nothing is or will be written.
+/// - `Unknown`: a COMMIT was sent, and nothing says for certain what became of it.
+#[total]
+pub fn fate(seen: Seen, end: End, ending: Ending, statements: usize) -> Fate
+    ensures { result ≡ specs.fate seen end ending statements }
+{
+    match end {
+        End::ReadyAgain => {
+            if let Some(trouble) = seen.trouble {
+                if seen.committed {
+                    return Fate::Unknown;
+                }
+                return Fate::Undone(trouble);
+            }
+            if !proves(&seen, ending) {
+                return cut(ending);
+            }
+            if seen.sets.len() != statements || !is_status(seen.ready, leaves(ending)) {
+                return cut(ending);
+            }
+            return Fate::Went(seen.sets);
+        }
+        _ => return cut(ending),
+    }
+}

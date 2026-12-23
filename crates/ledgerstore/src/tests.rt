@@ -1,0 +1,197 @@
+//! The parts that need no server. The transactions are in `storelive`, against a real one.
+
+use ledger::{Amount, Digest, Entry, Event, Reason, Request, Spent, Status, StepError, Window};
+use pgclient::{End, Event as Message, Report};
+
+use super::*;
+
+const TOKEN: u128 = 77;
+
+fn entry(status: Status) -> Entry {
+    Entry {
+        request: 1,
+        app: 2,
+        principal: 3,
+        api_key: None,
+        key: Digest { high: 4, low: u128::MAX },
+        fingerprint: Digest { high: 0, low: 5 },
+        month: 680,
+        held_at: 1790000000,
+        // Over the greatest number of 64 bits.
+        expires_at: 36893488147419103230,
+        held: Amount { tokens: 6, cost: None },
+        bound: Amount { tokens: 7, cost: None },
+        status,
+        dispatched: true,
+        instance: 8,
+    }
+}
+
+fn hold() -> Job {
+    let amount = Amount { tokens: 1, cost: None };
+    let key = Digest { high: 4, low: 5 };
+    let request = Request {
+        request: 1,
+        app: 2,
+        principal: 3,
+        api_key: None,
+        key,
+        fingerprint: key,
+        issued: 9,
+        amount,
+        bound: amount,
+        failover_from: None,
+        instance: 8,
+    };
+    Job::Hold(request, Window { past: 1, future: 1 })
+}
+
+#[test]
+fn numbers_and_ids_come_back() {
+    for number in [0, 9, 10, 1790000000, u128::MAX] {
+        assert!(read_number(&number_text(number)) == Some(number));
+        assert!(read_id(&id_text(number)) == Some(number));
+    }
+    assert!(id_text(171) == b"000000000000000000000000000000ab".to_vec());
+}
+
+#[test]
+fn other_texts_are_no_numbers() {
+    for text in [&b""[..], b"-1", b"1.0", b" 1", b"NaN", b"340282366920938463463374607431768211456"] {
+        assert!(read_number(text).is_none());
+    }
+    assert!(read_amount(b"18446744073709551616").is_none());
+    assert!(read_id(b"ab").is_none());
+}
+
+#[test]
+fn a_row_comes_back() {
+    let spent = Spent { input: 1, output: 2, cost: Some(3) };
+    for status in [
+        Status::Reserved,
+        Status::Dispatched,
+        Status::Unresolved(Reason::ProcessRestart),
+        Status::Settled(spent),
+        Status::Released,
+        Status::OperatorReleased,
+    ] {
+        let row = cells(&entry(status), TOKEN);
+        let Some(back) = read_row(&row) else { panic!("no row") };
+        assert!(back.written_by == TOKEN);
+        assert!(back.entry.expires_at == 36893488147419103230);
+        assert!(back.entry.key.high == 4 && back.entry.key.low == u128::MAX);
+        // The same row again: every other field too.
+        assert!(cells(&back.entry, TOKEN) == row);
+    }
+}
+
+#[test]
+fn a_row_that_this_store_did_not_write_is_refused() {
+    let mut row = cells(&entry(Status::Reserved), TOKEN);
+    row[15] = Some(b"settled".to_vec());
+    assert!(read_row(&row).is_none());
+    row[15] = Some(b"lost".to_vec());
+    assert!(read_row(&row).is_none());
+    row.pop();
+    assert!(read_row(&row).is_none());
+}
+
+fn report(severity: &[u8], code: &[u8]) -> Report {
+    Report { severity: Some(severity.to_vec()), code: Some(code.to_vec()), text: None }
+}
+
+fn went(fate: Fate) -> &'static str {
+    match fate {
+        Fate::Went(_) => "went",
+        Fate::Undone(Trouble::Conflicted) => "conflicted",
+        Fate::Undone(_) => "undone",
+        Fate::Lost => "lost",
+        Fate::Unknown => "unknown",
+    }
+}
+
+fn fate_of(events: Vec<Message>, end: End, ending: Ending, statements: usize) -> &'static str {
+    went(fate(seen_in(events), end, ending, statements))
+}
+
+fn tag(text: &[u8]) -> Message {
+    Message::Completed(text.to_vec())
+}
+
+#[test]
+fn only_the_tag_of_a_commit_proves_a_commit() {
+    let idle = || Message::Ready(pgwire::Status::Idle);
+    assert!(fate_of(vec![tag(b"UPDATE 1"), tag(b"COMMIT"), idle()], End::ReadyAgain, Ending::Commits, 2) == "went");
+    // The tag of a COMMIT in a transaction that had failed.
+    assert!(fate_of(vec![tag(b"UPDATE 1"), tag(b"ROLLBACK"), idle()], End::ReadyAgain, Ending::Commits, 2) == "unknown");
+    // The end came after the tag, or before anything.
+    assert!(fate_of(vec![tag(b"UPDATE 1"), tag(b"COMMIT")], End::Over, Ending::Commits, 2) == "unknown");
+    assert!(fate_of(Vec::new(), End::Over, Ending::Commits, 2) == "unknown");
+    assert!(fate_of(Vec::new(), End::Over, Ending::StaysOpen, 2) == "lost");
+    // The server gave up its wait for a standby.
+    let warning = Message::Noticed(report(b"WARNING", b"01000"));
+    let events = vec![tag(b"UPDATE 1"), warning, tag(b"COMMIT"), idle()];
+    assert!(fate_of(events, End::ReadyAgain, Ending::Commits, 2) == "unknown");
+    let notice = Message::Noticed(report(b"NOTICE", b"00000"));
+    let events = vec![tag(b"UPDATE 1"), notice, tag(b"COMMIT"), idle()];
+    assert!(fate_of(events, End::ReadyAgain, Ending::Commits, 2) == "went");
+}
+
+#[test]
+fn a_refused_statement_undoes_the_transaction() {
+    let failed = |code: &[u8]| {
+        let events = vec![Message::Failed(report(b"ERROR", code)), Message::Ready(pgwire::Status::InFailedTransaction)];
+        fate_of(events, End::ReadyAgain, Ending::Commits, 2)
+    };
+    assert!(failed(b"40P01") == "conflicted");
+    assert!(failed(b"40001") == "conflicted");
+    assert!(failed(b"23514") == "undone");
+}
+
+/// What the store does after an unknown commit of `job`, and an answer to the job that follows.
+fn after_doubt(job: Job, outcome: Outcome) -> Reaction {
+    let Reaction::Repeat(Doubt::About(tried)) = react(job, Doubt::Clear, TOKEN, Attempt::Doubtful) else {
+        panic!("no doubt")
+    };
+    assert!(tried == TOKEN);
+    react(job, Doubt::About(tried), 78, Attempt::Answered(outcome))
+}
+
+#[test]
+fn a_dispatch_in_doubt_is_taken_back() {
+    let job = Job::Apply(1, Event::Dispatch);
+    assert!(matches!(next_job(job, Doubt::About(TOKEN)), Job::Undo(None, 1, TOKEN)));
+    // Whatever comes of it, the caller never gets an answer that allows it to send.
+    let released = Outcome::Applied(Ok(entry(Status::Released)));
+    assert!(matches!(after_doubt(job, released), Reaction::Finish(Answer::Withdrawn(Ok(_)))));
+    let refused = Outcome::Applied(Err(StepError::IsDispatched));
+    assert!(matches!(after_doubt(job, refused), Reaction::Finish(Answer::Withdrawn(Err(_)))));
+}
+
+#[test]
+fn a_hold_in_doubt_is_ours_only_with_our_number() {
+    let job = hold();
+    assert!(matches!(next_job(job, Doubt::About(TOKEN)), Job::Look(Some(2), 1)));
+    let ours = Outcome::Found(Some(Stored { entry: entry(Status::Reserved), written_by: TOKEN }));
+    assert!(matches!(after_doubt(job, ours), Reaction::Finish(Answer::Done(Outcome::Held(Ok(_))))));
+    let others = Outcome::Found(Some(Stored { entry: entry(Status::Reserved), written_by: 5 }));
+    assert!(matches!(after_doubt(job, others), Reaction::Repeat(Doubt::Clear)));
+    assert!(matches!(after_doubt(job, Outcome::Found(None)), Reaction::Repeat(Doubt::Clear)));
+}
+
+#[test]
+fn an_instance_in_doubt_is_never_used() {
+    for job in [Job::Register(8), Job::ReconcileAll(8, Reason::ProcessRestart)] {
+        let answer = react(job, Doubt::Clear, TOKEN, Attempt::Doubtful);
+        assert!(matches!(answer, Reaction::Finish(Answer::TakeNewId)));
+    }
+}
+
+#[test]
+fn a_doubt_stays_until_it_is_settled() {
+    let doubt = Doubt::About(TOKEN);
+    for attempt in [Attempt::CutOff, Attempt::Doubtful, Attempt::Rejected(Trouble::TookTooLong)] {
+        assert!(matches!(react(hold(), doubt, 78, attempt), Reaction::Repeat(Doubt::About(TOKEN))));
+    }
+    assert!(matches!(give_answer(doubt), Answer::InDoubt(TOKEN)));
+}

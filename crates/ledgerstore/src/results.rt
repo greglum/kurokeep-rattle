@@ -1,0 +1,232 @@
+//! What the rows of a batch say. `sets` has the rows of each statement, in the order of the batch.
+
+use ledger::{AppLimit, Limits, PrincipalLimit, Report, Used};
+
+use crate::row::{amount_at, flag_at, id_at, maybe_amount_at, number_at, read_row};
+use crate::{Books, Retention, Row, Stored};
+
+/// Whether a statement gave a row.
+#[total]
+pub fn has_row(sets: &[Vec<Row>], at: usize) -> bool
+    ensures { result ≡ specs.has_row sets.now at }
+{
+    if at >= sets.len() {
+        return false;
+    }
+    sets[at].len() > 0
+}
+
+/// Whether the first value of the first row is true. Without a row it is false.
+#[total]
+pub fn says_yes(sets: &[Vec<Row>], at: usize) -> bool
+    ensures { result ≡ specs.says_yes sets.now at }
+{
+    if !has_row(sets, at) {
+        return false;
+    }
+    match flag_at(&sets[at][0], 0) {
+        Some(flag) => return flag,
+        None => return false,
+    }
+}
+
+/// The id in the first value of the first row.
+#[total]
+pub fn id_in(sets: &[Vec<Row>], at: usize) -> Option<u128>
+    ensures { result ≡ specs.id_in sets.now at }
+{
+    if !has_row(sets, at) {
+        return None;
+    }
+    id_at(&sets[at][0], 0)
+}
+
+/// The number in a value of the first row.
+#[total]
+pub fn amount_in(sets: &[Vec<Row>], at: usize, column: usize) -> Option<u64>
+    ensures { result ≡ specs.amount_in sets.now at column }
+{
+    if !has_row(sets, at) {
+        return None;
+    }
+    amount_at(&sets[at][0], column)
+}
+
+/// The row of `entries` that a statement gave. `Some(None)` if it gave none, and `None` if it can't be read.
+#[total]
+pub fn stored_in(sets: &[Vec<Row>], at: usize) -> Option<Option<Stored>>
+    ensures { result ≡ specs.stored_in sets.now at }
+{
+    if !has_row(sets, at) {
+        return Some(None);
+    }
+    match read_row(&sets[at][0]) {
+        Some(stored) => return Some(Some(stored)),
+        None => return None,
+    }
+}
+
+#[total]
+fn all_read(rows: &[Row]) -> Option<Vec<Stored>>
+    ensures { result ≡ specs.all_read rows.now }
+{
+    let mut out = Vec::new();
+    for row in rows {
+        match read_row(row) {
+            Some(stored) => out.push(stored),
+            None => return None,
+        }
+    }
+    Some(out)
+}
+
+/// All rows of `entries` that a statement gave, or `None` if one can't be read.
+#[total]
+pub fn all_in(sets: &[Vec<Row>], at: usize) -> Option<Vec<Stored>>
+    ensures { result ≡ specs.all_in sets.now at }
+{
+    if at >= sets.len() {
+        return None;
+    }
+    all_read(&sets[at])
+}
+
+#[total]
+fn app_limit(row: &Row) -> Option<AppLimit>
+    ensures { result ≡ specs.app_limit row.now }
+{
+    let Some(tokens) = amount_at(row, 1) else { return None };
+    let Some(cost) = maybe_amount_at(row, 2) else { return None };
+    let Some(calls) = amount_at(row, 3) else { return None };
+    if calls > u32::MAX as u64 {
+        return None;
+    }
+    Some(AppLimit { tokens, cost, calls: calls as u32 })
+}
+
+/// The limit of a principal, if there is one: its tokens are never NULL.
+#[total]
+fn principal_limit(row: &Row) -> Option<Option<PrincipalLimit>>
+    ensures { result ≡ specs.principal_limit row.now }
+{
+    let Some(tokens) = maybe_amount_at(row, 4) else { return None };
+    let Some(cost) = maybe_amount_at(row, 5) else { return None };
+    match tokens {
+        Some(tokens) => return Some(Some(PrincipalLimit { tokens, cost })),
+        None => return Some(None),
+    }
+}
+
+/// The limits in the row of `READ_LIMITS`. If the app had no row to lock, it has no limits in this transaction, even if
+/// there is a row by now.
+#[total]
+fn limits_of(row: &Row, locked: bool) -> Option<Limits>
+    ensures { result ≡ specs.limits_of row.now locked }
+{
+    let Some(principal) = principal_limit(row) else { return None };
+    let Some(key_cost) = maybe_amount_at(row, 6) else { return None };
+    let Some(keep_cost) = maybe_amount_at(row, 7) else { return None };
+    if !locked {
+        return Some(Limits { app: None, principal, key_cost, keep_cost });
+    }
+    let Some(app) = app_limit(row) else { return None };
+    Some(Limits { app: Some(app), principal, key_cost, keep_cost })
+}
+
+#[total]
+pub fn limits_in(sets: &[Vec<Row>], at: usize, locked: bool) -> Option<Limits>
+    ensures { result ≡ specs.limits_in sets.now at locked }
+{
+    if !has_row(sets, at) {
+        return None;
+    }
+    limits_of(&sets[at][0], locked)
+}
+
+#[total]
+fn retention_of(row: &Row) -> Option<Retention>
+    ensures { result ≡ specs.retention_of row.now }
+{
+    let Some(now) = amount_at(row, 0) else { return None };
+    let Some(current) = amount_at(row, 1) else { return None };
+    let Some(longest) = amount_at(row, 2) else { return None };
+    let Some(announced) = amount_at(row, 3) else { return None };
+    Some(Retention { now, current, longest, announced })
+}
+
+#[total]
+pub fn retention_in(sets: &[Vec<Row>], at: usize) -> Option<Retention>
+    ensures { result ≡ specs.retention_in sets.now at }
+{
+    if !has_row(sets, at) {
+        return None;
+    }
+    retention_of(&sets[at][0])
+}
+
+#[total]
+fn used_of(row: &Row) -> Option<Used>
+    ensures { result ≡ specs.used_of row.now }
+{
+    let Some(app_tokens) = number_at(row, 1) else { return None };
+    let Some(app_cost) = number_at(row, 2) else { return None };
+    let Some(app_calls) = number_at(row, 3) else { return None };
+    let Some(principal_tokens) = number_at(row, 4) else { return None };
+    let Some(principal_cost) = number_at(row, 5) else { return None };
+    let Some(key_cost) = number_at(row, 6) else { return None };
+    let Some(keep_cost) = number_at(row, 7) else { return None };
+    Some(Used { app_tokens, app_cost, app_calls, principal_tokens, principal_cost, key_cost, keep_cost })
+}
+
+/// The newest row under the key, in the columns from the eighth on. They are all NULL if there is none.
+#[total]
+fn newest_of(row: &Row) -> Option<Option<Stored>>
+    ensures { result ≡ specs.newest_of row.now }
+{
+    if row.len() <= 8 {
+        return None;
+    }
+    if row[8].is_none() {
+        return Some(None);
+    }
+    match read_row(&row[8..]) {
+        Some(stored) => return Some(Some(stored)),
+        None => return None,
+    }
+}
+
+/// The row of `READ_BOOKS`.
+#[total]
+pub fn books_in(sets: &[Vec<Row>], at: usize) -> Option<Books>
+    ensures { result ≡ specs.books_in sets.now at }
+{
+    if !has_row(sets, at) {
+        return None;
+    }
+    let row = &sets[at][0];
+    let Some(taken) = flag_at(row, 0) else { return None };
+    let Some(used) = used_of(row) else { return None };
+    let Some(newest) = newest_of(row) else { return None };
+    match newest {
+        Some(stored) => return Some(Books { taken, used, newest: Some(stored.entry) }),
+        None => return Some(Books { taken, used, newest: None }),
+    }
+}
+
+/// The row of `READ_REPORT`.
+#[total]
+pub fn report_in(sets: &[Vec<Row>], at: usize) -> Option<Report>
+    ensures { result ≡ specs.report_in sets.now at }
+{
+    if !has_row(sets, at) {
+        return None;
+    }
+    let row = &sets[at][0];
+    let Some(settled_tokens) = number_at(row, 0) else { return None };
+    let Some(settled_cost) = number_at(row, 1) else { return None };
+    let Some(open_tokens) = number_at(row, 2) else { return None };
+    let Some(unresolved_tokens) = number_at(row, 3) else { return None };
+    let Some(unresolved_calls) = number_at(row, 4) else { return None };
+    let Some(held_cost) = number_at(row, 5) else { return None };
+    Some(Report { settled_tokens, settled_cost, open_tokens, unresolved_tokens, unresolved_calls, held_cost })
+}

@@ -1,0 +1,312 @@
+//! The unconfined shell: a connection, a clock, random numbers, and the loops that do what the total functions say.
+//!
+//! Nothing here is proved but that it has no undefined behavior. What closes a connection or sleeps can't be proved not
+//! to panic, because `pgclient` and the standard library don't promise it. The README says what to check by reading.
+
+use std::time::{Duration, Instant};
+
+use pgclient::{Batch, BatchBuilder, Connection, End, time_left};
+
+use crate::table::text_of;
+use crate::text::{append, number_text};
+use crate::{
+    Answer, Attempt, Command, Doubt, Fate, Flight, Job, Move, Reaction, Trouble, Why, advance, begin, fate, give_answer,
+    next_job, react, seen_in,
+};
+
+/// Where the database is, and how long to wait for it.
+#[derive(Drop)]
+pub struct Settings {
+    /// A host and a port, as for `pgclient::login`.
+    pub address: String,
+    pub user: Vec<u8>,
+    pub database: Vec<u8>,
+    pub password: Vec<u8>,
+    /// For one job with all its attempts.
+    pub patience: Duration,
+    /// How many attempts one job gets at most.
+    pub attempts: u32,
+    /// How many milliseconds the server waits for a lock, for a statement, and for the next batch of a transaction. It has
+    /// to be much less than `patience`, or a slow server is taken for a lost one.
+    pub server_wait: u32,
+}
+
+/// What a store did since it was made. For tests and for monitoring.
+#[derive(Copy, Clone)]
+pub struct Counts {
+    pub jobs: u64,
+    pub attempts: u64,
+    pub logins: u64,
+    /// Round trips and statements of the jobs, without logins and what follows an error.
+    pub round_trips: u64,
+    pub statements: u64,
+    /// Deadlocks and serialization failures.
+    pub conflicts: u64,
+    /// Commits whose result was unknown.
+    pub doubts: u64,
+}
+
+/// One connection to the database, which is made when it is needed. For more calls at a time, make more stores.
+#[derive(Drop)]
+pub struct Store {
+    settings: Settings,
+    connection: Option<Connection>,
+    counts: Counts,
+}
+
+/// A random number of 128 bits.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn draw() -> Option<u128> {
+    match random::array::<16>() {
+        Ok(bytes) => return Some(u128::from_be_bytes(bytes)),
+        Err(_) => return None,
+    }
+}
+
+/// The messages of a flight: Parse, Bind and Execute of each statement, one after the other, and one Sync.
+#[partial]
+#[never_panics]
+fn batch_of(flight: &Flight) -> Option<Batch> {
+    let mut batch = BatchBuilder::new();
+    for command in &flight.commands {
+        if !add(&mut batch, command) {
+            return None;
+        }
+    }
+    Some(batch.sync())
+}
+
+#[partial]
+#[never_panics]
+fn add(batch: &mut BatchBuilder, command: &Command) -> bool {
+    let mut params: Vec<Option<&[u8]>> = Vec::new();
+    for param in &command.params {
+        match param {
+            Some(text) => params.push(Some(text.as_slice())),
+            None => params.push(None),
+        }
+    }
+    batch.parse(b"", text_of(command.kind).as_bytes(), &[]).is_ok()
+        && batch.bind(b"", b"", &[], &params, &[]).is_ok()
+        && batch.execute(b"", 0).is_ok()
+}
+
+/// What a new session is set to. Commits are durable, and wait for a synchronous standby if there is one. A setting that
+/// is stronger than that stays.
+#[partial]
+#[never_panics]
+fn session(server_wait: u32) -> Vec<u8> {
+    let wait = number_text(server_wait as u128);
+    let mut text = Vec::new();
+    append(&mut text, b"SELECT set_config('synchronous_commit', CASE current_setting('synchronous_commit') \
+        WHEN 'remote_apply' THEN 'remote_apply' ELSE 'on' END, false), set_config('lock_timeout', '");
+    append(&mut text, &wait);
+    append(&mut text, b"', false), set_config('statement_timeout', '");
+    append(&mut text, &wait);
+    append(&mut text, b"', false), set_config('idle_in_transaction_session_timeout', '");
+    append(&mut text, &wait);
+    append(&mut text, b"', false)");
+    text
+}
+
+/// When a job began, and how long all of it may take.
+#[derive(Copy, Clone)]
+struct Deadline {
+    start: Instant,
+    allowed: Duration,
+}
+
+impl Deadline {
+    /// The time that is left, or `None` if it is over or if there is no clock.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn left(self) -> Option<Duration> {
+        let Ok(now) = Instant::try_now() else { return None };
+        time_left(self.allowed, now.saturating_duration_since(self.start))
+    }
+}
+
+impl Store {
+    #[partial]
+    #[never_panics]
+    pub fn new(settings: Settings) -> Store {
+        let counts =
+            Counts { jobs: 0, attempts: 0, logins: 0, round_trips: 0, statements: 0, conflicts: 0, doubts: 0 };
+        Store { settings, connection: None, counts }
+    }
+
+    #[partial]
+    #[never_panics]
+    pub fn counts(&self) -> Counts {
+        self.counts
+    }
+
+    /// Runs a job until it has an answer, or until the time or the attempts are over.
+    ///
+    /// **For a `Dispatch`, send the call only after `Done(Applied(Ok(_)))`.** Every other answer means: send nothing for
+    /// this request id, now or later. After a refusal such as `IsDispatched` never run `Release`: another worker has the
+    /// row, and its call may be on its way.
+    #[partial]
+    #[unconfined]
+    pub fn run(&mut self, job: Job) -> Answer {
+        self.counts.jobs = self.counts.jobs.wrapping_add(1);
+        let Ok(start) = Instant::try_now() else { return Answer::NotDone(Why::NotReached) };
+        let deadline = Deadline { start, allowed: self.settings.patience };
+        let mut doubt = Doubt::Clear;
+        let mut tries = 0u32;
+        while tries < self.settings.attempts {
+            let Some(token) = draw() else { break };
+            let attempt = self.attempt(next_job(job, doubt), token, deadline);
+            tries += 1;
+            self.count(attempt);
+            match react(job, doubt, token, attempt) {
+                Reaction::Finish(answer) => return answer,
+                Reaction::Repeat(next) => doubt = next,
+            }
+            if tries < self.settings.attempts && !pause(tries, token, deadline) {
+                break;
+            }
+        }
+        give_answer(doubt)
+    }
+
+    #[partial]
+    #[never_panics]
+    fn count(&mut self, attempt: Attempt) {
+        self.counts.attempts = self.counts.attempts.wrapping_add(1);
+        match attempt {
+            Attempt::Rejected(Trouble::Conflicted) => self.counts.conflicts = self.counts.conflicts.wrapping_add(1),
+            Attempt::Doubtful => self.counts.doubts = self.counts.doubts.wrapping_add(1),
+            _ => {}
+        }
+    }
+
+    /// One transaction.
+    #[partial]
+    #[unconfined]
+    fn attempt(&mut self, job: Job, token: u128, deadline: Deadline) -> Attempt {
+        let mut next = begin(job);
+        // Whether the last batch had a COMMIT that was done.
+        let mut committed = false;
+        loop {
+            match next {
+                Move::Reply(outcome) => return Attempt::Answered(outcome),
+                Move::Fault => {
+                    self.connection = None;
+                    if committed {
+                        return Attempt::Doubtful;
+                    }
+                    return Attempt::Rejected(Trouble::Refused);
+                }
+                Move::Fly(flight, stage) => match self.fly(&flight, deadline) {
+                    Fate::Went(sets) => {
+                        committed = flight.ending == crate::Ending::Commits;
+                        next = advance(job, stage, token, &sets);
+                    }
+                    Fate::Undone(trouble) => {
+                        self.roll_back(deadline);
+                        return Attempt::Rejected(trouble);
+                    }
+                    Fate::Lost => {
+                        self.connection = None;
+                        return Attempt::CutOff;
+                    }
+                    Fate::Unknown => {
+                        self.connection = None;
+                        return Attempt::Doubtful;
+                    }
+                },
+            }
+        }
+    }
+
+    /// Sends one batch and reads its answer. Without a connection nothing is sent, so nothing is in doubt.
+    #[partial]
+    #[unconfined]
+    fn fly(&mut self, flight: &Flight, deadline: Deadline) -> Fate {
+        let Some(batch) = batch_of(flight) else { return Fate::Undone(Trouble::Refused) };
+        if !self.reach(deadline) {
+            return Fate::Lost;
+        }
+        let Some(left) = deadline.left() else { return Fate::Lost };
+        let Some(connection) = &mut self.connection else { return Fate::Lost };
+        if connection.set_timeout(left).is_err() {
+            return Fate::Lost;
+        }
+        let statements = flight.commands.len();
+        self.counts.round_trips = self.counts.round_trips.wrapping_add(1);
+        self.counts.statements = self.counts.statements.wrapping_add(statements as u64);
+        let answer = connection.extended(&batch);
+        fate(seen_in(answer.events), answer.end, flight.ending, statements)
+    }
+
+    /// Makes a connection if there is none.
+    #[partial]
+    #[unconfined]
+    fn reach(&mut self, deadline: Deadline) -> bool {
+        if let Some(connection) = &self.connection {
+            if !connection.is_closed() {
+                return true;
+            }
+        }
+        self.connection = None;
+        let Some(left) = deadline.left() else { return false };
+        self.counts.logins = self.counts.logins.wrapping_add(1);
+        let settings = &self.settings;
+        let (made, _) = pgclient::login(
+            &settings.address,
+            &settings.user,
+            &settings.database,
+            b"ledgerstore",
+            &settings.password,
+            left,
+        );
+        let Some(made) = made else { return false };
+        let mut connection = made;
+        let answer = connection.query(&session(settings.server_wait));
+        let set = seen_in(answer.events);
+        if answer.end != End::ReadyAgain || set.trouble.is_some() || set.sets.len() != 1 {
+            return false;
+        }
+        self.connection = Some(connection);
+        true
+    }
+
+    /// Ends a transaction that the server refused to go on with. If that fails, the connection goes, and the server ends
+    /// the transaction.
+    #[partial]
+    #[unconfined]
+    fn roll_back(&mut self, deadline: Deadline) {
+        let mut ended = false;
+        if let Some(left) = deadline.left() {
+            if let Some(connection) = &mut self.connection {
+                if connection.set_timeout(left).is_ok() {
+                    let answer = connection.query(b"ROLLBACK");
+                    let seen = seen_in(answer.events);
+                    ended = answer.end == End::ReadyAgain && seen.ready == Some(pgwire::Status::Idle);
+                }
+            }
+        }
+        if !ended {
+            self.connection = None;
+        }
+    }
+}
+
+/// Waits a little before the next attempt, longer each time and never the same for two stores. False if the time is over.
+#[partial]
+#[unconfined]
+fn pause(tries: u32, token: u128, deadline: Deadline) -> bool {
+    let Some(left) = deadline.left() else { return false };
+    let steps = if tries < 6 { tries } else { 6 };
+    let most = 4u64 << steps;
+    let wait = Duration::from_millis(1 + (token % (most as u128)) as u64);
+    if wait >= left {
+        return false;
+    }
+    std::thread::sleep(wait);
+    true
+}

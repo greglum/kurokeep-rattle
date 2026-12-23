@@ -1,0 +1,282 @@
+//! The batches that begin each operation, and the parts of the later ones.
+
+use ledger::{AppLimit, Entry, Event, PrincipalLimit, Total};
+
+use crate::labels::{reason_of, reason_text, spent_of, state_of, state_text};
+use crate::row::{cells, cost_cell, input_cell, output_cell, reason_cell};
+use crate::text::{copied, flag_cell, id_cell, maybe_id_cell, maybe_number_cell, number_cell};
+use crate::{Cell, Command, Ending, Flight, Job, Kind};
+
+#[total]
+pub fn plain(kind: Kind) -> Command
+    ensures { result ≡ specs.plain kind }
+{
+    Command { kind, params: Vec::new() }
+}
+
+#[total]
+fn with_one(kind: Kind, first: Cell) -> Command
+    ensures { result ≡ specs.with_one kind first }
+{
+    let mut params = Vec::new();
+    params.push(first);
+    Command { kind, params }
+}
+
+#[total]
+fn with_two(kind: Kind, first: Cell, second: Cell) -> Command
+    ensures { result ≡ specs.with_two kind first second }
+{
+    let mut params = Vec::new();
+    params.push(first);
+    params.push(second);
+    Command { kind, params }
+}
+
+/// Whether an event adds to a month's total.
+#[total]
+fn is_settling(event: Event) -> bool
+    ensures { result ≡ specs.is_settling event }
+{
+    match event {
+        Event::Settle(_) => return true,
+        Event::OperatorSettle(_) => return true,
+        _ => return false,
+    }
+}
+
+#[total]
+fn is_dispatch(event: Event) -> bool
+    ensures { result ≡ specs.is_dispatch event }
+{
+    match event {
+        Event::Dispatch => return true,
+        _ => return false,
+    }
+}
+
+#[total]
+fn app_limit(app: u128, limit: Option<AppLimit>) -> Command
+    ensures { result ≡ specs.put_app_limit app limit }
+{
+    match limit {
+        Some(limit) => {
+            let mut params = Vec::new();
+            params.push(id_cell(app));
+            params.push(number_cell(limit.tokens as u128));
+            params.push(maybe_number_cell(limit.cost));
+            params.push(number_cell(limit.calls as u128));
+            return Command { kind: Kind::PutAppLimit, params };
+        }
+        None => return with_one(Kind::DropAppLimit, id_cell(app)),
+    }
+}
+
+#[total]
+fn principal_limit(app: u128, principal: u128, limit: Option<PrincipalLimit>) -> Command
+    ensures { result ≡ specs.put_principal_limit app principal limit }
+{
+    match limit {
+        Some(limit) => {
+            let mut params = Vec::new();
+            params.push(id_cell(app));
+            params.push(id_cell(principal));
+            params.push(number_cell(limit.tokens as u128));
+            params.push(maybe_number_cell(limit.cost));
+            return Command { kind: Kind::PutPrincipalLimit, params };
+        }
+        None => return with_two(Kind::DropPrincipalLimit, id_cell(app), id_cell(principal)),
+    }
+}
+
+/// The first batch of an operation: its locks in the order of `rank`, and what can be read with them.
+#[total]
+pub fn opening(job: Job) -> Flight
+    ensures { result ≡ specs.opening job }
+{
+    let mut commands = Vec::new();
+    commands.push(plain(Kind::Begin));
+    match job {
+        Job::Hold(request, _) => {
+            commands.push(with_one(Kind::PassGate, id_cell(request.instance)));
+            commands.push(with_one(Kind::LockInstance, id_cell(request.instance)));
+            commands.push(with_one(Kind::LockApp, id_cell(request.app)));
+            commands.push(with_two(Kind::LockPrincipal, id_cell(request.app), id_cell(request.principal)));
+            commands.push(plain(Kind::LockKeep));
+            commands.push(with_one(Kind::LockApiKey, maybe_id_cell(request.api_key)));
+            let mut limits = with_two(Kind::ReadLimits, id_cell(request.app), id_cell(request.principal));
+            limits.params.push(maybe_id_cell(request.api_key));
+            commands.push(limits);
+        }
+        Job::Apply(request, event) => {
+            if is_dispatch(event) {
+                commands.push(with_one(Kind::ReadInstanceOf, id_cell(request)));
+            } else {
+                commands.push(with_one(Kind::LockEntry, id_cell(request)));
+                if is_settling(event) {
+                    commands.push(with_one(Kind::EnsureTotal, id_cell(request)));
+                    commands.push(with_one(Kind::LockTotal, id_cell(request)));
+                }
+            }
+        }
+        // Without an app the first statement finds no row, and locks nothing.
+        Job::Undo(app, request, _) => {
+            commands.push(with_one(Kind::LockApp, maybe_id_cell(app)));
+            commands.push(with_one(Kind::LockEntry, id_cell(request)));
+        }
+        Job::Look(app, request) => {
+            commands.push(with_one(Kind::LockApp, maybe_id_cell(app)));
+            commands.push(with_one(Kind::LockEntry, id_cell(request)));
+        }
+        Job::Register(instance) => {
+            commands.push(plain(Kind::LockStartup));
+            commands.push(with_one(Kind::RegisterInstance, id_cell(instance)));
+        }
+        Job::Reconcile(instance, _) => {
+            commands.push(with_one(Kind::CloseGate, id_cell(instance)));
+            commands.push(with_one(Kind::RetireInstance, id_cell(instance)));
+            commands.push(with_one(Kind::LockOpenOf, id_cell(instance)));
+        }
+        Job::ReconcileAll(instance, _) => {
+            commands.push(plain(Kind::LockStartup));
+            commands.push(with_one(Kind::ReadKnown, id_cell(instance)));
+            commands.push(plain(Kind::CloseGates));
+            commands.push(plain(Kind::LockAlive));
+            commands.push(plain(Kind::RetireAlive));
+            commands.push(plain(Kind::LockAllOpen));
+        }
+        Job::AskAlive(instance) => commands.push(with_one(Kind::ReadAlive, id_cell(instance))),
+        Job::ReleaseStale(_) => commands.push(plain(Kind::ReadClock)),
+        Job::Forget(_, _) => {
+            commands.push(plain(Kind::LockKeep));
+            commands.push(plain(Kind::TouchRetention));
+        }
+        Job::Announce(past) => {
+            commands.push(plain(Kind::LockKeep));
+            commands.push(with_one(Kind::AnnounceWindow, number_cell(past as u128)));
+        }
+        Job::Adopt(_) => {
+            commands.push(plain(Kind::LockKeep));
+            commands.push(plain(Kind::TouchRetention));
+        }
+        Job::Newest(app, principal, key) => {
+            let mut read = with_two(Kind::ReadNewest, id_cell(app), id_cell(principal));
+            read.params.push(id_cell(key.high));
+            read.params.push(id_cell(key.low));
+            commands.push(read);
+        }
+        Job::Find(request) => commands.push(with_one(Kind::ReadEntry, id_cell(request))),
+        Job::Report(app, month) => {
+            commands.push(with_two(Kind::ReadReport, id_cell(app), number_cell(month as u128)));
+        }
+        Job::LimitApp(app, limit) => {
+            commands.push(with_one(Kind::LockApp, id_cell(app)));
+            commands.push(app_limit(app, limit));
+        }
+        Job::LimitPrincipal(app, principal, limit) => {
+            commands.push(with_one(Kind::LockApp, id_cell(app)));
+            commands.push(with_two(Kind::LockPrincipal, id_cell(app), id_cell(principal)));
+            commands.push(principal_limit(app, principal, limit));
+        }
+        Job::LimitKey(key, limit) => {
+            commands.push(with_one(Kind::LockApiKey, id_cell(key)));
+            match limit {
+                Some(cost) => commands.push(with_two(Kind::PutKeyLimit, id_cell(key), number_cell(cost as u128))),
+                None => commands.push(with_one(Kind::DropKeyLimit, id_cell(key))),
+            }
+        }
+        Job::LimitKeep(limit) => {
+            commands.push(plain(Kind::LockKeep));
+            match limit {
+                Some(cost) => commands.push(with_one(Kind::PutKeepLimit, number_cell(cost as u128))),
+                None => commands.push(plain(Kind::DropKeepLimit)),
+            }
+        }
+    }
+    match job {
+        // If this comes late, after its sender has given up, it only registers an id that nobody uses. A limit must not come
+        // late, over a newer one. So its COMMIT is in a batch of its own: until then the locks are held.
+        Job::Register(_) => return committed(commands),
+        Job::Look(_, _) => return given_up(commands),
+        Job::AskAlive(_) => return given_up(commands),
+        Job::Newest(_, _, _) => return given_up(commands),
+        Job::Find(_) => return given_up(commands),
+        Job::Report(_, _) => return given_up(commands),
+        _ => return Flight { commands, ending: Ending::StaysOpen },
+    }
+}
+
+/// These statements and a COMMIT.
+#[total]
+pub fn committed(commands: Vec<Command>) -> Flight
+    ensures { result ≡ specs.committed commands }
+{
+    let mut commands = commands;
+    commands.push(plain(Kind::Commit));
+    Flight { commands, ending: Ending::Commits }
+}
+
+/// These statements and a ROLLBACK.
+#[total]
+pub fn given_up(commands: Vec<Command>) -> Flight
+    ensures { result ≡ specs.given_up commands }
+{
+    let mut commands = commands;
+    commands.push(plain(Kind::Rollback));
+    Flight { commands, ending: Ending::GivesUp }
+}
+
+/// One statement in an open transaction.
+#[total]
+pub fn going_on(command: Command) -> Flight
+    ensures { result ≡ specs.going_on command }
+{
+    let mut commands = Vec::new();
+    commands.push(command);
+    Flight { commands, ending: Ending::StaysOpen }
+}
+
+// ---- Writes
+
+/// The new row. Its last two values are the number of the transaction and the time that the key names.
+#[total]
+pub fn insert(entry: Entry, issued: u64, token: u128) -> Command
+    ensures { result ≡ specs.insert entry issued token }
+{
+    let mut params = cells(&entry, token);
+    params.push(number_cell(issued as u128));
+    Command { kind: Kind::InsertEntry, params }
+}
+
+/// What an event can change in a row.
+#[total]
+pub fn update(entry: Entry, token: u128) -> Command
+    ensures { result ≡ specs.update entry token }
+{
+    let mut params = with_two(
+        Kind::UpdateEntry,
+        id_cell(entry.request),
+        Some(copied(state_text(state_of(entry.status)))),
+    ).params;
+    params.push(reason_cell(reason_of(entry.status)));
+    params.push(input_cell(spent_of(entry.status)));
+    params.push(output_cell(spent_of(entry.status)));
+    params.push(cost_cell(spent_of(entry.status)));
+    params.push(flag_cell(entry.dispatched));
+    params.push(number_cell(entry.held.tokens as u128));
+    params.push(maybe_number_cell(entry.held.cost));
+    params.push(id_cell(token));
+    Command { kind: Kind::UpdateEntry, params }
+}
+
+#[total]
+pub fn update_total(total: Total) -> Command
+    ensures { result ≡ specs.update_total total }
+{
+    let mut params = Vec::new();
+    params.push(id_cell(total.app));
+    params.push(number_cell(total.month as u128));
+    params.push(number_cell(total.tokens as u128));
+    params.push(number_cell(total.cost as u128));
+    Command { kind: Kind::UpdateTotal, params }
+}

@@ -1,0 +1,127 @@
+-- What the store writes to many rows at once is what the model does to each of them.
+
+from Rattle.ledger.specs.Operations use drop_stale, is_stale, secured, suspend
+from Rattle.ledger.specs.Operations use suspended as status_suspended
+from Rattle.ledger.specs.Pricing use most, or
+from Rattle.ledger.specs.Rows use in_phase, some_cost
+from Rattle.ledger.specs.Steps use cover, fenced_step, greater_cost, priced_like
+from Rattle.ledger.types use
+    Amount, Dispatched, Entry, InFlight, MarkUnresolved, OperatorReleased, Reason, Release, Released, Reserved,
+    Settled, Status, StepError, Unresolved
+from Rattle.ledgerstore.specs.Many use if_done, marked, stale, stale_after, suspended, suspended_after
+from Rattle.ledgerstore.types use Stored
+from RattleGenerated.Prelude use
+    Bool, List, None, Ok, Option, Result, Some, [], cond, false, leb, ltb, max, refl, true, ℕ, ◌&&◌, ◌++◌, ◌+◌,
+    ◌∷◌, ◌≡◌
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- A row that is open, and whose hold is not over the greatest amount. The tables allow no other amount.
+abbrev pub is_open : Entry → Bool
+is_open entry =
+  in_phase InFlight entry.status && (leb entry.held.tokens most && leb (or entry.held.cost 0) most)
+
+abbrev pub all_open : List Stored → Bool
+all_open [] = true
+all_open (row ∷ rest) = is_open row.entry && all_open rest
+
+both : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both true true _ = (refl, refl)
+both true false h = (refl, h)
+both false true h = (h, refl)
+both false false h = (h, h)
+
+max_again : (n m : ℕ) → max (max n m) n ≡ max n m
+max_again n m = omega
+
+max_same : (n : ℕ) → max n n ≡ n
+max_same n = omega
+
+cost_again : (held bound : Option ℕ)
+    → greater_cost (greater_cost held bound) (cond (some_cost held) held None) ≡ greater_cost held bound
+cost_again None None = refl
+cost_again None (Some _) = refl
+cost_again (Some h) None = ap Some (max_same h)
+cost_again (Some h) (Some b) = ap Some (max_again h b)
+
+-- To cover the held amount once more changes nothing.
+cover_again : (held bound : Amount) → cover (cover held bound) (priced_like held held) ≡ cover held bound
+cover_again held bound = grind (max_again, cost_again)
+
+-- One open row: `MarkUnresolved` with the amount that it holds already is `suspend`.
+pub marked_is_suspend : (reason : Reason) (row : Stored) → is_open row.entry ≡ true
+    → marked reason row ≡ Ok (suspend reason row.entry)
+marked_is_suspend reason row fine =
+    go row.entry.status refl
+  where
+    parts : (in_phase InFlight row.entry.status ≡ true)
+          × ((leb row.entry.held.tokens most && leb (or row.entry.held.cost 0) most) ≡ true)
+    parts = both (in_phase InFlight row.entry.status)
+      (leb row.entry.held.tokens most && leb (or row.entry.held.cost 0) most) fine
+    go : (status : Status) → row.entry.status ≡ status → marked reason row ≡ Ok (suspend reason row.entry)
+    go Reserved is = grind only (is, parts.1, cover_again row.entry.held row.entry.bound)
+    go Dispatched is = grind only (is, parts.1, cover_again row.entry.held row.entry.bound)
+    go (Unresolved _) is = absurd (grind only (is, parts.0))
+    go (Settled _) is = absurd (grind only (is, parts.0))
+    go Released is = absurd (grind only (is, parts.0))
+    go OperatorReleased is = absurd (grind only (is, parts.0))
+
+abbrev pub each : (Entry → Entry) → List Stored → List Entry
+each _ [] = []
+each f (row ∷ rest) = f row.entry ∷ each f rest
+
+suspended_onto : (reason : Reason) (done : List Entry) (rows : List Stored) → all_open rows ≡ true
+    → suspended_after reason (Some done) rows ≡ Some (done ++ each (suspend reason) rows)
+suspended_onto reason done [] _ = ap Some (sym (append-nil done))
+suspended_onto reason done (row ∷ rest) fine =
+    grind only
+      ( marked_is_suspend reason row (both (is_open row.entry) (all_open rest) fine).0
+      , suspended_onto reason (done ++ [ suspend reason row.entry ]) rest
+          (both (is_open row.entry) (all_open rest) fine).1
+      , append_assoc done [ suspend reason row.entry ] (each (suspend reason) rest) )
+
+-- What `reconcile` and `reconcile_all` write to the open rows that they locked.
+pub suspended_is_suspend : (reason : Reason) (rows : List Stored) → all_open rows ≡ true
+    → suspended reason rows ≡ Some (each (suspend reason) rows)
+suspended_is_suspend reason rows fine = suspended_onto reason [] rows fine
+
+-- The rows that are stale, as the model leaves them.
+abbrev pub dropped : (now age : ℕ) → List Stored → List Entry
+dropped _ _ [] = []
+dropped now age (row ∷ rest) =
+  cond (is_stale now age row.entry) (drop_stale now age row.entry ∷ dropped now age rest) (dropped now age rest)
+
+one_stale : (now age : ℕ) (row : Stored) → is_stale now age row.entry ≡ true
+    → fenced_step row.entry true Release ≡ Ok (drop_stale now age row.entry)
+one_stale now age row old = go row.entry.status refl
+  where
+    go : (status : Status) → row.entry.status ≡ status
+        → fenced_step row.entry true Release ≡ Ok (drop_stale now age row.entry)
+    go Reserved is = grind only (is, old)
+    go Dispatched is = absurd (grind only (is, old))
+    go (Unresolved _) is = absurd (grind only (is, old))
+    go (Settled _) is = absurd (grind only (is, old))
+    go Released is = absurd (grind only (is, old))
+    go OperatorReleased is = absurd (grind only (is, old))
+
+stale_onto : (now age : ℕ) (done : List Entry) (rows : List Stored)
+    → stale_after now age done rows ≡ done ++ dropped now age rows
+stale_onto now age done [] = sym (append-nil done)
+stale_onto now age done (row ∷ rest) =
+    go (is_stale now age row.entry) refl
+      (stale_onto now age (done ++ [ drop_stale now age row.entry ]) rest) (stale_onto now age done rest)
+  where
+    go : (old : Bool) → is_stale now age row.entry ≡ old
+        → stale_after now age (done ++ [ drop_stale now age row.entry ]) rest
+            ≡ (done ++ [ drop_stale now age row.entry ]) ++ dropped now age rest
+        → stale_after now age done rest ≡ done ++ dropped now age rest
+        → stale_after now age done (row ∷ rest) ≡ done ++ dropped now age (row ∷ rest)
+    go true old with_it _ =
+        grind only
+          ( old, one_stale now age row old, with_it
+          , append_assoc done [ drop_stale now age row.entry ] (dropped now age rest) )
+    go false young _ without_it = grind only (young, without_it)
+
+-- What `release_stale` writes to the rows that it locked.
+pub stale_is_dropped : (now age : ℕ) (rows : List Stored) → stale now age rows ≡ dropped now age rows
+stale_is_dropped now age rows = stale_onto now age [] rows

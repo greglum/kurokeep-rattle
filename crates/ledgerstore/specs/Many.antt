@@ -1,0 +1,99 @@
+-- Statements that change many rows at once, and the limits that may be written.
+
+from Rattle.ledger.specs use fenced_step, is_stale, most
+from Rattle.ledger.types use Entry, MarkUnresolved, Reason, Release, StepError
+from Rattle.ledgerstore.specs.Labels use reason_text
+from Rattle.ledgerstore.specs.Text use Cell, id_cell, maybe_number_cell, number_cell
+from Rattle.ledgerstore.types use
+    Announce, Command, ForgetEntries, Job, LimitApp, LimitKeep, LimitKey, LimitPrincipal, ReleaseEntries, Stored,
+    SuspendEntries
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, false, leb, length, ltb, true, ℕ, ◌&&◌, ◌++◌, ◌∷◌
+from text.TextBytes use bytes
+
+-- ---- Arrays: `{a,b,NULL}`
+
+abbrev pub item_text : Cell → List ℕ
+item_text None = bytes "NULL"
+item_text (Some text) = text
+
+abbrev pub put_item : List ℕ → Cell → List ℕ
+put_item array item = cond (ltb 1 (length array)) (array ++ [ 44 ]) array ++ item_text item
+
+abbrev pub put_all : (Entry → Cell) → List ℕ → List Entry → List ℕ
+put_all _ array [] = array
+put_all cell array (entry ∷ rest) = put_all cell (put_item array (cell entry)) rest
+
+abbrev pub array_of : (Entry → Cell) → List Entry → Cell
+array_of cell entries = Some (put_all cell [ 123 ] entries ++ [ 125 ])
+
+abbrev pub request_of : Entry → Cell
+request_of entry = id_cell entry.request
+
+abbrev pub tokens_of : Entry → Cell
+tokens_of entry = number_cell entry.held.tokens
+
+abbrev pub cost_of : Entry → Cell
+cost_of entry = maybe_number_cell entry.held.cost
+
+-- ---- Rows that nobody follows any more
+
+-- What `MarkUnresolved` does to a row with the amount that it holds already.
+abbrev pub marked : Reason → Stored → Result Entry StepError
+marked reason row = fenced_step row.entry false (MarkUnresolved reason row.entry.held)
+
+abbrev pub onto : List Entry → Result Entry StepError → Option (List Entry)
+onto _ (Err _) = None
+onto done (Ok next) = Some (done ++ [ next ])
+
+abbrev pub suspended_after : Reason → Option (List Entry) → List Stored → Option (List Entry)
+suspended_after _ done [] = done
+suspended_after _ None (_ ∷ _) = None
+suspended_after reason (Some done) (row ∷ rest) = suspended_after reason (onto done (marked reason row)) rest
+
+abbrev pub suspended : Reason → List Stored → Option (List Entry)
+suspended reason rows = suspended_after reason (Some []) rows
+
+abbrev pub suspend_rows : List Entry → Reason → (token : ℕ) → Command
+suspend_rows entries reason token = record {
+  kind = SuspendEntries;
+  params =
+    [ array_of request_of entries, array_of tokens_of entries, array_of cost_of entries
+    , Some (reason_text reason), id_cell token ]
+}
+
+abbrev pub if_done : List Entry → Result Entry StepError → List Entry
+if_done done (Err _) = done
+if_done done (Ok next) = done ++ [ next ]
+
+abbrev pub stale_after : (now age : ℕ) → List Entry → List Stored → List Entry
+stale_after _ _ done [] = done
+stale_after now age done (row ∷ rest) =
+  stale_after now age
+    (cond (is_stale now age row.entry) (if_done done (fenced_step row.entry true Release)) done) rest
+
+abbrev pub stale : (now age : ℕ) → List Stored → List Entry
+stale now age rows = stale_after now age [] rows
+
+abbrev pub release_them : List Entry → (token : ℕ) → Command
+release_them entries token = record { kind = ReleaseEntries; params = [ array_of request_of entries, id_cell token ] }
+
+abbrev pub forget_them : (month deadline past most : ℕ) → Command
+forget_them month deadline past many = record {
+  kind = ForgetEntries;
+  params = [ number_cell month, number_cell deadline, number_cell past, number_cell many ]
+}
+
+-- ---- Limits
+
+abbrev pub cost_fits : Option ℕ → Bool
+cost_fits None = true
+cost_fits (Some cost) = leb cost most
+
+abbrev pub may_run : Job → Bool
+may_run (LimitApp _ (Some limit)) = leb limit.tokens most && (cost_fits limit.cost && leb 1 limit.calls)
+may_run (LimitPrincipal _ _ (Some limit)) = leb limit.tokens most && cost_fits limit.cost
+may_run (LimitKey _ cost) = cost_fits cost
+may_run (LimitKeep cost) = cost_fits cost
+may_run (Announce past) = leb past most
+may_run _ = true

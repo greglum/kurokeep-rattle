@@ -1,0 +1,242 @@
+//! The text of each statement. Values never go into a text, only `$1` and so on.
+//!
+//! Numbers and ids are read as text: a number in decimal, an id as 32 lowercase hexadecimal digits, and a digest as two
+//! ids. The columns of a row have the order of `cells`.
+//!
+//! In the extended protocol the server takes the snapshot of a statement when it gets the Bind. So a statement that reads
+//! what a lock protects has to be bound after the statement with the lock was executed. `Store` sends Parse, Bind and
+//! Execute of one statement before the next one.
+
+/// `READ COMMITTED` whatever the default of the database is: a statement after a lock sees what the last holder wrote.
+pub const BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE";
+pub const COMMIT: &str = "COMMIT";
+pub const ROLLBACK: &str = "ROLLBACK";
+
+// ---- Locks. The first number of an advisory lock is its kind.
+
+pub const LOCK_STARTUP: &str = "SELECT pg_advisory_xact_lock(1801546337, 0)";
+pub const LOCK_KEEP: &str = "SELECT pg_advisory_xact_lock(1801546338, 0)";
+/// No API key, no lock.
+pub const LOCK_API_KEY: &str =
+    "SELECT pg_advisory_xact_lock(1801546339, hashtext($1::uuid::text)) WHERE $1::uuid IS NOT NULL";
+/// The gate of an instance, before the lock of its row. A row lock is not fair: a new `FOR SHARE` goes past a waiting
+/// `FOR UPDATE` as long as another one has the row, so the holds of a busy instance would keep `reconcile` out for as
+/// long as they come. Advisory locks have a queue: whoever comes after `reconcile` waits for it.
+pub const PASS_GATE: &str = "SELECT pg_advisory_xact_lock_shared(1801546340, hashtext($1::uuid::text))";
+pub const CLOSE_GATE: &str = "SELECT pg_advisory_xact_lock(1801546340, hashtext($1::uuid::text))";
+/// The start-up lock is held, so no other transaction takes more than one of them, and no instance becomes alive.
+pub const CLOSE_GATES: &str = "SELECT pg_advisory_xact_lock(1801546340, hashtext(id::text)) \
+     FROM (SELECT id FROM ledger.instances WHERE alive ORDER BY id OFFSET 0) alive";
+pub const LOCK_INSTANCE: &str = "SELECT alive FROM ledger.instances WHERE id = $1::uuid FOR SHARE";
+pub const LOCK_APP: &str = "SELECT 1 FROM ledger.app_limits WHERE app_id = $1::uuid FOR UPDATE";
+pub const LOCK_PRINCIPAL: &str =
+    "SELECT 1 FROM ledger.principal_limits WHERE app_id = $1::uuid AND principal_id = $2::uuid FOR UPDATE";
+
+macro_rules! columns {
+    () => {
+        "encode(uuid_send(request_id), 'hex') AS c0, encode(uuid_send(app_id), 'hex') AS c1, \
+         encode(uuid_send(principal_id), 'hex') AS c2, encode(uuid_send(api_key_id), 'hex') AS c3, \
+         left(key_hash, 32) AS c4, right(key_hash, 32) AS c5, \
+         left(request_hash, 32) AS c6, right(request_hash, 32) AS c7, \
+         month AS c8, held_at AS c9, expires_at AS c10, \
+         held_tokens AS c11, held_cost_micros AS c12, bound_tokens AS c13, bound_cost_micros AS c14, \
+         state AS c15, unresolved_reason AS c16, input_tokens AS c17, output_tokens AS c18, cost_micros AS c19, \
+         dispatched AS c20, encode(uuid_send(instance_id), 'hex') AS c21, \
+         encode(uuid_send(written_by), 'hex') AS c22"
+    };
+}
+
+macro_rules! open {
+    () => {
+        "state IN ('reserved', 'dispatched')"
+    };
+}
+
+macro_rules! held {
+    () => {
+        "state IN ('reserved', 'dispatched', 'unresolved')"
+    };
+}
+
+/// The time: that of the database, and never before the last one that a deletion or a change of the window has read.
+macro_rules! clock {
+    () => {
+        "GREATEST(ledger.clock(), COALESCE((SELECT clock_high FROM ledger.retention), 0))"
+    };
+}
+
+/// What `Retention` has.
+macro_rules! retention {
+    () => {
+        " RETURNING clock_high, current_past, longest_past, announced_at"
+    };
+}
+
+/// One row, or none. If it had to wait, this gives the row as the last writer left it.
+pub const LOCK_ENTRY: &str =
+    concat!("SELECT ", columns!(), " FROM ledger.entries WHERE request_id = $1::uuid FOR UPDATE");
+/// The open rows of an instance, by request id from low to high. One that is not open any more is left out.
+pub const LOCK_OPEN_OF: &str = concat!(
+    "SELECT ", columns!(), " FROM ledger.entries WHERE instance_id = $1::uuid AND ", open!(),
+    " ORDER BY request_id FOR UPDATE"
+);
+pub const LOCK_ALL_OPEN: &str =
+    concat!("SELECT ", columns!(), " FROM ledger.entries WHERE ", open!(), " ORDER BY request_id FOR UPDATE");
+pub const LOCK_STALE: &str = concat!(
+    "SELECT ", columns!(), " FROM ledger.entries \
+     WHERE state = 'reserved' AND held_at::numeric + $2::numeric < $1::numeric ORDER BY request_id FOR UPDATE"
+);
+/// The total that the request $1 counts for. The app and the month of a row never change, so this needs no answer first.
+pub const LOCK_TOTAL: &str = "SELECT tokens, cost_micros FROM ledger.totals \
+     WHERE (app_id, month) = (SELECT app_id, month FROM ledger.entries WHERE request_id = $1::uuid) FOR UPDATE";
+
+// ---- Reads
+
+pub const READ_CLOCK: &str = concat!("SELECT ", clock!());
+/// The instance of a row never changes, so this needs no lock.
+pub const READ_INSTANCE_OF: &str =
+    "SELECT encode(uuid_send(instance_id), 'hex') FROM ledger.entries WHERE request_id = $1::uuid";
+pub const READ_KNOWN: &str = "SELECT 1 FROM ledger.instances WHERE id = $1::uuid";
+pub const READ_ALIVE: &str = "SELECT alive FROM ledger.instances WHERE id = $1::uuid";
+/// The time, the limits of the app $1, of its principal $2, of the API key $3 and of the keep, and the longest window that
+/// a hold may use.
+pub const READ_LIMITS: &str = concat!(
+    "SELECT ", clock!(), ", a.token_limit, a.cost_limit_micros, a.max_concurrent, \
+     p.token_limit, p.cost_limit_micros, k.cost_limit_micros, g.cost_limit_micros, \
+     COALESCE((SELECT current_past FROM ledger.retention), 0) \
+     FROM (SELECT 1) one \
+     LEFT JOIN ledger.app_limits a ON a.app_id = $1::uuid \
+     LEFT JOIN ledger.principal_limits p ON p.app_id = $1::uuid AND p.principal_id = $2::uuid \
+     LEFT JOIN ledger.api_key_limits k ON k.api_key_id = $3::uuid \
+     LEFT JOIN ledger.keep_limit g ON true"
+);
+/// For the request $1 of the app $2, the principal $3, the API key $4 and the idempotency key $5 with $6, in the month
+/// $7: whether the request id has a row, all that counts against a limit, and the newest row under the key. The sums are
+/// `numeric`, so they can't overflow.
+pub const READ_BOOKS: &str = concat!(
+    "SELECT EXISTS (SELECT 1 FROM ledger.entries WHERE request_id = $1::uuid), \
+     COALESCE(t.tokens, 0)::numeric + h.tokens, COALESCE(t.cost_micros, 0)::numeric + h.cost, h.calls, \
+     p.tokens, p.cost, k.cost, g.settled + g.held, n.* \
+     FROM (SELECT COALESCE(SUM(held_tokens), 0) AS tokens, COALESCE(SUM(held_cost_micros), 0) AS cost, \
+                  COUNT(*) FILTER (WHERE ", open!(), ") AS calls \
+             FROM ledger.entries WHERE app_id = $2::uuid AND ", held!(), ") h \
+     CROSS JOIN (SELECT \
+             COALESCE(SUM(CASE WHEN state = 'settled' THEN input_tokens::numeric + output_tokens \
+                               ELSE held_tokens END), 0) AS tokens, \
+             COALESCE(SUM(CASE WHEN state = 'settled' THEN cost_micros ELSE held_cost_micros END), 0) AS cost \
+             FROM ledger.entries WHERE app_id = $2::uuid AND principal_id = $3::uuid \
+              AND (", held!(), " OR (state = 'settled' AND month = $7::bigint))) p \
+     CROSS JOIN (SELECT \
+             COALESCE(SUM(CASE WHEN state = 'settled' THEN cost_micros ELSE held_cost_micros END), 0) AS cost \
+             FROM ledger.entries WHERE api_key_id = $4::uuid \
+              AND (", held!(), " OR (state = 'settled' AND month = $7::bigint))) k \
+     CROSS JOIN (SELECT \
+             (SELECT COALESCE(SUM(cost_micros), 0) FROM ledger.totals WHERE month = $7::bigint) AS settled, \
+             (SELECT COALESCE(SUM(held_cost_micros), 0) FROM ledger.entries WHERE ", held!(), ") AS held) g \
+     LEFT JOIN ledger.totals t ON t.app_id = $2::uuid AND t.month = $7::bigint \
+     LEFT JOIN LATERAL (SELECT ", columns!(), " FROM ledger.entries \
+             WHERE app_id = $2::uuid AND principal_id = $3::uuid AND key_hash = $5::text || $6::text \
+             ORDER BY seq DESC LIMIT 1) n ON true"
+);
+pub const READ_ENTRY: &str = concat!("SELECT ", columns!(), " FROM ledger.entries WHERE request_id = $1::uuid");
+pub const READ_NEWEST: &str = concat!(
+    "SELECT ", columns!(), " FROM ledger.entries \
+     WHERE app_id = $1::uuid AND principal_id = $2::uuid AND key_hash = $3::text || $4::text \
+     ORDER BY seq DESC LIMIT 1"
+);
+/// What the app $1 settled in the month $2, and all that it holds now.
+pub const READ_REPORT: &str = concat!(
+    "SELECT COALESCE(t.tokens, 0), COALESCE(t.cost_micros, 0), h.open, h.unresolved, h.calls, h.cost \
+     FROM (SELECT COALESCE(SUM(held_tokens) FILTER (WHERE ", open!(), "), 0) AS open, \
+                  COALESCE(SUM(held_tokens) FILTER (WHERE state = 'unresolved'), 0) AS unresolved, \
+                  COUNT(*) FILTER (WHERE state = 'unresolved') AS calls, \
+                  COALESCE(SUM(held_cost_micros), 0) AS cost \
+             FROM ledger.entries WHERE app_id = $1::uuid AND ", held!(), ") h \
+     LEFT JOIN ledger.totals t ON t.app_id = $1::uuid AND t.month = $2::bigint"
+);
+
+// ---- Writes. `RETURNING 1` gives one row for each that was written.
+
+/// Nothing is written if the request id has a row. If the key has another row that is not released, this fails.
+pub const INSERT_ENTRY: &str = "INSERT INTO ledger.entries \
+     (request_id, app_id, principal_id, api_key_id, key_hash, request_hash, month, held_at, expires_at, \
+      held_tokens, held_cost_micros, bound_tokens, bound_cost_micros, state, unresolved_reason, \
+      input_tokens, output_tokens, cost_micros, dispatched, instance_id, written_by, issued) \
+     VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5::text || $6::text, $7::text || $8::text, $9::bigint, \
+      $10::bigint, $11::numeric, $12::bigint, $13::bigint, $14::bigint, $15::bigint, $16::text, $17::text, \
+      $18::bigint, $19::bigint, $20::bigint, $21::boolean, $22::uuid, $23::uuid, $24::numeric) \
+     ON CONFLICT (request_id) DO NOTHING RETURNING 1";
+pub const UPDATE_ENTRY: &str = "UPDATE ledger.entries SET state = $2::text, unresolved_reason = $3::text, \
+     input_tokens = $4::bigint, output_tokens = $5::bigint, cost_micros = $6::bigint, dispatched = $7::boolean, \
+     held_tokens = $8::bigint, held_cost_micros = $9::bigint, written_by = $10::uuid, changed_at = clock_timestamp() \
+     WHERE request_id = $1::uuid RETURNING 1";
+/// Many rows at once, each with what it holds from now on. All get the reason $4.
+pub const SUSPEND_ENTRIES: &str = "UPDATE ledger.entries e SET state = 'unresolved', unresolved_reason = $4::text, \
+     held_tokens = u.tokens, held_cost_micros = u.cost, written_by = $5::uuid, changed_at = clock_timestamp() \
+     FROM unnest($1::uuid[], $2::bigint[], $3::bigint[]) AS u (id, tokens, cost) WHERE e.request_id = u.id";
+pub const RELEASE_ENTRIES: &str = "UPDATE ledger.entries SET state = 'released_no_charge', written_by = $2::uuid, \
+     changed_at = clock_timestamp() WHERE request_id = ANY ($1::uuid[])";
+/// The first settlement of a month has no total to lock, so it makes one of 0. If the settlement is refused, that is
+/// rolled back.
+pub const ENSURE_TOTAL: &str = "INSERT INTO ledger.totals (app_id, month, tokens, cost_micros) \
+     SELECT app_id, month, 0, 0 FROM ledger.entries WHERE request_id = $1::uuid \
+     ON CONFLICT (app_id, month) DO NOTHING";
+pub const UPDATE_TOTAL: &str = "UPDATE ledger.totals SET tokens = $3::bigint, cost_micros = $4::bigint \
+     WHERE app_id = $1::uuid AND month = $2::bigint RETURNING 1";
+
+/// Nothing is written if the id was used before.
+pub const REGISTER_INSTANCE: &str =
+    "INSERT INTO ledger.instances (id, alive) VALUES ($1::uuid, true) ON CONFLICT (id) DO NOTHING RETURNING 1";
+/// This fails if the id was used before, and then nothing of its transaction happened.
+pub const START_INSTANCE: &str = "INSERT INTO ledger.instances (id, alive) VALUES ($1::uuid, true) RETURNING 1";
+/// This locks the row too, and makes one if there is none.
+pub const RETIRE_INSTANCE: &str = "INSERT INTO ledger.instances (id, alive) VALUES ($1::uuid, false) \
+     ON CONFLICT (id) DO UPDATE SET alive = false";
+pub const LOCK_ALIVE: &str = "SELECT 1 FROM ledger.instances WHERE alive ORDER BY id FOR UPDATE";
+pub const RETIRE_ALIVE: &str = "UPDATE ledger.instances SET alive = false WHERE alive";
+
+/// Reads the clock. From now on no time is before this one.
+pub const TOUCH_RETENTION: &str =
+    concat!("UPDATE ledger.retention SET clock_high = GREATEST(clock_high, ledger.clock())", retention!());
+/// The first window counts at once: nothing was deleted yet. A later one only says how long to keep rows, and only a longer
+/// one starts the wait again.
+pub const ANNOUNCE_WINDOW: &str = concat!(
+    "INSERT INTO ledger.retention AS r (current_past, longest_past, announced_at, clock_high) \
+     VALUES ($1::bigint, $1::bigint, 0, ledger.clock()) ON CONFLICT (only_row) DO UPDATE \
+     SET longest_past = GREATEST(r.longest_past, EXCLUDED.longest_past), \
+         announced_at = CASE WHEN EXCLUDED.longest_past > r.longest_past \
+                             THEN GREATEST(r.clock_high, EXCLUDED.clock_high) ELSE r.announced_at END, \
+         clock_high = GREATEST(r.clock_high, EXCLUDED.clock_high)", retention!()
+);
+pub const ADOPT_WINDOW: &str = "UPDATE ledger.retention SET current_past = longest_past";
+/// Deletes final rows of months before $1, if their key was over before $2, by its own time and with a window of $3
+/// seconds. A row stays as long as another one under its key has to. Oldest first, and at most $4 rows.
+pub const FORGET_ENTRIES: &str = "DELETE FROM ledger.entries WHERE request_id IN ( \
+     SELECT o.request_id FROM ledger.entries o \
+      WHERE o.state IN ('settled', 'released_no_charge', 'operator_released') \
+        AND o.expires_at < $2::numeric AND o.month < $1::bigint AND o.issued + $3::numeric < $2::numeric \
+        AND NOT EXISTS (SELECT 1 FROM ledger.entries r \
+             WHERE r.app_id = o.app_id AND r.principal_id = o.principal_id AND r.key_hash = o.key_hash \
+               AND NOT (r.state IN ('settled', 'released_no_charge', 'operator_released') \
+                        AND r.expires_at < $2::numeric AND r.month < $1::bigint \
+                        AND r.issued + $3::numeric < $2::numeric)) \
+      ORDER BY o.seq LIMIT $4::bigint) RETURNING 1";
+
+pub const PUT_APP_LIMIT: &str = "INSERT INTO ledger.app_limits (app_id, token_limit, cost_limit_micros, max_concurrent) \
+     VALUES ($1::uuid, $2::bigint, $3::bigint, $4::bigint) ON CONFLICT (app_id) DO UPDATE \
+     SET token_limit = EXCLUDED.token_limit, cost_limit_micros = EXCLUDED.cost_limit_micros, \
+         max_concurrent = EXCLUDED.max_concurrent, updated_at = now()";
+pub const DROP_APP_LIMIT: &str = "DELETE FROM ledger.app_limits WHERE app_id = $1::uuid";
+pub const PUT_PRINCIPAL_LIMIT: &str =
+    "INSERT INTO ledger.principal_limits (app_id, principal_id, token_limit, cost_limit_micros) \
+     VALUES ($1::uuid, $2::uuid, $3::bigint, $4::bigint) ON CONFLICT (app_id, principal_id) DO UPDATE \
+     SET token_limit = EXCLUDED.token_limit, cost_limit_micros = EXCLUDED.cost_limit_micros, updated_at = now()";
+pub const DROP_PRINCIPAL_LIMIT: &str =
+    "DELETE FROM ledger.principal_limits WHERE app_id = $1::uuid AND principal_id = $2::uuid";
+pub const PUT_KEY_LIMIT: &str = "INSERT INTO ledger.api_key_limits (api_key_id, cost_limit_micros) \
+     VALUES ($1::uuid, $2::bigint) ON CONFLICT (api_key_id) DO UPDATE \
+     SET cost_limit_micros = EXCLUDED.cost_limit_micros, updated_at = now()";
+pub const DROP_KEY_LIMIT: &str = "DELETE FROM ledger.api_key_limits WHERE api_key_id = $1::uuid";
+pub const PUT_KEEP_LIMIT: &str = "INSERT INTO ledger.keep_limit (cost_limit_micros) VALUES ($1::bigint) \
+     ON CONFLICT (only_row) DO UPDATE SET cost_limit_micros = EXCLUDED.cost_limit_micros, updated_at = now()";
+pub const DROP_KEEP_LIMIT: &str = "DELETE FROM ledger.keep_limit";

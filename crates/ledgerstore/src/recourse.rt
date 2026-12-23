@@ -1,0 +1,130 @@
+//! What to do after a transaction that did not simply go well.
+//!
+//! The one hard case is a COMMIT whose result is unknown. Every transaction writes its own random number, its token,
+//! into the rows that it changes. So a later look at the row says whether that commit arrived.
+
+use ledger::{Admitted, Event};
+
+use crate::{Answer, Attempt, Doubt, Job, Outcome, Reaction, Stored, Trouble, Why};
+
+/// The job that settles a doubt, or the job itself if there is none, or if it can simply run twice.
+///
+/// - A hold in doubt is looked up. That waits for the first transaction, which has the lock of the app.
+/// - A `Dispatch` in doubt is taken back. Nothing was sent, and nothing will be.
+/// - Any other event in doubt is looked up. That waits for the lock of the row.
+#[total]
+pub fn next_job(job: Job, doubt: Doubt) -> Job
+    ensures { result ≡ specs.next_job job doubt }
+{
+    match doubt {
+        Doubt::Clear => return job,
+        Doubt::About(tried) => match job {
+            Job::Hold(request, _) => return Job::Look(Some(request.app), request.request),
+            Job::Apply(request, Event::Dispatch) => return Job::Undo(None, request, tried),
+            Job::Apply(request, _) => return Job::Look(None, request),
+            _ => return job,
+        },
+    }
+}
+
+/// Whether the row that was found is as the transaction in doubt wrote it.
+#[total]
+fn arrived(found: Option<Stored>, tried: u128) -> bool
+    ensures { result ≡ specs.arrived found tried }
+{
+    match found {
+        Some(stored) => return stored.written_by == tried,
+        None => return false,
+    }
+}
+
+/// What follows from the answer to `next_job` while there is a doubt.
+#[total]
+fn resolve(job: Job, tried: u128, outcome: Outcome) -> Reaction
+    ensures { result ≡ specs.resolve job tried outcome }
+{
+    match job {
+        Job::Hold(_, _) => match outcome {
+            Outcome::Found(Some(stored)) => {
+                if arrived(Some(stored), tried) {
+                    return Reaction::Finish(Answer::Done(Outcome::Held(Ok(Admitted::Fresh(stored.entry)))));
+                }
+                return Reaction::Repeat(Doubt::Clear);
+            }
+            _ => return Reaction::Repeat(Doubt::Clear),
+        },
+        Job::Apply(_, Event::Dispatch) => match outcome {
+            Outcome::Applied(answer) => return Reaction::Finish(Answer::Withdrawn(answer)),
+            _ => return Reaction::Repeat(Doubt::About(tried)),
+        },
+        Job::Apply(_, _) => match outcome {
+            Outcome::Found(Some(stored)) => {
+                if arrived(Some(stored), tried) {
+                    return Reaction::Finish(Answer::Done(Outcome::Applied(Ok(stored.entry))));
+                }
+                return Reaction::Repeat(Doubt::Clear);
+            }
+            _ => return Reaction::Repeat(Doubt::Clear),
+        },
+        _ => return Reaction::Finish(Answer::Done(outcome)),
+    }
+}
+
+/// A COMMIT is unknown, and there was no doubt before. An instance whose start is in doubt is never used.
+#[total]
+fn doubted(job: Job, token: u128) -> Reaction
+    ensures { result ≡ specs.doubted job token }
+{
+    match job {
+        Job::Register(_) => return Reaction::Finish(Answer::TakeNewId),
+        Job::ReconcileAll(_, _) => return Reaction::Finish(Answer::TakeNewId),
+        _ => return Reaction::Repeat(Doubt::About(token)),
+    }
+}
+
+/// The server refused a statement, so nothing was written.
+#[total]
+fn refused(job: Job, trouble: Trouble) -> Reaction
+    ensures { result ≡ specs.refusal_of job trouble }
+{
+    match trouble {
+        Trouble::Conflicted => return Reaction::Repeat(Doubt::Clear),
+        Trouble::TookTooLong => return Reaction::Finish(Answer::NotDone(Why::TooSlow)),
+        Trouble::Refused => return Reaction::Finish(Answer::NotDone(Why::ServerRefused)),
+        Trouble::Clashed => match job {
+            // Another start has used the id between the look at it and the insert.
+            Job::ReconcileAll(_, _) => return Reaction::Finish(Answer::Done(Outcome::Started(false))),
+            _ => return Reaction::Finish(Answer::NotDone(Why::ServerRefused)),
+        },
+    }
+}
+
+/// What to do after one attempt at `next_job(job, doubt)`. `token` is the number of that attempt.
+#[total]
+pub fn react(job: Job, doubt: Doubt, token: u128, attempt: Attempt) -> Reaction
+    ensures { result ≡ specs.react job doubt token attempt }
+{
+    match doubt {
+        Doubt::Clear => match attempt {
+            Attempt::Answered(outcome) => return Reaction::Finish(Answer::Done(outcome)),
+            Attempt::Rejected(trouble) => return refused(job, trouble),
+            Attempt::CutOff => return Reaction::Repeat(Doubt::Clear),
+            Attempt::Doubtful => return doubted(job, token),
+        },
+        Doubt::About(tried) => match attempt {
+            Attempt::Answered(outcome) => return resolve(job, tried, outcome),
+            _ => return Reaction::Repeat(Doubt::About(tried)),
+        },
+    }
+}
+
+/// The answer when there are no more attempts.
+#[total]
+pub fn give_answer(doubt: Doubt) -> Answer
+    ensures { result ≡ specs.give_answer doubt }
+{
+    match doubt {
+        Doubt::Clear => return Answer::NotDone(Why::NotReached),
+        Doubt::About(tried) => return Answer::InDoubt(tried),
+    }
+}

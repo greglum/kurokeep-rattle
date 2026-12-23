@@ -1,0 +1,70 @@
+-- What to do after a transaction that did not simply go well.
+
+from Rattle.ledger.types use Dispatch, Entry, Event, Fresh, StepError
+from Rattle.ledgerstore.specs.Flights use is_dispatch
+from Rattle.ledgerstore.types use
+    About, Answer, Answered, Applied, Apply, Attempt, Clashed, Clear, Conflicted, CutOff, Done, Doubt, Doubtful, Finish,
+    Found, Held, Hold, InDoubt, Job, Look, NotDone, NotReached, Outcome, Reaction, ReconcileAll, Refused, Register,
+    Rejected, Repeat, ServerRefused, Started, Stored, TakeNewId, TookTooLong, TooSlow, Trouble, Undo, Withdrawn
+from RattleGenerated.Prelude use Bool, None, Ok, Option, Result, Some, cond, eqb, false, true, ℕ
+
+abbrev pub settling_job : (request tried : ℕ) → Event → Job
+settling_job request tried event = cond (is_dispatch event) (Undo None request tried) (Look None request)
+
+abbrev pub settling : Job → (tried : ℕ) → Job
+settling (Hold request _) _ = Look (Some request.app) request.request
+settling (Apply request event) tried = settling_job request tried event
+settling job _ = job
+
+abbrev pub next_job : Job → Doubt → Job
+next_job job Clear = job
+next_job job (About tried) = settling job tried
+
+abbrev pub arrived : Option Stored → (tried : ℕ) → Bool
+arrived None _ = false
+arrived (Some stored) tried = eqb stored.written_by tried
+
+-- The answer if the commit arrived. Otherwise the doubt is over, and the job runs again.
+abbrev pub if_arrived : (tried : ℕ) → Outcome → (Entry → Outcome) → Reaction
+if_arrived tried (Found (Some stored)) answer =
+  cond (eqb stored.written_by tried) (Finish (Done (answer stored.entry))) (Repeat Clear)
+if_arrived _ _ _ = Repeat Clear
+
+abbrev pub withdrawn : (tried : ℕ) → Outcome → Reaction
+withdrawn _ (Applied answer) = Finish (Withdrawn answer)
+withdrawn tried _ = Repeat (About tried)
+
+abbrev pub resolve : Job → (tried : ℕ) → Outcome → Reaction
+resolve (Hold _ _) tried outcome = if_arrived tried outcome (λ entry. Held (Ok (Fresh entry)))
+resolve (Apply _ event) tried outcome =
+  cond (is_dispatch event) (withdrawn tried outcome) (if_arrived tried outcome (λ entry. Applied (Ok entry)))
+resolve _ _ outcome = Finish (Done outcome)
+
+abbrev pub doubted : Job → (token : ℕ) → Reaction
+doubted (Register _) _ = Finish TakeNewId
+doubted (ReconcileAll _ _) _ = Finish TakeNewId
+doubted _ token = Repeat (About token)
+
+abbrev pub clash_of : Job → Reaction
+clash_of (ReconcileAll _ _) = Finish (Done (Started false))
+clash_of _ = Finish (NotDone ServerRefused)
+
+abbrev pub refusal_of : Job → Trouble → Reaction
+refusal_of _ Conflicted = Repeat Clear
+refusal_of _ TookTooLong = Finish (NotDone TooSlow)
+refusal_of _ Refused = Finish (NotDone ServerRefused)
+refusal_of job Clashed = clash_of job
+
+abbrev pub react : Job → Doubt → (token : ℕ) → Attempt → Reaction
+react _ Clear _ (Answered outcome) = Finish (Done outcome)
+react job Clear _ (Rejected trouble) = refusal_of job trouble
+react _ Clear _ CutOff = Repeat Clear
+react job Clear token Doubtful = doubted job token
+react job (About tried) _ (Answered outcome) = resolve job tried outcome
+react _ (About tried) _ (Rejected _) = Repeat (About tried)
+react _ (About tried) _ CutOff = Repeat (About tried)
+react _ (About tried) _ Doubtful = Repeat (About tried)
+
+abbrev pub give_answer : Doubt → Answer
+give_answer Clear = NotDone NotReached
+give_answer (About tried) = InDoubt tried

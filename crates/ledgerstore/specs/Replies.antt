@@ -1,0 +1,122 @@
+-- What the messages of one batch say about its statements and its transaction.
+
+from Rattle.ledgerstore.specs.Text use Row, same
+from Rattle.ledgerstore.types use
+    Clashed, Commits, Conflicted, Ending, Fate, GivesUp, Lost, Refused, Seen, StaysOpen, TookTooLong, Trouble, Undone,
+    Unknown, Went
+from Rattle.pgclient.types use
+    Authentication, Bound, Broke, Closed, Columns, Completed, EmptyQuery, End, Event, Failed, Key, Negotiated,
+    NoColumns, Noticed, Notified, Over, Parsed, Quiet, Ready, ReadyAgain, Report, Setting, Suspended, Takes, TimeUp
+from Rattle.pgclient.types use Row as RowCame
+from Rattle.pgwire.types use Idle, InFailedTransaction, InTransaction, Status
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, length, not, true, ℕ, ◌&&◌, ◌++◌, ◌||◌, ◌∷◌
+from text.TextBytes use bytes
+
+abbrev pub trouble_of : List ℕ → Trouble
+trouble_of code =
+  cond (same code (bytes "40001") || same code (bytes "40P01")) Conflicted
+    (cond (same code (bytes "23505")) Clashed
+      (cond (same code (bytes "55P03") || same code (bytes "57014") || same code (bytes "25P03")
+          || same code (bytes "25P04"))
+        TookTooLong Refused))
+
+abbrev pub if_code : Option (List ℕ) → Trouble
+if_code None = Refused
+if_code (Some code) = trouble_of code
+
+abbrev pub trouble_in : Report → Trouble
+trouble_in report = if_code report.code
+
+abbrev pub not_warning : Option (List ℕ) → Bool
+not_warning None = false
+not_warning (Some severity) = not (same severity (bytes "WARNING"))
+
+abbrev pub is_harmless : Report → Bool
+is_harmless report = not_warning report.severity
+
+abbrev pub nothing_seen : Seen
+nothing_seen = record { sets = []; rows = []; committed = false; warned = false; trouble = None; ready = None }
+
+abbrev pub first : Option Trouble → Trouble → Option Trouble
+first None new = Some new
+first (Some old) _ = Some old
+
+abbrev pub see : Seen → Event → Seen
+see seen (RowCame row) = record seen { rows = seen.rows ++ [ row ] }
+see seen (Completed tag) =
+  record seen { sets = seen.sets ++ [ seen.rows ]; rows = []; committed = same tag (bytes "COMMIT") || seen.committed }
+see seen (Failed report) = record seen { trouble = first seen.trouble (trouble_in report) }
+see seen (Noticed report) = record seen { warned = not (is_harmless report) || seen.warned }
+see seen (Ready status) = record seen { ready = Some status }
+see seen (Columns _) = seen
+see seen EmptyQuery = seen
+see seen Parsed = seen
+see seen Bound = seen
+see seen Closed = seen
+see seen NoColumns = seen
+see seen (Takes _) = seen
+see seen Suspended = seen
+see seen (Notified _ _ _) = seen
+see seen (Setting _ _) = seen
+see seen (Key _ _) = seen
+see seen Authentication = seen
+see seen Negotiated = seen
+
+abbrev pub seen_after : Seen → List Event → Seen
+seen_after seen [] = seen
+seen_after seen (event ∷ rest) = seen_after (see seen event) rest
+
+abbrev pub seen_in : List Event → Seen
+seen_in events = seen_after nothing_seen events
+
+abbrev pub same_status : (left right : Status) → Bool
+same_status Idle Idle = true
+same_status Idle InTransaction = false
+same_status Idle InFailedTransaction = false
+same_status InTransaction InTransaction = true
+same_status InTransaction Idle = false
+same_status InTransaction InFailedTransaction = false
+same_status InFailedTransaction InFailedTransaction = true
+same_status InFailedTransaction Idle = false
+same_status InFailedTransaction InTransaction = false
+
+abbrev pub is_status : Option Status → Status → Bool
+is_status None _ = false
+is_status (Some status) wanted = same_status status wanted
+
+-- The state of the session after a batch that went well.
+abbrev pub leaves : Ending → Status
+leaves StaysOpen = InTransaction
+leaves Commits = Idle
+leaves GivesUp = Idle
+
+abbrev pub whole : Seen → Ending → (statements : ℕ) → Bool
+whole seen ending statements = eqb (length seen.sets) statements && is_status seen.ready (leaves ending)
+
+-- The connection is over, or what came makes no sense.
+abbrev pub cut : Ending → Fate
+cut Commits = Unknown
+cut StaysOpen = Lost
+cut GivesUp = Lost
+
+abbrev pub refused : (committed : Bool) → Trouble → Fate
+refused true _ = Unknown
+refused false trouble = Undone trouble
+
+abbrev pub proves : Seen → Ending → Bool
+proves seen Commits = seen.committed && not seen.warned
+proves _ StaysOpen = true
+proves _ GivesUp = true
+
+abbrev pub answered : Seen → Ending → (statements : ℕ) → Option Trouble → Fate
+answered seen _ _ (Some trouble) = refused seen.committed trouble
+answered seen ending statements None =
+  cond (proves seen ending && whole seen ending statements) (Went seen.sets) (cut ending)
+
+abbrev pub fate : Seen → End → Ending → (statements : ℕ) → Fate
+fate seen ReadyAgain ending statements = answered seen ending statements seen.trouble
+fate _ Quiet ending _ = cut ending
+fate _ TimeUp ending _ = cut ending
+fate _ Over ending _ = cut ending
+fate _ (Broke _) ending _ = cut ending

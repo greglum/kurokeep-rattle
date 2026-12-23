@@ -1,0 +1,174 @@
+//! Statements that change many rows at once, and the limits that may be written.
+
+use ledger::{Entry, Event, MAX_AMOUNT, Reason, Status};
+
+use crate::labels::reason_text;
+use crate::text::{append, copied, id_cell, maybe_number_cell, number_cell};
+use crate::{Cell, Command, Job, Kind, Stored};
+
+// ---- Arrays: `{a,b,NULL}`. Ids and numbers need no quotes.
+
+/// Puts one more item at the end of an array that is not closed yet.
+#[total]
+fn put_item(array: Vec<u8>, item: Cell) -> Vec<u8>
+    ensures { result ≡ specs.put_item array item }
+{
+    let mut array = array;
+    if array.len() > 1 {
+        array.push(44);
+    }
+    match item {
+        Some(text) => append(&mut array, &text),
+        None => append(&mut array, b"NULL"),
+    }
+    array
+}
+
+#[total]
+fn ids_of(entries: &[Entry]) -> Cell
+    ensures { result ≡ specs.array_of specs.request_of entries.now }
+{
+    let mut array = Vec::new();
+    array.push(123);
+    for entry in entries {
+        array = put_item(array, id_cell(entry.request));
+    }
+    array.push(125);
+    Some(array)
+}
+
+#[total]
+fn tokens_of(entries: &[Entry]) -> Cell
+    ensures { result ≡ specs.array_of specs.tokens_of entries.now }
+{
+    let mut array = Vec::new();
+    array.push(123);
+    for entry in entries {
+        array = put_item(array, number_cell(entry.held.tokens as u128));
+    }
+    array.push(125);
+    Some(array)
+}
+
+#[total]
+fn costs_of(entries: &[Entry]) -> Cell
+    ensures { result ≡ specs.array_of specs.cost_of entries.now }
+{
+    let mut array = Vec::new();
+    array.push(123);
+    for entry in entries {
+        array = put_item(array, maybe_number_cell(entry.held.cost));
+    }
+    array.push(125);
+    Some(array)
+}
+
+// ---- Rows that nobody follows any more
+
+/// Each row as `MarkUnresolved` leaves it with the amount that it holds already, so raised to its bound. `None` if a row
+/// doesn't take the event. The rows are open, so each takes it.
+#[total]
+pub fn suspended(rows: &[Stored], reason: Reason) -> Option<Vec<Entry>>
+    ensures { result ≡ specs.suspended reason rows.now }
+{
+    let mut out = Vec::new();
+    for row in rows {
+        match ledger::step(row.entry, false, Event::MarkUnresolved(reason, row.entry.held)) {
+            Ok(next) => out.push(next),
+            Err(_) => return None,
+        }
+    }
+    Some(out)
+}
+
+#[total]
+pub fn suspend(entries: &[Entry], reason: Reason, token: u128) -> Command
+    ensures { result ≡ specs.suspend_rows entries.now reason token }
+{
+    let mut params = Vec::new();
+    params.push(ids_of(entries));
+    params.push(tokens_of(entries));
+    params.push(costs_of(entries));
+    params.push(Some(copied(reason_text(reason))));
+    params.push(id_cell(token));
+    Command { kind: Kind::SuspendEntries, params }
+}
+
+/// Whether nothing was sent for a row, and its hold is more than `age` seconds old.
+#[total]
+fn is_stale(entry: Entry, now: u64, age: u64) -> bool
+    ensures { result ≡ specs.is_stale now age entry }
+{
+    match entry.status {
+        Status::Reserved => return entry.held_at as u128 + (age as u128) < now as u128,
+        _ => return false,
+    }
+}
+
+/// The rows that are stale, as `Release` leaves them.
+#[total]
+pub fn stale(rows: &[Stored], now: u64, age: u64) -> Vec<Entry>
+    ensures { result ≡ specs.stale now age rows.now }
+{
+    let mut out = Vec::new();
+    for row in rows {
+        if is_stale(row.entry, now, age) {
+            if let Ok(next) = ledger::step(row.entry, true, Event::Release) {
+                out.push(next);
+            }
+        }
+    }
+    out
+}
+
+#[total]
+pub fn release(entries: &[Entry], token: u128) -> Command
+    ensures { result ≡ specs.release_them entries.now token }
+{
+    let mut params = Vec::new();
+    params.push(ids_of(entries));
+    params.push(id_cell(token));
+    Command { kind: Kind::ReleaseEntries, params }
+}
+
+#[total]
+pub fn forget(month: u64, deadline: u64, past: u64, most: u32) -> Command
+    ensures { result ≡ specs.forget_them month deadline past most }
+{
+    let mut params = Vec::new();
+    params.push(number_cell(month as u128));
+    params.push(number_cell(deadline as u128));
+    params.push(number_cell(past as u128));
+    params.push(number_cell(most as u128));
+    Command { kind: Kind::ForgetEntries, params }
+}
+
+// ---- Limits
+
+#[total]
+fn fits(cost: Option<u64>) -> bool
+    ensures { result ≡ specs.cost_fits cost }
+{
+    match cost {
+        Some(cost) => return cost <= MAX_AMOUNT,
+        None => return true,
+    }
+}
+
+/// Whether a job may run. Only a job that writes a limit or a window can be refused: `admit` would refuse every hold
+/// under a limit over `MAX_AMOUNT`, or under one that allows no call.
+#[total]
+pub fn may_run(job: Job) -> bool
+    ensures { result ≡ specs.may_run job }
+{
+    match job {
+        Job::LimitApp(_, Some(limit)) => {
+            return limit.tokens <= MAX_AMOUNT && fits(limit.cost) && limit.calls >= 1;
+        }
+        Job::LimitPrincipal(_, _, Some(limit)) => return limit.tokens <= MAX_AMOUNT && fits(limit.cost),
+        Job::LimitKey(_, cost) => return fits(cost),
+        Job::LimitKeep(cost) => return fits(cost),
+        Job::Announce(past) => return past <= MAX_AMOUNT,
+        _ => return true,
+    }
+}

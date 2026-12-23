@@ -1,0 +1,308 @@
+//! The store for the code that makes the calls: only whoever got a new hold can dispatch it or let it go.
+//!
+//! `Calls::hold` gives an `Owned` for a new hold, and nothing else makes one. It can't be copied, and `dispatch` takes it
+//! away. So a call can't be dispatched twice, not by somebody who only knows its id, and not let go after a refusal.
+
+use ledger::{Admitted, Amount, Entry, Event, HoldError, Reason, Request, Spent, Status, StepError, Window};
+
+use crate::{Answer, Counts, Job, Outcome, Settings, Store, Why};
+
+// ---- Rights. None of them can be copied.
+
+/// The right to dispatch a call, or to let it go. For the one task whose own hold was new.
+#[derive(Drop)]
+pub struct Owned {
+    entry: Entry,
+}
+
+/// The right to send a request, once. Its `Dispatch` is committed.
+#[derive(Drop)]
+pub struct Permit {
+    entry: Entry,
+}
+
+/// A call that will not be sent, and whose hold is still there.
+#[derive(Drop)]
+pub struct Unsent {
+    request: u128,
+}
+
+/// A hold or a `Dispatch` whose commit is unknown. It can only be taken back.
+#[derive(Drop)]
+pub struct Doubted {
+    app: Option<u128>,
+    request: u128,
+    tried: u128,
+}
+
+impl Owned {
+    #[total]
+    pub fn entry(&self) -> Entry
+        ensures { result ≡ self.now.entry }
+    {
+        self.entry
+    }
+
+    /// The call is not to be sent after all.
+    #[total]
+    pub fn give_up(self) -> Unsent
+        ensures { result ≡ specs.owned_unsent self }
+    {
+        Unsent { request: self.entry.request }
+    }
+}
+
+impl Permit {
+    /// Call this when the request is handed to a connection. It gives the request id, for `settle`.
+    #[total]
+    pub fn send(self) -> u128
+        ensures { result ≡ self.entry.request }
+    {
+        self.entry.request
+    }
+
+    /// **Only if it is certain that nothing was sent**: the request could not be built, or no connection could be made.
+    /// After a write error, or any answer of the vendor, it is `MarkUnresolved`.
+    #[total]
+    pub fn was_not_sent(self) -> Unsent
+        ensures { result ≡ specs.permit_unsent self }
+    {
+        Unsent { request: self.entry.request }
+    }
+}
+
+// ---- Answers
+
+#[derive(Drop)]
+pub enum HoldSaid {
+    /// The hold is new, and it is yours.
+    Mine(Owned),
+    /// The key was used before: the request id and the status of its row. Send nothing.
+    Earlier(u128, Status),
+    /// `PriceMismatch` is a mistake of the gateway: an internal error, and no retry helps. `InstanceRetired` means that the
+    /// whole gateway has to stop. `Job::AskAlive` tells whether its id was retired or never registered.
+    NoHold(HoldError),
+    NotHeld(Why),
+    /// Run `take_back`.
+    MaybeHeld(Doubted),
+}
+
+#[derive(Drop)]
+pub enum DispatchSaid {
+    /// Send the request, once.
+    Go(Permit),
+    /// Send nothing. The row is not yours any more, and there is nothing to let go. `IsDispatched` and `UnknownRequest` are
+    /// faults, so report them. After `InstanceRetired` the whole gateway has to stop.
+    Stop(StepError),
+    /// Send nothing. The commit was unknown, so the hold was released, or this is why not.
+    TakenBack(Result<Entry, StepError>),
+    /// Nothing was written, and the call is still yours: dispatch it again, or give it up.
+    StillMine(Owned, Why),
+    /// Send nothing. Run `take_back`.
+    MaybeDispatched(Doubted),
+}
+
+#[derive(Drop)]
+pub enum ReleaseSaid {
+    /// The hold is released, and a failover may name its row.
+    LetGo(Entry),
+    /// With `IsReleased` somebody else did it, such as `ReleaseStale`. A failover may name the row then too.
+    NotLetGo(StepError),
+    /// Nobody knows, or nothing was done. Run it again.
+    LetGoAgain(Unsent),
+}
+
+#[derive(Drop)]
+pub enum TakeBackSaid {
+    /// The hold is released, or this is why not. It is over either way.
+    BackNow(Result<Entry, StepError>),
+    BackAgain(Doubted),
+}
+
+#[derive(Copy, Clone)]
+pub enum SettleSaid {
+    Charged(Entry),
+    /// The usage doesn't fit, so nothing was charged. The row was marked unresolved, with this answer. If that is not
+    /// `Done`, run `unusable` again. Log the usage: an operator ends the row.
+    TooLarge(Answer),
+    /// `IsSettled`: it is counted already. `IsOperatorReleased`: stop, and log the usage for the operator. `IsReserved`,
+    /// `IsReleased` and `UnknownRequest` are faults: report them, and log the usage.
+    NotCharged(StepError),
+    /// Nobody knows, or nothing was done. Run it again.
+    SettleAgain(Answer),
+}
+
+// ---- What an answer of the store means for a right
+
+#[total]
+fn read_hold(request: Request, answer: Answer) -> HoldSaid
+    ensures { result ≡ specs.read_hold request answer }
+{
+    match answer {
+        Answer::Done(Outcome::Held(Ok(Admitted::Fresh(entry)))) => return HoldSaid::Mine(Owned { entry }),
+        Answer::Done(Outcome::Held(Ok(Admitted::Duplicate(first, status)))) => {
+            return HoldSaid::Earlier(first, status);
+        }
+        Answer::Done(Outcome::Held(Err(error))) => return HoldSaid::NoHold(error),
+        Answer::NotDone(why) => return HoldSaid::NotHeld(why),
+        Answer::InDoubt(tried) => {
+            return HoldSaid::MaybeHeld(Doubted { app: Some(request.app), request: request.request, tried });
+        }
+        // The store has no other answer to a hold.
+        _ => return HoldSaid::NotHeld(Why::ServerRefused),
+    }
+}
+
+/// `entry` is the row of the hold.
+#[total]
+fn read_dispatch(entry: Entry, answer: Answer) -> DispatchSaid
+    ensures { result ≡ specs.read_dispatch entry answer }
+{
+    match answer {
+        Answer::Done(Outcome::Applied(Ok(next))) => return DispatchSaid::Go(Permit { entry: next }),
+        Answer::Done(Outcome::Applied(Err(error))) => return DispatchSaid::Stop(error),
+        Answer::Withdrawn(row) => return DispatchSaid::TakenBack(row),
+        Answer::NotDone(why) => return DispatchSaid::StillMine(Owned { entry }, why),
+        Answer::InDoubt(tried) => {
+            return DispatchSaid::MaybeDispatched(Doubted { app: None, request: entry.request, tried });
+        }
+        // The store has no other answer to a `Dispatch`.
+        _ => return DispatchSaid::Stop(StepError::UnknownRequest),
+    }
+}
+
+#[total]
+fn read_release(request: u128, answer: Answer) -> ReleaseSaid
+    ensures { result ≡ specs.read_release request answer }
+{
+    match answer {
+        Answer::Done(Outcome::Applied(Ok(next))) => return ReleaseSaid::LetGo(next),
+        Answer::Done(Outcome::Applied(Err(error))) => return ReleaseSaid::NotLetGo(error),
+        _ => return ReleaseSaid::LetGoAgain(Unsent { request }),
+    }
+}
+
+#[total]
+fn read_take_back(app: Option<u128>, request: u128, tried: u128, answer: Answer) -> TakeBackSaid
+    ensures { result ≡ specs.read_take_back app request tried answer }
+{
+    match answer {
+        Answer::Done(Outcome::Applied(row)) => return TakeBackSaid::BackNow(row),
+        _ => return TakeBackSaid::BackAgain(Doubted { app, request, tried }),
+    }
+}
+
+#[total]
+fn read_settle(answer: Answer) -> SettleSaid
+    ensures { result ≡ specs.read_settle answer }
+{
+    match answer {
+        Answer::Done(Outcome::Applied(Ok(next))) => return SettleSaid::Charged(next),
+        Answer::Done(Outcome::Applied(Err(error))) => return SettleSaid::NotCharged(error),
+        _ => return SettleSaid::SettleAgain(answer),
+    }
+}
+
+#[total]
+fn is_too_large(answer: Answer) -> bool
+    ensures { result ≡ specs.is_too_large answer }
+{
+    match answer {
+        Answer::Done(Outcome::Applied(Err(StepError::AmountTooLarge))) => return true,
+        Answer::Done(Outcome::Applied(Err(StepError::TotalTooLarge))) => return true,
+        _ => return false,
+    }
+}
+
+/// What to do with a call whose usage can't be charged: its row holds its bound until an operator ends it.
+#[total]
+pub fn unusable(request: u128) -> Job
+    ensures { result ≡ specs.unusable request }
+{
+    Job::Apply(request, Event::MarkUnresolved(Reason::InvalidUsage, Amount { tokens: 0, cost: None }))
+}
+
+/// Whether a job is only for whoever owns the row. `Calls::run` refuses these.
+#[total]
+pub fn needs_owner(job: Job) -> bool
+    ensures { result ≡ specs.needs_owner job }
+{
+    match job {
+        Job::Hold(_, _) => return true,
+        Job::Undo(_, _, _) => return true,
+        Job::Apply(_, Event::Dispatch) => return true,
+        Job::Apply(_, Event::Release) => return true,
+        _ => return false,
+    }
+}
+
+// ---- The shell
+
+/// A `Store` that asks for the right to a row.
+#[derive(Drop)]
+pub struct Calls {
+    store: Store,
+}
+
+impl Calls {
+    #[partial]
+    #[never_panics]
+    pub fn new(settings: Settings) -> Calls {
+        Calls { store: Store::new(settings) }
+    }
+
+    #[partial]
+    #[never_panics]
+    pub fn counts(&self) -> Counts {
+        self.store.counts()
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn hold(&mut self, request: Request, window: Window) -> HoldSaid {
+        read_hold(request, self.store.run(Job::Hold(request, window)))
+    }
+
+    /// Run this before the request is handed to a connection, and before a connection is made for it.
+    #[partial]
+    #[unconfined]
+    pub fn dispatch(&mut self, call: Owned) -> DispatchSaid {
+        let entry = call.entry;
+        read_dispatch(entry, self.store.run(Job::Apply(entry.request, Event::Dispatch)))
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn release(&mut self, call: Unsent) -> ReleaseSaid {
+        let request = call.request;
+        read_release(request, self.store.run(Job::Apply(request, Event::Release)))
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn take_back(&mut self, call: Doubted) -> TakeBackSaid {
+        let (app, request, tried) = (call.app, call.request, call.tried);
+        read_take_back(app, request, tried, self.store.run(Job::Undo(app, request, tried)))
+    }
+
+    /// Charges the usage that the vendor reported. If it doesn't fit, the row is marked unresolved.
+    #[partial]
+    #[unconfined]
+    pub fn settle(&mut self, request: u128, spent: Spent) -> SettleSaid {
+        let answer = self.store.run(Job::Apply(request, Event::Settle(spent)));
+        if is_too_large(answer) {
+            return SettleSaid::TooLarge(self.store.run(unusable(request)));
+        }
+        read_settle(answer)
+    }
+
+    /// Any other job. One that needs a right gets `NotDone(NeedsOwner)`, and does nothing.
+    #[partial]
+    #[unconfined]
+    pub fn run(&mut self, job: Job) -> Answer {
+        if needs_owner(job) {
+            return Answer::NotDone(Why::NeedsOwner);
+        }
+        self.store.run(job)
+    }
+}

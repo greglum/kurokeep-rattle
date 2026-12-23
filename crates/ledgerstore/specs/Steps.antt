@@ -1,0 +1,251 @@
+-- What an operation does with the answer to a batch. The decisions are `admit`, `fenced_step` and `add_settled` of the
+-- crate `ledger`.
+
+from Rattle.ledger.specs use add_settled, fenced_step, month
+from Rattle.ledger.specs use admit as admission
+from Rattle.ledger.types use
+    Admitted, Dispatch, Dispatched, Duplicate, Entry, Event, Fresh, HoldError, IsDispatched, Limits, Reason, Release,
+    Request, RequestIdTaken, Spent, Status, StepError, Total, TotalTooLarge, UnknownRequest, Window
+from Rattle.ledgerstore.specs.Flights use
+    committed, given_up, insert, is_dispatch, opening, plain, staying, update, update_total, with_one, with_two
+from Rattle.ledgerstore.specs.Labels use spent_of
+from Rattle.ledgerstore.specs.Many use forget_them, may_run, release_them, stale, suspend_rows, suspended
+from Rattle.ledgerstore.specs.Results use
+    Sets, all_in, amount_in, books_in, has_row, id_in, limits_in, report_in, retention_in, says_yes, stored_in
+from Rattle.ledgerstore.specs.Text use id_cell, maybe_id_cell, number_cell
+from Rattle.ledgerstore.types use
+    Adopt, AdoptWindow, Alive, Announce, Applied, Apply, AskAlive, Books, BooksAsked, Checking, Command, Counting,
+    Fault, Find, Finishing, Fly, Forget, Forgotten, Found, Held, Hold, Inserting, Job, LimitApp, LimitKeep, LimitKey, LimitPrincipal,
+    LimitRefused, LimitSet, LockEntry, LockInstance, LockStale, Look, Move, Newest, Opened, Outcome, PassGate,
+    ReadBooks, Reconcile, ReconcileAll, Reconciled, Register, ReleaseStale, Released, Reply, Report, Reported,
+    Retention, RowAsked, Stage, StaleAsked, StartInstance, Started, Stored, Undo, Windows
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, leb, length, ltb, not, true, ℕ, ◌+◌, ◌-◌,
+    ◌∷◌
+from native.List use get_elem?
+
+abbrev pub leave : Outcome → Move
+leave outcome = Fly (given_up []) (Finishing outcome)
+
+-- What was read, or a fault.
+abbrev pub with_it : {A : Type 0} → Option A → (A → Move) → Move
+with_it None _ = Fault
+with_it (Some value) next = next value
+
+-- ---- Holds
+
+abbrev pub read_books : Request → (month : ℕ) → Command
+read_books request index = record {
+  kind = ReadBooks;
+  params =
+    [ id_cell request.request, id_cell request.app, id_cell request.principal, maybe_id_cell request.api_key
+    , id_cell request.key.high, id_cell request.key.low, number_cell index ]
+}
+
+abbrev pub count : Request → Sets → Move
+count request sets =
+  with_it (amount_in sets 7 0) (λ now. with_it (limits_in sets 7 (has_row sets 3)) (λ limits.
+    with_it (amount_in sets 7 8) (λ longest.
+      Fly (staying [ read_books request (month now) ]) (BooksAsked (says_yes sets 2) limits now longest))))
+
+-- The window that counts for a hold.
+abbrev pub capped : Window → (longest : ℕ) → Window
+capped window longest =
+  record { past = cond (ltb window.past longest) window.past longest; future = window.future }
+
+abbrev pub held : Request → (token : ℕ) → Result Admitted HoldError → Move
+held request token (Ok (Fresh entry)) = Fly (committed [ insert entry request.issued token ]) (Inserting entry)
+held _ _ (Ok (Duplicate first status)) = leave (Held (Ok (Duplicate first status)))
+held _ _ (Err error) = leave (Held (Err error))
+
+abbrev pub decide : Request → Window → (alive : Bool) → Limits → (now token : ℕ) → Sets → Move
+decide request window alive limits now token sets =
+  with_it (books_in sets 0) (λ books.
+    held request token (admission request limits window now alive books.newest books.taken books.used))
+
+abbrev pub inserted : Entry → (wrote : Bool) → Move
+inserted entry true = Reply (Held (Ok (Fresh entry)))
+inserted _ false = Reply (Held (Err RequestIdTaken))
+
+-- ---- Events
+
+abbrev pub total_part : Option Total → List Command
+total_part None = []
+total_part (Some total) = [ update_total total ]
+
+abbrev pub write : Entry → Option Total → (token : ℕ) → Move
+write next total token = Fly (committed (update next token ∷ total_part total)) (Checking (Applied (Ok next)))
+
+abbrev pub if_fits : Entry → (token : ℕ) → Option Total → Move
+if_fits _ _ None = leave (Applied (Err TotalTooLarge))
+if_fits next token (Some total) = write next (Some total) token
+
+abbrev pub settle : Entry → Spent → (token : ℕ) → Sets → Move
+settle next spent token sets =
+  with_it (amount_in sets 3 0) (λ tokens. with_it (amount_in sets 3 1) (λ cost.
+    if_fits next token
+      (add_settled (record { app = next.app; month = next.month; tokens = tokens; cost = cost }) spent)))
+
+abbrev pub if_settled : Entry → (token : ℕ) → Sets → Option Spent → Move
+if_settled next token _ None = write next None token
+if_settled next token sets (Some spent) = settle next spent token sets
+
+abbrev pub follow : Result Entry StepError → (token : ℕ) → Sets → Move
+follow (Ok next) token sets = if_settled next token sets (spent_of next.status)
+follow (Err error) _ _ = leave (Applied (Err error))
+
+abbrev pub applied : Event → (alive : Bool) → (token : ℕ) → Sets → Option (Option Stored) → Move
+applied _ _ _ _ None = Fault
+applied _ _ _ _ (Some None) = leave (Applied (Err UnknownRequest))
+applied event alive token sets (Some (Some stored)) = follow (fenced_step stored.entry alive event) token sets
+
+abbrev pub apply : Event → (alive : Bool) → (at token : ℕ) → Sets → Move
+apply event alive at token sets = applied event alive token sets (stored_in sets at)
+
+abbrev pub fence : (request : ℕ) → Sets → Move
+fence request sets =
+  cond (has_row sets 1)
+    (with_it (id_in sets 1) (λ instance.
+      Fly
+        (staying
+          [ with_one PassGate (id_cell instance), with_one LockInstance (id_cell instance)
+          , with_one LockEntry (id_cell request) ])
+        RowAsked))
+    (leave (Applied (Err UnknownRequest)))
+
+abbrev pub sent_by_other : Status → (same : Bool) → Bool
+sent_by_other Dispatched same = not same
+sent_by_other _ _ = false
+
+abbrev pub is_others : Stored → (token : ℕ) → Bool
+is_others stored token = sent_by_other stored.entry.status (eqb stored.written_by token)
+
+abbrev pub undone : (tried token : ℕ) → Sets → Option (Option Stored) → Move
+undone _ _ _ None = Fault
+undone _ _ _ (Some None) = leave (Applied (Err UnknownRequest))
+undone tried token sets (Some (Some stored)) =
+  cond (is_others stored tried) (leave (Applied (Err IsDispatched)))
+    (follow (fenced_step stored.entry true Release) token sets)
+
+abbrev pub undo : (tried token : ℕ) → Sets → Move
+undo tried token sets = undone tried token sets (stored_in sets 2)
+
+-- ---- Instances
+
+abbrev pub retire : Reason → (token : ℕ) → Sets → Move
+retire reason token sets =
+  with_it (all_in sets 3) (λ rows. with_it (suspended reason rows) (λ entries.
+    Fly (committed [ suspend_rows entries reason token ]) (Finishing (Reconciled (length entries)))))
+
+abbrev pub start : (instance : ℕ) → Reason → (token : ℕ) → Sets → Move
+start instance reason token sets =
+  cond (has_row sets 2) (leave (Started false))
+    (with_it (all_in sets 6) (λ rows. with_it (suspended reason rows) (λ entries.
+      Fly (committed [ suspend_rows entries reason token, with_one StartInstance (id_cell instance) ])
+        (Finishing (Started true)))))
+
+-- ---- Cleaning up
+
+abbrev pub ask_stale : (age : ℕ) → Sets → Move
+ask_stale age sets =
+  with_it (amount_in sets 1 0) (λ now.
+    Fly (staying [ with_two LockStale (number_cell now) (number_cell age) ]) (StaleAsked now))
+
+abbrev pub release_rows : (now age token : ℕ) → Sets → Move
+release_rows now age token sets =
+  with_it (all_in sets 0) (λ rows.
+    Fly (committed [ release_them (stale now age rows) token ]) (Finishing (Released (length (stale now age rows)))))
+
+-- The latest time that is over by more than the grace period.
+abbrev pub deadline : (now grace : ℕ) → ℕ
+deadline now grace = cond (ltb now grace) 0 (now - grace)
+
+abbrev pub delete : (grace most : ℕ) → Sets → Move
+delete grace most sets =
+  cond (has_row sets 2)
+    (with_it (retention_in sets 2) (λ keeps.
+      Fly
+        (committed
+          [ forget_them (month (deadline keeps.now grace)) (deadline keeps.now grace) keeps.longest most ])
+        Counting))
+    (leave (Forgotten 0))
+
+abbrev pub announced : Sets → Move
+announced sets = with_it (retention_in sets 2) (λ keeps. Fly (committed []) (Finishing (Windows keeps)))
+
+abbrev pub is_ready : Retention → (grace : ℕ) → Bool
+is_ready keeps grace = leb (keeps.announced + keeps.longest + grace) keeps.now
+
+abbrev pub adopted : Retention → Retention
+adopted keeps =
+  record { now = keeps.now; current = keeps.longest; longest = keeps.longest; announced = keeps.announced }
+
+abbrev pub adopt : (grace : ℕ) → Sets → Move
+adopt grace sets =
+  cond (has_row sets 2)
+    (with_it (retention_in sets 2) (λ keeps.
+      cond (is_ready keeps grace) (Fly (committed [ plain AdoptWindow ]) (Finishing (Windows (adopted keeps))))
+        (leave (Windows keeps))))
+    (leave (Windows (record { now = 0; current = 0; longest = 0; announced = 0 })))
+
+abbrev pub counted : Option (List (List (Option (List ℕ)))) → Move
+counted None = Fault
+counted (Some rows) = Reply (Forgotten (length rows))
+
+-- ---- All together
+
+abbrev pub found : Sets → (at : ℕ) → Move
+found sets at = with_it (stored_in sets at) (λ stored. Reply (Found stored))
+
+abbrev pub is_alive : Sets → Option Bool
+is_alive sets = cond (has_row sets 1) (Some (says_yes sets 1)) None
+
+abbrev pub first_event : (request : ℕ) → Event → (token : ℕ) → Sets → Move
+first_event request event token sets = cond (is_dispatch event) (fence request sets) (apply event true 1 token sets)
+
+-- A new limit is written, and only the COMMIT is left.
+abbrev pub keep_limit : Move
+keep_limit = Fly (committed []) (Finishing LimitSet)
+
+abbrev pub after_opening : Job → (token : ℕ) → Sets → Move
+after_opening (Hold request _) _ sets = count request sets
+after_opening (Apply request event) token sets = first_event request event token sets
+after_opening (Undo _ _ tried) token sets = undo tried token sets
+after_opening (Look _ _) _ sets = found sets 2
+after_opening (Register _) _ sets = Reply (Started (has_row sets 2))
+after_opening (Reconcile _ reason) token sets = retire reason token sets
+after_opening (ReconcileAll instance reason) token sets = start instance reason token sets
+after_opening (AskAlive _) _ sets = Reply (Alive (is_alive sets))
+after_opening (ReleaseStale age) _ sets = ask_stale age sets
+after_opening (Forget grace most) _ sets = delete grace most sets
+after_opening (Announce _) _ sets = announced sets
+after_opening (Adopt grace) _ sets = adopt grace sets
+after_opening (Newest _ _ _) _ sets = found sets 1
+after_opening (Find _) _ sets = found sets 1
+after_opening (Report _ _) _ sets = with_it (report_in sets 1) (λ report. Reply (Reported report))
+after_opening (LimitApp _ _) _ _ = keep_limit
+after_opening (LimitPrincipal _ _ _) _ _ = keep_limit
+after_opening (LimitKey _ _) _ _ = keep_limit
+after_opening (LimitKeep _) _ _ = keep_limit
+
+abbrev pub begin : Job → Move
+begin job = cond (may_run job) (Fly (opening job) Opened) (Reply LimitRefused)
+
+abbrev pub if_hold : Job → (alive : Bool) → Limits → (now longest token : ℕ) → Sets → Move
+if_hold (Hold request window) alive limits now longest token sets =
+  decide request (capped window longest) alive limits now token sets
+if_hold _ _ _ _ _ _ _ = Fault
+
+abbrev pub if_stale : Job → (now token : ℕ) → Sets → Move
+if_stale (ReleaseStale age) now token sets = release_rows now age token sets
+if_stale _ _ _ _ = Fault
+
+abbrev pub advance : Job → Stage → (token : ℕ) → Sets → Move
+advance job Opened token sets = after_opening job token sets
+advance job (BooksAsked alive limits now longest) token sets = if_hold job alive limits now longest token sets
+advance _ (Inserting entry) _ sets = inserted entry (has_row sets 0)
+advance _ RowAsked token sets = apply Dispatch (says_yes sets 1) 2 token sets
+advance _ (Checking outcome) _ sets = cond (has_row sets 0) (Reply outcome) Fault
+advance _ (Finishing outcome) _ _ = Reply outcome
+advance job (StaleAsked now) token sets = if_stale job now token sets
+advance _ Counting _ sets = counted (get_elem? sets 0)

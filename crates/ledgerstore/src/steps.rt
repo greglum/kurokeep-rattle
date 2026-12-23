@@ -1,0 +1,401 @@
+//! What an operation does with the answer to a batch: it sends the next one, or it is done.
+//!
+//! Each decision is one of `ledger`: `admit`, `step` or `add_settled`. Here the rows are only brought to it.
+
+use ledger::{Admitted, Entry, Event, HoldError, Limits, Reason, Request, Spent, Status, StepError, Total, Window};
+
+use crate::flights::{committed, given_up, going_on, insert, opening, plain, update, update_total};
+use crate::labels::spent_of;
+use crate::many::{forget, may_run, release, stale, suspend, suspended};
+use crate::results::{
+    all_in, amount_in, books_in, has_row, id_in, limits_in, report_in, retention_in, says_yes, stored_in,
+};
+use crate::text::{id_cell, maybe_id_cell, number_cell};
+use crate::{Command, Job, Kind, Move, Outcome, Retention, Row, Stage, Stored};
+
+/// Rolls back, and gives this answer then.
+#[total]
+fn leave(outcome: Outcome) -> Move
+    ensures { result ≡ specs.leave outcome }
+{
+    Move::Fly(given_up(Vec::new()), Stage::Finishing(outcome))
+}
+
+// ---- Holds
+
+#[total]
+fn read_books(request: Request, month: u64) -> Command
+    ensures { result ≡ specs.read_books request month }
+{
+    let mut params = Vec::new();
+    params.push(id_cell(request.request));
+    params.push(id_cell(request.app));
+    params.push(id_cell(request.principal));
+    params.push(maybe_id_cell(request.api_key));
+    params.push(id_cell(request.key.high));
+    params.push(id_cell(request.key.low));
+    params.push(number_cell(month as u128));
+    Command { kind: Kind::ReadBooks, params }
+}
+
+/// All locks are held. The time was read after them, and says which month to count.
+#[total]
+fn count(request: Request, sets: &[Vec<Row>]) -> Move
+    ensures { result ≡ specs.count request sets.now }
+{
+    let Some(now) = amount_in(sets, 7, 0) else { return Move::Fault };
+    let Some(limits) = limits_in(sets, 7, has_row(sets, 3)) else { return Move::Fault };
+    let Some(longest) = amount_in(sets, 7, 8) else { return Move::Fault };
+    let next = Stage::BooksAsked(says_yes(sets, 2), limits, now, longest);
+    Move::Fly(going_on(read_books(request, ledger::month(now))), next)
+}
+
+/// The window that counts for a hold: rows were deleted for no longer one than `longest`.
+#[total]
+fn capped(window: Window, longest: u64) -> Window
+    ensures { result ≡ specs.capped window longest }
+{
+    let past = if window.past < longest { window.past } else { longest };
+    Window { past, future: window.future }
+}
+
+#[total]
+fn decide(
+    request: Request,
+    window: Window,
+    alive: bool,
+    limits: Limits,
+    now: u64,
+    token: u128,
+    sets: &[Vec<Row>],
+) -> Move
+    ensures { result ≡ specs.decide request window alive limits now token sets.now }
+{
+    let Some(books) = books_in(sets, 0) else { return Move::Fault };
+    let answer = ledger::admit(request, limits, window, now, alive, books.newest, books.taken, books.used);
+    match answer {
+        Ok(Admitted::Fresh(entry)) => {
+            let mut commands = Vec::new();
+            commands.push(insert(entry, request.issued, token));
+            return Move::Fly(committed(commands), Stage::Inserting(entry));
+        }
+        Ok(Admitted::Duplicate(first, status)) => {
+            return leave(Outcome::Held(Ok(Admitted::Duplicate(first, status))));
+        }
+        Err(error) => return leave(Outcome::Held(Err(error))),
+    }
+}
+
+// ---- Events
+
+/// Writes the new row, and the new total if there is one.
+#[total]
+fn write(next: Entry, total: Option<Total>, token: u128) -> Move
+    ensures { result ≡ specs.write next total token }
+{
+    let mut commands = Vec::new();
+    commands.push(update(next, token));
+    if let Some(total) = total {
+        commands.push(update_total(total));
+    }
+    Move::Fly(committed(commands), Stage::Checking(Outcome::Applied(Ok(next))))
+}
+
+/// Adds what was spent to the total that is in the fourth set of rows.
+#[total]
+fn settle(next: Entry, spent: Spent, token: u128, sets: &[Vec<Row>]) -> Move
+    ensures { result ≡ specs.settle next spent token sets.now }
+{
+    let Some(tokens) = amount_in(sets, 3, 0) else { return Move::Fault };
+    let Some(cost) = amount_in(sets, 3, 1) else { return Move::Fault };
+    let total = Total { app: next.app, month: next.month, tokens, cost };
+    match ledger::add_settled(total, spent) {
+        Some(total) => return write(next, Some(total), token),
+        None => return leave(Outcome::Applied(Err(StepError::TotalTooLarge))),
+    }
+}
+
+#[total]
+fn follow(answer: Result<Entry, StepError>, token: u128, sets: &[Vec<Row>]) -> Move
+    ensures { result ≡ specs.follow answer token sets.now }
+{
+    match answer {
+        Ok(next) => match spent_of(next.status) {
+            Some(spent) => return settle(next, spent, token, sets),
+            None => return write(next, None, token),
+        },
+        Err(error) => return leave(Outcome::Applied(Err(error))),
+    }
+}
+
+/// The row is locked and is in this set of rows. Without a row there is no request.
+#[total]
+fn apply(event: Event, alive: bool, at: usize, token: u128, sets: &[Vec<Row>]) -> Move
+    ensures { result ≡ specs.apply event alive at token sets.now }
+{
+    match stored_in(sets, at) {
+        Some(Some(stored)) => return follow(ledger::step(stored.entry, alive, event), token, sets),
+        Some(None) => return leave(Outcome::Applied(Err(StepError::UnknownRequest))),
+        None => return Move::Fault,
+    }
+}
+
+/// Locks the instance of the row, and then the row.
+#[total]
+fn fence(request: u128, sets: &[Vec<Row>]) -> Move
+    ensures { result ≡ specs.fence request sets.now }
+{
+    if !has_row(sets, 1) {
+        return leave(Outcome::Applied(Err(StepError::UnknownRequest)));
+    }
+    let Some(instance) = id_in(sets, 1) else { return Move::Fault };
+    let mut gates = Vec::new();
+    gates.push(id_cell(instance));
+    let mut instances = Vec::new();
+    instances.push(id_cell(instance));
+    let mut requests = Vec::new();
+    requests.push(id_cell(request));
+    let mut flight = going_on(Command { kind: Kind::PassGate, params: gates });
+    flight.commands.push(Command { kind: Kind::LockInstance, params: instances });
+    flight.commands.push(Command { kind: Kind::LockEntry, params: requests });
+    Move::Fly(flight, Stage::RowAsked)
+}
+
+/// Whether the row was dispatched by another transaction than this one. Then its call may be on its way.
+#[total]
+fn is_others(stored: Stored, token: u128) -> bool
+    ensures { result ≡ specs.is_others stored token }
+{
+    match stored.entry.status {
+        Status::Dispatched => return stored.written_by != token,
+        _ => return false,
+    }
+}
+
+#[total]
+fn undo(tried: u128, token: u128, sets: &[Vec<Row>]) -> Move
+    ensures { result ≡ specs.undo tried token sets.now }
+{
+    match stored_in(sets, 2) {
+        Some(Some(stored)) => {
+            if is_others(stored, tried) {
+                return leave(Outcome::Applied(Err(StepError::IsDispatched)));
+            }
+            return follow(ledger::step(stored.entry, true, Event::Release), token, sets);
+        }
+        Some(None) => return leave(Outcome::Applied(Err(StepError::UnknownRequest))),
+        None => return Move::Fault,
+    }
+}
+
+// ---- Instances
+
+#[total]
+fn retire(reason: Reason, token: u128, sets: &[Vec<Row>]) -> Move
+    ensures { result ≡ specs.retire reason token sets.now }
+{
+    let Some(rows) = all_in(sets, 3) else { return Move::Fault };
+    let Some(entries) = suspended(&rows, reason) else { return Move::Fault };
+    let mut commands = Vec::new();
+    commands.push(suspend(&entries, reason, token));
+    Move::Fly(committed(commands), Stage::Finishing(Outcome::Reconciled(entries.len() as u64)))
+}
+
+#[total]
+fn start(instance: u128, reason: Reason, token: u128, sets: &[Vec<Row>]) -> Move
+    ensures { result ≡ specs.start instance reason token sets.now }
+{
+    if has_row(sets, 2) {
+        return leave(Outcome::Started(false));
+    }
+    let Some(rows) = all_in(sets, 6) else { return Move::Fault };
+    let Some(entries) = suspended(&rows, reason) else { return Move::Fault };
+    let mut params = Vec::new();
+    params.push(id_cell(instance));
+    let mut commands = Vec::new();
+    commands.push(suspend(&entries, reason, token));
+    commands.push(Command { kind: Kind::StartInstance, params });
+    Move::Fly(committed(commands), Stage::Finishing(Outcome::Started(true)))
+}
+
+// ---- Cleaning up
+
+#[total]
+fn ask_stale(age: u64, sets: &[Vec<Row>]) -> Move
+    ensures { result ≡ specs.ask_stale age sets.now }
+{
+    let Some(now) = amount_in(sets, 1, 0) else { return Move::Fault };
+    let mut params = Vec::new();
+    params.push(number_cell(now as u128));
+    params.push(number_cell(age as u128));
+    Move::Fly(going_on(Command { kind: Kind::LockStale, params }), Stage::StaleAsked(now))
+}
+
+#[total]
+fn release_stale(now: u64, age: u64, token: u128, sets: &[Vec<Row>]) -> Move
+    ensures { result ≡ specs.release_rows now age token sets.now }
+{
+    let Some(rows) = all_in(sets, 0) else { return Move::Fault };
+    let entries = stale(&rows, now, age);
+    let mut commands = Vec::new();
+    commands.push(release(&entries, token));
+    Move::Fly(committed(commands), Stage::Finishing(Outcome::Released(entries.len() as u64)))
+}
+
+/// Nothing is old enough while the time is less than the grace period. Without a window nothing is deleted.
+#[total]
+fn delete(grace: u64, most: u32, sets: &[Vec<Row>]) -> Move
+    ensures { result ≡ specs.delete grace most sets.now }
+{
+    if !has_row(sets, 2) {
+        return leave(Outcome::Forgotten(0));
+    }
+    let Some(keeps) = retention_in(sets, 2) else { return Move::Fault };
+    let deadline = if keeps.now < grace { 0 } else { keeps.now - grace };
+    let mut commands = Vec::new();
+    commands.push(forget(ledger::month(deadline), deadline, keeps.longest, most));
+    Move::Fly(committed(commands), Stage::Counting)
+}
+
+/// The new window is written, and only the COMMIT is left.
+#[total]
+fn announced(sets: &[Vec<Row>]) -> Move
+    ensures { result ≡ specs.announced sets.now }
+{
+    let Some(keeps) = retention_in(sets, 2) else { return Move::Fault };
+    Move::Fly(committed(Vec::new()), Stage::Finishing(Outcome::Windows(keeps)))
+}
+
+/// Whether all keys that were deleted before the longest window was announced are too old for it.
+#[total]
+fn is_ready(keeps: Retention, grace: u64) -> bool
+    ensures { result ≡ specs.is_ready keeps grace }
+{
+    keeps.announced as u128 + (keeps.longest as u128) + (grace as u128) <= keeps.now as u128
+}
+
+#[total]
+fn adopt(grace: u64, sets: &[Vec<Row>]) -> Move
+    ensures { result ≡ specs.adopt grace sets.now }
+{
+    if !has_row(sets, 2) {
+        return leave(Outcome::Windows(Retention { now: 0, current: 0, longest: 0, announced: 0 }));
+    }
+    let Some(keeps) = retention_in(sets, 2) else { return Move::Fault };
+    if !is_ready(keeps, grace) {
+        return leave(Outcome::Windows(keeps));
+    }
+    let next = Retention {
+        now: keeps.now,
+        current: keeps.longest,
+        longest: keeps.longest,
+        announced: keeps.announced,
+    };
+    let mut commands = Vec::new();
+    commands.push(plain(Kind::AdoptWindow));
+    Move::Fly(committed(commands), Stage::Finishing(Outcome::Windows(next)))
+}
+
+// ---- All together
+
+#[total]
+fn found(sets: &[Vec<Row>], at: usize) -> Move
+    ensures { result ≡ specs.found sets.now at }
+{
+    match stored_in(sets, at) {
+        Some(stored) => return Move::Reply(Outcome::Found(stored)),
+        None => return Move::Fault,
+    }
+}
+
+#[total]
+fn is_alive(sets: &[Vec<Row>]) -> Option<bool>
+    ensures { result ≡ specs.is_alive sets.now }
+{
+    if !has_row(sets, 1) {
+        return None;
+    }
+    Some(says_yes(sets, 1))
+}
+
+/// What follows the first batch of an operation.
+#[total]
+fn after_opening(job: Job, token: u128, sets: &[Vec<Row>]) -> Move
+    ensures { result ≡ specs.after_opening job token sets.now }
+{
+    match job {
+        Job::Hold(request, _) => return count(request, sets),
+        Job::Apply(request, Event::Dispatch) => return fence(request, sets),
+        Job::Apply(_, event) => return apply(event, true, 1, token, sets),
+        Job::Undo(_, _, tried) => return undo(tried, token, sets),
+        Job::Look(_, _) => return found(sets, 2),
+        Job::Register(_) => return Move::Reply(Outcome::Started(has_row(sets, 2))),
+        Job::Reconcile(_, reason) => return retire(reason, token, sets),
+        Job::ReconcileAll(instance, reason) => return start(instance, reason, token, sets),
+        Job::AskAlive(_) => return Move::Reply(Outcome::Alive(is_alive(sets))),
+        Job::ReleaseStale(age) => return ask_stale(age, sets),
+        Job::Forget(grace, most) => return delete(grace, most, sets),
+        Job::Announce(_) => return announced(sets),
+        Job::Adopt(grace) => return adopt(grace, sets),
+        Job::Newest(_, _, _) => return found(sets, 1),
+        Job::Find(_) => return found(sets, 1),
+        Job::Report(_, _) => match report_in(sets, 1) {
+            Some(report) => return Move::Reply(Outcome::Reported(report)),
+            None => return Move::Fault,
+        },
+        // A new limit is written, and only the COMMIT is left.
+        _ => return Move::Fly(committed(Vec::new()), Stage::Finishing(Outcome::LimitSet)),
+    }
+}
+
+/// What an operation does first: it sends its opening. A limit that `admit` would refuse is not written.
+#[total]
+pub fn begin(job: Job) -> Move
+    ensures { result ≡ specs.begin job }
+{
+    if !may_run(job) {
+        return Move::Reply(Outcome::LimitRefused);
+    }
+    Move::Fly(opening(job), Stage::Opened)
+}
+
+/// What an operation does with the rows of a batch that went well. `token` is the number of this transaction.
+#[total]
+pub fn advance(job: Job, stage: Stage, token: u128, sets: &[Vec<Row>]) -> Move
+    ensures { result ≡ specs.advance job stage token sets.now }
+{
+    match stage {
+        Stage::Opened => return after_opening(job, token, sets),
+        Stage::BooksAsked(alive, limits, now, longest) => match job {
+            Job::Hold(request, window) => {
+                return decide(request, capped(window, longest), alive, limits, now, token, sets);
+            }
+            _ => return Move::Fault,
+        },
+        Stage::Inserting(entry) => {
+            // The statement writes nothing if another app has just used the request id.
+            if has_row(sets, 0) {
+                return Move::Reply(Outcome::Held(Ok(Admitted::Fresh(entry))));
+            }
+            return Move::Reply(Outcome::Held(Err(HoldError::RequestIdTaken)));
+        }
+        Stage::RowAsked => return apply(Event::Dispatch, says_yes(sets, 1), 2, token, sets),
+        Stage::Checking(outcome) => {
+            if has_row(sets, 0) {
+                return Move::Reply(outcome);
+            }
+            return Move::Fault;
+        }
+        Stage::Finishing(outcome) => return Move::Reply(outcome),
+        Stage::StaleAsked(now) => match job {
+            Job::ReleaseStale(age) => return release_stale(now, age, token, sets),
+            _ => return Move::Fault,
+        },
+        Stage::Counting => {
+            if sets.len() == 0 {
+                return Move::Fault;
+            }
+            return Move::Reply(Outcome::Forgotten(sets[0].len() as u64));
+        }
+    }
+}

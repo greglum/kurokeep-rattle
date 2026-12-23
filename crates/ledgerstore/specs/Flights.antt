@@ -1,0 +1,156 @@
+-- The batches of statements that an operation sends.
+
+from Rattle.ledger.types use
+    AppLimit, Dispatch, Entry, Event, MarkUnresolved, OperatorRelease, OperatorSettle, PrincipalLimit, Release,
+    Request, Settle, Total
+from Rattle.ledgerstore.specs.Labels use reason_of, spent_of, state_of, state_text
+from Rattle.ledgerstore.specs.Row use cells, cost_cell, input_cell, output_cell, reason_cell
+from Rattle.ledgerstore.specs.Text use
+    Cell, flag_cell, id_cell, maybe_id_cell, maybe_number_cell, number_cell
+from Rattle.ledgerstore.types use
+    Adopt, Announce, AnnounceWindow, Apply, AskAlive, Begin, CloseGate, CloseGates, Command, Commit, Commits,
+    DropAppLimit, ReadAlive, DropKeepLimit, DropKeyLimit, DropPrincipalLimit, EnsureTotal, Find, Flight, Forget, GivesUp, Hold, InsertEntry, Job,
+    Kind, LimitApp, LimitKeep, LimitKey, LimitPrincipal, LockAlive, LockAllOpen, LockApiKey, LockApp, LockEntry,
+    LockInstance, LockKeep, LockOpenOf, LockPrincipal, LockStartup, LockTotal, Look, Newest, PassGate, PutAppLimit,
+    PutKeepLimit, PutKeyLimit, PutPrincipalLimit, ReadClock, ReadEntry, ReadInstanceOf, ReadKnown, ReadLimits,
+    ReadNewest, ReadReport, Reconcile, ReconcileAll, Register, RegisterInstance, ReleaseStale, Report, RetireAlive,
+    RetireInstance, Rollback, StaysOpen, TouchRetention, Undo, UpdateEntry, UpdateTotal
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, false, true, ℕ, ◌++◌, ◌∷◌
+
+abbrev pub plain : Kind → Command
+plain kind = record { kind = kind; params = [] }
+
+abbrev pub with_one : Kind → Cell → Command
+with_one kind first = record { kind = kind; params = [ first ] }
+
+abbrev pub with_two : Kind → (first second : Cell) → Command
+with_two kind first second = record { kind = kind; params = [ first, second ] }
+
+abbrev pub is_settling : Event → Bool
+is_settling Dispatch = false
+is_settling (Settle _) = true
+is_settling Release = false
+is_settling (MarkUnresolved _ _) = false
+is_settling (OperatorSettle _) = true
+is_settling OperatorRelease = false
+
+abbrev pub is_dispatch : Event → Bool
+is_dispatch Dispatch = true
+is_dispatch (Settle _) = false
+is_dispatch Release = false
+is_dispatch (MarkUnresolved _ _) = false
+is_dispatch (OperatorSettle _) = false
+is_dispatch OperatorRelease = false
+
+abbrev pub committed : List Command → Flight
+committed commands = record { commands = commands ++ [ plain Commit ]; ending = Commits }
+
+abbrev pub given_up : List Command → Flight
+given_up commands = record { commands = commands ++ [ plain Rollback ]; ending = GivesUp }
+
+abbrev pub staying : List Command → Flight
+staying commands = record { commands = commands; ending = StaysOpen }
+
+abbrev pub going_on : Command → Flight
+going_on command = staying [ command ]
+
+-- The row of a call, and the total of its month if the event adds to it.
+abbrev pub lock_call : (request : ℕ) → Event → List Command
+lock_call request event =
+  with_one LockEntry (id_cell request)
+    ∷ cond (is_settling event)
+        [ with_one EnsureTotal (id_cell request), with_one LockTotal (id_cell request) ]
+        []
+
+abbrev pub apply_opening : (request : ℕ) → Event → List Command
+apply_opening request event =
+  cond (is_dispatch event) [ with_one ReadInstanceOf (id_cell request) ] (lock_call request event)
+
+abbrev pub hold_opening : Request → List Command
+hold_opening request =
+  [ with_one PassGate (id_cell request.instance)
+  , with_one LockInstance (id_cell request.instance)
+  , with_one LockApp (id_cell request.app)
+  , with_two LockPrincipal (id_cell request.app) (id_cell request.principal)
+  , plain LockKeep
+  , with_one LockApiKey (maybe_id_cell request.api_key)
+  , record { kind = ReadLimits;
+             params = [ id_cell request.app, id_cell request.principal, maybe_id_cell request.api_key ] } ]
+
+abbrev pub put_app_limit : (app : ℕ) → Option AppLimit → Command
+put_app_limit app None = with_one DropAppLimit (id_cell app)
+put_app_limit app (Some limit) = record {
+  kind = PutAppLimit;
+  params = [ id_cell app, number_cell limit.tokens, maybe_number_cell limit.cost, number_cell limit.calls ]
+}
+
+abbrev pub put_principal_limit : (app principal : ℕ) → Option PrincipalLimit → Command
+put_principal_limit app principal None = with_two DropPrincipalLimit (id_cell app) (id_cell principal)
+put_principal_limit app principal (Some limit) = record {
+  kind = PutPrincipalLimit;
+  params = [ id_cell app, id_cell principal, number_cell limit.tokens, maybe_number_cell limit.cost ]
+}
+
+abbrev pub opening : Job → Flight
+opening (LimitApp app limit) =
+  staying [ plain Begin, with_one LockApp (id_cell app), put_app_limit app limit ]
+opening (LimitPrincipal app principal limit) =
+  staying
+    [ plain Begin, with_one LockApp (id_cell app), with_two LockPrincipal (id_cell app) (id_cell principal)
+    , put_principal_limit app principal limit ]
+opening (LimitKey key None) =
+  staying [ plain Begin, with_one LockApiKey (id_cell key), with_one DropKeyLimit (id_cell key) ]
+opening (LimitKey key (Some cost)) =
+  staying
+    [ plain Begin, with_one LockApiKey (id_cell key), with_two PutKeyLimit (id_cell key) (number_cell cost) ]
+opening (LimitKeep None) = staying [ plain Begin, plain LockKeep, plain DropKeepLimit ]
+opening (LimitKeep (Some cost)) =
+  staying [ plain Begin, plain LockKeep, with_one PutKeepLimit (number_cell cost) ]
+opening (Hold request _) = staying (plain Begin ∷ hold_opening request)
+opening (Apply request event) = staying (plain Begin ∷ apply_opening request event)
+opening (Undo app request _) =
+  staying [ plain Begin, with_one LockApp (maybe_id_cell app), with_one LockEntry (id_cell request) ]
+opening (Look app request) =
+  given_up [ plain Begin, with_one LockApp (maybe_id_cell app), with_one LockEntry (id_cell request) ]
+opening (Register instance) =
+  committed [ plain Begin, plain LockStartup, with_one RegisterInstance (id_cell instance) ]
+opening (Reconcile instance _) =
+  staying
+    [ plain Begin, with_one CloseGate (id_cell instance), with_one RetireInstance (id_cell instance)
+    , with_one LockOpenOf (id_cell instance) ]
+opening (ReconcileAll instance _) =
+  staying
+    [ plain Begin, plain LockStartup, with_one ReadKnown (id_cell instance), plain CloseGates, plain LockAlive
+    , plain RetireAlive, plain LockAllOpen ]
+opening (AskAlive instance) = given_up [ plain Begin, with_one ReadAlive (id_cell instance) ]
+opening (ReleaseStale _) = staying [ plain Begin, plain ReadClock ]
+opening (Forget _ _) = staying [ plain Begin, plain LockKeep, plain TouchRetention ]
+opening (Announce past) = staying [ plain Begin, plain LockKeep, with_one AnnounceWindow (number_cell past) ]
+opening (Adopt _) = staying [ plain Begin, plain LockKeep, plain TouchRetention ]
+opening (Newest app principal key) =
+  given_up
+    [ plain Begin
+    , record { kind = ReadNewest;
+               params = [ id_cell app, id_cell principal, id_cell key.high, id_cell key.low ] } ]
+opening (Find request) = given_up [ plain Begin, with_one ReadEntry (id_cell request) ]
+opening (Report app month) = given_up [ plain Begin, with_two ReadReport (id_cell app) (number_cell month) ]
+
+-- ---- Writes
+
+abbrev pub insert : Entry → (issued token : ℕ) → Command
+insert entry issued token = record { kind = InsertEntry; params = cells entry token ++ [ number_cell issued ] }
+
+abbrev pub update : Entry → (token : ℕ) → Command
+update entry token = record {
+  kind = UpdateEntry;
+  params =
+    [ id_cell entry.request, Some (state_text (state_of entry.status)), reason_cell (reason_of entry.status)
+    , input_cell (spent_of entry.status), output_cell (spent_of entry.status), cost_cell (spent_of entry.status)
+    , flag_cell entry.dispatched, number_cell entry.held.tokens, maybe_number_cell entry.held.cost, id_cell token ]
+}
+
+abbrev pub update_total : Total → Command
+update_total total = record {
+  kind = UpdateTotal;
+  params = [ id_cell total.app, number_cell total.month, number_cell total.tokens, number_cell total.cost ]
+}
