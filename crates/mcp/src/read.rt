@@ -1,39 +1,175 @@
-//! Reading a message from bytes.
+//! Reading a message from bytes. The text is parsed once, and searched for repeated names once.
 
 use json::Value;
 
-use crate::classify::{classify, is_object, optional_id, params_fit, text_of};
-use crate::codes::echoes_id;
+use crate::answers::{error_offer, initialize_result, outcome_of, result_offer};
+use crate::classify::{classify, optional_id};
 use crate::lifecycle::route;
-use crate::span::{inside, member};
-use crate::{Id, Kind, Limits, Message, Method, Params, Reason, Rejection, Span};
+use crate::params::{member_of_value, meta_of, params_of, present_object};
+use crate::span::{inside, member, same};
+use crate::{Broken, Fallen, Id, Kind, Limits, Message, Meta, Offer, Outcome, Params, Reason, Refusal, Span};
 
-/// The id of a message that could not be accepted, if it has one that is a string or an integer.
+/// Whether two members or more have the name.
 #[total]
-fn readable_id(value: &Value, limits: Limits) -> Option<Id>
-    ensures { result ≡ specs.readable_id limits value.now }
+fn named_twice(members: &[(Vec<u8>, Value)], key: &[u8]) -> bool
+    ensures { result ≡ specs.named_twice key.now (specs.to_jobj members.now) }
 {
+    let mut seen = false;
+    let mut i: usize = 0;
+    while i < members.len() {
+        if same(&members[i].0, key) {
+            if seen {
+                return true;
+            }
+            seen = true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+#[total]
+fn repeats_name(value: &Value, key: &[u8]) -> bool
+    ensures { result ≡ specs.repeats_name key.now value.now }
+{
+    match value {
+        Value::Object(members) => return named_twice(members, key),
+        _ => return false,
+    }
+}
+
+/// The top-level "id", if it is there once, and is a string or an integer.
+#[total]
+fn clear_id(value: &Value, limits: Limits) -> Option<Id>
+    ensures { result ≡ specs.clear_id limits value.now }
+{
+    if repeats_name(value, b"id") {
+        return None;
+    }
     match optional_id(json::get(value, b"id"), limits) {
         Ok(id) => return id,
         Err(_) => return None,
     }
 }
 
-/// False for a response: an object without "method" that has "result" or "error".
 #[total]
-fn wants_reply(value: &Value) -> bool
-    ensures { result ≡ specs.wants_reply value.now }
+fn fallen(value: &Value, reason: Reason, limits: Limits) -> Fallen
+    ensures { result ≡ specs.fallen limits value.now reason }
 {
-    if json::get(value, b"method").is_some() {
-        return true;
+    let answers = json::get(value, b"result").is_some() || json::get(value, b"error").is_some();
+    Fallen {
+        reason,
+        id: clear_id(value, limits),
+        versioned: json::get(value, b"jsonrpc").is_some(),
+        calls: json::get(value, b"method").is_some(),
+        answers,
+        numbered: json::get(value, b"id").is_some(),
     }
-    if json::get(value, b"result").is_some() {
-        return false;
+}
+
+#[total]
+fn unread(reason: Reason) -> Fallen
+    ensures { result ≡ specs.unread reason }
+{
+    Fallen { reason, id: None, versioned: false, calls: false, answers: false, numbered: false }
+}
+
+#[total]
+fn params_span(text: &[u8], params: Option<&Value>) -> Option<Span>
+    ensures bounds {
+        (span : types.Span) → result ≡ Some span → (span.start ≤ span.stop) × (span.stop ≤ length text.now)
     }
-    if json::get(value, b"error").is_some() {
-        return false;
+    ensures value {
+        specs.slices text.now result
+            ≡ cond (specs.present_object (specs.value_of params)) (specs.member specs.params-text text.now) None
     }
-    true
+{
+    if !present_object(params) {
+        return None;
+    }
+    member(text, b"params")
+}
+
+#[total]
+fn empty_message(kind: Kind, body: Option<Span>) -> Message
+    ensures { result ≡ specs.bare kind body }
+{
+    Message {
+        kind,
+        body,
+        params: Params::NoParams,
+        meta: Meta::Unmarked,
+        answer: None,
+        outcome: Outcome::Unstated,
+        offer: Offer::NoOffer,
+    }
+}
+
+/// The message that the text, its value and its kind make.
+#[total]
+fn message_of(text: &[u8], value: &Value, kind: Kind, limits: Limits) -> Message
+    ensures { result ≡ specs.message_of limits text.now value.now kind }
+{
+    match &kind {
+        Kind::Request(_, name) => {
+            let given = json::get(value, b"params");
+            let body = params_span(text, given);
+            let params = params_of(text, body, given, route(name), limits);
+            let meta = meta_of(given, limits);
+            return Message { kind, body, params, meta, answer: None, outcome: Outcome::Unstated, offer: Offer::NoOffer };
+        }
+        Kind::Notification(_) => {
+            let body = params_span(text, json::get(value, b"params"));
+            return empty_message(kind, body);
+        }
+        Kind::Response(_) => {
+            let success = json::get(value, b"result");
+            let body = member(text, b"result");
+            let answer = initialize_result(success, limits);
+            let outcome = outcome_of(success);
+            let offer = result_offer(success);
+            return Message { kind, body, params: Params::NoParams, meta: Meta::Unmarked, answer, outcome, offer };
+        }
+        Kind::Failure(_, _, _) => {
+            let body = inside(text, member(text, b"error"), b"data");
+            let offer = error_offer(member_of_value(json::get(value, b"error"), b"data"));
+            return Message {
+                kind,
+                body,
+                params: Params::NoParams,
+                meta: Meta::Unmarked,
+                answer: None,
+                outcome: Outcome::Unstated,
+                offer,
+            };
+        }
+    }
+}
+
+/// The message, or what is known of it.
+#[total]
+fn take_in(text: &[u8], limits: Limits) -> Result<Message, Fallen>
+    ensures value { specs.merged result ≡ specs.take_in limits text.now }
+    ensures deep {
+        (f : types.Fallen) → result ≡ Err f → f.reason ≡ types.TooDeep → specs.TooDeep limits.max_depth text.now
+    }
+    ensures shallow {
+        (f : types.Fallen) → result ≡ Err f → f.reason ≡ types.NotJson → ¬ specs.TooDeep limits.max_depth text.now
+    }
+{
+    let bounds = json::Limits { max_depth: limits.max_depth, max_size: limits.max_message };
+    match json::parse(text, bounds) {
+        Ok(value) => match classify(&value, limits) {
+            Ok(kind) => return Ok(message_of(text, &value, kind, limits)),
+            Err(reason) => return Err(fallen(&value, reason, limits)),
+        },
+        Err(e) => match e {
+            json::Error::SizeLimit => return Err(unread(Reason::TooLarge)),
+            json::Error::DepthLimit => return Err(unread(Reason::TooDeep)),
+            json::Error::InvalidSyntax => return Err(unread(Reason::NotJson)),
+            json::Error::DuplicateKey => return Err(unread(Reason::DuplicateMember)),
+        },
+    }
 }
 
 /// A fault that a notification can have.
@@ -43,125 +179,71 @@ fn notification_fault(reason: Reason) -> bool
 {
     match reason {
         Reason::BadParams => true,
+        Reason::ScalarParams => true,
+        Reason::EmptyMethod => true,
         Reason::MethodTooLong => true,
+        Reason::DuplicateMember => true,
         _ => false,
     }
 }
 
 #[total]
-fn rejection(value: &Value, reason: Reason, limits: Limits) -> Rejection
-    ensures { result ≡ specs.rejection limits value.now reason }
+fn refusal(fallen: Fallen) -> Refusal
+    ensures { result ≡ specs.refusal fallen }
 {
-    let unanswered = notification_fault(reason) && json::get(value, b"id").is_none();
-    let reply = wants_reply(value) && !unanswered;
-    if echoes_id(reason) {
-        return Rejection { reason, id: readable_id(value, limits), reply };
+    let silent = if fallen.calls {
+        !fallen.numbered && notification_fault(fallen.reason)
+    } else {
+        fallen.answers
+    };
+    if silent {
+        return Refusal::Silence(fallen.reason);
     }
-    Rejection { reason, id: None, reply }
+    Refusal::Answer(fallen.reason, fallen.id)
 }
 
 #[total]
-fn unread(reason: Reason) -> Rejection
-    ensures { result ≡ specs.unread reason }
+fn broken(fallen: Fallen) -> Broken
+    ensures { result ≡ specs.broken fallen }
 {
-    Rejection { reason, id: None, reply: true }
-}
-
-#[total]
-fn body_span(text: &[u8], kind: &Kind) -> Option<Span>
-    ensures { result ≡ specs.body_span text.now kind.now }
-{
-    match kind {
-        Kind::Request(_, _) => return member(text, b"params"),
-        Kind::Notification(_) => return member(text, b"params"),
-        Kind::Response(_) => return member(text, b"result"),
-        Kind::Failure(_, _, _) => return inside(text, member(text, b"error"), b"data"),
+    let is_answer = fallen.versioned && fallen.answers;
+    if fallen.calls && !fallen.answers {
+        return Broken { reason: fallen.reason, failed: None, is_answer };
     }
+    Broken { reason: fallen.reason, failed: fallen.id, is_answer }
 }
 
+/// Reads one message from a client: the server's side. If it is not accepted, the refusal says whether an
+/// answer is due.
 #[total]
-pub fn member_of_value<'a>(value: Option<&'a Value>, name: &[u8]) -> Option<&'a Value>
-    ensures { specs.value_of result ≡ specs.member_of_value (specs.value_of value) name.now }
-{
-    let Some(found) = value else { return None };
-    json::get(found, name)
-}
-
-#[total]
-pub fn present_object(value: Option<&Value>) -> bool
-    ensures { result ≡ specs.present_object (specs.value_of value) }
-{
-    let Some(found) = value else { return false };
-    is_object(found)
-}
-
-#[total]
-fn initialize_params(text: &[u8], params: Option<&Value>) -> Params
-    ensures { result ≡ specs.initialize_params text.now (specs.value_of params) }
-{
-    if !present_object(member_of_value(params, b"capabilities")) {
-        return Params::Invalid;
-    }
-    let info = member_of_value(params, b"clientInfo");
-    let Some(protocol_version) = text_of(member_of_value(params, b"protocolVersion")) else { return Params::Invalid };
-    let Some(client_name) = text_of(member_of_value(info, b"name")) else { return Params::Invalid };
-    let Some(client_version) = text_of(member_of_value(info, b"version")) else { return Params::Invalid };
-    let Some(capabilities) = inside(text, member(text, b"params"), b"capabilities") else { return Params::Invalid };
-    Params::InitializeRequest(protocol_version, capabilities, client_name, client_version)
-}
-
-#[total]
-fn tool_params(text: &[u8], params: Option<&Value>) -> Params
-    ensures { result ≡ specs.tool_params text.now (specs.value_of params) }
-{
-    if !params_fit(member_of_value(params, b"arguments")) {
-        return Params::Invalid;
-    }
-    let Some(name) = text_of(member_of_value(params, b"name")) else { return Params::Invalid };
-    let arguments = inside(text, member(text, b"params"), b"arguments");
-    Params::ToolCall(name, arguments)
-}
-
-#[total]
-fn params_of(text: &[u8], value: &Value, kind: &Kind) -> Params
-    ensures { result ≡ specs.params_of text.now value.now kind.now }
-{
-    let Kind::Request(_, method) = kind else { return Params::NoParams };
-    let params = json::get(value, b"params");
-    match route(method) {
-        Method::Initialize => return initialize_params(text, params),
-        Method::ToolsCall => return tool_params(text, params),
-        _ => return Params::NoParams,
-    }
-}
-
-/// Reads one message. A top-level array, a repeated name at any depth and a text over the limits are
-/// refused with their own reasons.
-#[total]
-pub fn read(text: &[u8], limits: Limits) -> Result<Message, Rejection>
-    ensures { specs.merged result ≡ specs.read limits text.now }
+pub fn read(text: &[u8], limits: Limits) -> Result<Message, Refusal>
+    ensures value { specs.merged_refusal result ≡ specs.read limits text.now }
     ensures deep {
-        (r : types.Rejection) → result ≡ Err r → r.reason ≡ types.TooDeep → specs.TooDeep limits.max_depth text.now
+        (id : Option types.Id) → result ≡ Err (types.Answer types.TooDeep id) → specs.TooDeep limits.max_depth text.now
     }
     ensures shallow {
-        (r : types.Rejection) → result ≡ Err r → r.reason ≡ types.NotJson → ¬ specs.TooDeep limits.max_depth text.now
+        (id : Option types.Id) → result ≡ Err (types.Answer types.NotJson id) → ¬ specs.TooDeep limits.max_depth text.now
     }
 {
-    let bounds = json::Limits { max_depth: limits.max_depth, max_size: limits.max_message };
-    match json::parse_strict(text, bounds) {
-        Ok(value) => match classify(&value, limits) {
-            Ok(kind) => {
-                let body = body_span(text, &kind);
-                let params = params_of(text, &value, &kind);
-                return Ok(Message { kind, body, params });
-            }
-            Err(reason) => return Err(rejection(&value, reason, limits)),
-        },
-        Err(e) => match e {
-            json::Error::SizeLimit => return Err(unread(Reason::TooLarge)),
-            json::Error::DepthLimit => return Err(unread(Reason::TooDeep)),
-            json::Error::InvalidSyntax => return Err(unread(Reason::NotJson)),
-            json::Error::DuplicateKey => return Err(unread(Reason::DuplicateMember)),
-        },
+    match take_in(text, limits) {
+        Ok(message) => return Ok(message),
+        Err(fallen) => return Err(refusal(fallen)),
+    }
+}
+
+/// Reads one message from an upstream: the client's side. What is not accepted is never answered.
+#[total]
+pub fn read_upstream(text: &[u8], limits: Limits) -> Result<Message, Broken>
+    ensures value { specs.merged_broken result ≡ specs.read_upstream limits text.now }
+    ensures deep {
+        (b : types.Broken) → result ≡ Err b → b.reason ≡ types.TooDeep → specs.TooDeep limits.max_depth text.now
+    }
+    ensures shallow {
+        (b : types.Broken) → result ≡ Err b → b.reason ≡ types.NotJson → ¬ specs.TooDeep limits.max_depth text.now
+    }
+{
+    match take_in(text, limits) {
+        Ok(message) => return Ok(message),
+        Err(fallen) => return Err(broken(fallen)),
     }
 }

@@ -1,0 +1,159 @@
+//! What an upstream's response says: about itself, about its versions, and whether it is whole.
+
+use json::Value;
+
+use crate::params::{filled, member_of_value, present_object, within};
+use crate::span::same;
+use crate::{InitializeResult, Limits, Offer, Outcome, Version};
+
+#[total]
+fn has_tools(success: Option<&Value>) -> bool
+    ensures { result ≡ specs.has_tools (specs.value_of success) }
+{
+    present_object(member_of_value(member_of_value(success, b"capabilities"), b"tools"))
+}
+
+/// What the "result" of `initialize` says, if "protocolVersion", "capabilities" and "serverInfo"
+/// with "name" and "version" are there.
+#[total]
+pub fn initialize_result(success: Option<&Value>, limits: Limits) -> Option<InitializeResult>
+    ensures { result ≡ specs.initialize_result limits (specs.value_of success) }
+{
+    if !present_object(member_of_value(success, b"capabilities")) {
+        return None;
+    }
+    let info = member_of_value(success, b"serverInfo");
+    let version = member_of_value(success, b"protocolVersion");
+    let Some(protocol_version) = filled(version, limits.max_info) else { return None };
+    let Some(server_name) = within(member_of_value(info, b"name"), limits.max_info) else { return None };
+    let Some(server_version) = within(member_of_value(info, b"version"), limits.max_info) else { return None };
+    let tools = has_tools(success);
+    Some(InitializeResult { protocol_version, server_name, server_version, tools })
+}
+
+#[total]
+fn is_text(value: &Value, wanted: &[u8]) -> bool
+    ensures { result ≡ specs.is_text value.now wanted.now }
+{
+    match value {
+        Value::String(text) => return same(text, wanted),
+        _ => return false,
+    }
+}
+
+/// "resultType" of a result.
+#[total]
+pub fn outcome_of(success: Option<&Value>) -> Outcome
+    ensures { result ≡ specs.outcome_of (specs.value_of success) }
+{
+    let Some(kind) = member_of_value(success, b"resultType") else { return Outcome::Unstated };
+    if is_text(kind, b"complete") {
+        return Outcome::Whole;
+    }
+    Outcome::Partial
+}
+
+/// Whether the text is one of the first `count` items.
+#[total]
+fn lists(items: &[Value], count: usize, wanted: &[u8]) -> bool
+    ensures { result ≡ specs.lists count (specs.to_jarr items.now) wanted.now }
+{
+    let mut i: usize = 0;
+    let mut left = count;
+    while i < items.len() {
+        if left == 0 {
+            return false;
+        }
+        if is_text(&items[i], wanted) {
+            return true;
+        }
+        left = left - 1;
+        i = i + 1;
+    }
+    false
+}
+
+#[total]
+fn listed(value: Option<&Value>, wanted: &[u8]) -> bool
+    ensures { result ≡ specs.listed (specs.value_of value) wanted.now }
+{
+    let Some(found) = value else { return false };
+    match found {
+        Value::Array(items) => return lists(items, 32, wanted),
+        _ => return false,
+    }
+}
+
+#[total]
+fn is_string(value: &Value) -> bool
+    ensures { result ≡ specs.is_string value.now }
+{
+    match value {
+        Value::String(_) => return true,
+        _ => return false,
+    }
+}
+
+#[total]
+fn all_strings(items: &[Value]) -> bool
+    ensures { result ≡ specs.all_strings (specs.to_jarr items.now) }
+{
+    let mut i: usize = 0;
+    while i < items.len() {
+        if !is_string(&items[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+#[total]
+fn only_strings(value: Option<&Value>) -> bool
+    ensures { result ≡ specs.only_strings (specs.value_of value) }
+{
+    let Some(found) = value else { return false };
+    match found {
+        Value::Array(items) => return all_strings(items),
+        _ => return false,
+    }
+}
+
+#[total]
+fn is_the_text(value: Option<&Value>, wanted: &[u8]) -> bool
+    ensures { result ≡ specs.is_the_text (specs.value_of value) wanted.now }
+{
+    let Some(found) = value else { return false };
+    is_text(found, wanted)
+}
+
+/// What a result of `server/discover` offers.
+#[total]
+pub fn result_offer(success: Option<&Value>) -> Offer
+    ensures { result ≡ specs.result_offer (specs.value_of success) }
+{
+    if listed(member_of_value(success, b"supportedVersions"), b"2026-07-28") && has_tools(success) {
+        return Offer::PerRequest;
+    }
+    Offer::NoOffer
+}
+
+/// What the "data" of an error offers.
+#[total]
+pub fn error_offer(detail: Option<&Value>) -> Offer
+    ensures { result ≡ specs.error_offer (specs.value_of detail) }
+{
+    let supported = member_of_value(detail, b"supported");
+    let asked = is_the_text(member_of_value(detail, b"requested"), b"2026-07-28");
+    let certain = asked && only_strings(supported);
+    if listed(supported, b"2025-11-25") {
+        return Offer::Fallback(Version::V20251125, certain);
+    }
+    if listed(supported, b"2025-06-18") {
+        return Offer::Fallback(Version::V20250618, certain);
+    }
+    if listed(supported, b"2025-03-26") {
+        return Offer::Fallback(Version::V20250326, certain);
+    }
+    Offer::NoOffer
+}

@@ -1,0 +1,110 @@
+//! Handwritten: repeated keys in small and very large objects, and the measures that a writer takes
+//! before it prints.
+
+use super::*;
+
+fn limits() -> Limits {
+    Limits { max_depth: 8, max_size: 2097152 }
+}
+
+/// 0: no repeated key. 1: a repeated key. 2: refused for another reason.
+fn verdict(text: &[u8]) -> u8 {
+    match parse_strict(text, limits()) {
+        Ok(_) => return 0,
+        Err(Error::DuplicateKey) => return 1,
+        Err(_) => return 2,
+    }
+}
+
+fn letter(n: usize) -> u8 {
+    0x30 + (n % 64) as u8
+}
+
+/// One member of eight bytes with a key of three. No key has '"' or '\': 0x30 + 44 is '\', so that
+/// one becomes '!'.
+fn push_member(out: &mut Vec<u8>, n: usize) {
+    out.push(b'"');
+    for part in [n / 4096, n / 64, n] {
+        let byte = letter(part);
+        out.push(if byte == b'\\' { b'!' } else { byte });
+    }
+    out.push(b'"');
+    out.push(b':');
+    out.push(b'1');
+}
+
+/// `count` members with different keys, the largest first, and then the key of number `extra`.
+fn large(count: usize, extra: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(b'{');
+    for i in 0..count {
+        push_member(&mut out, count - i);
+        out.push(b',');
+    }
+    push_member(&mut out, extra);
+    out.push(b'}');
+    out
+}
+
+#[test]
+fn a_mebibyte_of_keys() {
+    let distinct = large(131000, 0);
+    assert!(distinct.len() > 1048000);
+    assert!(verdict(&distinct) == 0);
+    // The key at the start, in the middle and right before is repeated at the end.
+    assert!(verdict(&large(131000, 131000)) == 1);
+    assert!(verdict(&large(131000, 65500)) == 1);
+    assert!(verdict(&large(131000, 1)) == 1);
+}
+
+#[test]
+fn repeated_keys_anywhere() {
+    assert!(verdict(b"{}") == 0);
+    assert!(verdict(b"{\"a\":1}") == 0);
+    assert!(verdict(b"{\"a\":1,\"a\":1}") == 1);
+    assert!(verdict(b"{\"\":1,\"\":2}") == 1);
+    assert!(verdict(b"{\"b\":1,\"a\":2,\"b\":3}") == 1);
+    assert!(verdict(b"{\"c\":1,\"b\":2,\"a\":3,\"b\":4,\"d\":5}") == 1);
+    // A prefix is another key, and so is the other case.
+    assert!(verdict(b"{\"ab\":1,\"a\":2,\"\":3,\"abc\":4,\"A\":5}") == 0);
+    // The same key once unescaped.
+    assert!(verdict(b"{\"a\":1,\"z\":2,\"\\u0061\":3}") == 1);
+    // The bytes 0x00 and 0xFF count as themselves.
+    assert!(verdict(b"{\"\\u0000\":1,\"\":2,\"\xC3\xBF\":3}") == 0);
+    // Inside a value, and the same key at two levels.
+    assert!(verdict(b"{\"a\":{\"a\":1}}") == 0);
+    assert!(verdict(b"{\"a\":{\"b\":1,\"b\":2}}") == 1);
+    assert!(verdict(b"{\"a\":1,\"b\":[0,{\"c\":[],\"d\":{},\"c\":[]}]}") == 1);
+    assert!(verdict(b"[{\"a\":1},{\"a\":1}]") == 0);
+}
+
+/// `value` at `text` is `depth` deep and prints as `size` bytes, and at no less.
+fn measures(text: &[u8], depth: usize, size: usize) -> bool {
+    match parse(text, limits()) {
+        Ok(value) => {
+            if depth > 0 && depth_within(&value, depth - 1) {
+                return false;
+            }
+            if size > 0 && prints_within(&value, size - 1) {
+                return false;
+            }
+            return depth_within(&value, depth) && prints_within(&value, size);
+        }
+        Err(_) => return false,
+    }
+}
+
+#[test]
+fn measures_before_printing() {
+    assert!(measures(b"null", 0, 4));
+    assert!(measures(b"true", 0, 4));
+    assert!(measures(b"false", 0, 5));
+    assert!(measures(b"-1.5e3", 0, 6));
+    assert!(measures(b"\"\"", 0, 2));
+    // A quote prints as two bytes, a control character as six, and a letter that was escaped as one.
+    assert!(measures(b"\"\\\"\\n\\u0001\\u0061\"", 0, 13));
+    assert!(measures(b" [ ] ", 1, 2));
+    assert!(measures(b" { } ", 1, 2));
+    assert!(measures(b"[1, 2, 3]", 1, 7));
+    assert!(measures(b"{\"a\": 1, \"b\": [[], {}]}", 3, 19));
+}

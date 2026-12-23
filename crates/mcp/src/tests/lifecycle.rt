@@ -1,4 +1,4 @@
-//! The lifecycle of both sides, method names, versions and outstanding ids.
+//! What a server does, and method names.
 
 use super::*;
 
@@ -17,41 +17,44 @@ fn server_lifecycle() {
     assert!(served(ServerState::New, INITIALIZE) == (ServerState::Answered, Verdict::Serve));
     assert!(served(ServerState::Answered, TOOLS_CALL) == (ServerState::Answered, Verdict::Refuse(Fault::NotInitialized)));
     assert!(served(ServerState::Answered, INITIALIZE) == (ServerState::Answered, Verdict::Refuse(Fault::Reinitialized)));
-    assert!(served(ServerState::Answered, INITIALIZED) == (ServerState::Ready, Verdict::Ignore));
+    assert!(served(ServerState::Answered, INITIALIZED) == (ServerState::Ready, Verdict::Opened));
     assert!(served(ServerState::Ready, TOOLS_CALL) == (ServerState::Ready, Verdict::Serve));
     assert!(served(ServerState::Ready, INITIALIZE) == (ServerState::Ready, Verdict::Refuse(Fault::Reinitialized)));
 }
 
+// Neither may come as the other.
 #[test]
-fn client_lifecycle() {
-    assert!(client_send(ClientState::Idle, Method::ToolsList) == (ClientState::Idle, false));
-    assert!(client_send(ClientState::Idle, Method::Initialize) == (ClientState::Waiting, true));
-    assert!(client_send(ClientState::Waiting, Method::ToolsCall) == (ClientState::Waiting, false));
-    assert!(client_answer(ClientState::Waiting, Some(b"2025-03-26")) == (ClientState::Accepted, true));
-    assert!(client_send(ClientState::Accepted, Method::ToolsCall) == (ClientState::Accepted, false));
-    assert!(client_send(ClientState::Accepted, Method::Ping) == (ClientState::Accepted, true));
-    assert!(client_send(ClientState::Accepted, Method::Initialized) == (ClientState::Open, true));
-    assert!(client_send(ClientState::Open, Method::Initialized) == (ClientState::Open, false));
-    assert!(client_answer(ClientState::Waiting, Some(b"2024-11-05")) == (ClientState::Closed, false));
-    assert!(client_answer(ClientState::Waiting, None) == (ClientState::Closed, false));
-    assert!(client_answer(ClientState::Idle, Some(b"2025-06-18")) == (ClientState::Idle, false));
-    assert!(client_send(ClientState::Open, Method::ToolsCall) == (ClientState::Open, true));
-    assert!(client_send(ClientState::Closed, Method::Ping) == (ClientState::Closed, false));
-    assert!(client_receive(ClientState::Open, false, Method::ToolsListChanged) == Verdict::Serve);
-    assert!(client_receive(ClientState::Waiting, false, Method::ToolsListChanged) == Verdict::Ignore);
-    assert!(client_receive(ClientState::Open, true, Method::Ping) == Verdict::Serve);
-    assert!(client_receive(ClientState::Open, true, Method::ToolsCall) == Verdict::Refuse(Fault::UnknownMethod));
+fn initialize_and_initialized_swapped() {
+    let notice = b"{\"jsonrpc\":\"2.0\",\"method\":\"initialize\"}";
+    assert!(served(ServerState::New, notice) == (ServerState::New, Verdict::Ignore));
+    let request = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"notifications/initialized\"}";
+    assert!(served(ServerState::Answered, request) == (ServerState::Answered, Verdict::Refuse(Fault::UnknownMethod)));
 }
 
-// MCP, "Lifecycle", "Version Negotiation".
+// Every method of tools, prompts and resources waits for the handshake, and needs its params.
 #[test]
-fn versions() {
-    assert!(server_version(b"2025-06-18") == Version::V20250618);
-    assert!(server_version(b"2025-03-26") == Version::V20250326);
-    assert!(server_version(b"1.0.0") == Version::V20250618);
-    assert!(client_version(b"2025-03-26") == Some(Version::V20250326));
-    assert!(client_version(b"1.0.0") == None);
-    assert!(equal(&version_text(Version::V20250326), b"2025-03-26"));
+fn the_six_methods() {
+    let whole: [&[u8]; 6] = [
+        TOOLS_LIST,
+        TOOLS_CALL,
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"prompts/list\"}",
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"prompts/get\",\"params\":{\"name\":\"p\"}}",
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/list\"}",
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/read\",\"params\":{\"uri\":\"u\"}}",
+    ];
+    for text in whole {
+        assert!(served(ServerState::New, text) == (ServerState::New, Verdict::Refuse(Fault::NotInitialized)));
+        assert!(served(ServerState::Ready, text) == (ServerState::Ready, Verdict::Serve));
+    }
+    let bad: [&[u8]; 4] = [
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"cursor\":1}}",
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}",
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"prompts/get\"}",
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/read\",\"params\":{}}",
+    ];
+    for text in bad {
+        assert!(served(ServerState::Ready, text) == (ServerState::Ready, Verdict::Refuse(Fault::InvalidParams)));
+    }
 }
 
 #[test]
@@ -65,20 +68,10 @@ fn method_names() {
     assert!(route(b"notifications/progress") == Method::Progress);
     assert!(route(b"notifications/tools/list_changed") == Method::ToolsListChanged);
     assert!(route(b"Ping") == Method::Unknown);
-    assert!(route(b"resources/list") == Method::Unknown);
-}
-
-#[test]
-fn outstanding_ids() {
-    let mut ids = Vec::new();
-    assert!(register(&mut ids, Id::Number(b"1".to_vec()), 2));
-    assert!(!register(&mut ids, Id::Number(b"1".to_vec()), 2));
-    assert!(register(&mut ids, Id::Text(b"1".to_vec()), 2));
-    assert!(!register(&mut ids, Id::Number(b"2".to_vec()), 2));
-    assert!(!complete(&mut ids, &Id::Number(b"2".to_vec())));
-    assert!(complete(&mut ids, &Id::Number(b"1".to_vec())));
-    assert!(!complete(&mut ids, &Id::Number(b"1".to_vec())));
-    assert!(ids.len() == 1);
-    assert!(complete(&mut ids, &Id::Text(b"1".to_vec())));
-    assert!(ids.len() == 0);
+    assert!(route(b"prompts/list") == Method::PromptsList);
+    assert!(route(b"prompts/get") == Method::PromptsGet);
+    assert!(route(b"resources/list") == Method::ResourcesList);
+    assert!(route(b"resources/read") == Method::ResourcesRead);
+    assert!(route(b"server/discover") == Method::Discover);
+    assert!(route(b"resources/subscribe") == Method::Unknown);
 }

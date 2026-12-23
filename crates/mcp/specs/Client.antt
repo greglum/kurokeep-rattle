@@ -1,0 +1,193 @@
+-- The client side of the lifecycle: the keep calls an upstream that has a handshake.
+-- Model Context Protocol, "Lifecycle".
+
+from Rattle.mcp.specs.Outstanding use may_send_id, plain_id, same_id
+from Rattle.mcp.specs.Versions use client_versions, member_of
+from Rattle.mcp.types use
+    Accepted, Cancelled, ClientState, Closed, Discover, Failure, Id, Idle, Ignore, Initialize, InitializeResult,
+    Initialized, Kind, Limits, Message, Method, Notification, Open, Ping, Progress, PromptsGet, PromptsList, Refuse,
+    Request, ResourcesList, ResourcesRead, Response, Serve, ToolsCall, ToolsList, ToolsListChanged, Unknown,
+    UnknownMethod, Verdict, Waiting
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, false, true, ◌&&◌, ◌||◌
+
+-- What may be sent:
+--
+-- | state    | what                                              | next     |
+-- |----------|---------------------------------------------------|----------|
+-- | Idle     | initialize, with an id that may be sent           | Waiting  |
+-- | Idle     | ping                                              | Idle     |
+-- | Waiting  | ping                                              | Waiting  |
+-- | Accepted | initialized                                       | Open     |
+-- | Accepted | ping                                              | Accepted |
+-- | Open     | ping, tools/list, tools/call, cancelled, progress | Open     |
+--
+-- Everything else may not be sent. "Waiting" keeps the id of the initialize request. Only the answer to
+-- that request, or its loss, ends it.
+
+abbrev pub is_idle : ClientState → Bool
+is_idle Idle = true
+is_idle (Waiting _) = false
+is_idle Accepted = false
+is_idle Open = false
+is_idle Closed = false
+
+abbrev pub may_start : Limits → ClientState → Id → Bool
+may_start limits state id = is_idle state && may_send_id limits id
+
+abbrev pub after_start : Limits → ClientState → Id → ClientState
+after_start limits state id = cond (may_start limits state id) (Waiting id) state
+
+abbrev pub is_ping : Method → Bool
+is_ping Ping = true
+is_ping Initialize = false
+is_ping ToolsList = false
+is_ping ToolsCall = false
+is_ping PromptsList = false
+is_ping PromptsGet = false
+is_ping ResourcesList = false
+is_ping ResourcesRead = false
+is_ping Discover = false
+is_ping Initialized = false
+is_ping Cancelled = false
+is_ping Progress = false
+is_ping ToolsListChanged = false
+is_ping Unknown = false
+
+abbrev pub sent_accepted : Method → Bool
+sent_accepted Ping = true
+sent_accepted Initialized = true
+sent_accepted Initialize = false
+sent_accepted ToolsList = false
+sent_accepted ToolsCall = false
+sent_accepted PromptsList = false
+sent_accepted PromptsGet = false
+sent_accepted ResourcesList = false
+sent_accepted ResourcesRead = false
+sent_accepted Discover = false
+sent_accepted Cancelled = false
+sent_accepted Progress = false
+sent_accepted ToolsListChanged = false
+sent_accepted Unknown = false
+
+abbrev pub sent_open : Method → Bool
+sent_open Ping = true
+sent_open ToolsList = true
+sent_open ToolsCall = true
+sent_open Cancelled = true
+sent_open Progress = true
+sent_open Initialize = false
+sent_open PromptsList = false
+sent_open PromptsGet = false
+sent_open ResourcesList = false
+sent_open ResourcesRead = false
+sent_open Discover = false
+sent_open Initialized = false
+sent_open ToolsListChanged = false
+sent_open Unknown = false
+
+abbrev pub may_send : ClientState → Method → Bool
+may_send Idle method = is_ping method
+may_send (Waiting _) method = is_ping method
+may_send Accepted method = sent_accepted method
+may_send Open method = sent_open method
+may_send Closed _ = false
+
+-- After the notification `initialized` the client is open.
+abbrev pub opened_by : Method → ClientState
+opened_by Initialized = Open
+opened_by Initialize = Accepted
+opened_by Ping = Accepted
+opened_by ToolsList = Accepted
+opened_by ToolsCall = Accepted
+opened_by PromptsList = Accepted
+opened_by PromptsGet = Accepted
+opened_by ResourcesList = Accepted
+opened_by ResourcesRead = Accepted
+opened_by Discover = Accepted
+opened_by Cancelled = Accepted
+opened_by Progress = Accepted
+opened_by ToolsListChanged = Accepted
+opened_by Unknown = Accepted
+
+abbrev pub after_send : ClientState → Method → ClientState
+after_send Accepted method = opened_by method
+after_send Idle _ = Idle
+after_send (Waiting id) _ = Waiting id
+after_send Open _ = Open
+after_send Closed _ = Closed
+
+-- ---- The answer to initialize
+
+-- The client goes on with a result that reads, has a version that the client has, and offers tools.
+abbrev pub usable : Option InitializeResult → Bool
+usable None = false
+usable (Some result) = member_of client_versions result.protocol_version && result.tools
+
+abbrev pub is_the_id : Id → Option Id → Bool
+is_the_id _ None = false
+is_the_id sent (Some id) = same_id sent (plain_id id)
+
+-- The id that a message answers.
+abbrev pub answered_id : Kind → Option Id
+answered_id (Response id) = Some id
+answered_id (Failure id _ _) = id
+answered_id (Request _ _) = None
+answered_id (Notification _) = None
+
+-- The answer that ends the wait. An error response has no `InitializeResult`.
+abbrev pub answer_to : Id → Option Id → Bool → ClientState × Bool
+answer_to sent id good = cond (is_the_id sent id) (cond good (Accepted, true) (Closed, false)) (Waiting sent, false)
+
+abbrev pub client_answered : ClientState → Kind → Option InitializeResult → ClientState × Bool
+client_answered (Waiting sent) kind result = answer_to sent (answered_id kind) (usable result)
+client_answered Idle _ _ = (Idle, false)
+client_answered Accepted _ _ = (Accepted, false)
+client_answered Open _ _ = (Open, false)
+client_answered Closed _ _ = (Closed, false)
+
+abbrev pub client_answer : ClientState → Message → ClientState × Bool
+client_answer state message = client_answered state message.kind message.answer
+
+-- A request failed without a good answer: a broken one, or none in time.
+abbrev pub client_failed : ClientState → Id → ClientState
+client_failed (Waiting sent) id = cond (same_id sent (plain_id id)) Closed (Waiting sent)
+client_failed Idle _ = Idle
+client_failed Accepted _ = Accepted
+client_failed Open _ = Open
+client_failed Closed _ = Closed
+
+-- ---- What the upstream sends
+
+-- The keep offers no client features, so it serves only ping.
+abbrev pub ping_only : Method → Verdict
+ping_only method = cond (is_ping method) Serve (Refuse UnknownMethod)
+
+abbrev pub client_request : ClientState → Method → Verdict
+client_request Closed _ = Ignore
+client_request Idle method = ping_only method
+client_request (Waiting _) method = ping_only method
+client_request Accepted method = ping_only method
+client_request Open method = ping_only method
+
+abbrev pub is_news : Method → Bool
+is_news Cancelled = true
+is_news Progress = true
+is_news ToolsListChanged = true
+is_news Initialize = false
+is_news Ping = false
+is_news ToolsList = false
+is_news ToolsCall = false
+is_news PromptsList = false
+is_news PromptsGet = false
+is_news ResourcesList = false
+is_news ResourcesRead = false
+is_news Discover = false
+is_news Initialized = false
+is_news Unknown = false
+
+abbrev pub client_notification : ClientState → Method → Verdict
+client_notification Open method = cond (is_news method) Serve Ignore
+client_notification Idle _ = Ignore
+client_notification (Waiting _) _ = Ignore
+client_notification Accepted _ = Ignore
+client_notification Closed _ = Ignore

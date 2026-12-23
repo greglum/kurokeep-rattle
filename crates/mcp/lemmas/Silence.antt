@@ -1,0 +1,114 @@
+-- Which refused messages are answered, and with which id.
+
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, false, not, refl, true, ℕ, ◌&&◌, ◌∷◌, ◌≡◌, ◌||◌
+from std.Path use ap, ◌∙◌
+from Rattle.json.specs.Rfc8259 use
+    JsonArray, JsonObject, JsonValue, get, jarr, jbool, jnull, jnum, jobj, jstr, parse_limited
+from Rattle.json.specs.Keys use object_has_duplicate_keys
+from Rattle.mcp.specs.Classify use classify, members, params_fault, present
+from Rattle.mcp.specs.Lemmas.Reading use read_value
+from Rattle.mcp.specs.Message use
+    broken, broken_or, clear_id, fallen, judged, notification_fault, read, read_upstream, refusal, refused, repeats_name
+from Rattle.mcp.specs.Names use error-text, id-text, jsonrpc-text, method-text, result-text
+from Rattle.mcp.types use
+    Answer, BadParams, Batch, DuplicateMember, EmptyMethod, Limits, MethodTooLong, Reason, ScalarParams, Silence
+
+-- What `read` and `read_upstream` say of a text that parses and is refused.
+pub refused_read : (limits : Limits) (text : List ℕ) (v : JsonValue) (reason : Reason)
+    → parse_limited limits.max_depth limits.max_message text ≡ Some v → classify limits v ≡ Err reason
+    → (read limits text ≡ Err (refusal (fallen limits v reason)))
+      × (read_upstream limits text ≡ Err (broken (fallen limits v reason)))
+refused_read limits text v reason parsed refuses =
+  let taken = read_value limits text v parsed ∙ ap (judged limits text v) refuses in
+  (ap refused taken, ap broken_or taken)
+
+-- A repeated name, at any depth, refuses a message.
+pub repeated_name : (limits : Limits) (ms : JsonObject) → object_has_duplicate_keys ms ≡ true
+    → classify limits (jobj ms) ≡ Err DuplicateMember
+repeated_name limits ms h = ap (λ d. cond d (Err DuplicateMember) (members limits (jobj ms))) h
+
+abbrev pub has_answer : JsonValue → Bool
+has_answer v = present (get v result-text) || present (get v error-text)
+
+-- A response is never answered, whatever is wrong with it.
+pub response_silent : (limits : Limits) (text : List ℕ) (v : JsonValue) (reason : Reason)
+    → parse_limited limits.max_depth limits.max_message text ≡ Some v → classify limits v ≡ Err reason
+    → present (get v method-text) ≡ false → has_answer v ≡ true
+    → read limits text ≡ Err (Silence reason)
+response_silent limits text v reason parsed refuses calls answers =
+  (refused_read limits text v reason parsed refuses).0
+    ∙ ap (λ r. Err r) (ap (λ c. cond (cond c (not (present (get v id-text)) && notification_fault reason) (has_answer v))
+          (Silence reason) (Answer reason (clear_id limits v))) calls
+        ∙ ap (λ a. cond a (Silence reason) (Answer reason (clear_id limits v))) answers)
+
+-- Nor is a notification with a repeated name, or with one of the faults that leave it a notification.
+pub notice_silent : (limits : Limits) (text : List ℕ) (v : JsonValue) (reason : Reason)
+    → parse_limited limits.max_depth limits.max_message text ≡ Some v → classify limits v ≡ Err reason
+    → present (get v method-text) ≡ true → present (get v id-text) ≡ false → notification_fault reason ≡ true
+    → read limits text ≡ Err (Silence reason)
+notice_silent limits text v reason parsed refuses calls numbered fault =
+  (refused_read limits text v reason parsed refuses).0
+    ∙ ap (λ r. Err r) (ap (λ c. cond (cond c (not (present (get v id-text)) && notification_fault reason) (has_answer v))
+          (Silence reason) (Answer reason (clear_id limits v))) calls
+        ∙ ap (λ n. cond (not n && notification_fault reason) (Silence reason) (Answer reason (clear_id limits v))) numbered
+        ∙ ap (λ f. cond f (Silence reason) (Answer reason (clear_id limits v))) fault)
+
+pub notice_faults : (notification_fault DuplicateMember ≡ true) × (notification_fault BadParams ≡ true)
+    × (notification_fault ScalarParams ≡ true) × (notification_fault EmptyMethod ≡ true)
+    × (notification_fault MethodTooLong ≡ true)
+notice_faults = (refl, refl, refl, refl, refl)
+
+-- What has a "method" and an "id" is, or may be, a request. It is answered.
+pub request_answered : (limits : Limits) (text : List ℕ) (v : JsonValue) (reason : Reason)
+    → parse_limited limits.max_depth limits.max_message text ≡ Some v → classify limits v ≡ Err reason
+    → present (get v method-text) ≡ true → present (get v id-text) ≡ true
+    → read limits text ≡ Err (Answer reason (clear_id limits v))
+request_answered limits text v reason parsed refuses calls numbered =
+  (refused_read limits text v reason parsed refuses).0
+    ∙ ap (λ r. Err r) (ap (λ c. cond (cond c (not (present (get v id-text)) && notification_fault reason) (has_answer v))
+          (Silence reason) (Answer reason (clear_id limits v))) calls
+        ∙ ap (λ n. cond (not n && notification_fault reason) (Silence reason) (Answer reason (clear_id limits v))) numbered)
+
+-- An id that is there twice is not echoed.
+pub two_ids_no_echo : (limits : Limits) (v : JsonValue) → repeats_name id-text v ≡ true → clear_id limits v ≡ None
+two_ids_no_echo limits v h = grind only h
+
+-- The client is told which request a broken response fails.
+pub response_names_request : (limits : Limits) (text : List ℕ) (v : JsonValue) (reason : Reason)
+    → parse_limited limits.max_depth limits.max_message text ≡ Some v → classify limits v ≡ Err reason
+    → has_answer v ≡ true
+    → read_upstream limits text
+      ≡ Err (record { reason = reason; failed = clear_id limits v; is_answer = present (get v jsonrpc-text) })
+response_names_request limits text v reason parsed refuses answers =
+  (refused_read limits text v reason parsed refuses).1
+    ∙ ap (λ a. Err (record {
+          reason = reason;
+          failed = cond (present (get v method-text) && not a) None (clear_id limits v);
+          is_answer = present (get v jsonrpc-text) && a;
+        })) answers
+    ∙ λ i. Err (record {
+          reason = reason;
+          failed = cond (ends (present (get v method-text)) i) None (clear_id limits v);
+          is_answer = whole (present (get v jsonrpc-text)) i;
+        })
+  where
+    ends : (b : Bool) → (b && false) ≡ false
+    ends true = refl
+    ends false = refl
+    whole : (b : Bool) → (b && true) ≡ b
+    whole true = refl
+    whole false = refl
+
+-- ---- "params"
+
+-- Null is as good as none. An array is a fault of the params, and a scalar one of the request.
+pub params_faults : (ms : JsonObject) (items : JsonArray) (text : List ℕ) (b : Bool)
+    → (params_fault None ≡ None) × (params_fault (Some jnull) ≡ None) × (params_fault (Some (jobj ms)) ≡ None)
+    × (params_fault (Some (jarr items)) ≡ Some BadParams) × (params_fault (Some (jstr text)) ≡ Some ScalarParams)
+    × (params_fault (Some (jnum text)) ≡ Some ScalarParams) × (params_fault (Some (jbool b)) ≡ Some ScalarParams)
+params_faults _ _ _ _ = (refl, refl, refl, refl, refl, refl, refl)
+
+-- A top-level array is refused, in every version.
+pub batch_refused : (limits : Limits) (items : JsonArray) → classify limits (jarr items) ≡ Err Batch
+batch_refused _ _ = refl

@@ -29,6 +29,10 @@ fn not_written(result: Result<Vec<u8>, Reason>) -> Option<Reason> {
     }
 }
 
+fn sized(max_message: usize, max_depth: usize) -> Limits {
+    Limits { max_message, max_depth, max_id: 8, max_method: 8, max_name: 8, max_info: 8, max_uri: 8, max_cursor: 8 }
+}
+
 #[test]
 fn the_four_writers() {
     assert!(written(
@@ -48,11 +52,11 @@ fn the_four_writers() {
         b"{\"jsonrpc\":\"2.0\",\"id\":-7,\"result\":{}}"
     ));
     assert!(written(
-        encode_failure(None, -32700, b"Parse error", None, DEFAULT_LIMITS),
+        encode_failure(Version::V20250618, None, -32700, b"Parse error", None, DEFAULT_LIMITS),
         b"{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}"
     ));
     assert!(written(
-        encode_failure(Some(text_id(b"a\"b")), 5, b"m", Some(empty()), DEFAULT_LIMITS),
+        encode_failure(Version::V20250618, Some(text_id(b"a\"b")), 5, b"m", Some(empty()), DEFAULT_LIMITS),
         b"{\"jsonrpc\":\"2.0\",\"id\":\"a\\\"b\",\"error\":{\"code\":5,\"message\":\"m\",\"data\":{}}}"
     ));
 }
@@ -63,22 +67,24 @@ fn what_is_not_written() {
     assert!(not_written(encode_request(number(b"01"), b"ping", None, DEFAULT_LIMITS)) == Some(Reason::Unwritable));
     assert!(not_written(encode_request(text_id(b"\xff"), b"ping", None, DEFAULT_LIMITS)) == Some(Reason::Unwritable));
     assert!(not_written(encode_response(number(b"1"), json::Value::Null, DEFAULT_LIMITS)) == Some(Reason::BadResult));
-    assert!(not_written(encode_notification(b"a", Some(json::Value::Null), DEFAULT_LIMITS)) == Some(Reason::BadParams));
-    let small = Limits { max_message: 20, max_depth: 64, max_id: 8, max_method: 8 };
+    assert!(not_written(encode_notification(b"a", Some(json::Value::Array(Vec::new())), DEFAULT_LIMITS)) == Some(Reason::BadParams));
+    assert!(not_written(encode_notification(b"a", Some(json::Value::Bool(true)), DEFAULT_LIMITS)) == Some(Reason::ScalarParams));
+    assert!(not_written(encode_request(number(b"1"), b"", None, DEFAULT_LIMITS)) == Some(Reason::EmptyMethod));
+    let small = sized(20, 64);
     assert!(not_written(encode_notification(b"ping", None, small)) == Some(Reason::TooLarge));
-    let shallow = Limits { max_message: 100, max_depth: 1, max_id: 8, max_method: 8 };
+    let shallow = sized(100, 1);
     assert!(not_written(encode_response(number(b"1"), empty(), shallow)) == Some(Reason::TooDeep));
 }
 
 #[test]
 fn a_written_id_comes_back() {
     let Ok(bytes) = encode_response(text_id(b"12"), empty(), DEFAULT_LIMITS) else { panic!() };
-    match &message(&bytes).kind {
+    match message(&bytes).kind() {
         Kind::Response(id) => assert!(is_text(id, b"12")),
         _ => panic!(),
     }
     let Ok(bytes) = encode_response(number(b"12"), empty(), DEFAULT_LIMITS) else { panic!() };
-    match &message(&bytes).kind {
+    match message(&bytes).kind() {
         Kind::Response(id) => assert!(is_number(id, b"12")),
         _ => panic!(),
     }
@@ -92,5 +98,60 @@ fn error_codes() {
     assert!(code(Reason::BadParams) == -32602);
     assert!(code(Reason::Unwritable) == -32603);
     assert!(fault_code(Fault::UnknownMethod) == -32601);
-    assert!(echoes_id(Reason::BadVersion) && !echoes_id(Reason::NullId));
+    assert!(code(Reason::ScalarParams) == -32600);
+    assert!(code(Reason::EmptyMethod) == -32600);
+    assert!(fault_code(Fault::InvalidMeta) == -32602);
+    assert!(fault_code(Fault::UnsupportedVersion) == -32022);
+}
+
+// MCP, revision 2026-07-28: an error without a known id has no "id". Before that it is null.
+#[test]
+fn an_unknown_id_in_each_version() {
+    let null: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"m\"}}";
+    let none: &[u8] = b"{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"m\"}}";
+    assert!(written(encode_failure(Version::V20250326, None, -32600, b"m", None, DEFAULT_LIMITS), null));
+    assert!(written(encode_failure(Version::V20251125, None, -32600, b"m", None, DEFAULT_LIMITS), null));
+    assert!(written(encode_failure(Version::V20260728, None, -32600, b"m", None, DEFAULT_LIMITS), none));
+    for text in [null, none] {
+        match message(text).kind() {
+            Kind::Failure(None, code, _) => assert!(*code == -32600),
+            _ => panic!(),
+        }
+    }
+}
+
+// "params" that is null is not sent.
+#[test]
+fn null_params_are_left_out() {
+    assert!(written(
+        encode_request(number(b"1"), b"ping", Some(json::Value::Null), DEFAULT_LIMITS),
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+    ));
+}
+
+// A text from outside cannot end its string and add members.
+#[test]
+fn texts_cannot_add_members() {
+    let Ok(bytes) = encode_request(text_id(b"a\",\"method\":\"x"), b"m\\\",\"id\":2,\"", None, DEFAULT_LIMITS) else { panic!() };
+    match message(&bytes).kind() {
+        Kind::Request(id, method) => {
+            assert!(is_text(id, b"a\",\"method\":\"x"));
+            assert!(equal(method, b"m\\\",\"id\":2,\""));
+        }
+        _ => panic!(),
+    }
+    assert!(written(
+        encode_failure(Version::V20250618, None, 1, b"\x00\n\x1f\xc3\xa9", None, DEFAULT_LIMITS),
+        b"{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":1,\"message\":\"\\u0000\\n\\u001f\xc3\xa9\"}}"
+    ));
+}
+
+#[test]
+fn the_smallest_error_code() {
+    let smallest: i64 = -9223372036854775807 - 1;
+    let Ok(bytes) = encode_failure(Version::V20250618, None, smallest, b"", None, DEFAULT_LIMITS) else { panic!() };
+    match message(&bytes).kind() {
+        Kind::Failure(None, code, text) => assert!(*code == smallest && text.len() == 0),
+        _ => panic!(),
+    }
 }

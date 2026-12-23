@@ -1,0 +1,105 @@
+-- An upstream that may not have a handshake: what its answers to `server/discover` and to `tools/call`
+-- at revision 2026-07-28 say.
+
+from RattleGenerated.Prelude use Bool, Err, None, Ok, Option, Result, Some, cond, eqb, false, true, ℕ, ℤ, ◌&&◌, ◌-ℤ◌, ◌||◌, pos
+from RattleIntegers.Integer use eqb_ℤ
+from Rattle.mcp.specs.Client use is_the_id
+from Rattle.mcp.specs.Versions use is_whole
+from Rattle.mcp.types use
+    Again, Broken, Called, Current, Done, Failed, Failure, Fallback, Halt, Handshake, Heard, HeardError, HeardResult,
+    Id, Incomplete, Kind, Lost, Malformed, Message, Negotiation, NoOffer, Notification, Offer, Outcome, PerRequest,
+    Probe, Request, Response, Revision, Status, Stop, Unheard, V20251125, V20260728, Version
+
+-- ---- The answer to one request
+
+-- An error may lack its id. `true` in `HeardError`: it has this one.
+abbrev pub heard_error : Id → Option Id → ℤ → Offer → Heard
+heard_error _ None code offer = HeardError code false offer
+heard_error sent (Some id) code offer = cond (is_the_id sent (Some id)) (HeardError code true offer) (Unheard true)
+
+abbrev pub heard_kind : Id → Kind → Outcome → Offer → Heard
+heard_kind sent (Response id) outcome offer = cond (is_the_id sent (Some id)) (HeardResult outcome offer) (Unheard true)
+heard_kind sent (Failure id code _) _ offer = heard_error sent id code offer
+heard_kind _ (Request _ _) _ _ = Unheard false
+heard_kind _ (Notification _) _ _ = Unheard false
+
+abbrev pub heard : Id → Result Message Broken → Heard
+heard sent (Ok message) = heard_kind sent message.kind message.outcome message.offer
+heard _ (Err broken) = Unheard broken.is_answer
+
+-- ---- Error codes
+
+abbrev pub is_code : ℕ → ℤ → Bool
+is_code digits code = eqb_ℤ code (pos 0 -ℤ pos digits)
+
+-- A header of the request, or a capability of the client, was refused.
+abbrev pub is_negotiation : ℤ → Bool
+is_negotiation code = is_code 32020 code || is_code 32021 code
+
+-- What servers without `server/discover` answer it.
+abbrev pub is_no_method : ℤ → Bool
+is_no_method code = is_code 32601 code || is_code 32602 code
+
+-- ---- `server/discover`
+
+abbrev pub listed_handshake : Offer → Probe
+listed_handshake (Fallback version _) = Handshake version
+listed_handshake NoOffer = Stop Revision
+listed_handshake PerRequest = Stop Revision
+
+-- `other` is for a code that revision 2026-07-28 does not define.
+abbrev pub known_error : ℤ → Offer → Probe → Probe
+known_error code offer other =
+  cond (is_code 32022 code) (listed_handshake offer) (cond (is_negotiation code) (Stop Negotiation) other)
+
+abbrev pub discovered : Bool → Offer → Probe
+discovered false _ = Stop Incomplete
+discovered true PerRequest = Current
+discovered true NoOffer = Stop Revision
+discovered true (Fallback _ _) = Stop Revision
+
+abbrev pub probed_ok : Heard → Probe
+probed_ok (Unheard _) = Stop Malformed
+probed_ok (HeardResult outcome offer) = discovered (is_whole V20260728 outcome) offer
+probed_ok (HeardError code own offer) =
+  cond (own && is_no_method code) (Handshake V20251125) (known_error code offer (Stop Failed))
+
+abbrev pub probed_bad : Heard → Probe
+probed_bad (HeardError code _ offer) = known_error code offer (Handshake V20251125)
+probed_bad (HeardResult _ _) = Handshake V20251125
+probed_bad (Unheard _) = Handshake V20251125
+
+abbrev pub probed_missing : Heard → Probe
+probed_missing (HeardError code own _) = cond (own && is_code 32601 code) (Handshake V20251125) (Stop Status)
+probed_missing (HeardResult _ _) = Stop Status
+probed_missing (Unheard is_answer) = cond is_answer (Stop Malformed) (Handshake V20251125)
+
+-- Three HTTP statuses may lead to a handshake. Any other says nothing about versions.
+abbrev pub probed : ℕ → Heard → Probe
+probed status answer =
+  cond (eqb status 200) (probed_ok answer)
+    (cond (eqb status 400) (probed_bad answer)
+      (cond (eqb status 404) (probed_missing answer) (Stop Status)))
+
+-- ---- `tools/call`
+
+abbrev pub call_ok : Heard → Called
+call_ok (Unheard _) = Lost Malformed
+call_ok (HeardResult outcome _) = cond (is_whole V20260728 outcome) Done (Lost Incomplete)
+call_ok (HeardError code _ _) = cond (is_negotiation code) (Lost Negotiation) (Lost Failed)
+
+-- `certain`: the answer is one plain JSON body and no event stream.
+abbrev pub again : Bool → Offer → Called
+again certain (Fallback version named) = cond (certain && named) (Again version) (Lost Status)
+again _ NoOffer = Lost Revision
+again _ PerRequest = Lost Revision
+
+abbrev pub call_bad : Bool → Heard → Called
+call_bad certain (HeardError code own offer) =
+  cond (own && is_code 32022 code) (again certain offer) (cond (is_negotiation code) (Lost Negotiation) (Lost Status))
+call_bad _ (HeardResult _ _) = Lost Status
+call_bad _ (Unheard _) = Lost Status
+
+abbrev pub call_answered : ℕ → Bool → Heard → Called
+call_answered status certain answer =
+  cond (eqb status 200) (call_ok answer) (cond (eqb status 400) (call_bad certain answer) (Lost Status))

@@ -1,0 +1,170 @@
+//! How deep a value is nested and how long it prints, found before anything is printed. Both stop as
+//! soon as the limit is passed.
+
+use crate::values::Value;
+
+#[total]
+fn items_within(items: &[Value], max_depth: usize) -> bool
+    ensures { result ≡ leb (specs.jarr_depth (specs.to_jarr items.now)) max_depth }
+{
+    let mut i: usize = 0;
+    while i < items.len() {
+        if !depth_within(&items[i], max_depth) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+#[total]
+fn members_within(members: &[(Vec<u8>, Value)], max_depth: usize) -> bool
+    ensures { result ≡ leb (specs.jobj_depth (specs.to_jobj members.now)) max_depth }
+{
+    let mut i: usize = 0;
+    while i < members.len() {
+        if !depth_within(&members[i].1, max_depth) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+/// True when at most `max_depth` arrays and objects are open at once in `value`, as `parse` counts
+/// them. It looks no deeper than that, so its own recursion is bounded by `max_depth`.
+#[total]
+pub fn depth_within(value: &Value, max_depth: usize) -> bool
+    ensures { result ≡ leb (specs.json_depth value.now) max_depth }
+{
+    match value {
+        Value::Array(items) => {
+            if max_depth == 0 {
+                return false;
+            }
+            return items_within(items, max_depth - 1);
+        }
+        Value::Object(members) => {
+            if max_depth == 0 {
+                return false;
+            }
+            return members_within(members, max_depth - 1);
+        }
+        _ => return true,
+    }
+}
+
+/// What is left of the budget.
+#[total]
+fn spend(budget: usize, cost: usize) -> Option<usize>
+    ensures { result ≡ specs.spend budget cost }
+{
+    if cost <= budget {
+        return Some(budget - cost);
+    }
+    None
+}
+
+/// How many bytes one byte of a string prints as.
+#[total]
+fn escaped(b: u8) -> usize
+    ensures { result ≡ length (specs.escape_byte b) }
+{
+    if b == 0x22 || b == 0x5C {
+        return 2;
+    }
+    if b == 0x08 || b == 0x09 || b == 0x0A || b == 0x0C || b == 0x0D {
+        return 2;
+    }
+    if b < 0x20 {
+        return 6;
+    }
+    1
+}
+
+#[total]
+fn after_string(bytes: &[u8], budget: usize) -> Option<usize>
+    ensures { result ≡ specs.spend budget (length (specs.print_string bytes.now)) }
+{
+    let Some(mut left) = spend(budget, 2) else { return None };
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let Some(rest) = spend(left, escaped(bytes[i])) else { return None };
+        left = rest;
+        i = i + 1;
+    }
+    Some(left)
+}
+
+#[total]
+fn after_items(items: &[Value], budget: usize) -> Option<usize>
+    ensures { result ≡ specs.spend budget (specs.items_length (specs.to_jarr items.now)) }
+{
+    let mut left = budget;
+    let mut i: usize = 0;
+    while i < items.len() {
+        let Some(item) = after_value(&items[i], left) else { return None };
+        let Some(rest) = spend(item, 1) else { return None };
+        left = rest;
+        i = i + 1;
+    }
+    Some(left)
+}
+
+#[total]
+fn after_members(members: &[(Vec<u8>, Value)], budget: usize) -> Option<usize>
+    ensures { result ≡ specs.spend budget (specs.members_length (specs.to_jobj members.now)) }
+{
+    let mut left = budget;
+    let mut i: usize = 0;
+    while i < members.len() {
+        let Some(key) = after_string(&members[i].0, left) else { return None };
+        let Some(colon) = spend(key, 1) else { return None };
+        let Some(value) = after_value(&members[i].1, colon) else { return None };
+        let Some(rest) = spend(value, 1) else { return None };
+        left = rest;
+        i = i + 1;
+    }
+    Some(left)
+}
+
+/// What is left of the budget after the text that `print` makes of `value`.
+#[total]
+fn after_value(value: &Value, budget: usize) -> Option<usize>
+    ensures { result ≡ specs.spend budget (length (specs.print value.now)) }
+{
+    match value {
+        Value::Null => return spend(budget, 4),
+        Value::Bool(b) => {
+            if *b {
+                return spend(budget, 4);
+            }
+            return spend(budget, 5);
+        }
+        Value::Number(text) => return spend(budget, text.len()),
+        Value::String(bytes) => return after_string(bytes, budget),
+        Value::Array(items) => {
+            if items.len() == 0 {
+                return spend(budget, 2);
+            }
+            let Some(left) = spend(budget, 1) else { return None };
+            return after_items(items, left);
+        }
+        Value::Object(members) => {
+            if members.len() == 0 {
+                return spend(budget, 2);
+            }
+            let Some(left) = spend(budget, 1) else { return None };
+            return after_members(members, left);
+        }
+    }
+}
+
+/// True when `print` makes at most `max_size` bytes of `value`. It prints nothing. It recurses as deep
+/// as `value` is nested, so check `depth_within` first.
+#[total]
+pub fn prints_within(value: &Value, max_size: usize) -> bool
+    ensures { result ≡ leb (length (specs.print value.now)) max_size }
+{
+    after_value(value, max_size).is_some()
+}

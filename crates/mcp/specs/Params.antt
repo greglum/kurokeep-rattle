@@ -1,0 +1,184 @@
+-- The params of the requests that are read here, and what "_meta" says about the protocol.
+
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, cond, eqb, false, leb, length, ltb, not, take, true, ℕ, ◌&&◌, ◌-◌, ◌||◌
+from Rattle.json.specs.Rfc8259 use
+    JsonObject, JsonValue, get, jarr, jbool, jnull, jnum, jobj, jocons, jonil, jstr
+from Rattle.json.specs.Keys use same_bytes
+from Rattle.mcp.specs.Classify use is_empty, is_object, string_of
+from Rattle.mcp.specs.Walk use member_at
+from Rattle.mcp.specs.Names use
+    arguments-text, capabilities-text, clientInfo-text, cursor-text, meta-capabilities-text, meta-prefix,
+    meta-text, meta-version-text, name-text, protocolVersion-text, uri-text, version-text
+from Rattle.mcp.types use
+    BadMeta, Cancelled, Discover, Initialize, InitializeRequest, Initialized, Invalid, Limits, Marked, Meta,
+    Method, NoParams, Params, Ping, Progress, PromptGet, PromptsGet, PromptsList, ResourceRead, ResourcesList,
+    ResourcesRead, Span, ToolCall, ToolsCall, ToolsList, ToolsListChanged, ToolsPage, Unknown, Unmarked
+
+-- ---- Texts within a limit
+
+abbrev pub within : ℕ → Option (List ℕ) → Option (List ℕ)
+within _ None = None
+within max (Some text) = cond (ltb max (length text)) None (Some text)
+
+-- The same, and not empty.
+abbrev pub filled : ℕ → Option (List ℕ) → Option (List ℕ)
+filled _ None = None
+filled max (Some text) = cond (is_empty text || ltb max (length text)) None (Some text)
+
+-- ---- Members of members
+
+abbrev pub member_of_value : Option JsonValue → List ℕ → Option JsonValue
+member_of_value None _ = None
+member_of_value (Some value) name = get value name
+
+abbrev pub present_object : Option JsonValue → Bool
+present_object None = false
+present_object (Some value) = is_object value
+
+-- Left out, or null.
+abbrev pub is_absent : Option JsonValue → Bool
+is_absent None = true
+is_absent (Some jnull) = true
+is_absent (Some (jbool _)) = false
+is_absent (Some (jnum _)) = false
+is_absent (Some (jstr _)) = false
+is_absent (Some (jarr _)) = false
+is_absent (Some (jobj _)) = false
+
+-- ---- Byte ranges
+
+abbrev pub span_in : ℕ → Option (List ℕ × List ℕ) → Option Span
+span_in _ None = None
+span_in total (Some found) =
+  Some (record { start = total - length found.0; stop = total - length found.1 })
+
+-- A member of what a range holds.
+abbrev pub inside : List ℕ → Option (List ℕ × List ℕ) → Option (List ℕ × List ℕ)
+inside _ None = None
+inside key (Some outer) = member_at key outer.0
+
+-- ---- The params of each request. `body` is the range of "params". Other members are ignored.
+
+abbrev pub with_capabilities
+  : Option (List ℕ) → Option (List ℕ) → Option (List ℕ) → Option Span → Params
+with_capabilities (Some protocol_version) (Some client_name) (Some client_version) (Some capabilities) =
+  InitializeRequest protocol_version capabilities client_name client_version
+with_capabilities None _ _ _ = Invalid
+with_capabilities (Some _) None _ _ = Invalid
+with_capabilities (Some _) (Some _) None _ = Invalid
+with_capabilities (Some _) (Some _) (Some _) None = Invalid
+
+-- "protocolVersion" is a string that is not empty, "capabilities" an object, "clientInfo" an object with the
+-- strings "name" and "version".
+abbrev pub initialize_params
+  : Limits → List ℕ → Option (List ℕ × List ℕ) → Option JsonValue → Params
+initialize_params limits text body params =
+  let info = member_of_value params clientInfo-text in
+  cond (present_object (member_of_value params capabilities-text))
+    (with_capabilities (filled limits.max_info (string_of (member_of_value params protocolVersion-text)))
+      (within limits.max_info (string_of (member_of_value info name-text)))
+      (within limits.max_info (string_of (member_of_value info version-text)))
+      (span_in (length text) (inside capabilities-text body)))
+    Invalid
+
+-- "arguments" may be left out or null. Else it is an object.
+abbrev pub arguments_fit : Option JsonValue → Bool
+arguments_fit arguments = is_absent arguments || present_object arguments
+
+-- No range stands for no arguments.
+abbrev pub arguments_span : List ℕ → Option (List ℕ × List ℕ) → Option JsonValue → Option Span
+arguments_span text body arguments =
+  cond (is_absent arguments) None (span_in (length text) (inside arguments-text body))
+
+abbrev pub tool_call : Option (List ℕ) → Option Span → Params
+tool_call None _ = Invalid
+tool_call (Some name) arguments = ToolCall name arguments
+
+abbrev pub prompt_get : Option (List ℕ) → Option Span → Params
+prompt_get None _ = Invalid
+prompt_get (Some name) arguments = PromptGet name arguments
+
+-- "name" is a string that is not empty.
+abbrev pub tool_params : Limits → List ℕ → Option (List ℕ × List ℕ) → Option JsonValue → Params
+tool_params limits text body params =
+  let arguments = member_of_value params arguments-text in
+  cond (arguments_fit arguments)
+    (tool_call (filled limits.max_name (string_of (member_of_value params name-text)))
+      (arguments_span text body arguments))
+    Invalid
+
+abbrev pub prompt_params : Limits → List ℕ → Option (List ℕ × List ℕ) → Option JsonValue → Params
+prompt_params limits text body params =
+  let arguments = member_of_value params arguments-text in
+  cond (arguments_fit arguments)
+    (prompt_get (filled limits.max_name (string_of (member_of_value params name-text)))
+      (arguments_span text body arguments))
+    Invalid
+
+abbrev pub page_at : Option (List ℕ) → Params
+page_at None = Invalid
+page_at (Some cursor) = ToolsPage (Some cursor)
+
+-- "cursor" may be left out or null. Else it is a string.
+abbrev pub page_params : Limits → Option JsonValue → Params
+page_params limits params =
+  let cursor = member_of_value params cursor-text in
+  cond (is_absent cursor) (ToolsPage None) (page_at (within limits.max_cursor (string_of cursor)))
+
+abbrev pub resource_at : Option (List ℕ) → Params
+resource_at None = Invalid
+resource_at (Some uri) = ResourceRead uri
+
+-- "uri" is a string.
+abbrev pub resource_params : Limits → Option JsonValue → Params
+resource_params limits params =
+  resource_at (within limits.max_uri (string_of (member_of_value params uri-text)))
+
+abbrev pub params_of
+  : Limits → List ℕ → Option (List ℕ × List ℕ) → Option JsonValue → Method → Params
+params_of limits text body params Initialize = initialize_params limits text body params
+params_of limits text body params ToolsCall = tool_params limits text body params
+params_of limits text body params PromptsGet = prompt_params limits text body params
+params_of limits _ _ params ToolsList = page_params limits params
+params_of limits _ _ params ResourcesRead = resource_params limits params
+params_of _ _ _ _ Ping = NoParams
+params_of _ _ _ _ PromptsList = NoParams
+params_of _ _ _ _ ResourcesList = NoParams
+params_of _ _ _ _ Discover = NoParams
+params_of _ _ _ _ Initialized = NoParams
+params_of _ _ _ _ Cancelled = NoParams
+params_of _ _ _ _ Progress = NoParams
+params_of _ _ _ _ ToolsListChanged = NoParams
+params_of _ _ _ _ Unknown = NoParams
+
+-- ---- "_meta" (MCP revision 2026-07-28)
+
+abbrev pub starts_with : List ℕ → List ℕ → Bool
+starts_with prefix text =
+  leb (length prefix) (length text) && same_bytes (take (length prefix) text) prefix
+
+-- Whether some name starts with "io.modelcontextprotocol/".
+abbrev pub is_marked : JsonObject → Bool
+is_marked jonil = false
+is_marked (jocons name _ ms) = starts_with meta-prefix name || is_marked ms
+
+abbrev pub marked : Option (List ℕ) → Bool → Meta
+marked None _ = BadMeta
+marked (Some version) capabilities = cond capabilities (Marked version) BadMeta
+
+abbrev pub meta_value : Limits → Option JsonValue → Meta
+meta_value _ None = Unmarked
+meta_value _ (Some jnull) = Unmarked
+meta_value _ (Some (jbool _)) = Unmarked
+meta_value _ (Some (jnum _)) = Unmarked
+meta_value _ (Some (jstr _)) = Unmarked
+meta_value _ (Some (jarr _)) = Unmarked
+meta_value limits (Some (jobj ms)) =
+  cond (is_marked ms)
+    (marked (within limits.max_info (string_of (get (jobj ms) meta-version-text)))
+      (present_object (get (jobj ms) meta-capabilities-text)))
+    Unmarked
+
+abbrev pub meta_of : Limits → Option JsonValue → Meta
+meta_of limits params = meta_value limits (member_of_value params meta-text)

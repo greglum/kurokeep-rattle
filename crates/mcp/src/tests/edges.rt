@@ -1,0 +1,135 @@
+//! Edge cases of names, ids and params.
+
+use super::*;
+
+fn is_invalid(text: &[u8]) -> bool {
+    match message(text).params() {
+        Params::Invalid => true,
+        _ => false,
+    }
+}
+
+// RFC 8259, section 8.3: names are compared after unescaping.
+#[test]
+fn escaped_names_and_ids() {
+    let text = b"{\"jsonrpc\":\"2.0\",\"\\u0069d\":\"\\u0062\",\"method\":\"tools\\/call\",\"p\\u0061rams\":{\"n\\u0061me\":\"t\",\"\\u0061rguments\":{\"q\":1}}}";
+    let read = message(text);
+    match read.kind() {
+        Kind::Request(id, method) => assert!(is_text(id, b"b") && route(method) == Method::ToolsCall),
+        _ => panic!(),
+    }
+    match read.params() {
+        Params::ToolCall(name, Some(span)) => {
+            assert!(equal(name, b"t") && equal(&part(text, span.start, span.stop), b"{\"q\":1}"));
+        }
+        _ => panic!(),
+    }
+}
+
+// Members named like the real ones, in a value before them.
+#[test]
+fn nested_names_are_not_taken() {
+    let text = b"{\"x\":{\"params\":{\"arguments\":{\"a\":1}}},\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"y\":[{\"arguments\":{\"b\":2}}],\"name\":\"t\",\"arguments\":{\"c\":3}}}";
+    let read = message(text);
+    let Params::ToolCall(_, Some(span)) = read.params() else { panic!() };
+    assert!(equal(&part(text, span.start, span.stop), b"{\"c\":3}"));
+    let without = b"{\"x\":{\"params\":{}},\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}";
+    assert!(message(without).body().is_none());
+}
+
+#[test]
+fn unusual_ids() {
+    let cases: [&[u8]; 3] = [b"-0", b"0", b"123456789012345678901234567890"];
+    for text in cases {
+        let mut bytes = b"{\"jsonrpc\":\"2.0\",\"method\":\"m\",\"id\":".to_vec();
+        for &b in text {
+            bytes.push(b);
+        }
+        bytes.push(0x7D);
+        match message(&bytes).kind() {
+            Kind::Request(id, _) => assert!(is_number(id, text)),
+            _ => panic!(),
+        }
+    }
+    match message(b"{\"jsonrpc\":\"2.0\",\"id\":\"\",\"method\":\"m\"}").kind() {
+        Kind::Request(id, _) => assert!(is_text(id, b"")),
+        _ => panic!(),
+    }
+}
+
+// Null says the same as leaving out.
+#[test]
+fn null_params_and_arguments() {
+    let read = message(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":null}");
+    assert!(read.body().is_none());
+    match read.params() {
+        Params::ToolsPage(None) => {}
+        _ => panic!(),
+    }
+    let call = message(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"t\",\"arguments\":null}}");
+    match call.params() {
+        Params::ToolCall(name, None) => assert!(equal(name, b"t")),
+        _ => panic!(),
+    }
+    assert!(is_invalid(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":null}"));
+    let page = message(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"cursor\":null}}");
+    match page.params() {
+        Params::ToolsPage(None) => {}
+        _ => panic!(),
+    }
+}
+
+// JSON-RPC, section 4.2: "params" is a structured value.
+#[test]
+fn scalar_params() {
+    assert!(refusal(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"m\",\"params\":\"p\"}") == Some(Reason::ScalarParams));
+    assert!(refusal(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"m\",\"params\":0}") == Some(Reason::ScalarParams));
+    assert!(refusal(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"m\",\"params\":false}") == Some(Reason::ScalarParams));
+    assert!(refusal(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"m\",\"params\":[]}") == Some(Reason::BadParams));
+}
+
+#[test]
+fn empty_and_long_texts() {
+    assert!(refusal(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"\"}") == Some(Reason::EmptyMethod));
+    assert!(is_invalid(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"\"}}"));
+    assert!(is_invalid(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"\",\"capabilities\":{},\"clientInfo\":{\"name\":\"c\",\"version\":\"1\"}}}"));
+    let mut small = DEFAULT_LIMITS;
+    small.max_name = 2;
+    small.max_info = 10;
+    small.max_uri = 3;
+    small.max_cursor = 1;
+    let fits = |text: &[u8]| match read(text, small) {
+        Ok(message) => match message.params() {
+            Params::Invalid => false,
+            _ => true,
+        },
+        Err(_) => panic!(),
+    };
+    assert!(fits(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"ab\"}}"));
+    assert!(!fits(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"abc\"}}"));
+    assert!(!fits(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"prompts/get\",\"params\":{\"name\":\"abc\"}}"));
+    assert!(!fits(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/read\",\"params\":{\"uri\":\"a://\"}}"));
+    assert!(!fits(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"cursor\":\"ab\"}}"));
+    assert!(!fits(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"01234567890\",\"version\":\"1\"}}}"));
+}
+
+#[test]
+fn prompts_and_resources() {
+    let get = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"prompts/get\",\"params\":{\"name\":\"p\",\"arguments\":{\"a\":\"b\"}}}";
+    let read = message(get);
+    match read.params() {
+        Params::PromptGet(name, Some(span)) => {
+            assert!(equal(name, b"p") && equal(&part(get, span.start, span.stop), b"{\"a\":\"b\"}"));
+        }
+        _ => panic!(),
+    }
+    assert!(is_invalid(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"prompts/get\",\"params\":{\"name\":7}}"));
+    assert!(is_invalid(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"prompts/get\",\"params\":{\"name\":\"p\",\"arguments\":\"q\"}}"));
+    let uri = message(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/read\",\"params\":{\"uri\":\"note://1\"}}");
+    match uri.params() {
+        Params::ResourceRead(uri) => assert!(equal(uri, b"note://1")),
+        _ => panic!(),
+    }
+    assert!(is_invalid(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/read\"}"));
+    assert!(is_invalid(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"cursor\":3}}"));
+}

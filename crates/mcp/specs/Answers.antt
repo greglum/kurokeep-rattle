@@ -1,0 +1,135 @@
+-- What an upstream's response says: about itself, about its versions, and whether it is whole.
+
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, not, true, ℕ, ℤ, ◌&&◌, ◌||◌, ◌∷◌
+from Prim.Native.Nat use suc, zero
+from RattleOwnership.References use RefValue
+from Rattle.json.specs.Rfc8259 use
+    JsonArray, JsonValue, get, jarr, jbool, jcons, jnil, jnull, jnum, jobj, jstr
+from Rattle.json.specs.Keys use same_bytes
+from Rattle.mcp.specs.Classify use string_of
+from Rattle.mcp.specs.Params use filled, member_of_value, present_object, within
+from Rattle.mcp.specs.Names use
+    capabilities-text, complete-text, name-text, protocolVersion-text, requested-text, resultType-text,
+    serverInfo-text, supported-text, supportedVersions-text, tools-text, v2025-03-26-text, v2025-06-18-text,
+    v2025-11-25-text, v2026-07-28-text, version-text
+from Rattle.mcp.types use
+    Fallback, InitializeResult, Limits, NoOffer, Offer, Outcome, Partial, PerRequest, Unstated, V20250326,
+    V20250618, V20251125, Version, Whole
+
+-- ---- The result of `initialize`
+
+abbrev pub upstream_info
+  : Option (List ℕ) → Option (List ℕ) → Option (List ℕ) → Bool → Option InitializeResult
+upstream_info (Some protocol_version) (Some server_name) (Some server_version) tools =
+  Some (record {
+    protocol_version = protocol_version;
+    server_name = server_name;
+    server_version = server_version;
+    tools = tools;
+  })
+upstream_info None _ _ _ = None
+upstream_info (Some _) None _ _ = None
+upstream_info (Some _) (Some _) None _ = None
+
+abbrev pub has_tools : Option JsonValue → Bool
+has_tools result = present_object (member_of_value (member_of_value result capabilities-text) tools-text)
+
+-- "capabilities" is an object. Tools are offered if its "tools" is an object.
+abbrev pub initialize_result : Limits → Option JsonValue → Option InitializeResult
+initialize_result limits result =
+  let info = member_of_value result serverInfo-text in
+  cond (present_object (member_of_value result capabilities-text))
+    (upstream_info (filled limits.max_info (string_of (member_of_value result protocolVersion-text)))
+      (within limits.max_info (string_of (member_of_value info name-text)))
+      (within limits.max_info (string_of (member_of_value info version-text)))
+      (has_tools result))
+    None
+
+-- The result that an optional reference points to.
+abbrev pub result_of : Option (RefValue InitializeResult) → Option InitializeResult
+result_of None = None
+result_of (Some it) = Some it.now
+
+-- ---- "resultType"
+
+abbrev pub is_text : JsonValue → List ℕ → Bool
+is_text (jstr text) wanted = same_bytes text wanted
+is_text jnull _ = false
+is_text (jbool _) _ = false
+is_text (jnum _) _ = false
+is_text (jarr _) _ = false
+is_text (jobj _) _ = false
+
+abbrev pub outcome_value : Option JsonValue → Outcome
+outcome_value None = Unstated
+outcome_value (Some value) = cond (is_text value complete-text) Whole Partial
+
+abbrev pub outcome_of : Option JsonValue → Outcome
+outcome_of result = outcome_value (member_of_value result resultType-text)
+
+-- ---- Versions that an upstream lists
+
+-- Whether the text is one of the first `count` items.
+abbrev pub lists : (count : ℕ) → JsonArray → List ℕ → Bool
+lists _ jnil _ = false
+lists zero (jcons _ _) _ = false
+lists (suc count) (jcons value rest) wanted = is_text value wanted || lists count rest wanted
+
+-- No more than this many are looked at.
+abbrev pub max_listed : ℕ
+max_listed = 32
+
+abbrev pub listed : Option JsonValue → List ℕ → Bool
+listed None _ = false
+listed (Some (jarr items)) wanted = lists max_listed items wanted
+listed (Some jnull) _ = false
+listed (Some (jbool _)) _ = false
+listed (Some (jnum _)) _ = false
+listed (Some (jstr _)) _ = false
+listed (Some (jobj _)) _ = false
+
+abbrev pub is_string : JsonValue → Bool
+is_string (jstr _) = true
+is_string jnull = false
+is_string (jbool _) = false
+is_string (jnum _) = false
+is_string (jarr _) = false
+is_string (jobj _) = false
+
+abbrev pub all_strings : JsonArray → Bool
+all_strings jnil = true
+all_strings (jcons value rest) = is_string value && all_strings rest
+
+abbrev pub only_strings : Option JsonValue → Bool
+only_strings None = false
+only_strings (Some (jarr items)) = all_strings items
+only_strings (Some jnull) = false
+only_strings (Some (jbool _)) = false
+only_strings (Some (jnum _)) = false
+only_strings (Some (jstr _)) = false
+only_strings (Some (jobj _)) = false
+
+abbrev pub is_the_text : Option JsonValue → List ℕ → Bool
+is_the_text None _ = false
+is_the_text (Some value) wanted = is_text value wanted
+
+-- The result of `server/discover`.
+abbrev pub result_offer : Option JsonValue → Offer
+result_offer result =
+  cond (listed (member_of_value result supportedVersions-text) v2026-07-28-text && has_tools result)
+    PerRequest NoOffer
+
+-- The latest version with a handshake that the upstream lists and that the client has.
+abbrev pub fallback : Option JsonValue → Bool → Offer
+fallback supported certain =
+  cond (listed supported v2025-11-25-text) (Fallback V20251125 certain)
+    (cond (listed supported v2025-06-18-text) (Fallback V20250618 certain)
+      (cond (listed supported v2025-03-26-text) (Fallback V20250326 certain) NoOffer))
+
+-- The "data" of an error -32022.
+abbrev pub error_offer : Option JsonValue → Offer
+error_offer detail =
+  let supported = member_of_value detail supported-text in
+  fallback supported
+    (is_the_text (member_of_value detail requested-text) v2026-07-28-text && only_strings supported)

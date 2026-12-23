@@ -11,18 +11,20 @@ from Rattle.json.specs.Keys use
     has_duplicate_keys, has_key, object_has_duplicate_keys, same_bytes
 from Rattle.json.specs.Lemmas.Limits use parse_limited_print
 from Rattle.mcp.specs.Classify use
-    and_then, answered, call, called, classify, envelope, error_id, failure, is_integer_text, is_object,
-    members, method_name, needed_id, optional_id, params_fit, reply, request_id, some_id
+    and_then, answered, call, called, classify, envelope, error_id, failure, is_empty, is_integer_text, is_object,
+    members, method_name, needed_id, optional_id, params_fault, reply, request_id, some_id, unless
 from Rattle.mcp.specs.Lemmas.Reading use read_value
-from Rattle.mcp.specs.Message use judged, message_of, read
+from Rattle.mcp.specs.Message use broken_or, judged, message_of, read, read_upstream, refused, take_in
 from Rattle.mcp.specs.Names use
     error-text, id-text, jsonrpc-text, method-text, params-text, result-text, two-text
 from Rattle.mcp.specs.Write use
-    accepted, error_value, failure_value, id_or_null, id_value, notification_value, request_value,
+    accepted, error_value, failure_value, given, id_member, id_value, notification_value, request_value,
     optionally, response_value, versioned, written
+from Rattle.mcp.specs.Versions use has_handshake
 from Rattle.mcp.types use
-    BadId, BadParams, BadResult, DuplicateMember, Failure, Id, IdTooLong, Kind, Limits, MethodTooLong,
-    Notification, Number, Reason, Request, Response, Text, TooDeep, TooLarge, Unwritable
+    BadId, BadResult, DuplicateMember, EmptyMethod, Failure, Id, IdTooLong, Kind, Limits, MethodTooLong,
+    Notification, Number, Reason, Request, Response, Text, TooDeep, TooLarge, Unwritable, V20250326, V20250618,
+    V20251125, V20260728, Version
 
 -- ---- Only the six members count
 
@@ -78,6 +80,10 @@ then_ok (Ok x) _ _ h = (x, refl, h)
 pub same_ok : {A : Type 0} → (x y : A) → ◌≡◌ {A = Result A Reason} (Ok x) (Ok y) → x ≡ y
 same_ok x y h = cc only h
 
+pub no_fault : (fault : Option Reason) (kind found : Kind) → unless fault kind ≡ Ok found → kind ≡ found
+no_fault None kind found h = same_ok kind found h
+no_fault (Some _) _ _ h = absurd (cc only h)
+
 -- A value that is classified is an object without repeated names at any depth.
 pub classified_once : (limits : Limits) (v : JsonValue) (kind : Kind)
     → classify limits v ≡ Ok kind → has_duplicate_keys v ≡ false
@@ -89,29 +95,35 @@ classified_once _ (jbool _) _ h = absurd (cc only h)
 classified_once _ (jnum _) _ h = absurd (cc only h)
 classified_once _ (jstr _) _ h = absurd (cc only h)
 
--- Bytes that were written are read, under the same limits, as the message the value is.
+-- Bytes that were written are read, under the same limits, as the message the value is: by the server's side
+-- and by the client's side.
 pub written_is_read : (limits : Limits) (v : JsonValue) (bytes : List ℕ)
     → written limits v ≡ Ok bytes
-    → (kind : Kind) × (classify limits v ≡ Ok kind) × (read limits bytes ≡ Ok (message_of bytes v kind))
+    → (kind : Kind) × (classify limits v ≡ Ok kind)
+      × (read limits bytes ≡ Ok (message_of limits bytes v kind))
+      × (read_upstream limits bytes ≡ Ok (message_of limits bytes v kind))
 written_is_read limits v bytes h =
-  let valid = not_refused (not (is_valid_value v)) Unwritable _ bytes h in
+  let shallow = not_refused (ltb limits.max_depth (json_depth v)) TooDeep _ bytes h in
+  let valid = not_refused (not (is_valid_value v)) Unwritable _ bytes shallow.1 in
   let short = not_refused (ltb limits.max_message (length (print v))) TooLarge _ bytes valid.1 in
-  let shallow = not_refused (ltb limits.max_depth (json_depth v)) TooDeep _ bytes short.1 in
-  go (classify limits v) refl shallow.1 valid.0 short.0 shallow.0
+  go (classify limits v) refl short.1 valid.0 short.0 shallow.0
   where
     go : (r : Result Kind Reason) → classify limits v ≡ r → accepted v r ≡ Ok bytes
         → not (is_valid_value v) ≡ false → ltb limits.max_message (length (print v)) ≡ false
         → ltb limits.max_depth (json_depth v) ≡ false
-        → (kind : Kind) × (classify limits v ≡ Ok kind) × (read limits bytes ≡ Ok (message_of bytes v kind))
+        → (kind : Kind) × (classify limits v ≡ Ok kind)
+          × (read limits bytes ≡ Ok (message_of limits bytes v kind))
+          × (read_upstream limits bytes ≡ Ok (message_of limits bytes v kind))
     go (Err _) _ written_as _ _ _ = absurd (cc only written_as)
     go (Ok kind) classified written_as ok within level =
       let same : print v ≡ bytes = same_ok (print v) bytes written_as in
       let again : parse_limited limits.max_depth limits.max_message (print v) ≡ Some v =
           parse_limited_print limits.max_depth limits.max_message v (grind only ok) (grind only level)
             (grind only within) in
-      let reads = read_value limits (print v) v again (classified_once limits v kind classified)
-            ∙ ap (judged limits (print v) v) classified in
-      (kind, classified, subst (λ text. read limits text ≡ Ok (message_of text v kind)) same reads)
+      let reads = read_value limits (print v) v again ∙ ap (judged limits (print v) v) classified in
+      let taken : take_in limits bytes ≡ Ok (message_of limits bytes v kind) =
+          subst (λ text. take_in limits text ≡ Ok (message_of limits text v kind)) same reads in
+      (kind, classified, ap refused taken, ap broken_or taken)
 
 -- ---- An id comes back as it was: a number stays a number and a string a string
 
@@ -135,35 +147,38 @@ some_comes_back limits id found h = go (request_id limits (id_value id)) refl h
       let back : other ≡ id = id_comes_back limits id other er in
       sym (same_ok (Some other) found e) ∙ ap Some back
 
+pub name_comes_back : (limits : Limits) (method found : List ℕ)
+    → method_name limits (Some method) ≡ Ok found → found ≡ method
+name_comes_back limits method found h =
+  let some = not_refused (is_empty method) EmptyMethod _ found h in
+  sym (same_ok method found (not_refused (ltb limits.max_method (length method)) MethodTooLong (Ok method)
+    found some.1).1)
+
 pub request_call : (limits : Limits) (method : List ℕ) (id : Id) (params : Option JsonValue) (kind : Kind)
     → call limits (jstr method) (Some (id_value id)) params ≡ Ok kind → kind ≡ Request id method
 request_call limits method id params kind h =
   let named = then_ok (method_name limits (Some method))
         (λ name. and_then (optional_id limits (Some (id_value id)))
-          (λ found. cond (params_fit params) (Ok (called name found)) (Err BadParams))) kind h in
+          (λ found. unless (params_fault params) (called name found))) kind h in
   let numbered = then_ok (optional_id limits (Some (id_value id)))
-        (λ found. cond (params_fit params) (Ok (called named.0 found)) (Err BadParams)) kind named.2 in
+        (λ found. unless (params_fault params) (called named.0 found)) kind named.2 in
   let name : named.0 ≡ method =
-      sym (same_ok method named.0 (not_refused (ltb limits.max_method (length method)) MethodTooLong
-        (Ok method) named.0 named.1).1) in
+      name_comes_back limits method named.0 named.1 in
   let back : numbered.0 ≡ Some id = some_comes_back limits id numbered.0 numbered.1 in
-  let built = refused_else (params_fit params) BadParams _ kind numbered.2 in
-  sym (same_ok (called named.0 numbered.0) kind built) ∙ (λ i. called (name i) (back i))
+  sym (no_fault (params_fault params) (called named.0 numbered.0) kind numbered.2) ∙ (λ i. called (name i) (back i))
 
 pub notify_call : (limits : Limits) (method : List ℕ) (params : Option JsonValue) (kind : Kind)
     → call limits (jstr method) None params ≡ Ok kind → kind ≡ Notification method
 notify_call limits method params kind h =
   let named = then_ok (method_name limits (Some method))
         (λ name. and_then (optional_id limits None)
-          (λ found. cond (params_fit params) (Ok (called name found)) (Err BadParams))) kind h in
+          (λ found. unless (params_fault params) (called name found))) kind h in
   let numbered = then_ok (optional_id limits None)
-        (λ found. cond (params_fit params) (Ok (called named.0 found)) (Err BadParams)) kind named.2 in
+        (λ found. unless (params_fault params) (called named.0 found)) kind named.2 in
   let name : named.0 ≡ method =
-      sym (same_ok method named.0 (not_refused (ltb limits.max_method (length method)) MethodTooLong
-        (Ok method) named.0 named.1).1) in
+      name_comes_back limits method named.0 named.1 in
   let back : numbered.0 ≡ None = sym (same_ok None numbered.0 numbered.1) in
-  let built = refused_else (params_fit params) BadParams _ kind numbered.2 in
-  sym (same_ok (called named.0 numbered.0) kind built) ∙ (λ i. called (name i) (back i))
+  sym (no_fault (params_fault params) (called named.0 numbered.0) kind numbered.2) ∙ (λ i. called (name i) (back i))
 
 pub versioned_members : (limits : Limits) (rest : JsonObject) (kind : Kind)
     → classify limits (versioned rest) ≡ Ok kind → members limits (versioned rest) ≡ Ok kind
@@ -171,23 +186,34 @@ versioned_members limits rest kind h =
   (not_refused (object_has_duplicate_keys (jocons jsonrpc-text (jstr two-text) rest)) DuplicateMember
     (members limits (versioned rest)) kind h).1
 
-pub request_written : (limits : Limits) (id : Id) (method : List ℕ) (params : Option JsonValue) (kind : Kind)
-    → classify limits (request_value id method params) ≡ Ok kind → kind ≡ Request id method
-request_written limits id method None kind h =
+request_value_read : (limits : Limits) (id : Id) (method : List ℕ) (params : Option JsonValue) (kind : Kind)
+    → classify limits (versioned (jocons id-text (id_value id)
+        (jocons method-text (jstr method) (optionally params-text params)))) ≡ Ok kind
+    → kind ≡ Request id method
+request_value_read limits id method None kind h =
   request_call limits method id None kind
     (versioned_members limits (jocons id-text (id_value id) (jocons method-text (jstr method) (optionally params-text None))) kind h)
-request_written limits id method (Some value) kind h =
+request_value_read limits id method (Some value) kind h =
   request_call limits method id (Some value) kind
     (versioned_members limits (jocons id-text (id_value id) (jocons method-text (jstr method) (optionally params-text (Some value)))) kind h)
 
-pub notification_written : (limits : Limits) (method : List ℕ) (params : Option JsonValue) (kind : Kind)
-    → classify limits (notification_value method params) ≡ Ok kind → kind ≡ Notification method
-notification_written limits method None kind h =
+pub request_written : (limits : Limits) (id : Id) (method : List ℕ) (params : Option JsonValue) (kind : Kind)
+    → classify limits (request_value id method params) ≡ Ok kind → kind ≡ Request id method
+request_written limits id method params kind h = request_value_read limits id method (given params) kind h
+
+notification_value_read : (limits : Limits) (method : List ℕ) (params : Option JsonValue) (kind : Kind)
+    → classify limits (versioned (jocons method-text (jstr method) (optionally params-text params))) ≡ Ok kind
+    → kind ≡ Notification method
+notification_value_read limits method None kind h =
   notify_call limits method None kind
     (versioned_members limits (jocons method-text (jstr method) (optionally params-text None)) kind h)
-notification_written limits method (Some value) kind h =
+notification_value_read limits method (Some value) kind h =
   notify_call limits method (Some value) kind
     (versioned_members limits (jocons method-text (jstr method) (optionally params-text (Some value))) kind h)
+
+pub notification_written : (limits : Limits) (method : List ℕ) (params : Option JsonValue) (kind : Kind)
+    → classify limits (notification_value method params) ≡ Ok kind → kind ≡ Notification method
+notification_written limits method params kind h = notification_value_read limits method (given params) kind h
 
 pub response_written : (limits : Limits) (id : Id) (success : JsonValue) (kind : Kind)
     → classify limits (response_value id success) ≡ Ok kind → kind ≡ Response id
@@ -198,44 +224,63 @@ response_written limits id success kind h =
   let built = refused_else (is_object success) BadResult _ kind numbered.2 in
   sym (same_ok (Response numbered.0) kind built) ∙ ap Response back
 
-pub echoed : (limits : Limits) (sent found : Option Id)
-    → error_id limits (Some (id_or_null sent)) ≡ Ok found → found ≡ sent
-echoed _ None found e = sym (same_ok None found e)
-echoed limits (Some (Number text)) found e = some_comes_back limits (Number text) found e
-echoed limits (Some (Text text)) found e = some_comes_back limits (Text text) found e
+-- The "id" member that a failure is written with.
+abbrev pub written_id : Version → Option Id → Option JsonValue
+written_id _ (Some id) = Some (id_value id)
+written_id version None = cond (has_handshake version) (Some jnull) None
 
-pub failure_parts : (limits : Limits) (id : Option Id) (message : List ℕ) (read_code : Option ℤ) (number : ℤ)
-      (kind : Kind)
+pub echoed : (version : Version) (limits : Limits) (sent found : Option Id)
+    → error_id limits (written_id version sent) ≡ Ok found → found ≡ sent
+echoed V20250326 _ None found e = sym (same_ok None found e)
+echoed V20250618 _ None found e = sym (same_ok None found e)
+echoed V20251125 _ None found e = sym (same_ok None found e)
+echoed V20260728 _ None found e = sym (same_ok None found e)
+echoed _ limits (Some (Number text)) found e = some_comes_back limits (Number text) found e
+echoed _ limits (Some (Text text)) found e = some_comes_back limits (Text text) found e
+
+pub failure_parts : (version : Version) (limits : Limits) (id : Option Id) (message : List ℕ)
+      (read_code : Option ℤ) (number : ℤ) (kind : Kind)
     → read_code ≡ Some number
-    → and_then (error_id limits (Some (id_or_null id))) (λ found. failure found read_code (Some message)) ≡ Ok kind
+    → and_then (error_id limits (written_id version id)) (λ found. failure found read_code (Some message)) ≡ Ok kind
     → kind ≡ Failure id number message
-failure_parts limits id message read_code number kind read_as h =
-  let numbered = then_ok (error_id limits (Some (id_or_null id)))
+failure_parts version limits id message read_code number kind read_as h =
+  let numbered = then_ok (error_id limits (written_id version id))
         (λ found. failure found read_code (Some message)) kind h in
-  let back : numbered.0 ≡ id = echoed limits id numbered.0 numbered.1 in
+  let back : numbered.0 ≡ id = echoed version limits id numbered.0 numbered.1 in
   let built : failure numbered.0 (Some number) (Some message) ≡ Ok kind =
       sym (ap (λ c. failure numbered.0 c (Some message)) read_as) ∙ numbered.2 in
   sym (same_ok (Failure numbered.0 number message) kind built) ∙ ap (λ i. Failure i number message) back
 
-pub failure_reply : (limits : Limits) (id : Option Id) (code message : List ℕ) (detail : Option JsonValue)
-      (number : ℤ) (kind : Kind)
-    → parse_i64 code ≡ Some number
-    → reply limits (Some (id_or_null id)) None (Some (error_value code message detail)) ≡ Ok kind
-    → kind ≡ Failure id number message
-failure_reply limits id code message None number kind read_as h =
-  failure_parts limits id message (parse_i64 code) number kind read_as h
-failure_reply limits id code message (Some _) number kind read_as h =
-  failure_parts limits id message (parse_i64 code) number kind read_as h
+-- The members of a failure, whichever form its "id" has.
+failure_members : (version : Version) (limits : Limits) (id : Option Id) (error : JsonValue)
+    → members limits (versioned (id_member version id (jocons error-text error jonil)))
+      ≡ reply limits (written_id version id) None (Some error)
+failure_members V20250326 _ None _ = refl
+failure_members V20250618 _ None _ = refl
+failure_members V20251125 _ None _ = refl
+failure_members V20260728 _ None _ = refl
+failure_members _ _ (Some _) _ = refl
 
-pub failure_written : (limits : Limits) (id : Option Id) (code message : List ℕ) (detail : Option JsonValue)
-      (number : ℤ) (kind : Kind)
+pub failure_written : (version : Version) (limits : Limits) (id : Option Id) (code message : List ℕ)
+      (detail : Option JsonValue) (number : ℤ) (kind : Kind)
     → parse_i64 code ≡ Some number
-    → classify limits (failure_value id code message detail) ≡ Ok kind → kind ≡ Failure id number message
-failure_written limits id code message None number kind read_as h =
-  failure_reply limits id code message None number kind read_as
-    (versioned_members limits
-      (jocons id-text (id_or_null id) (jocons error-text (error_value code message None) jonil)) kind h)
-failure_written limits id code message (Some value) number kind read_as h =
-  failure_reply limits id code message (Some value) number kind read_as
-    (versioned_members limits
-      (jocons id-text (id_or_null id) (jocons error-text (error_value code message (Some value)) jonil)) kind h)
+    → classify limits (failure_value version id code message detail) ≡ Ok kind → kind ≡ Failure id number message
+failure_written version limits id code message detail number kind read_as h =
+  let parts = versioned_members limits
+        (id_member version id (jocons error-text (error_value code message detail) jonil)) kind h in
+  let replied = sym (failure_members version limits id (error_value code message detail)) ∙ parts in
+  go detail replied
+  where
+    go : (d : Option JsonValue)
+        → reply limits (written_id version id) None (Some (error_value code message d)) ≡ Ok kind
+        → kind ≡ Failure id number message
+    go None e = failure_parts version limits id message (parse_i64 code) number kind read_as e
+    go (Some _) e = failure_parts version limits id message (parse_i64 code) number kind read_as e
+
+-- An id that is not known is null after a handshake, and is left out in revision 2026-07-28.
+pub unknown_id : (rest : JsonObject)
+    → (id_member V20250326 None rest ≡ jocons id-text jnull rest)
+    × (id_member V20250618 None rest ≡ jocons id-text jnull rest)
+    × (id_member V20251125 None rest ≡ jocons id-text jnull rest)
+    × (id_member V20260728 None rest ≡ rest)
+unknown_id _ = (refl, refl, refl, refl)

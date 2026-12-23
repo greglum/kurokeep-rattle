@@ -1,0 +1,208 @@
+//! The typed params of requests, and "_meta".
+
+use json::Value;
+
+use crate::classify::{is_null, is_object, owned, text_of};
+use crate::span::{inside, same};
+use crate::{Limits, Meta, Method, Params, Span};
+
+/// A string of at most `max` bytes.
+#[total]
+pub fn within(value: Option<&Value>, max: usize) -> Option<Vec<u8>>
+    ensures { result ≡ specs.within max (specs.string_of (specs.value_of value)) }
+{
+    let Some(text) = text_of(value) else { return None };
+    if text.len() > max {
+        return None;
+    }
+    Some(text)
+}
+
+/// The same, and not empty.
+#[total]
+pub fn filled(value: Option<&Value>, max: usize) -> Option<Vec<u8>>
+    ensures { result ≡ specs.filled max (specs.string_of (specs.value_of value)) }
+{
+    let Some(text) = text_of(value) else { return None };
+    if text.len() == 0 || text.len() > max {
+        return None;
+    }
+    Some(text)
+}
+
+#[total]
+pub fn member_of_value<'a>(value: Option<&'a Value>, name: &[u8]) -> Option<&'a Value>
+    ensures { specs.value_of result ≡ specs.member_of_value (specs.value_of value) name.now }
+{
+    let Some(found) = value else { return None };
+    json::get(found, name)
+}
+
+#[total]
+pub fn present_object(value: Option<&Value>) -> bool
+    ensures { result ≡ specs.present_object (specs.value_of value) }
+{
+    let Some(found) = value else { return false };
+    is_object(found)
+}
+
+/// Left out, or null.
+#[total]
+pub fn is_absent(value: Option<&Value>) -> bool
+    ensures { result ≡ specs.is_absent (specs.value_of value) }
+{
+    let Some(found) = value else { return true };
+    is_null(found)
+}
+
+#[total]
+fn initialize_params(text: &[u8], body: Option<Span>, params: Option<&Value>, limits: Limits) -> Params
+    requires { (span : types.Span) → body ≡ Some span → span.start ≤ length text.now }
+    ensures {
+        result ≡ specs.initialize_params limits text.now (specs.slices text.now body) (specs.value_of params)
+    }
+{
+    if !present_object(member_of_value(params, b"capabilities")) {
+        return Params::Invalid;
+    }
+    let info = member_of_value(params, b"clientInfo");
+    let version = member_of_value(params, b"protocolVersion");
+    let Some(protocol_version) = filled(version, limits.max_info) else { return Params::Invalid };
+    let Some(client_name) = within(member_of_value(info, b"name"), limits.max_info) else { return Params::Invalid };
+    let Some(client_version) = within(member_of_value(info, b"version"), limits.max_info) else { return Params::Invalid };
+    let Some(capabilities) = inside(text, body, b"capabilities") else { return Params::Invalid };
+    Params::InitializeRequest(protocol_version, capabilities, client_name, client_version)
+}
+
+#[total]
+fn arguments_span(text: &[u8], body: Option<Span>, arguments: Option<&Value>) -> Option<Span>
+    requires { (span : types.Span) → body ≡ Some span → span.start ≤ length text.now }
+    ensures { result ≡ specs.arguments_span text.now (specs.slices text.now body) (specs.value_of arguments) }
+{
+    if is_absent(arguments) {
+        return None;
+    }
+    inside(text, body, b"arguments")
+}
+
+#[total]
+fn arguments_fit(arguments: Option<&Value>) -> bool
+    ensures { result ≡ specs.arguments_fit (specs.value_of arguments) }
+{
+    is_absent(arguments) || present_object(arguments)
+}
+
+#[total]
+fn tool_params(text: &[u8], body: Option<Span>, params: Option<&Value>, limits: Limits) -> Params
+    requires { (span : types.Span) → body ≡ Some span → span.start ≤ length text.now }
+    ensures {
+        result ≡ specs.tool_params limits text.now (specs.slices text.now body) (specs.value_of params)
+    }
+{
+    let arguments = member_of_value(params, b"arguments");
+    if !arguments_fit(arguments) {
+        return Params::Invalid;
+    }
+    let Some(name) = filled(member_of_value(params, b"name"), limits.max_name) else { return Params::Invalid };
+    Params::ToolCall(name, arguments_span(text, body, arguments))
+}
+
+#[total]
+fn prompt_params(text: &[u8], body: Option<Span>, params: Option<&Value>, limits: Limits) -> Params
+    requires { (span : types.Span) → body ≡ Some span → span.start ≤ length text.now }
+    ensures {
+        result ≡ specs.prompt_params limits text.now (specs.slices text.now body) (specs.value_of params)
+    }
+{
+    let arguments = member_of_value(params, b"arguments");
+    if !arguments_fit(arguments) {
+        return Params::Invalid;
+    }
+    let Some(name) = filled(member_of_value(params, b"name"), limits.max_name) else { return Params::Invalid };
+    Params::PromptGet(name, arguments_span(text, body, arguments))
+}
+
+#[total]
+fn page_params(params: Option<&Value>, limits: Limits) -> Params
+    ensures { result ≡ specs.page_params limits (specs.value_of params) }
+{
+    let cursor = member_of_value(params, b"cursor");
+    if is_absent(cursor) {
+        return Params::ToolsPage(None);
+    }
+    let Some(found) = within(cursor, limits.max_cursor) else { return Params::Invalid };
+    Params::ToolsPage(Some(found))
+}
+
+#[total]
+fn resource_params(params: Option<&Value>, limits: Limits) -> Params
+    ensures { result ≡ specs.resource_params limits (specs.value_of params) }
+{
+    let Some(uri) = within(member_of_value(params, b"uri"), limits.max_uri) else { return Params::Invalid };
+    Params::ResourceRead(uri)
+}
+
+/// The params of a request. `body` is the range of "params" in the text.
+#[total]
+pub fn params_of(text: &[u8], body: Option<Span>, params: Option<&Value>, method: Method, limits: Limits) -> Params
+    requires { (span : types.Span) → body ≡ Some span → span.start ≤ length text.now }
+    ensures {
+        result ≡ specs.params_of limits text.now (specs.slices text.now body) (specs.value_of params) method
+    }
+{
+    match method {
+        Method::Initialize => return initialize_params(text, body, params, limits),
+        Method::ToolsList => return page_params(params, limits),
+        Method::ToolsCall => return tool_params(text, body, params, limits),
+        Method::PromptsGet => return prompt_params(text, body, params, limits),
+        Method::ResourcesRead => return resource_params(params, limits),
+        _ => return Params::NoParams,
+    }
+}
+
+#[total]
+fn starts_with(text: &[u8], prefix: &[u8]) -> bool
+    ensures { result ≡ specs.starts_with prefix.now text.now }
+{
+    if text.len() < prefix.len() {
+        return false;
+    }
+    same(&text[..prefix.len()], prefix)
+}
+
+/// Whether some name starts with "io.modelcontextprotocol/".
+#[total]
+fn is_marked(members: &[(Vec<u8>, Value)]) -> bool
+    ensures { result ≡ specs.is_marked (specs.to_jobj members.now) }
+{
+    let mut i: usize = 0;
+    while i < members.len() {
+        if starts_with(&members[i].0, b"io.modelcontextprotocol/") {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+/// What "_meta" of the params says.
+#[total]
+pub fn meta_of(params: Option<&Value>, limits: Limits) -> Meta
+    ensures { result ≡ specs.meta_of limits (specs.value_of params) }
+{
+    let Some(meta) = member_of_value(params, b"_meta") else { return Meta::Unmarked };
+    match meta {
+        Value::Object(members) => {
+            if !is_marked(members) {
+                return Meta::Unmarked;
+            }
+        }
+        _ => return Meta::Unmarked,
+    }
+    let version = json::get(meta, b"io.modelcontextprotocol/protocolVersion");
+    let Some(found) = within(version, limits.max_info) else { return Meta::BadMeta };
+    if !present_object(json::get(meta, b"io.modelcontextprotocol/clientCapabilities")) {
+        return Meta::BadMeta;
+    }
+    Meta::Marked(found)
+}

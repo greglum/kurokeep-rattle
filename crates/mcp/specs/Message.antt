@@ -3,201 +3,147 @@
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], cond, false, length, ltb, not, true, ℕ,
     ◌-◌, ◌||◌, ◌∷◌, ◌&&◌
-from Rattle.json.specs.Rfc8259 use JsonValue, get, parse_limited, skip_ws
-from Rattle.json.specs.Keys use has_duplicate_keys
-from Rattle.mcp.specs.Classify use classify, is_object, optional_id, params_fit, present, string_of
+from Rattle.json.specs.Rfc8259 use
+    JsonArray, JsonObject, JsonValue, get, jarr, jbool, jnull, jnum, jobj, jocons, jonil, jstr, parse_limited, skip_ws
+from Rattle.json.specs.Keys use has_key, same_bytes
+from Rattle.mcp.specs.Answers use error_offer, initialize_result, outcome_of, result_offer
+from Rattle.mcp.specs.Classify use classify, optional_id, present
 from Rattle.mcp.specs.Lifecycle use route
+from Rattle.mcp.specs.Params use inside, member_of_value, meta_of, params_of, present_object, span_in
 from Rattle.mcp.specs.Walk use member_at
 from Rattle.mcp.specs.Names use
-    arguments-text, capabilities-text, clientInfo-text, data-text, error-text, id-text, method-text,
-    name-text, params-text, protocolVersion-text, result-text, serverInfo-text, tools-text, version-text
+    data-text, error-text, id-text, jsonrpc-text, method-text, params-text, result-text
 from Rattle.mcp.types use
-    BadError, BadId, BadMethod, BadParams, BadResult, BadVersion, Batch, BothResultAndError, Cancelled,
-    DuplicateMember, Failure, Id, IdTooLong, Initialize, InitializeRequest, InitializeResult, Initialized,
-    Invalid, Kind, Limits, Message, Method, MethodTooLong, MissingId, MixedKinds, NoKind, NoParams, NotJson,
-    NotObject, Notification, NullId, Params, Ping, Progress, Reason, Rejection, Request, Response, Span,
-    TooDeep, TooLarge, ToolCall, ToolsCall, ToolsList, ToolsListChanged, Unknown, Unwritable
+    Answer, BadError, BadId, BadMethod, BadParams, BadResult, BadVersion, Batch, BothResultAndError, Broken,
+    DuplicateMember, EmptyMethod, Failure, Fallen, Id, IdTooLong, InitializeResult, Kind, Limits, Message, Meta,
+    MethodTooLong, MissingId, MixedKinds, NoKind, NoOffer, NoParams, NotJson, NotObject, Notification, NullId,
+    Offer, Outcome, Params, Reason, Refusal, Request, Response, ScalarParams, Silence, Span, TooDeep, TooLarge,
+    Unmarked, Unstated, Unwritable
 
--- ---- Refusals
+-- ---- What is known of a message that is not accepted
 
--- Whether the id of a message that is refused for this reason can be told: it was read, and the
--- message has only one.
-abbrev pub echoes : Reason → Bool
-echoes BadVersion = true
-echoes MixedKinds = true
-echoes BadMethod = true
-echoes MethodTooLong = true
-echoes BadParams = true
-echoes NoKind = true
-echoes BothResultAndError = true
-echoes BadResult = true
-echoes BadError = true
-echoes TooLarge = false
-echoes TooDeep = false
-echoes NotJson = false
-echoes DuplicateMember = false
-echoes Batch = false
-echoes NotObject = false
-echoes NullId = false
-echoes BadId = false
-echoes IdTooLong = false
-echoes MissingId = false
-echoes Unwritable = false
+-- Whether two members or more have the name.
+abbrev pub named_twice : List ℕ → JsonObject → Bool
+named_twice _ jonil = false
+named_twice key (jocons name _ ms) = cond (same_bytes name key) (has_key key ms) (named_twice key ms)
 
--- The "id" of an object, if it is a string or an integer within the limit.
+abbrev pub repeats_name : List ℕ → JsonValue → Bool
+repeats_name key (jobj ms) = named_twice key ms
+repeats_name _ jnull = false
+repeats_name _ (jbool _) = false
+repeats_name _ (jnum _) = false
+repeats_name _ (jstr _) = false
+repeats_name _ (jarr _) = false
+
 abbrev pub id_found : {A : Type 0} → Result (Option Id) A → Option Id
 id_found (Err _) = None
 id_found (Ok id) = id
 
-abbrev pub readable_id : Limits → JsonValue → Option Id
-readable_id limits value = id_found (optional_id limits (get value id-text))
+-- The top-level "id", if it is there once, and is a string or an integer within the limit.
+abbrev pub clear_id : Limits → JsonValue → Option Id
+clear_id limits value =
+  cond (repeats_name id-text value) None (id_found (optional_id limits (get value id-text)))
 
--- A response is never answered: an object without "method" that has "result" or "error".
-abbrev pub wants_reply : JsonValue → Bool
-wants_reply value =
-  present (get value method-text)
-    || not (present (get value result-text) || present (get value error-text))
-
--- Refused for a fault that a notification can have: a message with a string "method", which without an
--- "id" is a notification (JSON-RPC 2.0, section 4.1).
-abbrev pub notification_fault : Reason → Bool
-notification_fault BadParams = true
-notification_fault MethodTooLong = true
-notification_fault BadVersion = false
-notification_fault MixedKinds = false
-notification_fault BadMethod = false
-notification_fault NoKind = false
-notification_fault BothResultAndError = false
-notification_fault BadResult = false
-notification_fault BadError = false
-notification_fault TooLarge = false
-notification_fault TooDeep = false
-notification_fault NotJson = false
-notification_fault DuplicateMember = false
-notification_fault Batch = false
-notification_fault NotObject = false
-notification_fault NullId = false
-notification_fault BadId = false
-notification_fault IdTooLong = false
-notification_fault MissingId = false
-notification_fault Unwritable = false
-
-abbrev pub rejection : Limits → JsonValue → Reason → Rejection
-rejection limits value reason =
+abbrev pub fallen : Limits → JsonValue → Reason → Fallen
+fallen limits value reason =
   record {
     reason = reason;
-    id = cond (echoes reason) (readable_id limits value) None;
-    reply = wants_reply value && not (notification_fault reason && not (present (get value id-text)));
+    id = clear_id limits value;
+    versioned = present (get value jsonrpc-text);
+    calls = present (get value method-text);
+    answers = present (get value result-text) || present (get value error-text);
+    numbered = present (get value id-text);
   }
 
 -- A message whose members could not be read at all.
-abbrev pub unread : Reason → Rejection
-unread reason = record { reason = reason; id = None; reply = true }
+abbrev pub unread : Reason → Fallen
+unread reason =
+  record { reason = reason; id = None; versioned = false; calls = false; answers = false; numbered = false }
 
 -- ---- Byte ranges
 
-abbrev pub span_in : ℕ → Option (List ℕ × List ℕ) → Option Span
-span_in _ None = None
-span_in total (Some found) =
-  Some (record { start = total - length found.0; stop = total - length found.1 })
-
--- A member of the message, and a member of that member.
+-- A member of the message.
 abbrev pub member : List ℕ → List ℕ → Option (List ℕ × List ℕ)
 member key text = member_at key (skip_ws text)
 
-abbrev pub inside : List ℕ → Option (List ℕ × List ℕ) → Option (List ℕ × List ℕ)
-inside _ None = None
-inside key (Some outer) = member_at key outer.0
+-- No range stands for no "params", and for null.
+abbrev pub params_at : List ℕ → JsonValue → Option (List ℕ × List ℕ)
+params_at text value = cond (present_object (get value params-text)) (member params-text text) None
 
 -- "params" of a request or notification, "result" of a response, "data" of an error.
-abbrev pub body_of : List ℕ → Kind → Option (List ℕ × List ℕ)
-body_of text (Request _ _) = member params-text text
-body_of text (Notification _) = member params-text text
-body_of text (Response _) = member result-text text
-body_of text (Failure _ _ _) = inside data-text (member error-text text)
+abbrev pub body_of : List ℕ → JsonValue → Kind → Option (List ℕ × List ℕ)
+body_of text value (Request _ _) = params_at text value
+body_of text value (Notification _) = params_at text value
+body_of text _ (Response _) = member result-text text
+body_of text _ (Failure _ _ _) = inside data-text (member error-text text)
 
-abbrev pub body_span : List ℕ → Kind → Option Span
-body_span text kind = span_in (length text) (body_of text kind)
+abbrev pub body_span : List ℕ → JsonValue → Kind → Option Span
+body_span text value kind = span_in (length text) (body_of text value kind)
 
--- ---- The params of initialize and of tools/call
+-- ---- The message
 
-abbrev pub member_of_value : Option JsonValue → List ℕ → Option JsonValue
-member_of_value None _ = None
-member_of_value (Some value) name = get value name
+abbrev pub params_in : Limits → List ℕ → JsonValue → Kind → Params
+params_in limits text value (Request _ method) =
+  params_of limits text (params_at text value) (get value params-text) (route method)
+params_in _ _ _ (Notification _) = NoParams
+params_in _ _ _ (Response _) = NoParams
+params_in _ _ _ (Failure _ _ _) = NoParams
 
-abbrev pub present_object : Option JsonValue → Bool
-present_object None = false
-present_object (Some value) = is_object value
+abbrev pub meta_in : Limits → JsonValue → Kind → Meta
+meta_in limits value (Request _ _) = meta_of limits (get value params-text)
+meta_in _ _ (Notification _) = Unmarked
+meta_in _ _ (Response _) = Unmarked
+meta_in _ _ (Failure _ _ _) = Unmarked
 
-abbrev pub with_capabilities
-  : Option (List ℕ) → Option (List ℕ) → Option (List ℕ) → Option Span → Params
-with_capabilities (Some protocol_version) (Some client_name) (Some client_version) (Some capabilities) =
-  InitializeRequest protocol_version capabilities client_name client_version
-with_capabilities None _ _ _ = Invalid
-with_capabilities (Some _) None _ _ = Invalid
-with_capabilities (Some _) (Some _) None _ = Invalid
-with_capabilities (Some _) (Some _) (Some _) None = Invalid
+abbrev pub answer_in : Limits → JsonValue → Kind → Option InitializeResult
+answer_in limits value (Response _) = initialize_result limits (get value result-text)
+answer_in _ _ (Request _ _) = None
+answer_in _ _ (Notification _) = None
+answer_in _ _ (Failure _ _ _) = None
 
--- "protocolVersion" is a string, "capabilities" an object, "clientInfo" an object with the strings
--- "name" and "version". Other members are ignored.
-abbrev pub initialize_params : List ℕ → Option JsonValue → Params
-initialize_params text params =
-  let info = member_of_value params clientInfo-text in
-  cond (present_object (member_of_value params capabilities-text))
-    (with_capabilities (string_of (member_of_value params protocolVersion-text))
-      (string_of (member_of_value info name-text)) (string_of (member_of_value info version-text))
-      (span_in (length text) (inside capabilities-text (member params-text text))))
-    Invalid
+abbrev pub outcome_in : JsonValue → Kind → Outcome
+outcome_in value (Response _) = outcome_of (get value result-text)
+outcome_in _ (Request _ _) = Unstated
+outcome_in _ (Notification _) = Unstated
+outcome_in _ (Failure _ _ _) = Unstated
 
-abbrev pub named : Option (List ℕ) → Option Span → Params
-named None _ = Invalid
-named (Some name) arguments = ToolCall name arguments
+abbrev pub offer_in : JsonValue → Kind → Offer
+offer_in value (Response _) = result_offer (get value result-text)
+offer_in value (Failure _ _ _) = error_offer (member_of_value (get value error-text) data-text)
+offer_in _ (Request _ _) = NoOffer
+offer_in _ (Notification _) = NoOffer
 
--- "name" is a string. "arguments" may be left out, and else is an object. Other members are ignored.
-abbrev pub tool_params : List ℕ → Option JsonValue → Params
-tool_params text params =
-  cond (params_fit (member_of_value params arguments-text))
-    (named (string_of (member_of_value params name-text))
-      (span_in (length text) (inside arguments-text (member params-text text))))
-    Invalid
+-- A message of which nothing but the kind and the range is known.
+abbrev pub bare : Kind → Option Span → Message
+bare kind body =
+  record {
+    kind = kind; body = body; params = NoParams; meta = Unmarked; answer = None; outcome = Unstated; offer = NoOffer;
+  }
 
-abbrev pub routed : List ℕ → Option JsonValue → Method → Params
-routed text params Initialize = initialize_params text params
-routed text params ToolsCall = tool_params text params
-routed _ _ Ping = NoParams
-routed _ _ ToolsList = NoParams
-routed _ _ Initialized = NoParams
-routed _ _ Cancelled = NoParams
-routed _ _ Progress = NoParams
-routed _ _ ToolsListChanged = NoParams
-routed _ _ Unknown = NoParams
+abbrev pub message_of : Limits → List ℕ → JsonValue → Kind → Message
+message_of limits text value kind =
+  record {
+    kind = kind;
+    body = body_span text value kind;
+    params = params_in limits text value kind;
+    meta = meta_in limits value kind;
+    answer = answer_in limits value kind;
+    outcome = outcome_in value kind;
+    offer = offer_in value kind;
+  }
 
-abbrev pub params_of : List ℕ → JsonValue → Kind → Params
-params_of text value (Request _ method) = routed text (get value params-text) (route method)
-params_of _ _ (Notification _) = NoParams
-params_of _ _ (Response _) = NoParams
-params_of _ _ (Failure _ _ _) = NoParams
+abbrev pub judged : Limits → List ℕ → JsonValue → Result Kind Reason → Result Message Fallen
+judged limits text value (Err reason) = Err (fallen limits value reason)
+judged limits text value (Ok kind) = Ok (message_of limits text value kind)
 
--- ---- Reading
-
-abbrev pub message_of : List ℕ → JsonValue → Kind → Message
-message_of text value kind =
-  record { kind = kind; body = body_span text kind; params = params_of text value kind }
-
-abbrev pub judged : Limits → List ℕ → JsonValue → Result Kind Reason → Result Message Rejection
-judged limits text value (Err reason) = Err (rejection limits value reason)
-judged limits text value (Ok kind) = Ok (message_of text value kind)
-
-abbrev pub of_value : Limits → List ℕ → Option JsonValue → Result Message Rejection
+abbrev pub of_value : Limits → List ℕ → Option JsonValue → Result Message Fallen
 of_value _ _ None = Err (unread NotJson)
-of_value limits text (Some value) =
-  cond (has_duplicate_keys value) (Err (unread DuplicateMember))
-    (judged limits text value (classify limits value))
+of_value limits text (Some value) = judged limits text value (classify limits value)
 
 -- "Nested too deeply" is not a function of the text, so this says NotJson for it. `merged` below
 -- makes the same of the code's answer, and two more clauses say when it is which.
-abbrev pub read : Limits → List ℕ → Result Message Rejection
-read limits text =
+abbrev pub take_in : Limits → List ℕ → Result Message Fallen
+take_in limits text =
   cond (ltb limits.max_message (length text)) (Err (unread TooLarge))
     (of_value limits text (parse_limited limits.max_depth limits.max_message text))
 
@@ -206,8 +152,10 @@ plain TooDeep = NotJson
 plain BadVersion = BadVersion
 plain MixedKinds = MixedKinds
 plain BadMethod = BadMethod
+plain EmptyMethod = EmptyMethod
 plain MethodTooLong = MethodTooLong
 plain BadParams = BadParams
+plain ScalarParams = ScalarParams
 plain NoKind = NoKind
 plain BothResultAndError = BothResultAndError
 plain BadResult = BadResult
@@ -223,51 +171,91 @@ plain IdTooLong = IdTooLong
 plain MissingId = MissingId
 plain Unwritable = Unwritable
 
-abbrev pub merged : {A : Type 0} → Result A Rejection → Result A Rejection
-merged (Ok a) = Ok a
-merged (Err r) = Err (record { reason = plain r.reason; id = r.id; reply = r.reply })
+abbrev pub merged_fallen : Fallen → Fallen
+merged_fallen f =
+  record {
+    reason = plain f.reason;
+    id = f.id;
+    versioned = f.versioned;
+    calls = f.calls;
+    answers = f.answers;
+    numbered = f.numbered;
+  }
 
--- ---- The result of initialize, from an upstream
+abbrev pub merged : Result Message Fallen → Result Message Fallen
+merged (Ok message) = Ok message
+merged (Err f) = Err (merged_fallen f)
 
-abbrev pub upstream_info
-  : Option (List ℕ) → Option (List ℕ) → Option (List ℕ) → Bool → Option InitializeResult
-upstream_info (Some protocol_version) (Some server_name) (Some server_version) tools =
-  Some (record {
-    protocol_version = protocol_version;
-    server_name = server_name;
-    server_version = server_version;
-    tools = tools;
-  })
-upstream_info None _ _ _ = None
-upstream_info (Some _) None _ _ = None
-upstream_info (Some _) (Some _) None _ = None
+-- ---- The server side: is an answer due?
 
--- "capabilities" is an object. Tools are offered if its "tools" is an object.
-abbrev pub initialize_result : Option JsonValue → Option InitializeResult
-initialize_result result =
-  let info = member_of_value result serverInfo-text in
-  let capabilities = member_of_value result capabilities-text in
-  cond (present_object capabilities)
-    (upstream_info (string_of (member_of_value result protocolVersion-text))
-      (string_of (member_of_value info name-text)) (string_of (member_of_value info version-text))
-      (present_object (member_of_value capabilities tools-text)))
-    None
+-- Refused for a fault that a notification can have. It has a "method", and without an "id" it is a
+-- notification (JSON-RPC 2.0, section 4.1).
+abbrev pub notification_fault : Reason → Bool
+notification_fault BadParams = true
+notification_fault ScalarParams = true
+notification_fault EmptyMethod = true
+notification_fault MethodTooLong = true
+notification_fault DuplicateMember = true
+notification_fault BadVersion = false
+notification_fault MixedKinds = false
+notification_fault BadMethod = false
+notification_fault NoKind = false
+notification_fault BothResultAndError = false
+notification_fault BadResult = false
+notification_fault BadError = false
+notification_fault TooLarge = false
+notification_fault TooDeep = false
+notification_fault NotJson = false
+notification_fault Batch = false
+notification_fault NotObject = false
+notification_fault NullId = false
+notification_fault BadId = false
+notification_fault IdTooLong = false
+notification_fault MissingId = false
+notification_fault Unwritable = false
 
-abbrev pub if_response : Kind → Option JsonValue → Option InitializeResult
-if_response (Response _) result = initialize_result result
-if_response (Request _ _) _ = None
-if_response (Notification _) _ = None
-if_response (Failure _ _ _) _ = None
+-- With a "method", only a notification goes without an answer. Without one, a message with "result" or
+-- "error" is a response, and is never answered.
+abbrev pub is_silent : Fallen → Bool
+is_silent f = cond f.calls (not f.numbered && notification_fault f.reason) f.answers
 
-abbrev pub answer_of : Result Kind Reason → JsonValue → Option InitializeResult
-answer_of (Err _) _ = None
-answer_of (Ok kind) value = if_response kind (get value result-text)
+abbrev pub refusal : Fallen → Refusal
+refusal f = cond (is_silent f) (Silence f.reason) (Answer f.reason f.id)
 
-abbrev pub reply_of : Limits → Option JsonValue → Option InitializeResult
-reply_of _ None = None
-reply_of limits (Some value) =
-  cond (has_duplicate_keys value) None (answer_of (classify limits value) value)
+abbrev pub refused : Result Message Fallen → Result Message Refusal
+refused (Ok message) = Ok message
+refused (Err f) = Err (refusal f)
 
--- What an upstream's message says, if it is a result response that is an initialize result.
-abbrev pub upstream_reply : Limits → List ℕ → Option InitializeResult
-upstream_reply limits text = reply_of limits (parse_limited limits.max_depth limits.max_message text)
+abbrev pub read : Limits → List ℕ → Result Message Refusal
+read limits text = refused (take_in limits text)
+
+abbrev pub plain_refusal : Refusal → Refusal
+plain_refusal (Answer reason id) = Answer (plain reason) id
+plain_refusal (Silence reason) = Silence (plain reason)
+
+abbrev pub merged_refusal : Result Message Refusal → Result Message Refusal
+merged_refusal (Ok message) = Ok message
+merged_refusal (Err r) = Err (plain_refusal r)
+
+-- ---- The client side: which request fails?
+
+-- A request or a notification from the upstream has an id of its own, or none.
+abbrev pub broken : Fallen → Broken
+broken f =
+  record {
+    reason = f.reason;
+    failed = cond (f.calls && not f.answers) None f.id;
+    is_answer = f.versioned && f.answers;
+  }
+
+abbrev pub broken_or : Result Message Fallen → Result Message Broken
+broken_or (Ok message) = Ok message
+broken_or (Err f) = Err (broken f)
+
+abbrev pub read_upstream : Limits → List ℕ → Result Message Broken
+read_upstream limits text = broken_or (take_in limits text)
+
+abbrev pub merged_broken : Result Message Broken → Result Message Broken
+merged_broken (Ok message) = Ok message
+merged_broken (Err b) =
+  Err (record { reason = plain b.reason; failed = b.failed; is_answer = b.is_answer })

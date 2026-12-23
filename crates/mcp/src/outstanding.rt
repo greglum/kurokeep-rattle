@@ -1,10 +1,11 @@
 //! The requests a client has sent and not yet seen answered.
 
-use crate::Id;
+use crate::classify::{is_integer_text, owned};
 use crate::span::same;
+use crate::{Id, Limits};
 
 #[total]
-fn same_id(left: &Id, right: &Id) -> bool
+pub fn same_id(left: &Id, right: &Id) -> bool
     ensures { result ≡ specs.same_id left.now right.now }
 {
     match left {
@@ -33,13 +34,59 @@ fn holds(ids: &[Id], id: &Id) -> bool
     false
 }
 
-/// Records an id that is about to be sent. False, with nothing recorded, if `max` ids are
-/// outstanding already or this one is.
 #[total]
-pub fn register(ids: &mut Vec<Id>, id: Id, max: usize) -> bool
-    ensures answer { result ≡ specs.may_register max ids.old id }
-    ensures kept { ids.new ≡ specs.registered max ids.old id }
+fn is_minus_zero(id: &Id) -> bool
+    ensures { result ≡ specs.is_minus_zero id.now }
 {
+    match id {
+        Id::Number(text) => return same(text, b"-0"),
+        Id::Text(_) => return false,
+    }
+}
+
+/// Whether an answer with the id `found` answers the request that was sent with `sent`. The number -0
+/// answers 0.
+#[total]
+pub fn answers(sent: &Id, found: &Id) -> bool
+    ensures { result ≡ specs.same_id sent.now (specs.plain_id found.now) }
+{
+    if is_minus_zero(found) {
+        let zero = Id::Number(owned(b"0"));
+        return same_id(sent, &zero);
+    }
+    same_id(sent, found)
+}
+
+/// Whether the id may be sent: `read` accepts it, and it is not the number -0.
+#[total]
+pub fn may_send_id(id: &Id, limits: Limits) -> bool
+    ensures { result ≡ specs.may_send_id limits id.now }
+{
+    match id {
+        Id::Number(text) => {
+            if !is_integer_text(text) {
+                return false;
+            }
+            if text.len() > limits.max_id {
+                return false;
+            }
+            return !is_minus_zero(id);
+        }
+        Id::Text(text) => return text.len() <= limits.max_id,
+    }
+}
+
+/// Records an id that is about to be sent. False, with nothing recorded, if the id may not be sent, if
+/// `max` ids are outstanding already, or if this one is. Never use an id twice in a session, even after
+/// its answer came: only the outstanding ids are known here.
+#[total]
+pub fn register(ids: &mut Vec<Id>, id: Id, max: usize, limits: Limits) -> bool
+    ensures answer { result ≡ specs.may_register limits max ids.old id }
+    ensures kept { ids.new ≡ specs.registered limits max ids.old id }
+{
+    if !may_send_id(&id, limits) {
+        return false;
+    }
     if ids.len() >= max {
         return false;
     }
@@ -50,9 +97,8 @@ pub fn register(ids: &mut Vec<Id>, id: Id, max: usize) -> bool
     true
 }
 
-/// Matches the id of a response. True once for each registered id: it is removed.
 #[total]
-pub fn complete(ids: &mut Vec<Id>, id: &Id) -> bool
+fn take_out(ids: &mut Vec<Id>, id: &Id) -> bool
     ensures found { result ≡ specs.holds ids.old id.now }
     ensures removed { ids.new ≡ specs.without ids.old id.now }
 {
@@ -66,4 +112,27 @@ pub fn complete(ids: &mut Vec<Id>, id: &Id) -> bool
         }
     }
     found
+}
+
+/// Matches the id of a response. True once for each registered id: it is removed.
+#[total]
+pub fn complete(ids: &mut Vec<Id>, id: &Id) -> bool
+    ensures found { result ≡ specs.holds ids.old (specs.plain_id id.now) }
+    ensures removed { ids.new ≡ specs.without ids.old (specs.plain_id id.now) }
+{
+    if is_minus_zero(id) {
+        let zero = Id::Number(owned(b"0"));
+        return take_out(ids, &zero);
+    }
+    take_out(ids, id)
+}
+
+/// Gives up on a request. True if it was outstanding. A late answer to it then matches nothing. Never do
+/// this to `initialize`, which MCP does not let a client cancel.
+#[total]
+pub fn cancel(ids: &mut Vec<Id>, id: &Id) -> bool
+    ensures found { result ≡ specs.holds ids.old (specs.plain_id id.now) }
+    ensures removed { ids.new ≡ specs.without ids.old (specs.plain_id id.now) }
+{
+    complete(ids, id)
 }

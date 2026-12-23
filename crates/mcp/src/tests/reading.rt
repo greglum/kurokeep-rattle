@@ -5,11 +5,11 @@ use super::*;
 #[test]
 fn mcp_initialize_request() {
     let read = message(INITIALIZE);
-    match &read.kind {
+    match read.kind() {
         Kind::Request(id, method) => assert!(is_number(id, b"1") && equal(method, b"initialize")),
         _ => panic!(),
     }
-    match &read.params {
+    match read.params() {
         Params::InitializeRequest(version, capabilities, name, client_version) => {
             assert!(equal(version, b"2025-06-18"));
             assert!(equal(name, b"ExampleClient"));
@@ -23,11 +23,11 @@ fn mcp_initialize_request() {
 #[test]
 fn mcp_initialize_response() {
     let read = message(INITIALIZE_RESULT);
-    match &read.kind {
+    match read.kind() {
         Kind::Response(id) => assert!(is_number(id, b"1")),
         _ => panic!(),
     }
-    let Some(info) = initialize_reply(INITIALIZE_RESULT, DEFAULT_LIMITS) else { panic!() };
+    let Some(info) = read.initialize_result() else { panic!() };
     assert!(equal(&info.protocol_version, b"2025-06-18"));
     assert!(equal(&info.server_name, b"ExampleServer"));
     assert!(equal(&info.server_version, b"1.0.0"));
@@ -37,17 +37,17 @@ fn mcp_initialize_response() {
 #[test]
 fn mcp_initialized_notification() {
     let read = message(INITIALIZED);
-    match &read.kind {
+    match read.kind() {
         Kind::Notification(method) => assert!(equal(method, b"notifications/initialized")),
         _ => panic!(),
     }
-    assert!(read.body.is_none());
+    assert!(read.body().is_none());
 }
 
 #[test]
 fn mcp_initialize_error() {
     let read = message(INITIALIZE_ERROR);
-    match &read.kind {
+    match read.kind() {
         Kind::Failure(Some(id), code, text) => {
             assert!(is_number(id, b"1"));
             assert!(*code == -32602);
@@ -56,13 +56,13 @@ fn mcp_initialize_error() {
         _ => panic!(),
     }
     assert!(equal(&body(INITIALIZE_ERROR, &read), b"{\n      \"supported\": [\"2024-11-05\"],\n      \"requested\": \"1.0.0\"\n    }"));
-    assert!(initialize_reply(INITIALIZE_ERROR, DEFAULT_LIMITS).is_none());
+    assert!(read.initialize_result().is_none());
 }
 
 #[test]
 fn mcp_tools_call() {
     let read = message(TOOLS_CALL);
-    match &read.params {
+    match read.params() {
         Params::ToolCall(name, Some(arguments)) => {
             assert!(equal(name, b"get_weather"));
             assert!(equal(&part(TOOLS_CALL, arguments.start, arguments.stop), b"{\n      \"location\": \"New York\"\n    }"));
@@ -74,12 +74,12 @@ fn mcp_tools_call() {
 #[test]
 fn mcp_tools_list_and_list_changed() {
     let read = message(TOOLS_LIST);
-    match &read.kind {
+    match read.kind() {
         Kind::Request(_, method) => assert!(route(method) == Method::ToolsList),
         _ => panic!(),
     }
     assert!(equal(&body(TOOLS_LIST, &read), b"{\n    \"cursor\": \"optional-cursor-value\"\n  }"));
-    match &message(LIST_CHANGED).kind {
+    match message(LIST_CHANGED).kind() {
         Kind::Notification(method) => assert!(route(method) == Method::ToolsListChanged),
         _ => panic!(),
     }
@@ -89,12 +89,12 @@ fn mcp_tools_list_and_list_changed() {
 #[test]
 fn json_rpc_requests() {
     let named = b"{\"jsonrpc\": \"2.0\", \"method\": \"subtract\", \"params\": {\"subtrahend\": 23, \"minuend\": 42}, \"id\": 3}";
-    match &message(named).kind {
+    match message(named).kind() {
         Kind::Request(id, method) => assert!(is_number(id, b"3") && equal(method, b"subtract")),
         _ => panic!(),
     }
     let missing = b"{\"jsonrpc\": \"2.0\", \"method\": \"foobar\", \"id\": \"1\"}";
-    match &message(missing).kind {
+    match message(missing).kind() {
         Kind::Request(id, method) => assert!(is_text(id, b"1") && route(method) == Method::Unknown),
         _ => panic!(),
     }
@@ -104,12 +104,12 @@ fn json_rpc_requests() {
 #[test]
 fn json_rpc_errors() {
     let not_found = b"{\"jsonrpc\": \"2.0\", \"error\": {\"code\": -32601, \"message\": \"Method not found\"}, \"id\": \"1\"}";
-    match &message(not_found).kind {
+    match message(not_found).kind() {
         Kind::Failure(Some(id), code, _) => assert!(is_text(id, b"1") && *code == -32601),
         _ => panic!(),
     }
     let parse = b"{\"jsonrpc\": \"2.0\", \"error\": {\"code\": -32700, \"message\": \"Parse error\"}, \"id\": null}";
-    match &message(parse).kind {
+    match message(parse).kind() {
         Kind::Failure(None, code, _) => assert!(*code == -32700),
         _ => panic!(),
     }
@@ -151,7 +151,6 @@ fn each_reason() {
     assert!(refusal(b"{\"jsonrpc\":\"2.0\",\"id\":1}") == Some(Reason::NoKind));
     assert!(refusal(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{},\"error\":{}}") == Some(Reason::BothResultAndError));
     assert!(refusal(b"{\"jsonrpc\":\"2.0\",\"result\":{}}") == Some(Reason::MissingId));
-    assert!(refusal(b"{\"jsonrpc\":\"2.0\",\"error\":{\"code\":1,\"message\":\"m\"}}") == Some(Reason::MissingId));
     assert!(refusal(b"{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":{}}") == Some(Reason::NullId));
     assert!(refusal(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":1.5,\"message\":\"m\"}}") == Some(Reason::BadError));
     assert!(refusal(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":9223372036854775808,\"message\":\"m\"}}") == Some(Reason::BadError));
@@ -160,10 +159,20 @@ fn each_reason() {
 
 #[test]
 fn limits() {
-    let small = Limits { max_message: 64, max_depth: 2, max_id: 3, max_method: 4 };
+    let small = Limits {
+        max_message: 64,
+        max_depth: 2,
+        max_id: 3,
+        max_method: 4,
+        max_name: 4,
+        max_info: 4,
+        max_uri: 4,
+        max_cursor: 4,
+    };
     let outcome = |text: &[u8]| match read(text, small) {
         Ok(_) => None,
-        Err(r) => Some(r.reason),
+        Err(Refusal::Answer(reason, _)) => Some(reason),
+        Err(Refusal::Silence(reason)) => Some(reason),
     };
     assert!(outcome(b"{\"jsonrpc\":\"2.0\",\"id\":123,\"method\":\"ping\"}") == None);
     assert!(outcome(b"{\"jsonrpc\":\"2.0\",\"id\":1234,\"method\":\"ping\"}") == Some(Reason::IdTooLong));
@@ -173,28 +182,36 @@ fn limits() {
     assert!(outcome(b"{\"jsonrpc\":\"2.0\",\"method\":\"a\",\"params\":{\"k\":\"0123456789012345678901\"}}") == Some(Reason::TooLarge));
 }
 
-// The id is given back for the reasons where it was read, and a response is never answered.
+// The id is given back when it was read, and a response or a notification is never answered.
 #[test]
 fn what_an_error_response_needs() {
-    let text = b"{\"jsonrpc\":\"1.0\",\"id\":7,\"method\":\"a\"}";
-    let Err(refused) = read(text, DEFAULT_LIMITS) else { panic!() };
-    let Some(id) = &refused.id else { panic!() };
-    assert!(is_number(id, b"7") && refused.reply);
-    let response = b"{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"result\":1}";
-    let Err(refused) = read(response, DEFAULT_LIMITS) else { panic!() };
-    let Some(id) = &refused.id else { panic!() };
-    assert!(is_text(id, b"x") && !refused.reply);
-    let notification = b"{\"jsonrpc\":\"2.0\",\"method\":\"a\",\"params\":[]}";
-    let Err(refused) = read(notification, DEFAULT_LIMITS) else { panic!() };
-    assert!(refused.reason == Reason::BadParams && !refused.reply);
-    let Err(refused) = read(b"[1]", DEFAULT_LIMITS) else { panic!() };
-    assert!(refused.id.is_none() && refused.reply);
+    assert!(answered_to(b"{\"jsonrpc\":\"1.0\",\"id\":7,\"method\":\"a\"}", b"7"));
+    assert!(answered_to(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"a\",\"params\":[]}", b"7"));
+    assert!(silence(b"{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"result\":1}") == Some(Reason::BadResult));
+    assert!(silence(b"{\"jsonrpc\":\"2.0\",\"method\":\"a\",\"params\":[]}") == Some(Reason::BadParams));
+    assert!(silence(b"{\"jsonrpc\":\"2.0\",\"method\":\"\"}") == Some(Reason::EmptyMethod));
+    assert!(answered_without_id(b"[1]") == Some(Reason::Batch));
+    assert!(answered_without_id(b"{") == Some(Reason::NotJson));
+}
+
+// JSON-RPC, section 5: a response is not answered. A repeated name does not change what a message is.
+#[test]
+fn repeated_names() {
+    assert!(silence(b"{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"k\":1,\"k\":2}}") == Some(Reason::DuplicateMember));
+    assert!(silence(b"{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{},\"error\":{}}") == Some(Reason::DuplicateMember));
+    assert!(silence(b"{\"jsonrpc\":\"2.0\",\"method\":\"n\",\"params\":{\"k\":1,\"\\u006b\":2}}") == Some(Reason::DuplicateMember));
+    assert!(answered_to(b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"m\",\"params\":{\"k\":1,\"k\":2}}", b"4"));
+    assert!(answered_to(b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"m\",\"params\":{\"id\":5,\"id\":6}}", b"4"));
+    let twice = b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"m\",\"id\":5}";
+    assert!(answered_without_id(twice) == Some(Reason::DuplicateMember));
+    let escaped = b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"m\",\"\\u0069d\":5}";
+    assert!(answered_without_id(escaped) == Some(Reason::DuplicateMember));
 }
 
 // Members that are not one of the six change nothing.
 #[test]
 fn unknown_members_are_ignored() {
-    match &message(b"{\"x\":[1],\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"Method\":2,\"y\":null}").kind {
+    match message(b"{\"x\":[1],\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"Method\":2,\"y\":null}").kind() {
         Kind::Request(id, method) => assert!(is_number(id, b"1") && route(method) == Method::Ping),
         _ => panic!(),
     }
@@ -204,11 +221,11 @@ fn unknown_members_are_ignored() {
 #[test]
 fn params_that_do_not_read() {
     let call = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":1}}";
-    assert!(matches_invalid(&message(call).params));
+    assert!(matches_invalid(message(call).params()));
     let arguments = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"a\",\"arguments\":[]}}";
-    assert!(matches_invalid(&message(arguments).params));
+    assert!(matches_invalid(message(arguments).params()));
     let initialize = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{}}}";
-    assert!(matches_invalid(&message(initialize).params));
+    assert!(matches_invalid(message(initialize).params()));
 }
 
 fn matches_invalid(params: &Params) -> bool {

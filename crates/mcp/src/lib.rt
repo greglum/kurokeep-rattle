@@ -4,25 +4,31 @@
 
 #![targets("x86_64-linux")]
 
+mod answers;
 mod classify;
+mod client;
 mod codes;
-mod initialize;
 mod lifecycle;
+mod message;
 mod outstanding;
+mod params;
+mod probe;
 mod read;
 mod span;
+mod versions;
 mod write;
 
 pub use classify::classify;
+pub use client::{client_answer, client_failed, client_receive, client_send, client_start};
 pub use codes::{
-    code, echoes_id, fault_code, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR,
+    code, fault_code, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR,
+    UNSUPPORTED_VERSION,
 };
-pub use initialize::initialize_reply;
-pub use lifecycle::{
-    client_answer, client_receive, client_send, client_version, route, serve, server_version, version_text,
-};
-pub use outstanding::{complete, register};
-pub use read::read;
+pub use lifecycle::{route, serve, serve_alone};
+pub use outstanding::{cancel, complete, register};
+pub use probe::{called, probed};
+pub use read::{read, read_upstream};
+pub use versions::{client_version, has_handshake, is_whole, offers, server_version, version_text};
 pub use write::{encode_failure, encode_notification, encode_request, encode_response};
 
 /// Bounds on what is read and written. The caller chooses them.
@@ -37,10 +43,28 @@ pub struct Limits {
     pub max_id: usize,
     /// The most bytes in a method name.
     pub max_method: usize,
+    /// The most bytes in the name of a tool or a prompt.
+    pub max_name: usize,
+    /// The most bytes in a protocol version, and in "name" and "version" of a client or a server.
+    pub max_info: usize,
+    /// The most bytes in the "uri" of a resource.
+    pub max_uri: usize,
+    /// The most bytes in the "cursor" of a list.
+    pub max_cursor: usize,
 }
 
-/// 1 MiB for a message, 64 levels, and 128 bytes for an id and for a method name.
-pub const DEFAULT_LIMITS: Limits = Limits { max_message: 1048576, max_depth: 64, max_id: 128, max_method: 128 };
+/// 1 MiB for a message, 64 levels, 128 bytes for an id, for a method name and for the name of a tool or
+/// a prompt, 256 for versions and names of clients and servers, 2,048 for a uri and 1,024 for a cursor.
+pub const DEFAULT_LIMITS: Limits = Limits {
+    max_message: 1048576,
+    max_depth: 64,
+    max_id: 128,
+    max_method: 128,
+    max_name: 128,
+    max_info: 256,
+    max_uri: 2048,
+    max_cursor: 1024,
+};
 
 /// The most requests a client keeps outstanding, unless it chooses otherwise.
 pub const DEFAULT_MAX_OUTSTANDING: usize = 64;
@@ -59,7 +83,7 @@ pub enum Kind {
     Notification(Vec<u8>),
     /// A response with a result.
     Response(Id),
-    /// An error response: the id (`None` if it is null), the code and the message.
+    /// An error response: the id (`None` if it is null or left out), the code and the message.
     Failure(Option<Id>, i64, Vec<u8>),
 }
 
@@ -82,18 +106,22 @@ pub enum Reason {
     MixedKinds,
     /// "method" is not a string.
     BadMethod,
+    /// "method" is the empty string.
+    EmptyMethod,
     MethodTooLong,
     /// The id of a request is null.
     NullId,
     /// The id is not a string or an integer.
     BadId,
     IdTooLong,
-    /// "params" is not an object.
+    /// "params" is an array. JSON-RPC allows that, and MCP does not.
     BadParams,
+    /// "params" is a string, a number or a boolean.
+    ScalarParams,
     /// Neither "method" nor "result" nor "error".
     NoKind,
     BothResultAndError,
-    /// A response without "id".
+    /// A result without "id".
     MissingId,
     /// "result" is not an object.
     BadResult,
@@ -104,15 +132,38 @@ pub enum Reason {
     Unwritable,
 }
 
-/// A refused message.
+/// What a server does with a message from a client that it does not accept.
 #[derive(Drop)]
-pub struct Rejection {
+pub enum Refusal {
+    /// Answer with the error `code(reason)` and this id. `None`: the id could not be read, or is not
+    /// certain.
+    Answer(Reason, Option<Id>),
+    /// Do not answer. The message is a response or a notification.
+    Silence(Reason),
+}
+
+/// A message from an upstream that a client does not accept. It is never answered.
+#[derive(Drop)]
+pub struct Broken {
     pub reason: Reason,
-    /// The id of the message, if it could be read. An error response carries this id, or null.
-    pub id: Option<Id>,
-    /// False if the message must not be answered: a response, or a notification with a long method name
-    /// or bad "params". For a response, the id says which outstanding request failed.
-    pub reply: bool,
+    /// The outstanding request that fails with this message, if its id can be read. Hand it to
+    /// `complete`, and to `client_failed`.
+    pub failed: Option<Id>,
+    /// Whether it is JSON-RPC at all: it has "jsonrpc", and "result" or "error".
+    pub is_answer: bool,
+}
+
+/// What is known of a message that is not accepted. `read` and `read_upstream` judge by it.
+#[derive(Drop)]
+struct Fallen {
+    reason: Reason,
+    /// The top-level "id", if there is just one and it reads.
+    id: Option<Id>,
+    /// Whether there is "jsonrpc", "method", "result" or "error", and "id".
+    versioned: bool,
+    calls: bool,
+    answers: bool,
+    numbered: bool,
 }
 
 /// A range of bytes of a message: `start..stop`.
@@ -130,19 +181,62 @@ pub enum Params {
     /// `initialize`: "protocolVersion", the range of "capabilities", and "name" and "version" of
     /// "clientInfo".
     InitializeRequest(Vec<u8>, Span, Vec<u8>, Vec<u8>),
-    /// `tools/call`: "name", and the range of "arguments" if there are any.
+    /// `tools/list`: "cursor" if there is one.
+    ToolsPage(Option<Vec<u8>>),
+    /// `tools/call`: "name", and the range of "arguments". `None` stands for no arguments.
     ToolCall(Vec<u8>, Option<Span>),
-    /// `initialize` or `tools/call` with params that do not read. Answer -32602.
+    /// `prompts/get`: the same.
+    PromptGet(Vec<u8>, Option<Span>),
+    /// `resources/read`: "uri".
+    ResourceRead(Vec<u8>),
+    /// Params that do not read as those of the method. Answer -32602.
     Invalid,
 }
 
-/// A message that was accepted.
+/// What "_meta" of a request's params says about the protocol. Revision 2026-07-28 has no handshake: each
+/// request carries its version and the client's capabilities.
+#[derive(Drop)]
+pub enum Meta {
+    /// No name in it starts with `io.modelcontextprotocol/`.
+    Unmarked,
+    /// The version. The client's capabilities are there and are an object.
+    Marked(Vec<u8>),
+    /// Marked, but without a readable version or without capabilities.
+    BadMeta,
+}
+
+/// The "resultType" of a result.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// There is none, or the message is no result.
+    Unstated,
+    /// "complete"
+    Whole,
+    /// Anything else, null too.
+    Partial,
+}
+
+/// What a response says about the versions of the upstream.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Offer {
+    NoOffer,
+    /// A result that lists 2026-07-28 and offers tools.
+    PerRequest,
+    /// An error whose "data" lists this handshake revision as supported. The flag: it names 2026-07-28 as
+    /// the version that was asked for, and lists only strings.
+    Fallback(Version, bool),
+}
+
+/// A message that was accepted. Only `read` and `read_upstream` make one.
 #[derive(Drop)]
 pub struct Message {
-    pub kind: Kind,
-    /// Where "params", "result" or the error's "data" is in the text, if it is there.
-    pub body: Option<Span>,
-    pub params: Params,
+    kind: Kind,
+    body: Option<Span>,
+    params: Params,
+    meta: Meta,
+    answer: Option<InitializeResult>,
+    outcome: Outcome,
+    offer: Offer,
 }
 
 /// What an upstream says about itself in its result of `initialize`.
@@ -162,11 +256,31 @@ pub enum Method {
     Ping,
     ToolsList,
     ToolsCall,
+    PromptsList,
+    PromptsGet,
+    ResourcesList,
+    ResourcesRead,
+    Discover,
     Initialized,
     Cancelled,
     Progress,
     ToolsListChanged,
     Unknown,
+}
+
+/// What a method is for. The lifecycle treats all methods of one class alike.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Class {
+    /// `initialize`
+    Opening,
+    /// `ping`
+    Liveness,
+    /// The methods of tools, prompts and resources.
+    Work,
+    /// `server/discover`
+    Discovery,
+    /// A notification, or no known method.
+    NoRequest,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -178,11 +292,11 @@ pub enum ServerState {
     Ready,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Drop)]
 pub enum ClientState {
     Idle,
-    /// `initialize` was sent.
-    Waiting,
+    /// `initialize` was sent with this id.
+    Waiting(Id),
     /// The upstream's answer was accepted. `notifications/initialized` has to be sent.
     Accepted,
     /// `notifications/initialized` was sent.
@@ -197,6 +311,10 @@ pub enum Fault {
     Reinitialized,
     UnknownMethod,
     InvalidParams,
+    /// "_meta" lacks what revision 2026-07-28 needs in every request.
+    InvalidMeta,
+    /// The version in "_meta" is not one that is served per request.
+    UnsupportedVersion,
 }
 
 /// What to do with a message.
@@ -204,6 +322,8 @@ pub enum Fault {
 pub enum Verdict {
     /// Act on it.
     Serve,
+    /// The client is ready: requests are served from now on. Do not answer it.
+    Opened,
     /// Do not answer it and do not act on it.
     Ignore,
     /// Answer with an error.
@@ -212,8 +332,62 @@ pub enum Verdict {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Version {
-    V20250618,
+    /// 2025-03-26
     V20250326,
+    /// 2025-06-18
+    V20250618,
+    /// 2025-11-25
+    V20251125,
+    /// 2026-07-28, which has no handshake.
+    V20260728,
+}
+
+/// What an upstream's answer to `server/discover` says.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Probe {
+    /// It speaks 2026-07-28 and has tools.
+    Current,
+    /// Send `initialize` and offer this version.
+    Handshake(Version),
+    /// Stop. Nothing says that the upstream needs a handshake.
+    Stop(Halt),
+}
+
+/// What was heard about one request: a result, an error (its code, and whether it has the request's id), or
+/// nothing that answers it. The flag of `Unheard`: it is a JSON-RPC answer all the same.
+#[derive(Clone, Copy)]
+enum Heard {
+    HeardResult(Outcome, Offer),
+    HeardError(i64, bool, Offer),
+    Unheard(bool),
+}
+
+/// Why the exchange with an upstream stops.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Halt {
+    /// The HTTP status.
+    Status,
+    /// It is no answer to this request.
+    Malformed,
+    /// An error response.
+    Failed,
+    /// The upstream refused the headers or the capabilities of the request.
+    Negotiation,
+    /// No version in common, or no tools.
+    Revision,
+    /// A result that is not marked complete.
+    Incomplete,
+}
+
+/// What an upstream's answer to `tools/call` at 2026-07-28 says.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Called {
+    /// The result is whole.
+    Done,
+    /// Nothing ran. Send `initialize`, offer this version, and call once more.
+    Again(Version),
+    /// Never send it again: the tool may have run.
+    Lost(Halt),
 }
 
 #[cfg(test)]

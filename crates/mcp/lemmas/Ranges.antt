@@ -1,0 +1,358 @@
+-- The ranges of a message that was accepted. Each holds exactly the value that the parser read for the member
+-- it stands for, and there is none where the parser found no such member.
+
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, false, leb, length, ltb, refl, true, ℕ, ◌∷◌, ◌≡◌, ◌||◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.json.specs.Rfc8259 use
+    JsonValue, get, jarr, jbool, jnull, jnum, jobj, jstr, parse_limited, skip_ws
+from Rattle.json.specs.Values use parse_depth, parse_value_depth
+from Rattle.mcp.specs.Classify use classify, string_of
+from Rattle.mcp.specs.Lemmas.Found use Holds
+from Rattle.mcp.specs.Lemmas.Missing use Answers
+from Rattle.mcp.specs.Lemmas.Places use
+    Placed, Within, inside_answers, inside_within, member_answers, member_within, placed, value_ws, ws_ends
+from Rattle.mcp.specs.Lemmas.Skips use skip_ws_twice
+from Rattle.mcp.specs.Lifecycle use route
+from Rattle.mcp.specs.Message use
+    body_of, body_span, broken_or, fallen, judged, member, message_of, of_value, params_at, params_in, read,
+    read_upstream, refused, take_in, unread
+from Rattle.mcp.specs.Names use
+    arguments-text, capabilities-text, clientInfo-text, data-text, error-text, name-text, params-text,
+    protocolVersion-text, result-text, version-text
+from Rattle.mcp.specs.Params use
+    arguments_fit, arguments_span, filled, initialize_params, inside, is_absent, member_of_value, params_of,
+    present_object, prompt_get, prompt_params, span_in, tool_call, tool_params, with_capabilities, within
+from Rattle.mcp.types use
+    Failure, Fallen, Id, Initialize, InitializeRequest, Invalid, Kind, Limits, Message, Notification, Params,
+    PromptGet, PromptsGet, Reason, Request, Response, Span, ToolCall, TooLarge, ToolsCall
+
+-- ---- The value that each range stands for
+
+-- An object, or nothing: null and a member left out have no range.
+abbrev pub object_only : Option JsonValue → Option JsonValue
+object_only o = cond (present_object o) o None
+
+-- "params" of a request or notification, "result" of a response, "data" of an error.
+abbrev pub body_value : JsonValue → Kind → Option JsonValue
+body_value value (Request _ _) = object_only (get value params-text)
+body_value value (Notification _) = object_only (get value params-text)
+body_value value (Response _) = get value result-text
+body_value value (Failure _ _ _) = member_of_value (get value error-text) data-text
+
+-- A member of "params".
+abbrev pub param_value : JsonValue → List ℕ → Option JsonValue
+param_value value key = member_of_value (get value params-text) key
+
+-- ---- A message that was accepted comes from one value
+
+abbrev pub Taken : Limits → List ℕ → Message → Type 0
+Taken limits text m =
+  (v : JsonValue) × (parse_limited limits.max_depth limits.max_message text ≡ Some v)
+    × ((kind : Kind) × (classify limits v ≡ Ok kind) × (message_of limits text v kind ≡ m))
+
+pub taken : (limits : Limits) (text : List ℕ) (m : Message) → take_in limits text ≡ Ok m → Taken limits text m
+taken limits text m h = size (ltb limits.max_message (length text)) refl
+  where
+    kinds : (v : JsonValue) → parse_limited limits.max_depth limits.max_message text ≡ Some v
+        → judged limits text v (classify limits v) ≡ Ok m
+        → (r : Result Kind Reason) → classify limits v ≡ r → Taken limits text m
+    kinds v p j (Err reason) c = absurd (cc only (sym (ap (judged limits text v) c) ∙ j))
+    kinds v p j (Ok kind) c =
+      let both : ◌≡◌ {A = Result Message Fallen} (Ok (message_of limits text v kind)) (Ok m) =
+          sym (ap (judged limits text v) c) ∙ j in
+      (v, p, (kind, c, cc only both))
+    values : of_value limits text (parse_limited limits.max_depth limits.max_message text) ≡ Ok m
+        → (o : Option JsonValue) → parse_limited limits.max_depth limits.max_message text ≡ o → Taken limits text m
+    values j None p = absurd (cc only (sym (ap (of_value limits text) p) ∙ j))
+    values j (Some v) p = kinds v p (sym (ap (of_value limits text) p) ∙ j) (classify limits v) refl
+    size : (b : Bool) → ltb limits.max_message (length text) ≡ b → Taken limits text m
+    size true b =
+      let long : ◌≡◌ {A = Result Message Fallen} (Err (unread TooLarge)) (Ok m) =
+          sym (ap (λ c. cond c (Err (unread TooLarge))
+            (of_value limits text (parse_limited limits.max_depth limits.max_message text))) b) ∙ h in
+      absurd (cc only long)
+    size false b =
+      values (sym (ap (λ c. cond c (Err (unread TooLarge))
+        (of_value limits text (parse_limited limits.max_depth limits.max_message text))) b) ∙ h)
+        (parse_limited limits.max_depth limits.max_message text) refl
+
+pub read_taken : (limits : Limits) (text : List ℕ) (m : Message) → read limits text ≡ Ok m → take_in limits text ≡ Ok m
+read_taken limits text m h = go (take_in limits text) refl
+  where
+    go : (r : Result Message Fallen) → take_in limits text ≡ r → take_in limits text ≡ Ok m
+    go (Ok n) e = e ∙ cc only (sym (ap refused e) ∙ h)
+    go (Err f) e = absurd (cc only (sym (ap refused e) ∙ h))
+
+pub upstream_taken : (limits : Limits) (text : List ℕ) (m : Message) → read_upstream limits text ≡ Ok m
+    → take_in limits text ≡ Ok m
+upstream_taken limits text m h = go (take_in limits text) refl
+  where
+    go : (r : Result Message Fallen) → take_in limits text ≡ r → take_in limits text ≡ Ok m
+    go (Ok n) e = e ∙ cc only (sym (ap broken_or e) ∙ h)
+    go (Err f) e = absurd (cc only (sym (ap broken_or e) ∙ h))
+
+-- The parser's own reading of the text, from its first byte that is no white space.
+pub whole_holds : (limits : Limits) (text : List ℕ) (v : JsonValue)
+    → parse_limited limits.max_depth limits.max_message text ≡ Some v
+    → (rest : List ℕ) × Holds limits.max_depth v (skip_ws text) rest
+whole_holds limits text v h = size (leb (length text) limits.max_message) refl
+  where
+    d : ℕ
+    d = limits.max_depth
+    Goal : Type 0
+    Goal = (rest : List ℕ) × Holds d v (skip_ws text) rest
+    tail : (pair : JsonValue × List ℕ) → parse_value_depth d text ≡ Some pair → parse_depth d text ≡ Some v
+        → (t : List ℕ) → skip_ws pair.1 ≡ t → Goal
+    tail pair p q [] t =
+      let same : pair.0 ≡ v = grind only (parse_depth, p, t, q) in
+      let whole : ◌≡◌ {A = Option (JsonValue × List ℕ)} (Some pair) (Some (v, pair.1)) =
+          ap (λ (w : JsonValue). Some (w, pair.1)) same in
+      (pair.1, (value_ws d text ∙ p ∙ whole, skip_ws_twice text))
+    tail pair p q (_ ∷ _) t = absurd (grind only (parse_depth, p, t, q))
+    values : parse_depth d text ≡ Some v → (o : Option (JsonValue × List ℕ)) → parse_value_depth d text ≡ o → Goal
+    values q None p = absurd (grind only (parse_depth, p, q))
+    values q (Some pair) p = tail pair p q (skip_ws pair.1) refl
+    size : (b : Bool) → leb (length text) limits.max_message ≡ b → Goal
+    size true b = values (grind only (parse_limited, b, h)) (parse_value_depth d text) refl
+    size false b = absurd (grind only (parse_limited, b, h))
+
+-- ---- The ranges
+
+pub top_answers : (limits : Limits) (text : List ℕ) (v : JsonValue) (key : List ℕ)
+    → parse_limited limits.max_depth limits.max_message text ≡ Some v → Answers (get v key) (member key text)
+top_answers limits text v key h =
+  let whole = whole_holds limits text v h in
+  member_answers limits.max_depth v (skip_ws text) whole.0 key whole.1
+
+pub top_within : (text key : List ℕ) → Within text (member key text)
+top_within text key = member_within key text (skip_ws text) (ws_ends text)
+
+pub object_answers : (o : Option JsonValue) (found : Option (List ℕ × List ℕ)) → Answers o found
+    → Answers (object_only o) (cond (present_object o) found None)
+object_answers None _ _ = refl
+object_answers (Some (jobj _)) _ there = there
+object_answers (Some jnull) _ _ = refl
+object_answers (Some (jbool _)) _ _ = refl
+object_answers (Some (jnum _)) _ _ = refl
+object_answers (Some (jstr _)) _ _ = refl
+object_answers (Some (jarr _)) _ _ = refl
+
+pub params_within : (text : List ℕ) (v : JsonValue) → Within text (params_at text v)
+params_within text v = go (present_object (get v params-text)) refl
+  where
+    go : (b : Bool) → present_object (get v params-text) ≡ b → Within text (params_at text v)
+    go true b = subst (λ c. Within text (cond c (member params-text text) None)) (sym b) (top_within text params-text)
+    go false b =
+      let none : Within text None = λ start stop h. absurd (cc only h) in
+      subst (λ c. Within text (cond c (member params-text text) None)) (sym b) none
+
+pub body_placed : (limits : Limits) (text : List ℕ) (v : JsonValue) (kind : Kind)
+    → parse_limited limits.max_depth limits.max_message text ≡ Some v
+    → Placed text (body_value v kind) (body_span text v kind)
+body_placed limits text v (Request _ _) h =
+  placed text (object_only (get v params-text)) (params_at text v)
+    (object_answers (get v params-text) (member params-text text) (top_answers limits text v params-text h))
+    (params_within text v)
+body_placed limits text v (Notification _) h =
+  placed text (object_only (get v params-text)) (params_at text v)
+    (object_answers (get v params-text) (member params-text text) (top_answers limits text v params-text h))
+    (params_within text v)
+body_placed limits text v (Response _) h =
+  placed text (get v result-text) (member result-text text) (top_answers limits text v result-text h)
+    (top_within text result-text)
+body_placed limits text v (Failure _ _ _) h =
+  placed text (member_of_value (get v error-text) data-text) (inside data-text (member error-text text))
+    (inside_answers (get v error-text) (member error-text text) data-text (top_answers limits text v error-text h))
+    (inside_within data-text text (member error-text text) (top_within text error-text))
+
+-- The body of a message holds exactly the member that the parser read, or there is no such member and no body.
+abbrev pub BodyRead : Limits → List ℕ → Message → Type 0
+BodyRead limits text m =
+  (v : JsonValue) × (parse_limited limits.max_depth limits.max_message text ≡ Some v)
+    × (classify limits v ≡ Ok m.kind) × Placed text (body_value v m.kind) m.body
+
+pub taken_body : (limits : Limits) (text : List ℕ) (m : Message) → take_in limits text ≡ Ok m → BodyRead limits text m
+taken_body limits text m h =
+  let from = taken limits text m h in
+  let v = from.0 in
+  let kind = from.2.0 in
+  let same = from.2.2 in
+  let kinds : kind ≡ m.kind = ap (λ (x : Message). x.kind) same in
+  let bodies : body_span text v kind ≡ m.body = ap (λ (x : Message). x.body) same in
+  let here = subst (λ b. Placed text (body_value v kind) b) bodies (body_placed limits text v kind from.1) in
+  (v, from.1, from.2.1 ∙ ap (λ k. Ok k) kinds, subst (λ k. Placed text (body_value v k) m.body) kinds here)
+
+pub body_read : (limits : Limits) (text : List ℕ) (m : Message) → read limits text ≡ Ok m → BodyRead limits text m
+body_read limits text m h = taken_body limits text m (read_taken limits text m h)
+
+pub upstream_body_read : (limits : Limits) (text : List ℕ) (m : Message) → read_upstream limits text ≡ Ok m
+    → BodyRead limits text m
+upstream_body_read limits text m h = taken_body limits text m (upstream_taken limits text m h)
+
+-- ---- The ranges in the typed params
+
+pub param_answers : (limits : Limits) (text : List ℕ) (v : JsonValue) (key : List ℕ)
+    → parse_limited limits.max_depth limits.max_message text ≡ Some v
+    → Answers (param_value v key) (inside key (params_at text v))
+param_answers limits text v key h =
+  subst (λ o. Answers o (inside key (params_at text v))) (plain (get v params-text))
+    (inside_answers (object_only (get v params-text)) (params_at text v) key
+      (object_answers (get v params-text) (member params-text text) (top_answers limits text v params-text h)))
+  where
+    plain : (o : Option JsonValue) → member_of_value (object_only o) key ≡ member_of_value o key
+    plain None = refl
+    plain (Some (jobj _)) = refl
+    plain (Some jnull) = refl
+    plain (Some (jbool _)) = refl
+    plain (Some (jnum _)) = refl
+    plain (Some (jstr _)) = refl
+    plain (Some (jarr _)) = refl
+
+pub param_placed : (limits : Limits) (text : List ℕ) (v : JsonValue) (key : List ℕ)
+    → parse_limited limits.max_depth limits.max_message text ≡ Some v
+    → Placed text (param_value v key) (span_in (length text) (inside key (params_at text v)))
+param_placed limits text v key h =
+  placed text (param_value v key) (inside key (params_at text v)) (param_answers limits text v key h)
+    (inside_within key text (params_at text v) (params_within text v))
+
+pub arguments_placed : (limits : Limits) (text : List ℕ) (v : JsonValue)
+    → parse_limited limits.max_depth limits.max_message text ≡ Some v
+    → arguments_fit (param_value v arguments-text) ≡ true
+    → Placed text (object_only (param_value v arguments-text))
+        (arguments_span text (params_at text v) (param_value v arguments-text))
+arguments_placed limits text v h fit =
+  go (param_value v arguments-text) fit (param_placed limits text v arguments-text h)
+  where
+    there : Option Span
+    there = span_in (length text) (inside arguments-text (params_at text v))
+    go : (o : Option JsonValue) → arguments_fit o ≡ true → Placed text o there
+        → Placed text (object_only o) (cond (is_absent o) None there)
+    go None _ _ = refl
+    go (Some jnull) _ _ = refl
+    go (Some (jobj _)) _ p = p
+    go (Some (jbool _)) f _ = absurd (cc only f)
+    go (Some (jnum _)) f _ = absurd (cc only f)
+    go (Some (jstr _)) f _ = absurd (cc only f)
+    go (Some (jarr _)) f _ = absurd (cc only f)
+
+-- The typed params of a message are those of the value it comes from.
+pub params_from : (limits : Limits) (text : List ℕ) (m : Message) (id : Id) (method : List ℕ)
+    → read limits text ≡ Ok m → m.kind ≡ Request id method
+    → (v : JsonValue) × (parse_limited limits.max_depth limits.max_message text ≡ Some v)
+      × (params_of limits text (params_at text v) (get v params-text) (route method) ≡ m.params)
+params_from limits text m id method h k =
+  let from = taken limits text m (read_taken limits text m h) in
+  let kinds : from.2.0 ≡ Request id method = ap (λ (x : Message). x.kind) from.2.2 ∙ k in
+  let params : params_in limits text from.0 from.2.0 ≡ m.params = ap (λ (x : Message). x.params) from.2.2 in
+  (from.0, from.1, sym (ap (params_in limits text from.0) kinds) ∙ params)
+
+-- What a range in the params of a request says. `key` is the member of "params".
+abbrev pub ParamRead : Limits → List ℕ → List ℕ → Option Span → Type 0
+ParamRead limits text key span =
+  (v : JsonValue) × (parse_limited limits.max_depth limits.max_message text ≡ Some v)
+    × Placed text (object_only (param_value v key)) span
+
+pub tool_arguments_read : (limits : Limits) (text : List ℕ) (m : Message) (id : Id) (method name : List ℕ)
+    (arguments : Option Span)
+    → read limits text ≡ Ok m → m.kind ≡ Request id method → route method ≡ ToolsCall
+    → m.params ≡ ToolCall name arguments → ParamRead limits text arguments-text arguments
+tool_arguments_read limits text m id method name arguments h k r p =
+  let from = params_from limits text m id method h k in
+  let v = from.0 in
+  let typed : tool_params limits text (params_at text v) (get v params-text) ≡ ToolCall name arguments =
+      sym (ap (params_of limits text (params_at text v) (get v params-text)) r) ∙ from.2 ∙ p in
+  (v, from.1, fits v from.1 typed (arguments_fit (param_value v arguments-text)) refl)
+  where
+    known : (span : Option Span) (named : Option (List ℕ)) → tool_call named span ≡ ToolCall name arguments
+        → span ≡ arguments
+    known _ None q = absurd (cc only q)
+    known _ (Some _) q = cc only q
+    fits : (v : JsonValue) → parse_limited limits.max_depth limits.max_message text ≡ Some v
+        → tool_params limits text (params_at text v) (get v params-text) ≡ ToolCall name arguments
+        → (b : Bool) → arguments_fit (param_value v arguments-text) ≡ b
+        → Placed text (object_only (param_value v arguments-text)) arguments
+    fits v whole typed false b = absurd (grind only (tool_params, b, typed))
+    fits v whole typed true b =
+      let made : tool_call (filled limits.max_name (string_of (param_value v name-text)))
+            (arguments_span text (params_at text v) (param_value v arguments-text)) ≡ ToolCall name arguments =
+          grind only (tool_params, b, typed) in
+      subst (λ s. Placed text (object_only (param_value v arguments-text)) s)
+        (known (arguments_span text (params_at text v) (param_value v arguments-text))
+          (filled limits.max_name (string_of (param_value v name-text))) made)
+        (arguments_placed limits text v whole b)
+
+pub prompt_arguments_read : (limits : Limits) (text : List ℕ) (m : Message) (id : Id) (method name : List ℕ)
+    (arguments : Option Span)
+    → read limits text ≡ Ok m → m.kind ≡ Request id method → route method ≡ PromptsGet
+    → m.params ≡ PromptGet name arguments → ParamRead limits text arguments-text arguments
+prompt_arguments_read limits text m id method name arguments h k r p =
+  let from = params_from limits text m id method h k in
+  let v = from.0 in
+  let typed : prompt_params limits text (params_at text v) (get v params-text) ≡ PromptGet name arguments =
+      sym (ap (params_of limits text (params_at text v) (get v params-text)) r) ∙ from.2 ∙ p in
+  (v, from.1, fits v from.1 typed (arguments_fit (param_value v arguments-text)) refl)
+  where
+    known : (span : Option Span) (named : Option (List ℕ)) → prompt_get named span ≡ PromptGet name arguments
+        → span ≡ arguments
+    known _ None q = absurd (cc only q)
+    known _ (Some _) q = cc only q
+    fits : (v : JsonValue) → parse_limited limits.max_depth limits.max_message text ≡ Some v
+        → prompt_params limits text (params_at text v) (get v params-text) ≡ PromptGet name arguments
+        → (b : Bool) → arguments_fit (param_value v arguments-text) ≡ b
+        → Placed text (object_only (param_value v arguments-text)) arguments
+    fits v whole typed false b = absurd (grind only (prompt_params, b, typed))
+    fits v whole typed true b =
+      let made : prompt_get (filled limits.max_name (string_of (param_value v name-text)))
+            (arguments_span text (params_at text v) (param_value v arguments-text)) ≡ PromptGet name arguments =
+          grind only (prompt_params, b, typed) in
+      subst (λ s. Placed text (object_only (param_value v arguments-text)) s)
+        (known (arguments_span text (params_at text v) (param_value v arguments-text))
+          (filled limits.max_name (string_of (param_value v name-text))) made)
+        (arguments_placed limits text v whole b)
+
+-- The capabilities of a client are an object, so they are always there.
+pub capabilities_read : (limits : Limits) (text : List ℕ) (m : Message) (id : Id) (method : List ℕ)
+    (version name release : List ℕ) (capabilities : Span)
+    → read limits text ≡ Ok m → m.kind ≡ Request id method → route method ≡ Initialize
+    → m.params ≡ InitializeRequest version capabilities name release
+    → (v : JsonValue) × (parse_limited limits.max_depth limits.max_message text ≡ Some v)
+      × Placed text (param_value v capabilities-text) (Some capabilities)
+capabilities_read limits text m id method version name release capabilities h k r p =
+  let from = params_from limits text m id method h k in
+  let v = from.0 in
+  let typed : initialize_params limits text (params_at text v) (get v params-text)
+        ≡ InitializeRequest version capabilities name release =
+      sym (ap (params_of limits text (params_at text v) (get v params-text)) r) ∙ from.2 ∙ p in
+  (v, from.1, fits v from.1 typed (present_object (param_value v capabilities-text)) refl)
+  where
+    known : (a b c : Option (List ℕ)) (span : Option Span)
+        → with_capabilities a b c span ≡ InitializeRequest version capabilities name release
+        → span ≡ Some capabilities
+    known None _ _ _ q = absurd (cc only q)
+    known (Some _) None _ _ q = absurd (cc only q)
+    known (Some _) (Some _) None _ q = absurd (cc only q)
+    known (Some _) (Some _) (Some _) None q = absurd (cc only q)
+    known (Some _) (Some _) (Some _) (Some s) q =
+      let same : s ≡ capabilities = cc only q in
+      ap (λ x. Some x) same
+    fits : (v : JsonValue) → parse_limited limits.max_depth limits.max_message text ≡ Some v
+        → initialize_params limits text (params_at text v) (get v params-text)
+          ≡ InitializeRequest version capabilities name release
+        → (b : Bool) → present_object (param_value v capabilities-text) ≡ b
+        → Placed text (param_value v capabilities-text) (Some capabilities)
+    fits v whole typed false b = absurd (grind only (initialize_params, b, typed))
+    fits v whole typed true b =
+      let info = param_value v clientInfo-text in
+      let made : with_capabilities (filled limits.max_info (string_of (param_value v protocolVersion-text)))
+            (within limits.max_info (string_of (member_of_value info name-text)))
+            (within limits.max_info (string_of (member_of_value info version-text)))
+            (span_in (length text) (inside capabilities-text (params_at text v)))
+            ≡ InitializeRequest version capabilities name release =
+          grind only (initialize_params, b, typed) in
+      subst (λ s. Placed text (param_value v capabilities-text) s)
+        (known (filled limits.max_info (string_of (param_value v protocolVersion-text)))
+          (within limits.max_info (string_of (member_of_value info name-text)))
+          (within limits.max_info (string_of (member_of_value info version-text)))
+          (span_in (length text) (inside capabilities-text (params_at text v))) made)
+        (param_placed limits text v capabilities-text whole)

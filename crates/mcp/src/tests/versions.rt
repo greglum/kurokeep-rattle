@@ -1,0 +1,130 @@
+//! Versions, and revision 2026-07-28, which has no handshake.
+
+use super::*;
+
+// MCP, "Lifecycle", "Version Negotiation".
+#[test]
+fn versions() {
+    assert!(server_version(b"2025-06-18") == Version::V20250618);
+    assert!(server_version(b"2025-03-26") == Version::V20250326);
+    assert!(server_version(b"1.0.0") == Version::V20250618);
+    assert!(client_version(b"2025-11-25") == Some(Version::V20251125));
+    assert!(client_version(b"2025-03-26") == Some(Version::V20250326));
+    assert!(client_version(b"2026-07-28") == None);
+    assert!(client_version(b"1.0.0") == None);
+    assert!(equal(&version_text(Version::V20250326), b"2025-03-26"));
+    assert!(equal(&version_text(Version::V20260728), b"2026-07-28"));
+}
+
+#[test]
+fn what_each_version_has() {
+    for version in [Version::V20250326, Version::V20250618, Version::V20251125] {
+        assert!(has_handshake(version) && offers(version, Method::Initialize) && offers(version, Method::Ping));
+        assert!(!offers(version, Method::Discover) && offers(version, Method::ResourcesRead));
+        assert!(is_whole(version, Outcome::Unstated) && !is_whole(version, Outcome::Partial));
+    }
+    let last = Version::V20260728;
+    assert!(!has_handshake(last) && !offers(last, Method::Initialize) && !offers(last, Method::Ping));
+    assert!(offers(last, Method::Discover) && offers(last, Method::ToolsCall) && !offers(last, Method::Cancelled));
+    assert!(!is_whole(last, Outcome::Unstated) && is_whole(last, Outcome::Whole));
+}
+
+/// A request with this method, and these members in "params" next to a good "_meta".
+fn marked(method: &[u8], rest: &[u8]) -> Vec<u8> {
+    let parts: [&[u8]; 5] = [
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"",
+        method,
+        b"\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}",
+        rest,
+        b"}}",
+    ];
+    let mut out = Vec::new();
+    for part in parts {
+        for &b in part {
+            out.push(b);
+        }
+    }
+    out
+}
+
+fn alone(text: &[u8]) -> Verdict {
+    serve_alone(&message(text))
+}
+
+#[test]
+fn requests_without_a_handshake() {
+    assert!(alone(&marked(b"server/discover", b"")) == Verdict::Serve);
+    assert!(alone(&marked(b"tools/list", b"")) == Verdict::Serve);
+    assert!(alone(&marked(b"tools/call", b",\"name\":\"t\"")) == Verdict::Serve);
+    assert!(alone(&marked(b"tools/call", b"")) == Verdict::Refuse(Fault::InvalidParams));
+    assert!(alone(&marked(b"initialize", b"")) == Verdict::Refuse(Fault::UnknownMethod));
+    assert!(alone(&marked(b"ping", b"")) == Verdict::Refuse(Fault::UnknownMethod));
+    let (state, verdict) = serve(ServerState::New, &message(&marked(b"tools/list", b"")));
+    assert!(state == ServerState::New && verdict == Verdict::Serve);
+    let (_, verdict) = serve(ServerState::Ready, &message(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\"}"));
+    assert!(verdict == Verdict::Refuse(Fault::UnknownMethod));
+}
+
+// "_meta" is judged before the version, and the version before the method.
+#[test]
+fn bad_meta() {
+    assert!(alone(TOOLS_LIST) == Verdict::Refuse(Fault::InvalidMeta));
+    let bare = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/x\":1}}}";
+    let (_, verdict) = serve(ServerState::Ready, &message(bare));
+    assert!(verdict == Verdict::Refuse(Fault::InvalidMeta));
+    let scalar = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":1}}}";
+    assert!(alone(scalar) == Verdict::Refuse(Fault::InvalidMeta));
+    let old = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2025-03-26\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}";
+    assert!(alone(old) == Verdict::Refuse(Fault::UnsupportedVersion));
+    let other = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"progressToken\":1}}}";
+    let (_, verdict) = serve(ServerState::Ready, &message(other));
+    assert!(verdict == Verdict::Serve);
+}
+
+fn probe(status: u16, text: &[u8]) -> Probe {
+    probed(status, &Id::Number(b"1".to_vec()), &read_upstream(text, DEFAULT_LIMITS))
+}
+
+const DISCOVERED: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"complete\",\"supportedVersions\":[\"2025-11-25\",\"2026-07-28\"],\"capabilities\":{\"tools\":{}}}}";
+const UNSUPPORTED: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32022,\"message\":\"m\",\"data\":{\"requested\":\"2026-07-28\",\"supported\":[\"2025-03-26\",\"2025-06-18\"]}}}";
+const NO_METHOD: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\":\"m\"}}";
+const NO_HEADER: &[u8] = b"{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32020,\"message\":\"m\"}}";
+
+#[test]
+fn what_a_probe_finds() {
+    let first = Probe::Handshake(Version::V20251125);
+    assert!(probe(200, DISCOVERED) == Probe::Current);
+    assert!(probe(200, UNSUPPORTED) == Probe::Handshake(Version::V20250618));
+    assert!(probe(400, UNSUPPORTED) == Probe::Handshake(Version::V20250618));
+    assert!(probe(200, NO_METHOD) == first && probe(404, NO_METHOD) == first && probe(400, NO_METHOD) == first);
+    assert!(probe(200, NO_HEADER) == Probe::Stop(Halt::Negotiation));
+    assert!(probe(400, NO_HEADER) == Probe::Stop(Halt::Negotiation));
+    assert!(probe(404, b"<html>") == first && probe(400, b"") == first);
+    assert!(probe(200, b"<html>") == Probe::Stop(Halt::Malformed));
+    assert!(probe(404, b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":7}") == Probe::Stop(Halt::Malformed));
+    assert!(probe(404, DISCOVERED) == Probe::Stop(Halt::Status));
+    assert!(probe(500, DISCOVERED) == Probe::Stop(Halt::Status));
+    assert!(probe(401, NO_METHOD) == Probe::Stop(Halt::Status));
+    let interim = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":{\"tools\":{}}}}";
+    assert!(probe(200, interim) == Probe::Stop(Halt::Incomplete));
+}
+
+fn call(status: u16, certain: bool, text: &[u8]) -> Called {
+    called(status, certain, &Id::Number(b"1".to_vec()), &read_upstream(text, DEFAULT_LIMITS))
+}
+
+// Only a certain refusal of the version lets a call be sent again.
+#[test]
+fn what_a_call_was_answered() {
+    let done = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"complete\"}}";
+    assert!(call(200, true, done) == Called::Done);
+    assert!(call(200, true, b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}") == Called::Lost(Halt::Incomplete));
+    assert!(call(200, true, b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}") == Called::Lost(Halt::Malformed));
+    assert!(call(400, true, UNSUPPORTED) == Called::Again(Version::V20250618));
+    assert!(call(400, false, UNSUPPORTED) == Called::Lost(Halt::Status));
+    assert!(call(200, true, UNSUPPORTED) == Called::Lost(Halt::Failed));
+    assert!(call(200, true, NO_METHOD) == Called::Lost(Halt::Failed));
+    assert!(call(400, true, NO_METHOD) == Called::Lost(Halt::Status));
+    assert!(call(404, true, NO_METHOD) == Called::Lost(Halt::Status));
+    assert!(call(400, true, NO_HEADER) == Called::Lost(Halt::Negotiation));
+}

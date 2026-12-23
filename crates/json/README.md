@@ -31,6 +31,12 @@ contracts.
 - `get(object, key)` returns the value of the first member with the key, in document order, and
   `None` if there is none or the value isn't an object. Many other readers keep the last one. The
   two agree when no key repeats (`find_last_is_first`).
+- `depth_within(value, max_depth)` is true exactly if at most `max_depth` arrays and objects are open
+  at once in `value`, counted as `parse` counts them. It looks no deeper than `max_depth`.
+- `prints_within(value, max_size)` is true exactly if `print` makes at most `max_size` bytes of
+  `value`. It prints nothing and stops as soon as the limit is passed. A writer that checks
+  `depth_within`, `is_valid` and `prints_within`, in this order, knows before it prints that the text
+  reads back under the same limits (`parse_limited_print`).
 - `is_valid(value)` is true exactly if every number text is an RFC 8259 number and every string and
   key is valid UTF-8, at any depth.
 - `print(value, out)` requires a valid value, and appends exactly `specs.print value.now`, the
@@ -57,14 +63,22 @@ bounded by `max_depth`, but nothing is proved about stack space. A large `max_de
 text of open brackets exhaust the stack and abort the process. 64 is recommended, and a test runs 64
 levels through all of these functions. A hand-built value has no depth limit at all.
 
-`has_duplicate_keys`, and so `parse_strict`, compares each key of an object with every later one.
-That is quadratic in the number of members, and only `max_size` bounds it.
+`depth_within` is the one function that is safe on a value of any depth, as long as `max_depth` is.
+Call it before the others on a hand-built value. Dropping such a value still recurs.
+
+`has_duplicate_keys`, and so `parse_strict`, sorts the keys of each object with the standard library's
+merge sort and compares neighbors. For an object with n members that is in the order of n log n
+comparisons, and each reads at most the shorter key. It keeps one reference for each key, and the sort
+keeps a buffer of up to as many. A strict parse of 1 MiB with 131,000 different keys took about 12 ms where
+comparing each key with every other took 10.4 s. The result is proved; the running time is measured,
+not proved.
 
 ## Specs, proofs, and theorems
 
 - [specs/Rfc8259.antt](specs/Rfc8259.antt) (re-exporting [specs/Lexical.antt](specs/Lexical.antt),
   [specs/Strings.antt](specs/Strings.antt), [specs/Values.antt](specs/Values.antt),
-  [specs/Depth.antt](specs/Depth.antt), and [specs/Keys.antt](specs/Keys.antt); re-exported
+  [specs/Depth.antt](specs/Depth.antt), [specs/Keys.antt](specs/Keys.antt),
+  [specs/Repeats.antt](specs/Repeats.antt) and [specs/Measures.antt](specs/Measures.antt); re-exported
   by [specs/Lib.antt](specs/Lib.antt)):
   `JsonValue`, `JsonArray`, `JsonObject`, whitespace, literal, number, string, array/object/value
   parser specs (`parse_value_depth`, `parse_depth`, `parse_limited`, `parse`), canonical `print`,
@@ -95,6 +109,14 @@ That is quadratic in the number of members, and only `max_size` bounds it.
   and `parse_value_over_add` tie it to the parser with a lower and a higher limit, and
   `accepted_not_too_deep` says that no accepted text is too deep.
 - [lemmas/Keys.antt](lemmas/Keys.antt): `same_bytes_iff` and `find_last_is_first`.
+- [lemmas/Repeats.antt](lemmas/Repeats.antt): why sorting is enough. `object_has_duplicate_keys`, which
+  compares each key with every later one, stays the definition.
+  - `duplicates_split`: it holds exactly if a key of the object itself repeats or some value has a
+    duplicate key inside.
+  - `repeats_moves`: putting names in another order changes nothing.
+  - `sorted_repeats`: in a sorted list, a name repeats exactly if two neighbors are the same.
+  - `sorted_neighbors`: the three together, for what the code computes.
+- [lemmas/Measures.antt](lemmas/Measures.antt): the measures are the depth and the printed length.
 - [lemmas/Integers.antt](lemmas/Integers.antt): integer texts are valid numbers.
 - The other files in `lemmas/` support these. Termination sizes and loop invariants are in
   [proofs/Invariants.antt](proofs/Invariants.antt), and the remaining proofs are in `proofs/`.
@@ -110,19 +132,22 @@ That is quadratic in the number of members, and only `max_size` bounds it.
 - `src/validity.rt`: `is_valid`.
 - `src/printing.rt`: canonical compact `print`.
 - `src/keys.rt`: `has_duplicate_keys`, `parse_strict`, and `get`.
+- `src/repeats.rt`: whether two members of one object have the same key.
+- `src/measures.rt`: `depth_within` and `prints_within`.
 - `src/integers.rt`: `from_u64` and `from_i64`.
 - `src/tests.rt`: tests from `vectors/json/rfc8259.json` and 49 representative `y_`/`n_` cases from
   `vectors/json/jsontestsuite.json`.
 - `src/tests_values.rt`: validity, duplicate keys, lookup, error reasons, and integers.
+- `src/tests_sizes.rt`: repeated keys in objects of up to 1 MiB, and the measures.
 
 ## Checked
 
 - `bazel build //crates/json:all` exits 0 with no axioms.
-- `bazel test //crates/json:json_test` passes (13 passed, 0 failed): all 28 cases from
+- `bazel test //crates/json:json_test` passes (16 passed, 0 failed): all 28 cases from
   `vectors/json/rfc8259.json`, 49 cases from `vectors/json/jsontestsuite.json`, depth and size limit
   checks, lone surrogates, canonical escaping, duplicate-key order, `as_u64`/`as_i64` boundary
-  checks, hand-built values, duplicate keys at any depth, error reasons, `get`, integers, and 64
-  nested levels.
+  checks, hand-built values, duplicate keys at any depth, error reasons, `get`, integers, 64
+  nested levels, 131,000 keys with and without a repeat, and the depth and printed length of values.
 - Break checks (each failed the build and was restored afterward):
   - `parse`: weakening `end == text.len()` to `end <= text.len()` fails on `values-parse`
     (`returns-clause-ok`).
@@ -138,6 +163,16 @@ That is quadratic in the number of members, and only `max_size` bounds it.
     (`print-requires`).
   - `has_duplicate_keys`: not looking inside arrays fails on `keys-has_duplicate_keys`
     (`returns-in-Array`).
+  - Duplicate check, missing a repeat: looking at neighbors from the second pair on fails on
+    `repeats-neighbors_repeat` (`loop-i-init`), and passing over a repeat inside a value fails on
+    `keys-members_have_duplicate_keys` (`returns-then-has_duplicate_keys`).
+  - Duplicate check, a false repeat: answering true after the last neighbor fails on
+    `repeats-neighbors_repeat` (`returns`), and for an object with one key on `repeats-a_key_repeats`
+    (`returns-then-len-lt2`).
+  - `depth_within`: not counting a level fails on `measures-depth_within` (`returns-in-Array`).
+  - `prints_within`: counting `\u0001` as five bytes fails on `measures-escaped`
+    (`returns-then-b-lt32`), `{}` as one byte on `measures-after_value` (`returns-then-len-eq0-2`), and
+    refusing a text of exactly the limit on `measures-spend` (`returns`).
   - `parse_strict`: skipping the duplicate check fails on `keys-parse_strict` (`returns-clause-ok`,
     `returns-clause-duplicate`). Reporting a duplicate as `InvalidSyntax` fails there too
     (`clause-duplicate`, `clause-syntax`).
@@ -158,7 +193,7 @@ contracts or theorems:
 
 - Stack and heap use. No contract says that a given `max_depth` is safe. 64 is tested, not proved.
 - Running time and timing side channels. Every function here returns early depending on the data.
-- How long `print v` is, compared with the text that `v` came from. So `parse_limited_canonical`
+- How long `print v` is, compared with the text that `v` came from (`prints_within` finds out). So `parse_limited_canonical`
   takes the size of the printed text as a condition.
 - After `Error::DepthLimit`, whether the text would be accepted with a higher limit.
 - That a printed text is the shortest one, or that number texts are canonical: `1.0` and `1` are

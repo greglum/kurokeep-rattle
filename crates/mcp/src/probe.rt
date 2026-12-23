@@ -1,0 +1,196 @@
+//! An upstream that may not have a handshake. The client asks `server/discover` at revision 2026-07-28
+//! first, and goes back to `initialize` only when the answer says that the upstream does not know it.
+
+use crate::outstanding::answers;
+use crate::versions::is_whole;
+use crate::{Broken, Called, Halt, Heard, Id, Kind, Message, Offer, Probe, Version};
+
+#[total]
+fn heard(sent: &Id, answer: &Result<Message, Broken>) -> Heard
+    ensures { result ≡ specs.heard sent.now answer.now }
+{
+    let message = match answer {
+        Ok(message) => message,
+        Err(broken) => return Heard::Unheard(broken.is_answer),
+    };
+    match &message.kind {
+        Kind::Response(id) => {
+            if answers(sent, id) {
+                return Heard::HeardResult(message.outcome, message.offer);
+            }
+            return Heard::Unheard(true);
+        }
+        Kind::Failure(found, code, _) => match found {
+            None => return Heard::HeardError(*code, false, message.offer),
+            Some(id) => {
+                if answers(sent, id) {
+                    return Heard::HeardError(*code, true, message.offer);
+                }
+                return Heard::Unheard(true);
+            }
+        },
+        _ => return Heard::Unheard(false),
+    }
+}
+
+/// A header of the request, or a capability of the client, was refused.
+#[total]
+fn is_negotiation(code: i64) -> bool
+    ensures { result ≡ specs.is_negotiation code }
+{
+    code == -32020 || code == -32021
+}
+
+#[total]
+fn is_no_method(code: i64) -> bool
+    ensures { result ≡ specs.is_no_method code }
+{
+    code == -32601 || code == -32602
+}
+
+#[total]
+fn known_error(code: i64, offer: Offer, other: Probe) -> Probe
+    ensures { result ≡ specs.known_error code offer other }
+{
+    if code == -32022 {
+        match offer {
+            Offer::Fallback(version, _) => return Probe::Handshake(version),
+            _ => return Probe::Stop(Halt::Revision),
+        }
+    }
+    if is_negotiation(code) {
+        return Probe::Stop(Halt::Negotiation);
+    }
+    other
+}
+
+#[total]
+fn probed_ok(answer: Heard) -> Probe
+    ensures { result ≡ specs.probed_ok answer }
+{
+    match answer {
+        Heard::Unheard(_) => return Probe::Stop(Halt::Malformed),
+        Heard::HeardResult(outcome, offer) => {
+            if !is_whole(Version::V20260728, outcome) {
+                return Probe::Stop(Halt::Incomplete);
+            }
+            match offer {
+                Offer::PerRequest => return Probe::Current,
+                _ => return Probe::Stop(Halt::Revision),
+            }
+        }
+        Heard::HeardError(code, own, offer) => {
+            if own && is_no_method(code) {
+                return Probe::Handshake(Version::V20251125);
+            }
+            return known_error(code, offer, Probe::Stop(Halt::Failed));
+        }
+    }
+}
+
+#[total]
+fn probed_bad(answer: Heard) -> Probe
+    ensures { result ≡ specs.probed_bad answer }
+{
+    match answer {
+        Heard::HeardError(code, _, offer) => return known_error(code, offer, Probe::Handshake(Version::V20251125)),
+        _ => return Probe::Handshake(Version::V20251125),
+    }
+}
+
+#[total]
+fn probed_missing(answer: Heard) -> Probe
+    ensures { result ≡ specs.probed_missing answer }
+{
+    match answer {
+        Heard::HeardError(code, own, _) => {
+            if own && code == -32601 {
+                return Probe::Handshake(Version::V20251125);
+            }
+            return Probe::Stop(Halt::Status);
+        }
+        Heard::HeardResult(_, _) => return Probe::Stop(Halt::Status),
+        Heard::Unheard(is_answer) => {
+            if is_answer {
+                return Probe::Stop(Halt::Malformed);
+            }
+            return Probe::Handshake(Version::V20251125);
+        }
+    }
+}
+
+/// What the answer to `server/discover` says. `status` is the HTTP status, `sent` the id of the request,
+/// and `answer` what `read_upstream` said of the body.
+#[total]
+pub fn probed(status: u16, sent: &Id, answer: &Result<Message, Broken>) -> Probe
+    ensures { result ≡ specs.probed status (specs.heard sent.now answer.now) }
+{
+    if status == 200 {
+        return probed_ok(heard(sent, answer));
+    }
+    if status == 400 {
+        return probed_bad(heard(sent, answer));
+    }
+    if status == 404 {
+        return probed_missing(heard(sent, answer));
+    }
+    Probe::Stop(Halt::Status)
+}
+
+#[total]
+fn call_ok(answer: Heard) -> Called
+    ensures { result ≡ specs.call_ok answer }
+{
+    match answer {
+        Heard::Unheard(_) => return Called::Lost(Halt::Malformed),
+        Heard::HeardResult(outcome, _) => {
+            if is_whole(Version::V20260728, outcome) {
+                return Called::Done;
+            }
+            return Called::Lost(Halt::Incomplete);
+        }
+        Heard::HeardError(code, _, _) => {
+            if is_negotiation(code) {
+                return Called::Lost(Halt::Negotiation);
+            }
+            return Called::Lost(Halt::Failed);
+        }
+    }
+}
+
+#[total]
+fn call_bad(certain: bool, answer: Heard) -> Called
+    ensures { result ≡ specs.call_bad certain answer }
+{
+    let Heard::HeardError(code, own, offer) = answer else { return Called::Lost(Halt::Status) };
+    if own && code == -32022 {
+        match offer {
+            Offer::Fallback(version, named) => {
+                if certain && named {
+                    return Called::Again(version);
+                }
+                return Called::Lost(Halt::Status);
+            }
+            _ => return Called::Lost(Halt::Revision),
+        }
+    }
+    if is_negotiation(code) {
+        return Called::Lost(Halt::Negotiation);
+    }
+    Called::Lost(Halt::Status)
+}
+
+/// What the answer to `tools/call` at revision 2026-07-28 says. `certain` says that the body is one plain
+/// `application/json` value. Unlike for `probed`, any doubt means that the tool may have run.
+#[total]
+pub fn called(status: u16, certain: bool, sent: &Id, answer: &Result<Message, Broken>) -> Called
+    ensures { result ≡ specs.call_answered status certain (specs.heard sent.now answer.now) }
+{
+    if status == 200 {
+        return call_ok(heard(sent, answer));
+    }
+    if status == 400 {
+        return call_bad(certain, heard(sent, answer));
+    }
+    Called::Lost(Halt::Status)
+}

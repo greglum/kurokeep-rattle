@@ -2,31 +2,32 @@
 
 use json::Value;
 
-use crate::classify::{classify, owned};
-use crate::{Id, Limits, Reason};
+use crate::classify::{classify, is_null, owned};
+use crate::versions::has_handshake;
+use crate::{Id, Limits, Reason, Version};
 
-/// The bytes of a value, if reading them again accepts them.
+/// The bytes of a value, if reading them again accepts them. The depth is judged first, since the other
+/// checks go as deep as the value does. Nothing is printed before all checks have passed.
 #[total]
 fn seal(value: Value, limits: Limits) -> Result<Vec<u8>, Reason>
     ensures { result ≡ specs.written limits value }
 {
+    if !json::depth_within(&value, limits.max_depth) {
+        return Err(Reason::TooDeep);
+    }
     if !json::is_valid(&value) {
         return Err(Reason::Unwritable);
     }
-    let mut out = Vec::new();
-    json::print(&value, &mut out);
-    if out.len() > limits.max_message {
+    if !json::prints_within(&value, limits.max_message) {
         return Err(Reason::TooLarge);
     }
-    let bounds = json::Limits { max_depth: limits.max_depth, max_size: limits.max_message };
-    match json::parse(&out, bounds) {
-        Ok(_) => {}
-        Err(_) => return Err(Reason::TooDeep),
-    }
     match classify(&value, limits) {
-        Ok(_) => Ok(out),
-        Err(e) => Err(e),
+        Ok(_) => {}
+        Err(e) => return Err(e),
     }
+    let mut out = Vec::new();
+    json::print(&value, &mut out);
+    Ok(out)
 }
 
 #[total]
@@ -46,14 +47,16 @@ fn id_value(id: Id) -> Value
     }
 }
 
+/// "params" that is null is left out.
 #[total]
-fn null_or_id(id: Option<Id>) -> Value
-    ensures { result ≡ specs.id_or_null id }
+fn given(params: Option<Value>) -> Option<Value>
+    ensures { result ≡ specs.given params }
 {
-    match id {
-        Some(id) => return id_value(id),
-        None => return Value::Null,
+    let Some(value) = params else { return None };
+    if is_null(&value) {
+        return None;
     }
+    Some(value)
 }
 
 /// A request. `params` has to be an object with no repeated name, at any depth.
@@ -65,7 +68,7 @@ pub fn encode_request(id: Id, method: &[u8], params: Option<Value>, limits: Limi
     members.push((owned(b"jsonrpc"), text_value(b"2.0")));
     members.push((owned(b"id"), id_value(id)));
     members.push((owned(b"method"), text_value(method)));
-    if let Some(params) = params {
+    if let Some(params) = given(params) {
         members.push((owned(b"params"), params));
     }
     seal(Value::Object(members), limits)
@@ -78,7 +81,7 @@ pub fn encode_notification(method: &[u8], params: Option<Value>, limits: Limits)
     let mut members = Vec::new();
     members.push((owned(b"jsonrpc"), text_value(b"2.0")));
     members.push((owned(b"method"), text_value(method)));
-    if let Some(params) = params {
+    if let Some(params) = given(params) {
         members.push((owned(b"params"), params));
     }
     seal(Value::Object(members), limits)
@@ -96,12 +99,20 @@ pub fn encode_response(id: Id, success: Value, limits: Limits) -> Result<Vec<u8>
     seal(Value::Object(members), limits)
 }
 
-/// An error response. `id` is `None` when the request's id could not be read, and is written as null.
+/// An error response. `id` is `None` when the request's id could not be read. A version with a handshake
+/// writes that as null, and 2026-07-28 leaves the id out.
 #[total]
-pub fn encode_failure(id: Option<Id>, code: i64, message: &[u8], detail: Option<Value>, limits: Limits) -> Result<Vec<u8>, Reason>
+pub fn encode_failure(
+    version: Version,
+    id: Option<Id>,
+    code: i64,
+    message: &[u8],
+    detail: Option<Value>,
+    limits: Limits,
+) -> Result<Vec<u8>, Reason>
     ensures {
         (text : List ℕ) × (specs.parse_i64 text ≡ Some code)
-        × (result ≡ specs.written limits (specs.failure_value id text message.now detail))
+        × (result ≡ specs.written limits (specs.failure_value version id text message.now detail))
     }
 {
     let mut error = Vec::new();
@@ -112,7 +123,14 @@ pub fn encode_failure(id: Option<Id>, code: i64, message: &[u8], detail: Option<
     }
     let mut members = Vec::new();
     members.push((owned(b"jsonrpc"), text_value(b"2.0")));
-    members.push((owned(b"id"), null_or_id(id)));
+    match id {
+        Some(id) => members.push((owned(b"id"), id_value(id))),
+        None => {
+            if has_handshake(version) {
+                members.push((owned(b"id"), Value::Null));
+            }
+        }
+    }
     members.push((owned(b"error"), Value::Object(error)));
     seal(Value::Object(members), limits)
 }

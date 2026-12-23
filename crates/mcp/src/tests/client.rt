@@ -1,0 +1,138 @@
+//! The client side: its lifecycle, broken answers and outstanding ids.
+
+use super::*;
+
+fn number(text: &[u8]) -> Id {
+    Id::Number(text.to_vec())
+}
+
+fn is_waiting(state: &ClientState, id: &[u8]) -> bool {
+    match state {
+        ClientState::Waiting(found) => is_number(found, id),
+        _ => false,
+    }
+}
+
+fn is_accepted(state: &ClientState) -> bool {
+    match state {
+        ClientState::Accepted => true,
+        _ => false,
+    }
+}
+
+fn is_open(state: &ClientState) -> bool {
+    match state {
+        ClientState::Open => true,
+        _ => false,
+    }
+}
+
+fn is_closed(state: &ClientState) -> bool {
+    match state {
+        ClientState::Closed => true,
+        _ => false,
+    }
+}
+
+fn waiting() -> ClientState {
+    let (state, sent) = client_start(ClientState::Idle, number(b"1"), DEFAULT_LIMITS);
+    assert!(sent && is_waiting(&state, b"1"));
+    state
+}
+
+#[test]
+fn a_handshake() {
+    let (state, good) = client_answer(waiting(), &message(INITIALIZE_RESULT));
+    assert!(good && is_accepted(&state));
+    let (state, sent) = client_send(state, Method::ToolsCall);
+    assert!(!sent && is_accepted(&state));
+    let (state, sent) = client_send(state, Method::Initialized);
+    assert!(sent && is_open(&state));
+    let (state, sent) = client_send(state, Method::ToolsCall);
+    assert!(sent && is_open(&state));
+    assert!(client_receive(&state, false, Method::ToolsListChanged) == Verdict::Serve);
+    assert!(client_receive(&state, true, Method::Ping) == Verdict::Serve);
+    assert!(client_receive(&state, true, Method::ToolsCall) == Verdict::Refuse(Fault::UnknownMethod));
+    let (state, sent) = client_send(state, Method::Initialize);
+    assert!(!sent && is_open(&state));
+}
+
+// MCP, "Lifecycle", "Initialization": a client may ping before the server has answered.
+#[test]
+fn a_ping_while_waiting() {
+    let (state, sent) = client_send(waiting(), Method::Ping);
+    assert!(sent && is_waiting(&state, b"1"));
+    let (state, good) = client_answer(state, &message(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}"));
+    assert!(!good && is_waiting(&state, b"1"));
+    let error = message(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"\"}}");
+    let (state, good) = client_answer(state, &error);
+    assert!(!good && is_waiting(&state, b"1"));
+    let (state, good) = client_answer(state, &message(INITIALIZE_RESULT));
+    assert!(good && is_accepted(&state));
+}
+
+#[test]
+fn how_the_wait_fails() {
+    let (state, good) = client_answer(waiting(), &message(INITIALIZE_ERROR));
+    assert!(!good && is_closed(&state));
+    let old = message(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"s\",\"version\":\"1\"}}}");
+    let (state, good) = client_answer(waiting(), &old);
+    assert!(!good && is_closed(&state));
+    let toolless = message(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"serverInfo\":{\"name\":\"s\",\"version\":\"1\"}}}");
+    let (state, good) = client_answer(waiting(), &toolless);
+    assert!(!good && is_closed(&state));
+    assert!(is_waiting(&client_failed(waiting(), &number(b"2")), b"1"));
+    assert!(is_closed(&client_failed(waiting(), &number(b"1"))));
+    let (state, sent) = client_start(waiting(), number(b"5"), DEFAULT_LIMITS);
+    assert!(!sent && is_waiting(&state, b"1"));
+}
+
+fn broken(text: &[u8]) -> Broken {
+    let Err(broken) = read_upstream(text, DEFAULT_LIMITS) else { panic!() };
+    broken
+}
+
+#[test]
+fn broken_answers_name_their_request() {
+    let result = broken(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"k\":1,\"k\":1}}");
+    let Some(id) = &result.failed else { panic!() };
+    assert!(is_number(id, b"9") && result.reason == Reason::DuplicateMember && result.is_answer);
+    let error = broken(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":\"x\"}}");
+    let Some(id) = &error.failed else { panic!() };
+    assert!(is_number(id, b"9") && error.reason == Reason::BadError);
+    let request = broken(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"m\",\"params\":[]}");
+    assert!(request.failed.is_none() && !request.is_answer);
+    assert!(broken(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"id\":8,\"result\":{}}").failed.is_none());
+    assert!(broken(b"oops").failed.is_none());
+}
+
+#[test]
+fn outstanding_ids() {
+    let mut ids = Vec::new();
+    assert!(register(&mut ids, number(b"1"), 2, DEFAULT_LIMITS));
+    assert!(!register(&mut ids, number(b"1"), 2, DEFAULT_LIMITS));
+    assert!(register(&mut ids, Id::Text(b"1".to_vec()), 2, DEFAULT_LIMITS));
+    assert!(!register(&mut ids, number(b"2"), 2, DEFAULT_LIMITS));
+    assert!(!complete(&mut ids, &number(b"2")));
+    assert!(complete(&mut ids, &number(b"1")));
+    assert!(!complete(&mut ids, &number(b"1")));
+    assert!(ids.len() == 1);
+    assert!(cancel(&mut ids, &Id::Text(b"1".to_vec())));
+    assert!(!complete(&mut ids, &Id::Text(b"1".to_vec())));
+    assert!(ids.len() == 0);
+}
+
+#[test]
+fn ids_that_may_not_be_sent() {
+    let mut ids = Vec::new();
+    for text in [b"-0".to_vec(), b"1.5".to_vec(), b"01".to_vec(), b"".to_vec(), b"x".to_vec()] {
+        assert!(!register(&mut ids, Id::Number(text), 9, DEFAULT_LIMITS));
+    }
+    let mut small = DEFAULT_LIMITS;
+    small.max_id = 2;
+    assert!(!register(&mut ids, Id::Text(b"abc".to_vec()), 9, small));
+    assert!(!register(&mut ids, number(b"123"), 9, small));
+    assert!(ids.len() == 0);
+    assert!(register(&mut ids, number(b"0"), 9, small));
+    assert!(complete(&mut ids, &number(b"-0")));
+}

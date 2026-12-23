@@ -1,19 +1,18 @@
 -- What the specification says about a text once the parser has read it, or refused it.
 
 from RattleGenerated.Prelude use
-    Bool, Err, List, None, Ok, Option, Result, Some, cond, false, length, leb, ltb, refl, true, ℕ,
-    ◌≡◌, ◌≤◌
+    Bool, Err, List, None, Ok, Option, Result, Some, cond, false, length, ltb, not, refl, true, ℕ, ◌&&◌, ◌≡◌
 from std.Path use ap, sym, ◌∙◌
-from Rattle.json.specs.Rfc8259 use
-    JsonValue, get, is_valid_value, json_depth, parse, parse_limited, print
-from Rattle.json.specs.Keys use has_duplicate_keys
-from Rattle.json.specs.Lemmas.Limits use parse_limited_iff, parse_limited_print
-from Rattle.json.specs.Lemmas.Roundtrip use parse_print
+from Rattle.json.specs.Rfc8259 use JsonValue, parse_limited
+from Rattle.json.specs.Lemmas.Limits use parse_limited_iff
 from Rattle.mcp.specs.Classify use classify
-from Rattle.mcp.specs.Message use initialize_result, judged, merged, plain, read, rejection, upstream_reply
-from Rattle.mcp.specs.Names use result-text
-from Rattle.mcp.specs.Write use accepted, written
-from Rattle.mcp.types use Id, Kind, Limits, Reason, Rejection, Response, TooDeep
+from Rattle.mcp.specs.Message use
+    fallen, is_silent, judged, merged, merged_broken, merged_fallen, merged_refusal, notification_fault, plain,
+    plain_refusal, read, read_upstream, refusal, refused, broken, broken_or, take_in
+from Rattle.mcp.types use
+    Answer, BadError, BadId, BadMethod, BadParams, BadResult, BadVersion, Batch, BothResultAndError, DuplicateMember,
+    EmptyMethod, Fallen, IdTooLong, Limits, Message, MethodTooLong, MissingId, MixedKinds, NoKind, NotJson,
+    NotObject, NullId, Reason, ScalarParams, Silence, TooDeep, TooLarge, Unwritable
 
 -- A text that was parsed is within the size limit.
 pub fits : (limits : Limits) (text : List ℕ) (v : JsonValue)
@@ -24,47 +23,60 @@ fits limits text v h =
   grind only parts.2
 
 pub read_value : (limits : Limits) (text : List ℕ) (v : JsonValue)
-    → parse_limited limits.max_depth limits.max_message text ≡ Some v → has_duplicate_keys v ≡ false
-    → read limits text ≡ judged limits text v (classify limits v)
-read_value limits text v h once =
-  grind only (fits limits text v h, h, once)
+    → parse_limited limits.max_depth limits.max_message text ≡ Some v
+    → take_in limits text ≡ judged limits text v (classify limits v)
+read_value limits text v h =
+  grind only (fits limits text v h, h)
 
-pub merged_rejection : {A : Type 0} → (limits : Limits) (v : JsonValue) (reason : Reason)
-    → plain reason ≡ reason
-    → merged {A = A} (Err (rejection limits v reason)) ≡ Err (rejection limits v reason)
-merged_rejection limits v reason h =
-  let r = rejection limits v reason in
-  λ i. Err (record { reason = h i; id = r.id; reply = r.reply })
+pub merged_refused : (limits : Limits) (v : JsonValue) (reason : Reason) → plain reason ≡ reason
+    → merged (Err (fallen limits v reason)) ≡ Err (fallen limits v reason)
+merged_refused limits v reason h = λ i. Err (fallen limits v (h i))
 
-pub upstream_read : (limits : Limits) (text : List ℕ) (v : JsonValue) (id : Id)
-    → parse_limited limits.max_depth limits.max_message text ≡ Some v → has_duplicate_keys v ≡ false
-    → classify limits v ≡ Ok (Response id)
-    → upstream_reply limits text ≡ initialize_result (get v result-text)
-upstream_read limits text v id h once is_response =
-  grind only (h, once, is_response)
+-- Reading "nested too deeply" as "not JSON" does not change whether an answer is due, nor which.
+pub plain_fault : (reason : Reason) → notification_fault (plain reason) ≡ notification_fault reason
+plain_fault BadParams = refl
+plain_fault ScalarParams = refl
+plain_fault EmptyMethod = refl
+plain_fault MethodTooLong = refl
+plain_fault DuplicateMember = refl
+plain_fault BadVersion = refl
+plain_fault MixedKinds = refl
+plain_fault BadMethod = refl
+plain_fault NoKind = refl
+plain_fault BothResultAndError = refl
+plain_fault BadResult = refl
+plain_fault BadError = refl
+plain_fault TooLarge = refl
+plain_fault TooDeep = refl
+plain_fault NotJson = refl
+plain_fault Batch = refl
+plain_fault NotObject = refl
+plain_fault NullId = refl
+plain_fault BadId = refl
+plain_fault IdTooLong = refl
+plain_fault MissingId = refl
+plain_fault Unwritable = refl
 
--- A printed value that is not read again nests too deeply.
-pub printed_deep : (limits : Limits) (v : JsonValue)
-    → is_valid_value v ≡ true → ltb limits.max_message (length (print v)) ≡ false
-    → parse_limited limits.max_depth limits.max_message (print v) ≡ None
-    → written limits v ≡ Err TooDeep
-printed_deep limits v valid short refused =
-  go (ltb limits.max_depth (json_depth v)) refl
+pub plain_silence : (f : Fallen) → is_silent (merged_fallen f) ≡ is_silent f
+plain_silence f = ap (λ b. cond f.calls (not f.numbered && b) f.answers) (plain_fault f.reason)
+
+pub refusal_merges : (f : Fallen) → plain_refusal (refusal f) ≡ refusal (merged_fallen f)
+refusal_merges f = go (is_silent f) refl
   where
-    go : (b : Bool) → ltb limits.max_depth (json_depth v) ≡ b → written limits v ≡ Err TooDeep
-    go true deep = grind only (valid, short, deep)
-    go false shallow =
-      let again = parse_limited_print limits.max_depth limits.max_message v valid (grind only shallow)
-            (grind only short) in
-      absurd (cc only (sym again ∙ refused))
+    go : (b : Bool) → is_silent f ≡ b → plain_refusal (refusal f) ≡ refusal (merged_fallen f)
+    go true h =
+      ap (λ s. plain_refusal (cond s (Silence f.reason) (Answer f.reason f.id))) h
+        ∙ sym (ap (λ s. cond s (Silence (plain f.reason)) (Answer (plain f.reason) f.id)) (plain_silence f ∙ h))
+    go false h =
+      ap (λ s. plain_refusal (cond s (Silence f.reason) (Answer f.reason f.id))) h
+        ∙ sym (ap (λ s. cond s (Silence (plain f.reason)) (Answer (plain f.reason) f.id)) (plain_silence f ∙ h))
 
-pub printed_read : (limits : Limits) (v w : JsonValue)
-    → is_valid_value v ≡ true → ltb limits.max_message (length (print v)) ≡ false
-    → parse_limited limits.max_depth limits.max_message (print v) ≡ Some w
-    → written limits v ≡ accepted v (classify limits v)
-printed_read limits v w valid short again =
-  let parts = (parse_limited_iff limits.max_depth limits.max_message (print v) w).0 again in
-  let same : v ≡ w = cc only (sym (parse_print v valid) ∙ parts.0) in
-  let shallow : ltb limits.max_depth (json_depth v) ≡ false =
-      grind only (parts.1, ap json_depth same) in
-  grind only (valid, short, shallow)
+-- `take_in` with the two reasons merged gives `read` and `read_upstream` with them merged.
+pub read_merges : (limits : Limits) (text : List ℕ) (f : Fallen)
+    → merged (Err f) ≡ take_in limits text → merged_refusal (Err (refusal f)) ≡ read limits text
+read_merges limits text f h =
+  ap (λ r. Err r) (refusal_merges f) ∙ ap refused h
+
+pub upstream_merges : (limits : Limits) (text : List ℕ) (f : Fallen)
+    → merged (Err f) ≡ take_in limits text → merged_broken (Err (broken f)) ≡ read_upstream limits text
+upstream_merges limits text f h = ap broken_or h

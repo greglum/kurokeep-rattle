@@ -1,0 +1,251 @@
+-- Each range that a search gives is a part of the text, and holds exactly the value that the parser read
+-- for that member. Where the parser found no such member there is no range.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, refl, true, ℕ,
+    ◌++◌, ◌+◌, ◌-◌, ◌∷◌, ◌≡◌, ◌≤◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.json.specs.Rfc8259 use
+    JsonObject, JsonValue, get, is_ws, jarr, jbool, jnull, jnum, jobj, jstr, parse_scalar, parse_string,
+    skip_ws
+from Rattle.json.specs.Values use parse_object_with, parse_value_depth
+from Rattle.json.specs.Keys use find_first, same_bytes
+from Rattle.mcp.specs.Classify use is_object
+from Rattle.mcp.specs.Lemmas.Found use Holds
+from Rattle.mcp.specs.Lemmas.Missing use Answers, search_answers
+from Rattle.mcp.specs.Lemmas.Skips use skip_ws_twice
+from Rattle.mcp.specs.Lemmas.Splits use
+    Ends, drop_front, ends_cons, ends_trans, len_append, scalar_ends, string_ends
+from Rattle.mcp.specs.Params use inside, member_of_value, present_object, span_in
+from Rattle.mcp.specs.Walk use
+    find_members, is_close, is_filler, is_open, member_at, rest_of, scalar_length, value_end, walk
+from Rattle.mcp.types use Span
+
+-- ---- Parts of the text
+
+pub ws_ends : (s : List ℕ) → Ends s (skip_ws s)
+ws_ends [] = ([], refl)
+ws_ends (b ∷ rest) =
+  let ih = ws_ends rest in
+  go ih (is_ws b) refl
+  where
+    go : Ends rest (skip_ws rest) → (w : Bool) → is_ws b ≡ w → Ends (b ∷ rest) (skip_ws (b ∷ rest))
+    go ih true h =
+      let step : skip_ws (b ∷ rest) ≡ skip_ws rest = grind only (skip_ws, h) in
+      subst (λ t. Ends (b ∷ rest) t) (sym step) (ends_cons b rest (skip_ws rest) ih)
+    go _ false h =
+      let step : skip_ws (b ∷ rest) ≡ b ∷ rest = grind only (skip_ws, h) in
+      subst (λ t. Ends (b ∷ rest) t) (sym step) ([], refl)
+
+pub walk_ends : (skip depth : ℕ) (s stop : List ℕ) → walk skip depth s ≡ Some stop → Ends s stop
+walk_ends _ _ [] _ h = absurd (cc only h)
+walk_ends (suc skip) depth (b ∷ rest) stop h = ends_cons b rest stop (walk_ends skip depth rest stop h)
+walk_ends zero depth (b ∷ rest) stop h =
+  let again : (skip2 depth2 : ℕ) → walk skip2 depth2 rest ≡ Some stop → Ends (b ∷ rest) stop =
+      λ skip2 depth2 h2. ends_cons b rest stop (walk_ends skip2 depth2 rest stop h2) in
+  opens again (is_open b) refl
+  where
+    Again : Type 0
+    Again = (skip2 depth2 : ℕ) → walk skip2 depth2 rest ≡ Some stop → Ends (b ∷ rest) stop
+    token : Again → is_open b ≡ false → is_close b ≡ false → is_filler b ≡ false
+        → (n : Option ℕ) → scalar_length (b ∷ rest) ≡ n → Ends (b ∷ rest) stop
+    token _ o c f None n = absurd (grind only (walk, o, c, f, n, h))
+    token again o c f (Some k) n = again (k - 1) depth (grind only (walk, o, c, f, n, h))
+    fills : Again → is_open b ≡ false → is_close b ≡ false → (f : Bool) → is_filler b ≡ f → Ends (b ∷ rest) stop
+    fills again o c true f = again 0 depth (grind only (walk, o, c, f, h))
+    fills again o c false f = token again o c f (scalar_length (b ∷ rest)) refl
+    last : Again → is_open b ≡ false → is_close b ≡ true → (l : Bool) → leb depth 1 ≡ l → Ends (b ∷ rest) stop
+    last _ o c true l =
+      let same : rest ≡ stop = grind only (walk, o, c, l, h) in
+      (b ∷ [], ap (λ t. b ∷ t) same)
+    last again o c false l = again 0 (depth - 1) (grind only (walk, o, c, l, h))
+    closes : Again → is_open b ≡ false → (c : Bool) → is_close b ≡ c → Ends (b ∷ rest) stop
+    closes again o true c = last again o c (leb depth 1) refl
+    closes again o false c = fills again o c (is_filler b) refl
+    opens : Again → (o : Bool) → is_open b ≡ o → Ends (b ∷ rest) stop
+    opens again true o = again 0 (suc depth) (grind only (walk, o, h))
+    opens again false o = closes again o (is_close b) refl
+
+pub value_end_ends : (s stop : List ℕ) → value_end s ≡ Some stop → Ends s stop
+value_end_ends [] _ h = absurd (cc only h)
+value_end_ends (b ∷ rest) stop h = go (is_open b) refl
+  where
+    scalar : is_open b ≡ false → (o : Option (JsonValue × List ℕ)) → parse_scalar (b ∷ rest) ≡ o → Ends (b ∷ rest) stop
+    scalar k None p = absurd (grind only (value_end, rest_of, k, p, h))
+    scalar k (Some pair) p =
+      let same : pair.1 ≡ stop = grind only (value_end, rest_of, k, p, h) in
+      subst (λ t. Ends (b ∷ rest) t) same (scalar_ends (b ∷ rest) pair.0 pair.1 p)
+    go : (o : Bool) → is_open b ≡ o → Ends (b ∷ rest) stop
+    go true k = ends_cons b rest stop (walk_ends 0 1 rest stop (grind only (value_end, k, h)))
+    go false k = scalar k (parse_scalar (b ∷ rest)) refl
+
+-- Where a search ends: a part of the text, and a part of that.
+abbrev pub Within : List ℕ → Option (List ℕ × List ℕ) → Type 0
+Within text found = (start stop : List ℕ) → found ≡ Some (start, stop) → Ends text start × Ends start stop
+
+pub find_ends : (fuel : ℕ) (key text : List ℕ) → Within text (find_members fuel key text)
+find_ends zero _ _ _ _ h = absurd (cc only h)
+find_ends (suc fuel) key text start stop h =
+  let again : (more : List ℕ) → find_members fuel key more ≡ Some (start, stop) → Ends more start × Ends start stop =
+      λ more h2. find_ends fuel key more start stop h2 in
+  name again (parse_string (skip_ws text)) refl
+  where
+    Goal : Type 0
+    Goal = Ends text start × Ends start stop
+    Again : Type 0
+    Again = (more : List ℕ) → find_members fuel key more ≡ Some (start, stop) → Ends more start × Ends start stop
+    next : Again → (n : List ℕ × List ℕ) → parse_string (skip_ws text) ≡ Some n
+        → (c : ℕ) (after : List ℕ) → skip_ws n.1 ≡ c ∷ after → eqb c 0x3A ≡ true → Ends text (skip_ws after)
+        → (e : List ℕ) → value_end (skip_ws after) ≡ Some e → same_bytes n.0 key ≡ false
+        → (t : List ℕ) → skip_ws e ≡ t → Goal
+    next _ n p c after a k _ e v s [] t = absurd (grind only (find_members, p, a, k, v, s, t, h))
+    next again n p c after a k front e v s (d ∷ more) t = comma (eqb d 0x2C) refl
+      where
+        comma : (q : Bool) → eqb d 0x2C ≡ q → Goal
+        comma false q = absurd (grind only (find_members, p, a, k, v, s, t, q, h))
+        comma true q =
+          let found = again more (grind only (find_members, p, a, k, v, s, t, q, h)) in
+          let to_stop = ends_trans text (skip_ws after) e front (value_end_ends (skip_ws after) e v) in
+          let to_byte = ends_trans text e (skip_ws e) to_stop (ws_ends e) in
+          let byte : Ends (skip_ws e) more = (d ∷ [], t) in
+          let to_more = ends_trans text (skip_ws e) more to_byte byte in
+          (ends_trans text more start to_more found.0, found.1)
+    same : Again → (n : List ℕ × List ℕ) → parse_string (skip_ws text) ≡ Some n
+        → (c : ℕ) (after : List ℕ) → skip_ws n.1 ≡ c ∷ after → eqb c 0x3A ≡ true → Ends text (skip_ws after)
+        → (e : List ℕ) → value_end (skip_ws after) ≡ Some e
+        → (s : Bool) → same_bytes n.0 key ≡ s → Goal
+    same _ n p c after a k front e v true s =
+      let both : ◌≡◌ {A = Option (List ℕ × List ℕ)} (Some (skip_ws after, e)) (Some (start, stop)) =
+          grind only (find_members, p, a, k, v, s, h) in
+      let first : skip_ws after ≡ start = cc only both in
+      let last : e ≡ stop = cc only both in
+      (subst (λ t. Ends text t) first front,
+        subst (λ t. Ends start t) last (subst (λ t. Ends t e) first (value_end_ends (skip_ws after) e v)))
+    same again n p c after a k front e v false s = next again n p c after a k front e v s (skip_ws e) refl
+    value : Again → (n : List ℕ × List ℕ) → parse_string (skip_ws text) ≡ Some n
+        → (c : ℕ) (after : List ℕ) → skip_ws n.1 ≡ c ∷ after → eqb c 0x3A ≡ true → Ends text (skip_ws after)
+        → (v : Option (List ℕ)) → value_end (skip_ws after) ≡ v → Goal
+    value _ n p c after a k _ None v = absurd (grind only (find_members, p, a, k, v, h))
+    value again n p c after a k front (Some e) v = same again n p c after a k front e v (same_bytes n.0 key) refl
+    colon : Again → (n : List ℕ × List ℕ) → parse_string (skip_ws text) ≡ Some n
+        → (c : ℕ) (after : List ℕ) → skip_ws n.1 ≡ c ∷ after → (k : Bool) → eqb c 0x3A ≡ k → Goal
+    colon _ n p c after a false k = absurd (grind only (find_members, p, a, k, h))
+    colon again n p c after a true k =
+      let to_name = ends_trans text (skip_ws text) n.1 (ws_ends text) (string_ends (skip_ws text) n.0 n.1 p) in
+      let to_colon = ends_trans text n.1 (skip_ws n.1) to_name (ws_ends n.1) in
+      let byte : Ends (skip_ws n.1) after = (c ∷ [], a) in
+      let to_after = ends_trans text (skip_ws n.1) after to_colon byte in
+      value again n p c after a k (ends_trans text after (skip_ws after) to_after (ws_ends after))
+        (value_end (skip_ws after)) refl
+    rest : Again → (n : List ℕ × List ℕ) → parse_string (skip_ws text) ≡ Some n
+        → (t : List ℕ) → skip_ws n.1 ≡ t → Goal
+    rest _ n p [] a = absurd (grind only (find_members, p, a, h))
+    rest again n p (c ∷ after) a = colon again n p c after a (eqb c 0x3A) refl
+    name : Again → (n : Option (List ℕ × List ℕ)) → parse_string (skip_ws text) ≡ n → Goal
+    name _ None p = absurd (grind only (find_members, p, h))
+    name again (Some n) p = rest again n p (skip_ws n.1) refl
+
+pub member_ends : (key text : List ℕ) → Within text (member_at key text)
+member_ends _ [] _ _ h = absurd (cc only h)
+member_ends key (b ∷ rest) start stop h = go (eqb b 0x7B) refl
+  where
+    go : (o : Bool) → eqb b 0x7B ≡ o → Ends (b ∷ rest) start × Ends start stop
+    go false o = absurd (grind only (member_at, o, h))
+    go true o =
+      let found = find_ends (length rest) key rest start stop (grind only (member_at, o, h)) in
+      (ends_cons b rest start found.0, found.1)
+
+pub member_within : (key text part : List ℕ) → Ends text part → Within text (member_at key part)
+member_within key text part ends start stop h =
+  let found = member_ends key part start stop h in
+  (ends_trans text part start ends found.0, found.1)
+
+pub inside_within : (key text : List ℕ) (found : Option (List ℕ × List ℕ)) → Within text found
+    → Within text (inside key found)
+inside_within _ _ None _ _ _ h = absurd (cc only h)
+inside_within key text (Some outer) here start stop h =
+  member_within key text outer.0 (here outer.0 outer.1 refl).0 start stop h
+
+-- ---- What the ranges hold
+
+pub value_ws : (d : ℕ) (text : List ℕ) → parse_value_depth d (skip_ws text) ≡ parse_value_depth d text
+value_ws zero text = ap parse_scalar (skip_ws_twice text)
+value_ws (suc d) text = grind only (parse_value_depth, skip_ws_twice text)
+
+-- A value that is no object has no members.
+pub no_members : (d : ℕ) (w : JsonValue) (start stop key : List ℕ) → Holds d w start stop → is_object w ≡ false
+    → member_at key start ≡ None
+no_members _ _ [] _ _ _ _ = refl
+no_members d w (b ∷ r) stop key holds plain = go (eqb b 0x7B) refl
+  where
+    object : (d2 : ℕ) → parse_value_depth (suc d2) (b ∷ r) ≡ Some (w, stop) → b ≡ 0x7B
+        → (o : Option (JsonObject × List ℕ)) → parse_object_with (parse_value_depth d2) r ≡ o
+        → member_at key (b ∷ r) ≡ None
+    object d2 read byte None p =
+      absurd (grind only (parse_value_depth, holds.1, ap (λ c. eqb c 0x5B) byte, ap (λ c. eqb c 0x7B) byte, p, read))
+    object d2 read byte (Some pair) p =
+      let same : jobj pair.0 ≡ w =
+          grind only (parse_value_depth, holds.1, ap (λ c. eqb c 0x5B) byte, ap (λ c. eqb c 0x7B) byte, p, read) in
+      absurd (cc only (ap is_object same ∙ plain))
+    deep : (d2 : ℕ) → parse_value_depth d2 (b ∷ r) ≡ Some (w, stop) → b ≡ 0x7B → member_at key (b ∷ r) ≡ None
+    deep zero read byte =
+      let here : parse_scalar (0x7B ∷ r) ≡ Some (w, stop) =
+          sym (ap parse_scalar (holds.1 ∙ ap (λ c. c ∷ r) byte)) ∙ read in
+      absurd (cc only here)
+    deep (suc d2) read byte = object d2 read byte (parse_object_with (parse_value_depth d2) r) refl
+    go : (o : Bool) → eqb b 0x7B ≡ o → member_at key (b ∷ r) ≡ None
+    go false o = grind only (member_at, o)
+    go true o = deep d holds.0 (grind only o)
+
+pub member_answers : (d : ℕ) (w : JsonValue) (start stop key : List ℕ) → Holds d w start stop
+    → Answers (get w key) (member_at key start)
+member_answers d (jobj ms) start stop key holds =
+  subst (λ t. Answers (find_first key ms) (member_at key t)) holds.1 (search_answers d start ms stop key holds.0)
+member_answers d jnull start stop key holds = no_members d jnull start stop key holds refl
+member_answers d (jbool b) start stop key holds = no_members d (jbool b) start stop key holds refl
+member_answers d (jnum n) start stop key holds = no_members d (jnum n) start stop key holds refl
+member_answers d (jstr s) start stop key holds = no_members d (jstr s) start stop key holds refl
+member_answers d (jarr xs) start stop key holds = no_members d (jarr xs) start stop key holds refl
+
+pub inside_answers : (o : Option JsonValue) (found : Option (List ℕ × List ℕ)) (key : List ℕ) → Answers o found
+    → Answers (member_of_value o key) (inside key found)
+inside_answers None _ key none = ap (inside key) none
+inside_answers (Some w) found key there =
+  subst (λ f. Answers (get w key) (inside key f)) (sym there.2)
+    (member_answers there.3.0 w there.0 there.1 key there.3.1)
+
+-- ---- Positions
+
+-- The range is there exactly if the member is. It lies in the text, and holds the member's value.
+abbrev pub Placed : List ℕ → Option JsonValue → Option Span → Type 0
+Placed _ None span = span ≡ None
+Placed text (Some w) span =
+  (s : Span) × (span ≡ Some s) × (s.start ≤ s.stop) × (s.stop ≤ length text)
+    × ((d : ℕ) × Holds d w (drop s.start text) (drop s.stop text))
+
+-- A part of the text starts where the lengths say.
+pub part_at : (text rest : List ℕ) → Ends text rest
+    → (drop (length text - length rest) text ≡ rest) × (length rest ≤ length text)
+part_at text rest ends =
+  let long : length text ≡ length ends.0 + length rest = ap length ends.1 ∙ len_append ends.0 rest in
+  let first : length text - length rest ≡ length ends.0 = omega only long in
+  let at : drop (length text - length rest) text ≡ drop (length ends.0) (ends.0 ++ rest) =
+      ap (λ n. drop n text) first ∙ ap (drop (length ends.0)) ends.1 in
+  (at ∙ drop_front ends.0 rest, omega only long)
+
+pub placed : (text : List ℕ) (o : Option JsonValue) (found : Option (List ℕ × List ℕ))
+    → Answers o found → Within text found → Placed text o (span_in (length text) found)
+placed text None found none _ = ap (span_in (length text)) none
+placed text (Some w) found there within =
+  let start = there.0 in
+  let stop = there.1 in
+  let parts = within start stop there.2 in
+  let first = part_at text start parts.0 in
+  let last = part_at text stop (ends_trans text start stop parts.0 parts.1) in
+  let shorter = (part_at start stop parts.1).1 in
+  let s : Span = record { start = length text - length start; stop = length text - length stop } in
+  let holds : Holds there.3.0 w (drop s.start text) (drop s.stop text) =
+      subst (λ t. Holds there.3.0 w (drop s.start text) t) (sym last.0)
+        (subst (λ t. Holds there.3.0 w t stop) (sym first.0) there.3.1) in
+  (s, ap (span_in (length text)) there.2, omega only shorter, omega, (there.3.0, holds))

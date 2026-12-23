@@ -1,0 +1,162 @@
+//! The client side of the lifecycle, for an upstream that has a handshake.
+
+use crate::outstanding::{answers, may_send_id};
+use crate::versions::client_version;
+use crate::{ClientState, Fault, Id, InitializeResult, Kind, Limits, Message, Method, Verdict};
+
+/// Records that `initialize` is sent with this id. False, with nothing changed, if the state is not `Idle`
+/// or the id may not be sent.
+#[total]
+pub fn client_start(state: ClientState, id: Id, limits: Limits) -> (ClientState, bool)
+    ensures { result ≡ (specs.after_start limits state id, specs.may_start limits state id) }
+{
+    match state {
+        ClientState::Idle => {
+            if may_send_id(&id, limits) {
+                return (ClientState::Waiting(id), true);
+            }
+            return (ClientState::Idle, false);
+        }
+        _ => return (state, false),
+    }
+}
+
+/// Whether a client may send this method now, and the state after it. For `initialize` use
+/// `client_start`.
+#[total]
+pub fn client_send(state: ClientState, method: Method) -> (ClientState, bool)
+    ensures { result ≡ (specs.after_send state method, specs.may_send state method) }
+{
+    match state {
+        ClientState::Idle => match method {
+            Method::Ping => return (state, true),
+            _ => return (state, false),
+        },
+        ClientState::Waiting(id) => match method {
+            Method::Ping => return (ClientState::Waiting(id), true),
+            _ => return (ClientState::Waiting(id), false),
+        },
+        ClientState::Accepted => match method {
+            Method::Initialized => return (ClientState::Open, true),
+            Method::Ping => return (state, true),
+            _ => return (state, false),
+        },
+        ClientState::Open => match method {
+            Method::Ping => return (state, true),
+            Method::ToolsList => return (state, true),
+            Method::ToolsCall => return (state, true),
+            Method::Cancelled => return (state, true),
+            Method::Progress => return (state, true),
+            _ => return (state, false),
+        },
+        ClientState::Closed => return (state, false),
+    }
+}
+
+/// Whether the client goes on with this answer: it reads, has a version that the client has, and offers
+/// tools.
+#[total]
+fn is_usable(answer: &Option<InitializeResult>) -> bool
+    ensures { result ≡ specs.usable answer.now }
+{
+    let Some(found) = answer else { return false };
+    if client_version(&found.protocol_version).is_none() {
+        return false;
+    }
+    found.tools
+}
+
+#[total]
+fn answers_it(sent: &Id, kind: &Kind) -> bool
+    ensures { result ≡ specs.is_the_id sent.now (specs.answered_id kind.now) }
+{
+    match kind {
+        Kind::Response(id) => return answers(sent, id),
+        Kind::Failure(found, _, _) => match found {
+            Some(id) => return answers(sent, id),
+            None => return false,
+        },
+        _ => return false,
+    }
+}
+
+/// Hands a message from the upstream to the lifecycle. Only the answer to the initialize request ends
+/// `Waiting`: any other message, an answer to a ping too, changes nothing. The flag says to send
+/// `notifications/initialized` now: the state is `Accepted` until `client_send` allows it. In the state
+/// `Closed`, disconnect.
+#[total]
+pub fn client_answer(state: ClientState, message: &Message) -> (ClientState, bool)
+    ensures { result ≡ specs.client_answer state message.now }
+{
+    match state {
+        ClientState::Waiting(sent) => {
+            if !answers_it(&sent, &message.kind) {
+                return (ClientState::Waiting(sent), false);
+            }
+            if is_usable(&message.answer) {
+                return (ClientState::Accepted, true);
+            }
+            return (ClientState::Closed, false);
+        }
+        _ => return (state, false),
+    }
+}
+
+/// Says that a request failed: its answer was broken (`Broken::failed`), or none came in time. Only the
+/// loss of the initialize request changes the state.
+#[total]
+pub fn client_failed(state: ClientState, id: &Id) -> ClientState
+    ensures { result ≡ specs.client_failed state id.now }
+{
+    match state {
+        ClientState::Waiting(sent) => {
+            if answers(&sent, id) {
+                return ClientState::Closed;
+            }
+            return ClientState::Waiting(sent);
+        }
+        _ => return state,
+    }
+}
+
+#[total]
+fn ping_only(method: Method) -> Verdict
+    ensures { result ≡ specs.ping_only method }
+{
+    match method {
+        Method::Ping => Verdict::Serve,
+        _ => Verdict::Refuse(Fault::UnknownMethod),
+    }
+}
+
+#[total]
+fn client_notification(state: &ClientState, method: Method) -> Verdict
+    ensures { result ≡ specs.client_notification state.now method }
+{
+    match state {
+        ClientState::Open => match method {
+            Method::Cancelled => return Verdict::Serve,
+            Method::Progress => return Verdict::Serve,
+            Method::ToolsListChanged => return Verdict::Serve,
+            _ => return Verdict::Ignore,
+        },
+        _ => return Verdict::Ignore,
+    }
+}
+
+/// What a client does with a request or a notification from the upstream. It changes no state.
+#[total]
+pub fn client_receive(state: &ClientState, is_request: bool, method: Method) -> Verdict
+    ensures {
+        result
+            ≡ cond is_request (specs.client_request state.now method) (specs.client_notification state.now method)
+    }
+{
+    if is_request {
+        match state {
+            ClientState::Closed => return Verdict::Ignore,
+            _ => return ping_only(method),
+        }
+    }
+    client_notification(state, method)
+}
