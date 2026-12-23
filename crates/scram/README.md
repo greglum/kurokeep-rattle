@@ -14,7 +14,7 @@ server's side is not here.
 | `choose_binding(offered, transport, policy)` | how to run the exchange on this connection: a `Binding`, or a `Refusal` |
 | `mechanism_of(binding)` | the name of the mechanism that goes with it |
 | `is_nonce(text)`, `is_user(text)` | whether `start` takes this nonce and this name |
-| `is_binding(binding)` | whether `start_bound` takes this binding. All that `choose_binding` returns pass |
+| `is_binding(binding)` | whether `start_bound` takes this binding: a hash must have 32, 48 or 64 bytes. All that `choose_binding` returns pass |
 | `start_bound(user, client_nonce, binding)` | the state `StartedBound`, and the client's first message |
 | `respond_bound(state, password, server_first, limits)` | reads the server's first message: the state `Answered`, and the client's last message |
 | `finish(state, server_last)` | checks the server's last message, for both kinds of exchange |
@@ -85,11 +85,12 @@ These theorems are proved about the definitions, in `lemmas/`:
 | `Bound.input_carried`, `Bound.hash_determined` | whoever decodes `c=` reads that hash, and two hashes never give the same `c=` |
 | `Bound.authenticated_not_offered` | the same for the flag `y`: `c=eSws` |
 | `Bound.first_unsupported`, `Bound.respond_unsupported` | with the flag `n`, `start_bound` and `respond_bound` do what `start` and `respond` do |
-| `Choice.required_is_bound` | with `RequireBinding`, whatever is offered and on any connection, the answer is a refusal or the exchange that is bound to the caller's hash, under the name `SCRAM-SHA-256-PLUS` |
+| `Choice.required_is_bound` | with `RequireBinding`, whatever is offered and on any connection, the answer is a refusal or the exchange that is bound to the caller's hash, which has 32, 48 or 64 bytes, under the name `SCRAM-SHA-256-PLUS` |
+| `Choice.bad_hash_refused`, `Choice.bad_hash_only` | a hash of any other length is refused as `BadCertificateHash`, whatever is offered and with either policy, and nothing else gets this answer |
 | `Choice.stripped_tls_refused` | without TLS, a server that offers `SCRAM-SHA-256-PLUS` is refused with either policy |
-| `Choice.hash_never_n`, `Choice.y_only_if_not_offered` | with a hash the client never says `n`, and it says `y` only if the server did not offer binding |
+| `Choice.hash_never_n`, `Choice.y_only_if_not_offered` | in `TlsWithBinding` the client never says `n`, whatever the hash is. On any connection it says `y` only if the server did not offer binding |
 | `Faults.faults_after`, `Faults.fault_decides` | in a list of extensions, the first one with a fault decides which error it is |
-| `Faults.refused_is`, `Faults.refused_right` | `ServerRefused` is said for a server error in the form of the RFC, and for nothing else |
+| `Faults.refused_is`, `Faults.refused_right`, `Faults.refused_back` | `ServerRefused` is said for a server error in the form of the RFC, and for nothing else. The reason in it is a value without a comma |
 
 ## What is refused
 
@@ -106,9 +107,9 @@ In the server's first message, in the order of the checks:
 
 The attributes after the count are judged one by one, in the order of the message, and the first fault counts. An
 attribute is `Malformed` if it is not a letter, `=` and a value, where a value is at least one character, and UTF-8
-without a zero byte. If it has that form, it is a `MandatoryExtension` if its name is `m`, and `Malformed` if its name is
-another one that the RFC already uses. So `m=x` before a broken attribute is a `MandatoryExtension`, and after it
-`Malformed`.
+without a zero byte. A comma always ends the attribute, so a value never has one. If it has that form, it is
+a `MandatoryExtension` if its name is `m`, and `Malformed` if its name is another one that the RFC already uses. So
+`m=x` before a broken attribute is a `MandatoryExtension`, and after it `Malformed`.
 
 Other extensions after the count are allowed and ignored, as the RFC asks. They are part of what both sides sign.
 
@@ -136,23 +137,26 @@ What the caller must do:
 3. Give the hash of the server's certificate, as RFC 5929, section 4.1, defines it, in `Transport::TlsWithBinding`. It is
    the hash of the certificate's bytes as they came in the server's Certificate message. The hash function is that of the
    certificate's own signature, with SHA-256 in the place of MD5 and SHA-1. **This crate can't check the hash.** It only
-   refuses an empty one.
+   checks the length: 32 bytes (SHA-256), 48 (SHA-384) or 64 (SHA-512). Any other length, also an empty hash, is
+   `BadCertificateHash` with either policy. The client never goes on without binding because of a bad hash.
 4. Use `BindingPolicy::RequireBinding` if the server is known to support it. PostgreSQL has it since version
    11, in builds with TLS.
 5. If there is no such hash, say `Transport::Tls`. RFC 5929 leaves it undefined for a certificate "if the
    certificate's signatureAlgorithm uses no hash functions or uses multiple hash functions". Then `RequireBinding`
-   refuses.
+   refuses. The same goes for a certificate that is signed with SHA-224, whose hash of 28 bytes is not taken here.
 
 What `choose_binding` answers, by what is offered:
 
 | Connection | `-PLUS`, with or without the plain one | only `SCRAM-SHA-256`, `RequireBinding` | only `SCRAM-SHA-256`, `AllowUnbound` |
 | --- | --- | --- | --- |
-| `TlsWithBinding` | bound, `p` | `BindingUnavailable` | not bound, `y` |
+| `TlsWithBinding`, hash of 32, 48 or 64 bytes | bound, `p` | `BindingUnavailable` | not bound, `y` |
+| `TlsWithBinding`, any other hash | `BadCertificateHash` | `BadCertificateHash` | `BadCertificateHash` |
 | `Tls` | see below | `BindingUnavailable` | not bound, `y` |
 | `Plaintext` | `PlusWithoutTls` | `BindingUnavailable` | not bound, `n` |
 
 With `Tls` and both offered, it is `BindingUnavailable` or an exchange with `n`, by the policy. Where the server offers
-nothing that can be used, it is `NoSharedMechanism`. With `Tls` that is also so if only `-PLUS` is offered.
+nothing that can be used, it is `NoSharedMechanism`. With `Tls` that is also so if only `-PLUS` is offered. The
+length of the hash is checked first, so `BadCertificateHash` is the answer even where the server offers nothing.
 
 These are the rules of RFC 5802 that the table follows. Section 6:
 
@@ -176,8 +180,12 @@ And section 5.1, on what `c=` holds:
 >   client is using channel binding;
 > - followed by the external channel's channel binding data, if and only if the client is using channel binding.
 
-This client supports channel binding where it has a hash to bind to. So it says `n` without TLS, and with `Tls` if the
-server offers `-PLUS`: a `y` would be refused there, and there is no hash for a `p`.
+So over TLS, if the server does not offer `-PLUS`, this client says `y`. It does so with `Tls` too, where it has no hash
+to bind to. The reason is what `y` does: a server that does support binding refuses it, and so finds out that somebody
+took `-PLUS` off its offer. An `n` would hide that.
+
+The client says `n` in two cases. With `Tls`, if the server offers `-PLUS`: the client did see the offer, the
+server would refuse a `y`, and there is no hash for a `p`. And without TLS, where there is nothing to bind to.
 
 What each answer protects from, given that the attacker doesn't know the password's keys:
 
@@ -249,5 +257,5 @@ count, which the server chooses within the limits.
   values first. No document publishes them.
 - The RFC's last message from the server, after an exchange with another password, name, nonce or first message: refused.
 - Channel binding: whole exchanges with hashes of 32, 48 and 64 bytes and with the flag `y`, a hash with one bit changed,
-  and each row of the table above. RFC 5802, 5929, 7677 and 9266 have no example with `SCRAM-SHA-256-PLUS`, so these
-  values come from the model too. Its server checked every one of these proofs with StoredKey alone.
+  each row of the table above, and hashes of eleven other lengths from 0 to 65 bytes, which are refused.
+  RFC 5802, 5929, 7677 and 9266 have no example with `SCRAM-SHA-256-PLUS`, so these values come from the model too. Its server checked every one of these proofs with StoredKey alone.

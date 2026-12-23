@@ -3,7 +3,8 @@
 
 use super::*;
 
-const HASH: &[u8] = b"the hash of a certificate";
+/// 32 bytes, like a SHA-256.
+const HASH: &[u8] = b"the hash of some certificate, 32";
 
 const PLUS: &[u8] = b"SCRAM-SHA-256-PLUS";
 const PLAIN: &[u8] = b"SCRAM-SHA-256";
@@ -52,17 +53,83 @@ fn over_tls_with_a_hash() {
     assert!(declined(&[b"SCRAM-SHA-1-PLUS", b"scram-sha-256-plus"], tls, REQUIRE, Refusal::NoSharedMechanism));
 }
 
-/// Without a hash, and with an empty one, which is the same.
 #[test]
 fn over_tls_without_a_hash() {
-    for tls in [Transport::Tls, Transport::TlsWithBinding { certificate_hash: b"" }] {
-        assert!(flag(&[PLUS, PLAIN], tls, ALLOW) == b'n');
-        assert!(flag(&[PLAIN], tls, ALLOW) == b'y');
-        assert!(declined(&[PLUS, PLAIN], tls, REQUIRE, Refusal::BindingUnavailable));
-        assert!(declined(&[PLAIN], tls, REQUIRE, Refusal::BindingUnavailable));
-        assert!(declined(&[PLUS], tls, ALLOW, Refusal::NoSharedMechanism));
-        assert!(declined(&[PLUS], tls, REQUIRE, Refusal::NoSharedMechanism));
+    let tls = Transport::Tls;
+    assert!(flag(&[PLUS, PLAIN], tls, ALLOW) == b'n');
+    assert!(flag(&[PLAIN], tls, ALLOW) == b'y');
+    assert!(declined(&[PLUS, PLAIN], tls, REQUIRE, Refusal::BindingUnavailable));
+    assert!(declined(&[PLAIN], tls, REQUIRE, Refusal::BindingUnavailable));
+    assert!(declined(&[PLUS], tls, ALLOW, Refusal::NoSharedMechanism));
+    assert!(declined(&[PLUS], tls, REQUIRE, Refusal::NoSharedMechanism));
+}
+
+fn of_length(length: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for _ in 0..length {
+        out.push(0x5a);
     }
+    out
+}
+
+/// Whether a hash of this length is refused for its length: with both policies, whatever is offered, and by
+/// `is_binding` too.
+fn length_refused(length: usize) -> bool {
+    let hash = of_length(length);
+    let tls = Transport::TlsWithBinding { certificate_hash: &hash };
+    hash.len() == length
+        && declined(&[PLUS, PLAIN], tls, ALLOW, Refusal::BadCertificateHash)
+        && declined(&[PLUS, PLAIN], tls, REQUIRE, Refusal::BadCertificateHash)
+        && declined(&[PLUS], tls, ALLOW, Refusal::BadCertificateHash)
+        && declined(&[PLUS], tls, REQUIRE, Refusal::BadCertificateHash)
+        && declined(&[PLAIN], tls, ALLOW, Refusal::BadCertificateHash)
+        && declined(&[PLAIN], tls, REQUIRE, Refusal::BadCertificateHash)
+        && declined(&[], tls, ALLOW, Refusal::BadCertificateHash)
+        && declined(&[], tls, REQUIRE, Refusal::BadCertificateHash)
+        && !is_binding(Binding::ServerEndPoint { certificate_hash: &hash })
+}
+
+/// Whether the answer is the exchange that is bound to exactly this hash.
+fn bound_to(hash: &[u8], policy: BindingPolicy) -> bool {
+    match choose_binding(&[PLUS, PLAIN], Transport::TlsWithBinding { certificate_hash: hash }, policy) {
+        Ok(binding) => match binding {
+            Binding::ServerEndPoint { certificate_hash } => certificate_hash.to_vec() == hash.to_vec(),
+            _ => false,
+        },
+        Err(_) => false,
+    }
+}
+
+fn length_taken(length: usize) -> bool {
+    let hash = of_length(length);
+    hash.len() == length
+        && bound_to(&hash, ALLOW)
+        && bound_to(&hash, REQUIRE)
+        && is_binding(Binding::ServerEndPoint { certificate_hash: &hash })
+}
+
+/// RFC 5929, section 4.1, with the lengths of SHA-256, SHA-384 and SHA-512. An empty hash is not the same as none.
+#[test]
+fn hash_lengths_taken() {
+    assert!(length_taken(32));
+    assert!(length_taken(48));
+    assert!(length_taken(64));
+}
+
+/// MD5 has 16 bytes, SHA-1 has 20 and SHA-224 has 28.
+#[test]
+fn hash_lengths_refused() {
+    assert!(length_refused(0));
+    assert!(length_refused(1));
+    assert!(length_refused(16));
+    assert!(length_refused(20));
+    assert!(length_refused(28));
+    assert!(length_refused(31));
+    assert!(length_refused(33));
+    assert!(length_refused(47));
+    assert!(length_refused(49));
+    assert!(length_refused(63));
+    assert!(length_refused(65));
 }
 
 #[test]
