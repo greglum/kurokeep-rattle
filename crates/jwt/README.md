@@ -115,8 +115,8 @@ an object), `crit`, `alg`, `kid`, `typ`, the key, the payload's base64url, the s
 2. no name is there twice, at any depth: `DuplicateMember`;
 3. `kty` is a string that is known here: `UnsupportedKey`, or `SecretKey` for `oct`;
 4. `use`, if it is there, is `sig`: `NotForSignatures`;
-5. `key_ops`, if it is there, is an array of strings and none is there twice: `BadKey`. It has `verify`:
-   `NotForSignatures`;
+5. `key_ops`, if it is there, is an array of strings: `BadKey`. Then, none is there twice: `BadKey`. Then, `verify` is
+   there, and nothing beside it but `sign`: `NotForSignatures`. This holds with and without `use`;
 6. `crv` is known here: `UnsupportedKey`. The members of the type are there and make a key that is accepted: `BadKey`;
 7. `alg` and `kid` are strings if they are there, and `alg` is a name that the type allows: `BadKey`.
 
@@ -144,10 +144,12 @@ only for one that isn't.
 - Padding, line breaks, and unused bits that aren't zero in base64url. So each segment has one spelling.
 - More or fewer than three segments. An encrypted token has five.
 - Keys: private members (`d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`, `k`), `oct`, a `use` other than `sig`, `key_ops` without
-  `verify` (RFC 7517, section 4.3; with both, both have to allow it), an `alg` that the type does not allow, a `kid` that
-  is no string, coordinates that don't have 32 bytes or are off the curve, Ed25519 keys that are no point or have a
-  small order, and RSA keys outside the policy of `crates/rsa`. That policy refuses a leading zero byte in `n` or `e`.
-  RFC 7518 asks for the fewest bytes, so such a key is malformed, and it isn't repaired.
+  `verify` or with anything but `sign` beside it, an `alg` that the type does not allow, a `kid` that is no string,
+  coordinates that don't have 32 bytes or are off the curve, Ed25519 keys that are no point or have a small order, and
+  RSA keys outside the policy of `crates/rsa`. That policy refuses a leading zero byte in `n` or `e`. RFC 7518 asks for
+  the fewest bytes, so such a key is malformed, and it isn't repaired.
+- `key_ops` with an operation that is not `sign` or `verify`, also if it is a name that is unknown here. RFC 7517,
+  section 4.3, says that unrelated operations should not be combined, and that `use` and `key_ops` must be consistent.
 
 In a key set, an entry that can't be used is left out: an unknown `kty` or `crv`, a key for encryption, or a malformed
 one, and also an entry that is no object. This is what RFC 7517, section 5, recommends. A private or symmetric key
@@ -161,7 +163,7 @@ which a type unknown here may have, are not recognized: such an entry is left ou
 ## Checked
 
 - `bazel build //crates/jwt:all` exits 0 with no axioms. `BUILD.bazel` turns no check off.
-- `bazel test //crates/jwt:jwt_test` passes 304 tests. Each names its source:
+- `bazel test //crates/jwt:jwt_test` passes 318 tests. Each names its source:
   - tokens of RFC 7515 (A.1, A.2, A.3, A.5, E), RFC 8037 (A.4) and RFC 7520 (4.1, 4.2, 4.4), with the payloads that
     the RFCs give;
   - computed tokens for RS384, RS512, PS256, PS512, HS384 and HS512, for keys of the wrong type, short secrets, broken
@@ -205,6 +207,7 @@ which a type unknown here may have, are not recognized: such an entry is left ou
 | `parse_jwk` | `kid` may be anything | `jwk-public_key_of-returns-else-text_member-2` |
 | `parse_jwk` | `key_ops` is overlooked | `jwk-unusable-returns` |
 | `parse_jwk` | `key_ops` has to have `sign` and not `verify` | `jwk-key_ops_refused-returns-then-not-contains` |
+| `parse_jwk` | `key_ops` may have `encrypt` beside `verify` | `jwk-only_signatures-loop-i-preserved` |
 | `parse_jwk` | a repeat in `key_ops` is said to be `NotForSignatures` | `jwk-key_ops_refused-returns-then-has_repeat` |
 | `parse_jwk` | no repeat in `key_ops` is seen | `members-has_repeat-returns-then-contains` |
 | `parse_jwk` | `key_ops` may be a string | `members-text_array-returns-in_default` |
