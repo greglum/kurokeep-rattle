@@ -5,19 +5,28 @@ use crate::lexing::{parse_literal, skip_ws};
 use crate::numbers::parse_number;
 use crate::strings::parse_string;
 
-/// Bounds enforced by `parse` to prevent unbounded memory use or stack exhaustion.
+/// Bounds enforced by `parse` and `parse_strict`. The caller chooses them.
 #[derive(Clone, Copy)]
 pub struct Limits {
+    /// The most containers that may be open at once. Parsing, printing, checking and dropping a
+    /// value recur once per level, and no contract covers running out of stack, so a large limit
+    /// lets a small hostile text abort the process. 64 is recommended.
     pub max_depth: usize,
+    /// The most bytes that the text may have.
     pub max_size: usize,
 }
 
-/// Reason a byte slice was rejected by `parse`.
+/// Reason a byte slice was rejected by `parse` or `parse_strict`.
 #[derive(Clone, Copy)]
 pub enum Error {
+    /// A container was nested deeper than `max_depth`. Nothing before it was wrong.
     DepthLimit,
+    /// The text has more than `max_size` bytes. Nothing in it was read.
     SizeLimit,
+    /// The text is not a JSON document under any limits.
     InvalidSyntax,
+    /// Some object has two members with the same key. Only `parse_strict` returns this.
+    DuplicateKey,
 }
 
 /// Decoded JSON value.
@@ -56,7 +65,8 @@ fn parse_scalar(text: &[u8], pos: usize) -> Result<(Value, usize), Error>
             × (specs.parse_scalar (drop pos text.now) ≡ Some (v, drop next text.now))
     }
     ensures err {
-        (e : _) → result ≡ Err e → specs.parse_scalar (drop pos text.now) ≡ None
+        (e : types.values-Error) → result ≡ Err e →
+            (e ≡ types.InvalidSyntax) × (specs.parse_scalar (drop pos text.now) ≡ None)
     }
 {
     match parse_literal(text, pos) {
@@ -81,12 +91,22 @@ fn parse_array(text: &[u8], pos: usize, child_depth: usize) -> Result<(Vec<Value
         (vs : List specs.JsonValue) (next : ℕ) → result ≡ Ok (vs, next) →
             (pos < next)
             × (next ≤ length text.now)
-            × (specs.parse_array_with (specs.parse_value_depth child_depth) (drop pos text.now)
-                ≡ Some (specs.to_jarr vs, drop next text.now))
+            × ((deep : specs.Reader) →
+                specs.parse_array_with (specs.parse_value_over deep child_depth) (drop pos text.now)
+                  ≡ Some (specs.to_jarr vs, drop next text.now))
     }
     ensures err {
-        (e : _) → result ≡ Err e →
-            specs.parse_array_with (specs.parse_value_depth child_depth) (drop pos text.now) ≡ None
+        (e : types.values-Error) (deep : specs.Reader) → result ≡ Err e →
+            (e ≡ types.InvalidSyntax) ⊎ (deep ≡ specs.no_deep) →
+            specs.parse_array_with (specs.parse_value_over deep child_depth) (drop pos text.now) ≡ None
+    }
+    ensures depth {
+        result ≡ Err types.DepthLimit → (tail : List ℕ) →
+            (deep : specs.Reader) × (x : specs.JsonArray)
+            × (specs.parse_array_with (specs.parse_value_over deep child_depth) (drop pos text.now) ≡ Some (x, tail))
+    }
+    ensures reason {
+        (result ≢ Err types.SizeLimit) × (result ≢ Err types.DuplicateKey)
     }
 {
     let len = text.len();
@@ -135,12 +155,22 @@ fn parse_member(text: &[u8], pos: usize, child_depth: usize) -> Result<((Vec<u8>
         (m : List ℕ × specs.JsonValue) (next : ℕ) → result ≡ Ok (m, next) →
             (pos < next)
             × (next ≤ length text.now)
-            × (specs.parse_member_with (specs.parse_value_depth child_depth) (drop pos text.now)
-                ≡ Some (m, drop next text.now))
+            × ((deep : specs.Reader) →
+                specs.parse_member_with (specs.parse_value_over deep child_depth) (drop pos text.now)
+                  ≡ Some (m, drop next text.now))
     }
     ensures err {
-        (e : _) → result ≡ Err e →
-            specs.parse_member_with (specs.parse_value_depth child_depth) (drop pos text.now) ≡ None
+        (e : types.values-Error) (deep : specs.Reader) → result ≡ Err e →
+            (e ≡ types.InvalidSyntax) ⊎ (deep ≡ specs.no_deep) →
+            specs.parse_member_with (specs.parse_value_over deep child_depth) (drop pos text.now) ≡ None
+    }
+    ensures depth {
+        result ≡ Err types.DepthLimit → (tail : List ℕ) →
+            (deep : specs.Reader) × (x : List ℕ × specs.JsonValue)
+            × (specs.parse_member_with (specs.parse_value_over deep child_depth) (drop pos text.now) ≡ Some (x, tail))
+    }
+    ensures reason {
+        (result ≢ Err types.SizeLimit) × (result ≢ Err types.DuplicateKey)
     }
 {
     let len = text.len();
@@ -169,12 +199,22 @@ fn parse_object(text: &[u8], pos: usize, child_depth: usize) -> Result<(Vec<(Vec
         (ms : List (List ℕ × specs.JsonValue)) (next : ℕ) → result ≡ Ok (ms, next) →
             (pos < next)
             × (next ≤ length text.now)
-            × (specs.parse_object_with (specs.parse_value_depth child_depth) (drop pos text.now)
-                ≡ Some (specs.to_jobj ms, drop next text.now))
+            × ((deep : specs.Reader) →
+                specs.parse_object_with (specs.parse_value_over deep child_depth) (drop pos text.now)
+                  ≡ Some (specs.to_jobj ms, drop next text.now))
     }
     ensures err {
-        (e : _) → result ≡ Err e →
-            specs.parse_object_with (specs.parse_value_depth child_depth) (drop pos text.now) ≡ None
+        (e : types.values-Error) (deep : specs.Reader) → result ≡ Err e →
+            (e ≡ types.InvalidSyntax) ⊎ (deep ≡ specs.no_deep) →
+            specs.parse_object_with (specs.parse_value_over deep child_depth) (drop pos text.now) ≡ None
+    }
+    ensures depth {
+        result ≡ Err types.DepthLimit → (tail : List ℕ) →
+            (deep : specs.Reader) × (x : specs.JsonObject)
+            × (specs.parse_object_with (specs.parse_value_over deep child_depth) (drop pos text.now) ≡ Some (x, tail))
+    }
+    ensures reason {
+        (result ≢ Err types.SizeLimit) × (result ≢ Err types.DuplicateKey)
     }
 {
     let len = text.len();
@@ -222,11 +262,22 @@ fn parse_value_depth(text: &[u8], pos: usize, rem_depth: usize) -> Result<(Value
         (v : specs.JsonValue) (next : ℕ) → result ≡ Ok (v, next) →
             (pos < next)
             × (next ≤ length text.now)
-            × (specs.parse_value_depth rem_depth (drop pos text.now) ≡ Some (v, drop next text.now))
+            × ((deep : specs.Reader) →
+                specs.parse_value_over deep rem_depth (drop pos text.now)
+                  ≡ Some (v, drop next text.now))
     }
     ensures err {
-        (e : _) → result ≡ Err e →
-            specs.parse_value_depth rem_depth (drop pos text.now) ≡ None
+        (e : types.values-Error) (deep : specs.Reader) → result ≡ Err e →
+            (e ≡ types.InvalidSyntax) ⊎ (deep ≡ specs.no_deep) →
+            specs.parse_value_over deep rem_depth (drop pos text.now) ≡ None
+    }
+    ensures depth {
+        result ≡ Err types.DepthLimit → (tail : List ℕ) →
+            (deep : specs.Reader) × (x : specs.JsonValue)
+            × (specs.parse_value_over deep rem_depth (drop pos text.now) ≡ Some (x, tail))
+    }
+    ensures reason {
+        (result ≢ Err types.SizeLimit) × (result ≢ Err types.DuplicateKey)
     }
 {
     let len = text.len();
@@ -259,16 +310,31 @@ fn parse_value_depth(text: &[u8], pos: usize, rem_depth: usize) -> Result<(Value
 /// Parse a complete RFC 8259 JSON document within `limits`.
 /// Rejects trailing non-whitespace bytes, invalid UTF-8, lone surrogates,
 /// malformed numbers, inputs larger than `limits.max_size`, and nesting deeper than `limits.max_depth`.
+///
+/// Keeps every member of an object that repeats a key. Where another reader of the same text may
+/// pick a different one, use `parse_strict`.
 #[total]
 pub fn parse(text: &[u8], limits: Limits) -> Result<Value, Error>
     ensures ok {
         (v : specs.JsonValue) → result ≡ Ok v →
             specs.parse_limited limits.max_depth limits.max_size text.now ≡ Some v
     }
+    ensures valid {
+        (v : specs.JsonValue) → result ≡ Ok v → specs.is_valid_value v ≡ true
+    }
     ensures err {
         (e : _) → result ≡ Err e →
             specs.parse_limited limits.max_depth limits.max_size text.now ≡ None
     }
+    ensures size { (result ≡ Err types.SizeLimit) ↔ (limits.max_size < length text.now) }
+    ensures syntax {
+        result ≡ Err types.InvalidSyntax →
+            (specs.parse text.now ≡ None) × ¬ (specs.TooDeep limits.max_depth text.now)
+    }
+    ensures depth {
+        result ≡ Err types.DepthLimit → specs.TooDeep limits.max_depth text.now
+    }
+    ensures duplicate { result ≢ Err types.DuplicateKey }
 {
     if text.len() > limits.max_size {
         return Err(Error::SizeLimit);

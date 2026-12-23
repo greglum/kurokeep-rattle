@@ -10,17 +10,36 @@ contracts.
   Object(Vec<(Vec<u8>, Value)>)`. Numbers hold their validated decimal text as bytes. Strings hold
   decoded valid UTF-8 bytes. Objects preserve member order, including duplicate keys. `Value` has a
   `Model` mapping it directly to the AnTT AST `specs.JsonValue` (`JsonArray`, `JsonObject`).
-- `parse(text, limits) -> Result<Value, Error>` returns `Ok(v)` only if
-  `specs.parse_limited limits.max_depth limits.max_size text.now ≡ Some v`, and `Err(e)` whenever
-  the spec refuses or a limit is hit. Enforces RFC 8259 whitespace (SP, HTAB, LF, CR only), exact
-  number grammar (no leading zeros, no leading `+`, no bare `.`), all string escapes including
-  `\uXXXX` and surrogate pairs, rejects lone surrogates, raw control bytes below `0x20`, invalid
-  UTF-8, BOM, comments, trailing commas, and trailing non-whitespace bytes.
-  Recursion depth is statically proved bounded by `limits.max_depth` via total termination sizes in
-  `proofs/Invariants.antt` (`3 * rem_depth`, `3 * child_depth + 1`, `3 * child_depth + 2`).
-- `print(value, out)` appends exactly `specs.print value.now`, the canonical compact text with no
-  whitespace and minimal string escaping (`\"`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t`, and `\u00XX`
-  lowercase hex for other control bytes below `0x20`; all other valid UTF-8 bytes copied verbatim).
+- `parse(text, limits) -> Result<Value, Error>` returns `Ok(v)` exactly if
+  `specs.parse_limited limits.max_depth limits.max_size text.now ≡ Some v`. It enforces RFC 8259
+  whitespace (SP, HTAB, LF, CR only), exact number grammar (no leading zeros, no leading `+`, no
+  bare `.`) and all string escapes including `\uXXXX` and surrogate pairs. It rejects lone
+  surrogates, raw control bytes below `0x20`, invalid UTF-8, BOM, comments, trailing commas, and
+  trailing non-whitespace bytes. Its contract also promises:
+  - Every returned value is valid, so it can be printed.
+  - `Error::SizeLimit` exactly if the text has more than `max_size` bytes.
+  - `Error::InvalidSyntax` only if the text is no JSON document under any limits.
+  - `Error::DepthLimit` only if the text is refused because of a container nested deeper than
+    `max_depth`: some reading of such containers would make the whole text a value
+    (`specs.TooDeep`). What follows that container isn't read, so the text can still have a syntax
+    error there.
+- `parse_strict(text, limits)` returns `Ok(v)` exactly if `parse` does and no object in `v`, at any
+  depth, repeats a key. It returns `Error::DuplicateKey` exactly if `parse` accepts the text and
+  some object does. Keys are compared after unescaping, so `"a"` and `"\u0061"` are the same key.
+  Use it where another program reads the same text and might pick a different member.
+- `has_duplicate_keys(value)` is that check for any value.
+- `get(object, key)` returns the value of the first member with the key, in document order, and
+  `None` if there is none or the value isn't an object. Many other readers keep the last one. The
+  two agree when no key repeats (`find_last_is_first`).
+- `is_valid(value)` is true exactly if every number text is an RFC 8259 number and every string and
+  key is valid UTF-8, at any depth.
+- `print(value, out)` requires a valid value, and appends exactly `specs.print value.now`, the
+  canonical compact text with no whitespace and minimal string escaping (`\"`, `\\`, `\b`, `\f`,
+  `\n`, `\r`, `\t`, and `\u00XX` lowercase hex for other control bytes below `0x20`; all other valid
+  UTF-8 bytes copied verbatim). A hand-built value needs `is_valid` first: the number text
+  `1,"admin":true` would otherwise print as a number and one more member.
+- `from_u64(n)` and `from_i64(n)` make a number value that is valid by construction. `as_u64` and
+  `as_i64` of its text give `n` back.
 - `as_u64(number_text) -> Option<u64>` returns `Some(n)` iff `number_text` is canonical unsigned
   integer text (`0` or `[1-9][0-9]*`) in `0..=2^64-1`. Rejects signs, leading zeros, fractions, and
   exponents.
@@ -30,14 +49,26 @@ contracts.
 
 All public functions and `Value::drop` are `#[total]`: they cannot panic and they terminate.
 
+## Choosing the limits
+
+The caller chooses both limits. `parse`, `parse_strict`, `is_valid`, `has_duplicate_keys`, `print`
+and dropping a value recur once per nesting level. The parser's recursion depth is proved to be
+bounded by `max_depth`, but nothing is proved about stack space. A large `max_depth` lets a small
+text of open brackets exhaust the stack and abort the process. 64 is recommended, and a test runs 64
+levels through all of these functions. A hand-built value has no depth limit at all.
+
+`has_duplicate_keys`, and so `parse_strict`, compares each key of an object with every later one.
+That is quadratic in the number of members, and only `max_size` bounds it.
+
 ## Specs, proofs, and theorems
 
 - [specs/Rfc8259.antt](specs/Rfc8259.antt) (re-exporting [specs/Lexical.antt](specs/Lexical.antt),
-  [specs/Strings.antt](specs/Strings.antt), and [specs/Values.antt](specs/Values.antt); re-exported
+  [specs/Strings.antt](specs/Strings.antt), [specs/Values.antt](specs/Values.antt),
+  [specs/Depth.antt](specs/Depth.antt), and [specs/Keys.antt](specs/Keys.antt); re-exported
   by [specs/Lib.antt](specs/Lib.antt)):
   `JsonValue`, `JsonArray`, `JsonObject`, whitespace, literal, number, string, array/object/value
   parser specs (`parse_value_depth`, `parse_depth`, `parse_limited`, `parse`), canonical `print`,
-  integer helpers (`parse_u64`, `parse_i64`), and validity predicates.
+  integer helpers (`parse_u64`, `parse_i64`), validity predicates, `TooDeep`, and the key functions.
 - [lemmas/Literals.antt](lemmas/Literals.antt): literal prefix and roundtrip lemmas.
 - [lemmas/Numbers.antt](lemmas/Numbers.antt): number prefix roundtrip under delimiter and
   `parse_print_num`.
@@ -48,12 +79,25 @@ All public functions and `Value::drop` are `#[total]`: they cannot panic and the
     and objects).
   - `parse_duplicate_keys_in_order`: duplicate keys in `jobj` are preserved in exact member order
     across `print` and `parse`.
-- Termination sizes and loop invariants: [proofs/Invariants.antt](proofs/Invariants.antt).
-- Supporting lemmas and manual proofs: [proofs/Helpers.antt](proofs/Helpers.antt),
-  [proofs/Fuel.antt](proofs/Fuel.antt), [proofs/Lists.antt](proofs/Lists.antt),
-  [proofs/PrintingDrop.antt](proofs/PrintingDrop.antt),
-  [proofs/ParseStrings.antt](proofs/ParseStrings.antt),
-  [proofs/ParseValues.antt](proofs/ParseValues.antt), and [proofs/Lib.antt](proofs/Lib.antt).
+- [lemmas/Limits.antt](lemmas/Limits.antt), about the function that is shipped:
+  - `parse_limited_iff`: `parse_limited d s t ≡ Some v` exactly if `parse t ≡ Some v`, `v` nests at
+    most `d` deep, and `t` has at most `s` bytes. So a limited success is an unlimited success.
+  - `parse_limited_agrees`: limits of at least `length t` give the same result as `parse`.
+  - `parse_limited_valid` and `parse_valid`: a returned value is valid.
+  - `parse_limited_print`: `parse_limited d s (print v) ≡ Some v` for a valid `v` that nests at most
+    `d` deep and prints to at most `s` bytes.
+  - `parse_limited_canonical`: if `parse_limited d s t ≡ Some v` and `print v` has at most `s`
+    bytes, then `parse_limited d s (print v) ≡ Some v`.
+  - `parse_print_parse`: if `parse t ≡ Some v`, then `parse (print v) ≡ Some v`.
+  - `parse_canonical`: if `parse t ≡ Some v`, then `parse (print v) ≡ parse t`.
+  - `print_injective`: different valid values print differently.
+- [lemmas/OverDepth.antt](lemmas/OverDepth.antt): what `TooDeep` means. `parse_value_over_no_deep`
+  and `parse_value_over_add` tie it to the parser with a lower and a higher limit, and
+  `accepted_not_too_deep` says that no accepted text is too deep.
+- [lemmas/Keys.antt](lemmas/Keys.antt): `same_bytes_iff` and `find_last_is_first`.
+- [lemmas/Integers.antt](lemmas/Integers.antt): integer texts are valid numbers.
+- The other files in `lemmas/` support these. Termination sizes and loop invariants are in
+  [proofs/Invariants.antt](proofs/Invariants.antt), and the remaining proofs are in `proofs/`.
 
 ## Source layout
 
@@ -63,17 +107,22 @@ All public functions and `Value::drop` are `#[total]`: they cannot panic and the
 - `src/strings.rt`: string parsing (using `utf8::decode_one` and `utf8::encode_scalar`) and minimal
   canonical escaping.
 - `src/values.rt`: `Limits`, `Error`, `Value`, `Model` impl, depth-bounded parser, and `parse`.
+- `src/validity.rt`: `is_valid`.
 - `src/printing.rt`: canonical compact `print`.
+- `src/keys.rt`: `has_duplicate_keys`, `parse_strict`, and `get`.
+- `src/integers.rt`: `from_u64` and `from_i64`.
 - `src/tests.rt`: tests from `vectors/json/rfc8259.json` and 49 representative `y_`/`n_` cases from
   `vectors/json/jsontestsuite.json`.
+- `src/tests_values.rt`: validity, duplicate keys, lookup, error reasons, and integers.
 
 ## Checked
 
 - `bazel build //crates/json:all` exits 0 with no axioms.
-- `bazel test //crates/json:json_test` passes (7 passed, 0 failed): all 28 cases from
-  `vectors/json/rfc8259.json`, 49 cases from `vectors/json/jsontestsuite.json`, depth/size limit
-  checks, lone surrogates, canonical escaping, duplicate-key order, and `as_u64`/`as_i64` boundary
-  checks.
+- `bazel test //crates/json:json_test` passes (13 passed, 0 failed): all 28 cases from
+  `vectors/json/rfc8259.json`, 49 cases from `vectors/json/jsontestsuite.json`, depth and size limit
+  checks, lone surrogates, canonical escaping, duplicate-key order, `as_u64`/`as_i64` boundary
+  checks, hand-built values, duplicate keys at any depth, error reasons, `get`, integers, and 64
+  nested levels.
 - Break checks (each failed the build and was restored afterward):
   - `parse`: weakening `end == text.len()` to `end <= text.len()` fails on `values-parse`
     (`returns-clause-ok`).
@@ -82,11 +131,35 @@ All public functions and `Value::drop` are `#[total]`: they cannot panic and the
     (`returns`).
   - `as_i64`: dropping the negative sign (`Some(mag as i64)`) fails on `numbers-as_i64`
     (`returns`).
+  - `is_number_text`: accepting a number followed by more bytes fails on `validity-is_number_text`
+    (`returns`).
+  - `is_valid`: accepting every array fails on `validity-is_valid` (`returns-in-Array`).
+  - `print`: a new function that prints an unchecked number text fails on its call to `print`
+    (`print-requires`).
+  - `has_duplicate_keys`: not looking inside arrays fails on `keys-has_duplicate_keys`
+    (`returns-in-Array`).
+  - `parse_strict`: skipping the duplicate check fails on `keys-parse_strict` (`returns-clause-ok`,
+    `returns-clause-duplicate`). Reporting a duplicate as `InvalidSyntax` fails there too
+    (`clause-duplicate`, `clause-syntax`).
+  - `get`: returning another member fails on `keys-find_first` (`returns-then-same_bytes`).
+  - `from_u64`: writing `n / 2` fails on `integers-from_u64` (`returns-clause-text`). A wrong digit
+    fails on `integers-push_digits` (`returns-then-n-lt10`).
+  - `from_i64`: an off-by-one magnitude fails on `integers-from_i64` (`returns-clause-text`).
+  - `parse`, size limit: `>=` for `>` fails on `values-parse` (`clause-err`, `clause-size`), and
+    returning `InvalidSyntax` for a long text fails on `clause-size` and `clause-syntax`.
+  - `parse`, depth limit: returning `InvalidSyntax` at the limit fails on `values-parse_value_depth`
+    (`returns-then-rem_depth-eq0-clause-err`). Returning `DepthLimit` for trailing bytes fails on
+    `values-parse` (`returns-clause-depth`).
 
 ## Not proved
 
-Nothing is left unproved in the crate contracts or `lemmas/`. As noted in `docs/DECISIONS.md`,
-proofs do not cover heap/stack exhaustion at runtime or timing side channels. Note that `parse_print`
-is proved at the specification level for `parse` (depth `length (print v)`), and a separate
-monotonicity theorem relating `parse_limited` with arbitrary `max_depth > length bs` to `parse` is
-not included.
+Every contract in `src/` and every theorem in `lemmas/` is proved. These things are not stated as
+contracts or theorems:
+
+- Stack and heap use. No contract says that a given `max_depth` is safe. 64 is tested, not proved.
+- Running time and timing side channels. Every function here returns early depending on the data.
+- How long `print v` is, compared with the text that `v` came from. So `parse_limited_canonical`
+  takes the size of the printed text as a condition.
+- After `Error::DepthLimit`, whether the text would be accepted with a higher limit.
+- That a printed text is the shortest one, or that number texts are canonical: `1.0` and `1` are
+  different values here.

@@ -1,0 +1,240 @@
+-- What each parser of the specification leaves over is never longer than what it was given.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    drop-drop, elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append,
+    length-drop, length-take, lengths, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.utf8.specs.Lemmas.Roundtrip use decode_prefix_sound
+from Rattle.utf8.specs.Rfc3629 use decode_prefix, encode_scalar
+from Rattle.json.specs.Rfc8259 use
+    JsonValue, jbool, jnull, jnum, jstr, lit_false, lit_null, lit_true, match_prefix, parse_escape,
+    parse_hex4, parse_literal, parse_number, parse_scalar, parse_string, parse_string_body_fuel,
+    prepend_bytes, scan_number_len, skip_ws
+
+pub skip_ws_len_le : (bs : List ℕ) → length (skip_ws bs) ≤ length bs
+skip_ws_len_le [] = omega
+skip_ws_len_le (b ∷ bs) =
+  let ih = skip_ws_len_le bs in
+  grind only (lengths, ih)
+
+-- `match_prefix` strictly decreases length for non-empty patterns.
+pub match_prefix_len_lt : (pat bs rest : List ℕ)
+    → 0 < length pat
+    → match_prefix pat bs ≡ Some rest
+    → length rest < length bs
+match_prefix_len_lt [] _ _ hp _ = absurd (grind only (lengths, hp))
+match_prefix_len_lt (_ ∷ _) [] _ _ e = absurd (cc only e)
+match_prefix_len_lt (p ∷ ps) (b ∷ bs) rest _ e =
+  let hle = match_prefix_len_le ps bs rest (grind only e) in
+  grind only (lengths, hle)
+  where
+    match_prefix_len_le : (ps' bs' rest' : List ℕ) → match_prefix ps' bs' ≡ Some rest' → length rest' ≤ length bs'
+    match_prefix_len_le [] bs' rest' eq =
+      let r : bs' ≡ rest' = cc only eq in
+      omega only (ap length r)
+    match_prefix_len_le (_ ∷ _) [] _ eq = absurd (cc only eq)
+    match_prefix_len_le (q ∷ qs) (c ∷ cs) rest' eq =
+      let ih = match_prefix_len_le qs cs rest' (grind only eq) in
+      grind only (lengths, ih)
+
+pub parse_literal_len_lt : (bs : List ℕ) (v : JsonValue) (rest : List ℕ)
+    → parse_literal bs ≡ Some (v, rest)
+    → length rest < length bs
+parse_literal_len_lt bs v rest e = go1 (match_prefix lit_null bs) refl e
+  where
+    go3 : (r : Option (List ℕ)) → match_prefix lit_false bs ≡ r
+        → ◌≡◌ {A = Option (JsonValue × List ℕ)} (elim r [ Some rest' ↦ Some (jbool false, rest') | None ↦ None ]) (Some (v, rest))
+        → length rest < length bs
+    go3 None _ he = absurd (cc only he)
+    go3 (Some r) ep he =
+      let hp : (jbool false, r) ≡ (v, rest) = cc only he in
+      let eq : r ≡ rest = ap (λ (p : JsonValue × List ℕ). p.1) hp in
+      rw (sym eq) (match_prefix_len_lt lit_false bs r (grind only lengths) ep)
+    go2 : (r : Option (List ℕ)) → match_prefix lit_true bs ≡ r
+        → ◌≡◌ {A = Option (JsonValue × List ℕ)} (elim r [ Some rest' ↦ Some (jbool true, rest') | None ↦ elim (match_prefix lit_false bs) [ Some rest' ↦ Some (jbool false, rest') | None ↦ None ] ]) (Some (v, rest))
+        → length rest < length bs
+    go2 (Some r) ep he =
+      let hp : (jbool true, r) ≡ (v, rest) = cc only he in
+      let eq : r ≡ rest = ap (λ (p : JsonValue × List ℕ). p.1) hp in
+      rw (sym eq) (match_prefix_len_lt lit_true bs r (grind only lengths) ep)
+    go2 None _ he = go3 (match_prefix lit_false bs) refl he
+    go1 : (r : Option (List ℕ)) → match_prefix lit_null bs ≡ r
+        → ◌≡◌ {A = Option (JsonValue × List ℕ)} (elim r [ Some rest' ↦ Some (jnull, rest') | None ↦ elim (match_prefix lit_true bs) [ Some rest' ↦ Some (jbool true, rest') | None ↦ elim (match_prefix lit_false bs) [ Some rest' ↦ Some (jbool false, rest') | None ↦ None ] ] ]) (Some (v, rest))
+        → length rest < length bs
+    go1 (Some r) ep he =
+      let hp : (jnull, r) ≡ (v, rest) = cc only he in
+      let eq : r ≡ rest = ap (λ (p : JsonValue × List ℕ). p.1) hp in
+      rw (sym eq) (match_prefix_len_lt lit_null bs r (grind only lengths) ep)
+    go1 None _ he = go2 (match_prefix lit_true bs) refl he
+
+pub scan_number_len_pos : (bs : List ℕ) (n : ℕ) → scan_number_len bs ≡ Some n → 1 ≤ n
+scan_number_len_pos bs n e = grind only e
+
+pub parse_number_len_lt : (bs num rest : List ℕ)
+    → parse_number bs ≡ Some (num, rest)
+    → length rest < length bs
+parse_number_len_lt bs num rest e = go (scan_number_len bs) refl e
+  where
+    go : (r : Option ℕ) → scan_number_len bs ≡ r
+        → ◌≡◌ {A = Option (List ℕ × List ℕ)} (elim r [ None ↦ None | Some n ↦ Some (take n bs, drop n bs) ]) (Some (num, rest))
+        → length rest < length bs
+    go None _ he = absurd (cc only he)
+    go (Some n) ep he =
+      let hp = scan_number_len_pos bs n ep in
+      let hpair : (take n bs, drop n bs) ≡ (num, rest) = cc only he in
+      let eq : drop n bs ≡ rest = ap (λ (p : List ℕ × List ℕ). p.1) hpair in
+      rw (sym eq) (grind (lengths, hp))
+
+pub parse_hex4_len_lt : (bs : List ℕ) (u : ℕ) (rest : List ℕ)
+    → parse_hex4 bs ≡ Some (u, rest)
+    → length rest < length bs
+parse_hex4_len_lt (h0 ∷ h1 ∷ h2 ∷ h3 ∷ rs) u rest e = grind only (lengths, e)
+parse_hex4_len_lt _ _ _ e = absurd (cc only e)
+
+pub parse_escape_len_lt : (bs out rest : List ℕ)
+    → parse_escape bs ≡ Some (out, rest)
+    → length rest < length bs
+parse_escape_len_lt [] _ _ e = absurd (cc only e)
+parse_escape_len_lt (b ∷ rs) out rest e =
+  let cases : (eqb b 0x75 ≡ true) ⊎ (eqb b 0x75 ≡ false) = grind in
+  elim cases [
+    inl hu ↦ go_u (parse_hex4 rs) refl (grind only (hu, e))
+  | inr hnu ↦ grind only (lengths, hnu, e)
+  ]
+  where
+    go_u : (r : Option (ℕ × List ℕ)) → parse_hex4 rs ≡ r
+        → ◌≡◌ {A = Option (List ℕ × List ℕ)} (elim r [
+            None ↦ None
+          | Some pair ↦
+              cond (leb 0xD800 pair.0 && leb pair.0 0xDBFF)
+                (elim pair.1 [
+                  b1 ∷ b2 ∷ rest2 ↦
+                    cond (eqb b1 0x5C && eqb b2 0x75)
+                      (elim (parse_hex4 rest2) [
+                        None ↦ None
+                      | Some pair2 ↦
+                          cond (leb 0xDC00 pair2.0 && leb pair2.0 0xDFFF)
+                            (Some (encode_scalar (0x10000 + (pair.0 - 0xD800) * 0x400 + (pair2.0 - 0xDC00)), pair2.1))
+                            None
+                      ])
+                      None
+                | _ ↦ None
+                ])
+                (cond (leb 0xDC00 pair.0 && leb pair.0 0xDFFF) None
+                  (Some (encode_scalar pair.0, pair.1)))
+          ]) (Some (out, rest))
+        → length rest < length (b ∷ rs)
+    go_u None _ he = absurd (cc only he)
+    go_u (Some (u, after)) ep he =
+      let h1 = parse_hex4_len_lt rs u after ep in
+      grind only (lengths, h1, he)
+
+pub parse_string_body_fuel_len_lt : (fuel : ℕ) (bs out rest : List ℕ)
+    → parse_string_body_fuel fuel bs ≡ Some (out, rest)
+    → length rest < length bs
+parse_string_body_fuel_len_lt zero _ _ _ e = absurd (cc only e)
+parse_string_body_fuel_len_lt (suc _) [] _ _ e = absurd (cc only e)
+parse_string_body_fuel_len_lt (suc fuel) (b ∷ rs) out rest e =
+  let rec : (t o r : List ℕ) → parse_string_body_fuel fuel t ≡ Some (o, r) → length r < length t =
+    λ t o r h. parse_string_body_fuel_len_lt fuel t o r h in
+  let hctrl : (ltb b 0x20 ≡ true) ⊎ (ltb b 0x20 ≡ false) = grind in
+  elim hctrl [
+    inl hc ↦ absurd (grind only (hc, e))
+  | inr hnc ↦
+      let hq : (eqb b 0x22 ≡ true) ⊎ (eqb b 0x22 ≡ false) = grind in
+      elim hq [
+        inl q ↦
+          let heq : ◌≡◌ {A = Option (List ℕ × List ℕ)} (Some ([], rs)) (Some (out, rest)) = grind only (hnc, q, e) in
+          let hp : ([], rs) ≡ (out, rest) = cc only heq in
+          let eq : rs ≡ rest = ap (λ (p : List ℕ × List ℕ). p.1) hp in
+          rw (sym eq) (grind only lengths)
+      | inr nq ↦
+          let hesc : (eqb b 0x5C ≡ true) ⊎ (eqb b 0x5C ≡ false) = grind in
+          elim hesc [
+            inl es ↦ go_esc (parse_escape rs) refl (grind only (hnc, nq, es, e)) rec
+          | inr nes ↦
+              let hasc : (ltb b 0x80 ≡ true) ⊎ (ltb b 0x80 ≡ false) = grind in
+              elim hasc [
+                inl ac ↦ go_sub [ b ] rs (omega only lengths) (parse_string_body_fuel fuel rs) refl (grind only (hnc, nq, nes, ac, e)) rec
+              | inr nac ↦ go_utf8 (decode_prefix (b ∷ rs)) refl (grind only (hnc, nq, nes, nac, e)) rec
+              ]
+          ]
+      ]
+  ]
+  where
+    go_sub : (pre tail : List ℕ) → length tail ≤ length rs
+        → (r : Option (List ℕ × List ℕ)) → parse_string_body_fuel fuel tail ≡ r
+        → prepend_bytes pre r ≡ Some (out, rest)
+        → ((t o r' : List ℕ) → parse_string_body_fuel fuel t ≡ Some (o, r') → length r' < length t)
+        → length rest < length (b ∷ rs)
+    go_sub _ _ _ None _ hs _ = absurd (cc only hs)
+    go_sub pre tail hle (Some (o2, r2)) ep hs rec =
+      let hp : (pre ++ o2, r2) ≡ (out, rest) = cc only hs in
+      let eq : r2 ≡ rest = ap (λ (p : List ℕ × List ℕ). p.1) hp in
+      let hlt = rec tail o2 r2 ep in
+      rw (sym eq) (grind only (lengths, hlt, hle))
+    go_esc : (r : Option (List ℕ × List ℕ)) → parse_escape rs ≡ r
+        → ◌≡◌ {A = Option (List ℕ × List ℕ)} (elim r [ None ↦ None | Some pair ↦ prepend_bytes pair.0 (parse_string_body_fuel fuel pair.1) ]) (Some (out, rest))
+        → ((t o r' : List ℕ) → parse_string_body_fuel fuel t ≡ Some (o, r') → length r' < length t)
+        → length rest < length (b ∷ rs)
+    go_esc None _ he _ = absurd (cc only he)
+    go_esc (Some (o1, r1)) ep he rec =
+      let hl = parse_escape_len_lt rs o1 r1 ep in
+      go_sub o1 r1 (omega only hl) (parse_string_body_fuel fuel r1) refl he rec
+    go_utf8 : (r : Option (ℕ × ℕ)) → decode_prefix (b ∷ rs) ≡ r
+        → ◌≡◌ {A = Option (List ℕ × List ℕ)} (elim r [ None ↦ None | Some pair ↦ prepend_bytes (take pair.1 (b ∷ rs)) (parse_string_body_fuel fuel (drop pair.1 (b ∷ rs))) ]) (Some (out, rest))
+        → ((t o r' : List ℕ) → parse_string_body_fuel fuel t ≡ Some (o, r') → length r' < length t)
+        → length rest < length (b ∷ rs)
+    go_utf8 None _ he _ = absurd (cc only he)
+    go_utf8 (Some (c, n)) ep he rec =
+      let snd = decode_prefix_sound (b ∷ rs) c n ep in
+      go_sub (take n (b ∷ rs)) (drop n (b ∷ rs)) (grind only (lengths, snd.1)) (parse_string_body_fuel fuel (drop n (b ∷ rs))) refl he rec
+
+pub parse_string_len_lt : (bs out rest : List ℕ)
+    → parse_string bs ≡ Some (out, rest)
+    → length rest < length bs
+parse_string_len_lt [] _ _ e = absurd (cc only e)
+parse_string_len_lt (b ∷ rs) out rest e =
+  let hq : (eqb b 0x22 ≡ true) ⊎ (eqb b 0x22 ≡ false) = grind in
+  elim hq [
+    inl q ↦
+      let hlt = parse_string_body_fuel_len_lt (length rs) rs out rest (grind only (q, e)) in
+      grind only (lengths, hlt)
+  | inr nq ↦ absurd (grind only (nq, e))
+  ]
+
+pub parse_scalar_len_lt : (bs : List ℕ) (v : JsonValue) (rest : List ℕ)
+    → parse_scalar bs ≡ Some (v, rest)
+    → length rest < length bs
+parse_scalar_len_lt bs v rest e = go1 (parse_literal bs) refl e
+  where
+    go3 : (r : Option (List ℕ × List ℕ)) → parse_number bs ≡ r
+        → ◌≡◌ {A = Option (JsonValue × List ℕ)} (elim r [ Some np ↦ Some (jnum np.0, np.1) | None ↦ None ]) (Some (v, rest))
+        → length rest < length bs
+    go3 None _ he = absurd (cc only he)
+    go3 (Some (num, r2)) ep he =
+      let hp : (jnum num, r2) ≡ (v, rest) = cc only he in
+      let eq : r2 ≡ rest = ap (λ (p : JsonValue × List ℕ). p.1) hp in
+      rw (sym eq) (parse_number_len_lt bs num r2 ep)
+    go2 : (r : Option (List ℕ × List ℕ)) → parse_string bs ≡ r
+        → ◌≡◌ {A = Option (JsonValue × List ℕ)} (elim r [ Some sp ↦ Some (jstr sp.0, sp.1) | None ↦ elim (parse_number bs) [ Some np ↦ Some (jnum np.0, np.1) | None ↦ None ] ]) (Some (v, rest))
+        → length rest < length bs
+    go2 (Some (s, r2)) ep he =
+      let hp : (jstr s, r2) ≡ (v, rest) = cc only he in
+      let eq : r2 ≡ rest = ap (λ (p : JsonValue × List ℕ). p.1) hp in
+      rw (sym eq) (parse_string_len_lt bs s r2 ep)
+    go2 None _ he = go3 (parse_number bs) refl he
+    go1 : (r : Option (JsonValue × List ℕ)) → parse_literal bs ≡ r
+        → ◌≡◌ {A = Option (JsonValue × List ℕ)} (elim r [ Some pair ↦ Some pair | None ↦ elim (parse_string bs) [ Some sp ↦ Some (jstr sp.0, sp.1) | None ↦ elim (parse_number bs) [ Some np ↦ Some (jnum np.0, np.1) | None ↦ None ] ] ]) (Some (v, rest))
+        → length rest < length bs
+    go1 (Some (lv, r2)) ep he =
+      let hp : (lv, r2) ≡ (v, rest) = cc only he in
+      let eq : r2 ≡ rest = ap (λ (p : JsonValue × List ℕ). p.1) hp in
+      rw (sym eq) (parse_literal_len_lt bs lv r2 ep)
+    go1 None _ he = go2 (parse_string bs) refl he

@@ -1,0 +1,149 @@
+//! Object members by key, and documents without duplicate keys (RFC 8259 Section 4).
+
+use crate::values::{Error, Limits, Value, parse};
+
+#[total]
+fn same_bytes(left: &[u8], right: &[u8]) -> bool
+    ensures { result ≡ specs.same_bytes left.now right.now }
+{
+    let len = left.len();
+    if len != right.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < len {
+        if left[i] != right[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+/// True when a member at `from` or later has the key.
+#[total]
+fn has_key(members: &[(Vec<u8>, Value)], from: usize, key: &[u8]) -> bool
+    requires { from ≤ length members.now }
+    ensures { result ≡ specs.has_key key.now (specs.to_jobj (drop from members.now)) }
+{
+    let mut i = from;
+    while i < members.len() {
+        if same_bytes(&members[i].0, key) {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+#[total]
+fn items_have_duplicate_keys(items: &[Value]) -> bool
+    ensures { result ≡ specs.array_has_duplicate_keys (specs.to_jarr items.now) }
+{
+    let mut i: usize = 0;
+    while i < items.len() {
+        if has_duplicate_keys(&items[i]) {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+// shortcut: compares each key with every later one, so an object with n members costs n * n / 2
+// comparisons. `max_size` is the only bound on n. Sort the keys if large objects have to be fast.
+#[total]
+fn members_have_duplicate_keys(members: &[(Vec<u8>, Value)]) -> bool
+    ensures { result ≡ specs.object_has_duplicate_keys (specs.to_jobj members.now) }
+{
+    let mut i: usize = 0;
+    while i < members.len() {
+        if has_key(members, i + 1, &members[i].0) {
+            return true;
+        }
+        if has_duplicate_keys(&members[i].1) {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+/// True when some object in `value`, at any depth, has two members with the same key.
+/// Keys are compared after unescaping, so `"a"` and `"\u0061"` are the same key.
+#[total]
+pub fn has_duplicate_keys(value: &Value) -> bool
+    ensures { result ≡ specs.has_duplicate_keys value.now }
+{
+    match value {
+        Value::Array(items) => return items_have_duplicate_keys(items),
+        Value::Object(members) => return members_have_duplicate_keys(members),
+        _ => return false,
+    }
+}
+
+/// Like `parse`, but refuses a document in which some object repeats a key, at any depth.
+/// Use it where a later reader of the same text might pick a different member than this one does.
+#[total]
+pub fn parse_strict(text: &[u8], limits: Limits) -> Result<Value, Error>
+    ensures ok {
+        (v : specs.JsonValue) → (result ≡ Ok v)
+            ↔ ((specs.parse_limited limits.max_depth limits.max_size text.now ≡ Some v)
+                × (specs.has_duplicate_keys v ≡ false))
+    }
+    ensures valid {
+        (v : specs.JsonValue) → result ≡ Ok v → specs.is_valid_value v ≡ true
+    }
+    ensures duplicate {
+        (result ≡ Err types.DuplicateKey)
+            ↔ ((v : specs.JsonValue)
+                × (specs.parse_limited limits.max_depth limits.max_size text.now ≡ Some v)
+                × (specs.has_duplicate_keys v ≡ true))
+    }
+    ensures size { (result ≡ Err types.SizeLimit) ↔ (limits.max_size < length text.now) }
+    ensures syntax {
+        result ≡ Err types.InvalidSyntax →
+            (specs.parse text.now ≡ None) × ¬ (specs.TooDeep limits.max_depth text.now)
+    }
+    ensures depth {
+        result ≡ Err types.DepthLimit → specs.TooDeep limits.max_depth text.now
+    }
+{
+    let value = match parse(text, limits) {
+        Ok(value) => value,
+        Err(e) => return Err(e),
+    };
+    if has_duplicate_keys(&value) {
+        return Err(Error::DuplicateKey);
+    }
+    Ok(value)
+}
+
+#[total]
+fn find_first<'a>(members: &'a [(Vec<u8>, Value)], key: &[u8]) -> Option<&'a Value>
+    ensures { specs.value_of result ≡ specs.find_first key.now (specs.to_jobj members.now) }
+{
+    let mut i: usize = 0;
+    while i < members.len() {
+        if same_bytes(&members[i].0, key) {
+            return Some(&members[i].1);
+        }
+        i = i + 1;
+    }
+    None
+}
+
+/// The value of the first member of `object` with the key, in document order. `None` if there is
+/// none, or if `object` is not an object. The key is given unescaped.
+///
+/// If the key is repeated, later members are ignored here, and other readers may not do the same.
+/// After `parse_strict` there is at most one.
+#[total]
+pub fn get<'a>(object: &'a Value, key: &[u8]) -> Option<&'a Value>
+    ensures { specs.value_of result ≡ specs.get object.now key.now }
+{
+    match object {
+        Value::Object(members) => return find_first(members, key),
+        _ => return None,
+    }
+}

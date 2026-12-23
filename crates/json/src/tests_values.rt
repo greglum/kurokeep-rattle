@@ -1,0 +1,175 @@
+//! Tests for validity, duplicate keys, lookup, error reasons and numbers from integers. Each cites
+//! a vector id, a section of RFC 8259, or "handwritten".
+
+use super::*;
+
+fn limits() -> Limits {
+    Limits { max_depth: 64, max_size: 4096 }
+}
+
+fn number(text: &[u8]) -> Value {
+    Value::Number(text.to_vec())
+}
+
+fn string(bytes: &[u8]) -> Value {
+    Value::String(bytes.to_vec())
+}
+
+/// 0: lenient and strict accept. 1: only strict refuses, for a duplicate key. 2: anything else.
+fn verdict(text: &[u8]) -> u8 {
+    let repeated = match parse(text, limits()) {
+        Ok(value) => has_duplicate_keys(&value),
+        Err(_) => return 2,
+    };
+    match parse_strict(text, limits()) {
+        Ok(_) => if repeated { 2 } else { 0 },
+        Err(Error::DuplicateKey) => if repeated { 1 } else { 2 },
+        Err(_) => 2,
+    }
+}
+
+/// 1 to 4 for each error, 0 for a value.
+fn reason(text: &[u8], max_depth: usize, max_size: usize) -> u8 {
+    match parse(text, Limits { max_depth: max_depth, max_size: max_size }) {
+        Ok(_) => 0,
+        Err(Error::DepthLimit) => 1,
+        Err(Error::SizeLimit) => 2,
+        Err(Error::InvalidSyntax) => 3,
+        Err(Error::DuplicateKey) => 4,
+    }
+}
+
+fn number_at(text: &[u8], key: &[u8]) -> Option<u64> {
+    let value = match parse(text, limits()) {
+        Ok(value) => value,
+        Err(_) => return None,
+    };
+    match get(&value, key) {
+        Some(Value::Number(digits)) => as_u64(digits),
+        _ => None,
+    }
+}
+
+#[test]
+fn hand_built_values_are_checked() {
+    // Handwritten: printed, this number would add a member to the object around it.
+    assert!(!is_valid(&number(b"1,\"admin\":true")));
+    assert!(!is_valid(&number(b"")));
+    assert!(!is_valid(&number(b" 1")));
+    assert!(!is_valid(&number(b"1 ")));
+    // RFC 8259 Section 6.
+    assert!(!is_valid(&number(b"01")));
+    assert!(!is_valid(&number(b"NaN")));
+    assert!(is_valid(&number(b"-0.5e-2")));
+    // rfc8259-sec8.1-reject-invalid-utf8
+    assert!(!is_valid(&string(&[0xFF])));
+    assert!(is_valid(&string(b"\"quoted\"")));
+    // Handwritten: a bad number inside containers.
+    let mut items = Vec::new();
+    items.push(Value::Null);
+    items.push(number(b"1]"));
+    let mut members = Vec::new();
+    members.push((b"list".to_vec(), Value::Array(items)));
+    assert!(!is_valid(&Value::Object(members)));
+    // Handwritten: a bad key.
+    let mut bad_key = Vec::new();
+    bad_key.push((vec![0xC3], Value::Null));
+    assert!(!is_valid(&Value::Object(bad_key)));
+}
+
+#[test]
+fn strict_refuses_duplicate_keys() {
+    // y_object_duplicated_key
+    assert!(verdict(b"{\"a\":\"b\",\"a\":\"c\"}") == 1);
+    // y_object_duplicated_key_and_value
+    assert!(verdict(b"{\"a\":\"b\",\"a\":\"b\"}") == 1);
+    // RFC 8259 Section 8.3: names are compared after unescaping.
+    assert!(verdict(b"{\"a\":1,\"\\u0061\":2}") == 1);
+    // Handwritten: inside an array, inside a member, and after other members.
+    assert!(verdict(b"[0,{\"k\":1,\"k\":2}]") == 1);
+    assert!(verdict(b"{\"x\":{\"y\":[{\"k\":1,\"j\":0,\"k\":2}]}}") == 1);
+    assert!(verdict(b"{\"a\":1,\"b\":2,\"c\":3,\"b\":4}") == 1);
+    assert!(verdict(b"{\"\":1,\"\":2}") == 1);
+    // Handwritten: the same key in different objects, and keys that only look alike.
+    assert!(verdict(b"{\"a\":{\"a\":{\"a\":1}}}") == 0);
+    assert!(verdict(b"[{\"a\":1},{\"a\":2}]") == 0);
+    assert!(verdict(b"{\"a\":1,\"A\":2,\"aa\":3,\"\":4}") == 0);
+    assert!(verdict(b"[1,1]") == 0);
+    // Handwritten: strict refuses what `parse` refuses, for the same reason.
+    match parse_strict(b"{\"a\":1,\"a\":2", limits()) {
+        Err(Error::InvalidSyntax) => {}
+        _ => assert!(false),
+    }
+}
+
+#[test]
+fn errors_name_their_cause() {
+    // Handwritten: the size limit is checked first, and only for longer texts.
+    assert!(reason(b"nul", 0, 2) == 2);
+    assert!(reason(b"null", 0, 4) == 0);
+    assert!(reason(b"nul", 0, 3) == 3);
+    // Handwritten: at the depth limit and one level past it.
+    assert!(reason(b"[{\"a\":[]}]", 3, 4096) == 0);
+    assert!(reason(b"[{\"a\":[]}]", 2, 4096) == 1);
+    assert!(reason(b"{}", 0, 4096) == 1);
+    // Handwritten: an error before the deep container, and one that the parser never reaches.
+    assert!(reason(b"[1,,[[]]]", 1, 4096) == 3);
+    assert!(reason(b"[1,[}", 1, 4096) == 1);
+    // rfc8259-sec2-reject-trailing-tokens
+    assert!(reason(b"true false", 64, 4096) == 3);
+}
+
+#[test]
+fn get_returns_the_first_member() {
+    // RFC 8259 Section 4: which member of a repeated name counts is up to the reader.
+    assert!(number_at(b"{\"k\":1,\"k\":2}", b"k") == Some(1));
+    assert!(number_at(b"{\"\\u006b\":1,\"k\":2}", b"k") == Some(1));
+    // Handwritten.
+    assert!(number_at(b"{\"a\":1,\"b\":2}", b"b") == Some(2));
+    assert!(number_at(b"{\"a\":{\"b\":1}}", b"b") == None);
+    assert!(number_at(b"{}", b"a") == None);
+    assert!(number_at(b"[1]", b"a") == None);
+}
+
+fn prints_as(value: &Value, text: &[u8]) -> bool {
+    let mut out = Vec::new();
+    if !is_valid(value) {
+        return false;
+    }
+    print(value, &mut out);
+    out == text.to_vec()
+}
+
+#[test]
+fn numbers_from_integers() {
+    // Handwritten: the ends of both ranges, zero, and the first lengths.
+    assert!(prints_as(&from_u64(0), b"0"));
+    assert!(prints_as(&from_u64(9), b"9"));
+    assert!(prints_as(&from_u64(10), b"10"));
+    assert!(prints_as(&from_u64(18446744073709551615), b"18446744073709551615"));
+    assert!(prints_as(&from_i64(0), b"0"));
+    assert!(prints_as(&from_i64(-1), b"-1"));
+    assert!(prints_as(&from_i64(9223372036854775807), b"9223372036854775807"));
+    assert!(prints_as(&from_i64(-9223372036854775807 - 1), b"-9223372036854775808"));
+}
+
+#[test]
+fn recommended_depth_runs() {
+    // Handwritten: 64 levels go through parse, the checks, print and drop.
+    let mut text = Vec::new();
+    let mut i: usize = 0;
+    while i < 64 {
+        text.push(0x5B);
+        i = i + 1;
+    }
+    while i > 0 {
+        text.push(0x5D);
+        i = i - 1;
+    }
+    assert!(verdict(&text) == 0);
+    match parse(&text, limits()) {
+        Ok(value) => assert!(prints_as(&value, &text)),
+        Err(_) => assert!(false),
+    }
+    assert!(reason(&text, 63, 4096) == 1);
+}
