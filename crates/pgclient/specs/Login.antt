@@ -8,15 +8,16 @@ from RattleGenerated.Prelude use
 from Rattle.hex.specs use encode
 from Rattle.pgclient.specs.Views use parts
 from Rattle.pgclient.types use
-    BadNonce, Challenged, Greeted, Login, LoginFault, LoginStep, NotVerified, NotWritten, Open, OutOfPlace, Proceed,
-    ScramFailed, Server, Stop, TurnedAway, Unknown, Verified, WrongMethod
+    BadNonce, Challenged, Greeted, Login, LoginFault, LoginStep, NotIdle, NotVerified, NotWritten, Open,
+    OutOfPlace, Proceed, ScramFailed, Server, Stop, TurnedAway, Unknown, Verified, WrongMethod
 from Rattle.pgwire.specs.Decoding use part
 from Rattle.pgwire.specs.Frontend use sasl_initial_response, sasl_response
 from Rattle.pgwire.specs.Startup use kind_of, startup_step
 from Rattle.pgwire.types use
-    Asked, AuthenticationSasl, AuthenticationSaslContinue, AuthenticationSaslFinal, CheckServer, EncodeError, Message,
-    MethodRefused, ReadOn, RequireSasl, SendMd5Password, SendPassword, SendSaslInitialResponse, SendSaslResponse,
-    ServerRefused, StartupAction, StartupBroken, StartupDone, StartupState
+    Asked, AuthenticationSasl, AuthenticationSaslContinue, AuthenticationSaslFinal, CheckServer, EncodeError,
+    Idle, Message, MethodRefused, ReadOn, ReadyForQuery, RequireSasl, SendMd5Password, SendPassword,
+    SendSaslInitialResponse, SendSaslResponse, ServerRefused, StartupAction, StartupBroken, StartupDone,
+    StartupState, Status
 from Rattle.scram.specs.Exchange use choose_mechanism, finish, respond, start
 from Rattle.scram.specs.Syntax use is_nonce
 from Rattle.scram.types use Error, Limits
@@ -66,21 +67,31 @@ checked _ (Err why) = Stop (ScramFailed why)
 checked wire (Ok _) = Proceed (record { wire = wire; server = Verified }) []
 
 abbrev pub verify : StartupState → Server → List ℕ → Message → LoginStep
-verify wire (Challenged signature) input (AuthenticationSaslFinal span) = checked wire (finish signature (part input span))
+verify wire (Challenged signature) input (AuthenticationSaslFinal span) =
+  checked wire (finish signature (part input span))
 verify _ _ _ message = misplaced message
 
 -- ---- One message
 
-abbrev pub open_session : Server → LoginStep
-open_session Verified = Open
-open_session _ = Stop NotVerified
+-- Ready means verified, and with no transaction open.
+abbrev pub ready_with : Status → LoginStep
+ready_with Idle = Open
+ready_with status = Stop (NotIdle status)
+
+abbrev pub ready_on : Message → LoginStep
+ready_on (ReadyForQuery status) = ready_with status
+ready_on message = misplaced message
+
+abbrev pub open_session : Server → Message → LoginStep
+open_session Verified message = ready_on message
+open_session _ _ = Stop NotVerified
 
 abbrev pub act : Server → Limits → (nonce password input : List ℕ) → Message → StartupState × StartupAction → LoginStep
 act server _ _ _ _ _ (wire, ReadOn) = Proceed (record { wire = wire; server = server }) []
 act _ _ nonce _ input message (wire, SendSaslInitialResponse) = greet wire nonce input message
 act server limits _ password input message (wire, SendSaslResponse) = prove wire server limits password input message
 act server _ _ _ input message (wire, CheckServer) = verify wire server input message
-act server _ _ _ _ _ (_, StartupDone) = open_session server
+act server _ _ _ _ message (_, StartupDone) = open_session server message
 act _ _ _ _ _ _ (_, ServerRefused) = Stop TurnedAway
 act _ _ _ _ _ message (_, MethodRefused) = Stop (WrongMethod (kind_of message))
 act _ _ _ _ _ message (_, SendPassword) = Stop (WrongMethod (kind_of message))

@@ -1,0 +1,216 @@
+//! A batch of the extended protocol: its bytes, and the list of requests that the state machine follows.
+//!
+//! The two are made together and can't be told apart from outside, so they always agree. The proofs of `agree` and
+//! `one_sync` are part of the type: whoever has a `Batch` has one with these properties.
+
+use std::marker::Model;
+
+use pgwire::{EncodeError, Format, Request, Target};
+
+use crate::inbox::{append, copied};
+
+/// A batch that is still being written. `sync` ends it.
+#[derive(Drop)]
+pub struct BatchBuilder {
+    bytes: Vec<u8>,
+    requests: Vec<Request>,
+    /// For each request, whether it is an Execute of the portal that was described last.
+    described: Vec<bool>,
+    /// The portal that was described last, if no Bind came since.
+    portal: Option<Vec<u8>>,
+    ghost agree: { specs.Agree requests bytes },
+    ghost no_sync: { specs.has_sync requests ≡ false },
+}
+
+impl Model for BatchBuilder {
+    ghost Value = { specs.Draft };
+    ghost BatchBuilder = { λ bytes requests described portal. (bytes, requests, described, portal) };
+}
+
+/// A batch that is ready to be sent. It has one Sync, at the end.
+#[derive(Drop)]
+pub struct Batch {
+    bytes: Vec<u8>,
+    requests: Vec<Request>,
+    described: Vec<bool>,
+    ghost agree: { specs.Agree requests bytes },
+    ghost one_sync: { specs.EndsWithItsOnlySync requests },
+}
+
+impl Model for Batch {
+    ghost Value = { List ℕ × List specs.Request × List Bool };
+    ghost Batch = { λ bytes requests described. (bytes, requests, described) };
+}
+
+#[total]
+fn is_portal(portal: &Option<Vec<u8>>, name: &[u8]) -> bool
+    ensures { result ≡ specs.is_portal portal.now name.now }
+{
+    match portal {
+        None => return false,
+        Some(it) => return is_same(it, name),
+    }
+}
+
+#[total]
+fn is_same(left: &[u8], right: &[u8]) -> bool
+    ensures { result ≡ specs.same left.now right.now }
+{
+    ct::equal(left, right)
+}
+
+impl BatchBuilder {
+    #[total]
+    pub fn new() -> BatchBuilder
+        ensures { result ≡ ([], [], [], None) }
+    {
+        BatchBuilder { bytes: Vec::new(), requests: Vec::new(), described: Vec::new(), portal: None }
+    }
+
+    /// Adds a message with its request, or nothing if the message can't be written.
+    #[total]
+    fn add(
+        &mut self,
+        request: Request,
+        described: bool,
+        message: Result<Vec<u8>, EncodeError>,
+    ) -> Result<(), EncodeError>
+        requires written { specs.WritesIfOk request message }
+        requires other { specs.is_sync request ≡ false }
+        ensures { (self.new, result) ≡ specs.added self.old request described message }
+    {
+        match message {
+            Err(why) => return Err(why),
+            Ok(bytes) => {
+                append(&mut self.bytes, &bytes);
+                self.requests.push(request);
+                self.described.push(described);
+                return Ok(());
+            }
+        }
+    }
+
+    /// Parse: see `pgwire::parse`. After an error, of this or of the others here, no message is added.
+    #[total]
+    pub fn parse(&mut self, name: &[u8], text: &[u8], types: &[u32]) -> Result<(), EncodeError>
+        ensures {
+            (self.new, result) ≡ specs.added self.old specs.Parse false (specs.parse name.now text.now types.now)
+        }
+    {
+        self.add(Request::Parse, false, pgwire::parse(name, text, types))
+    }
+
+    /// Bind: see `pgwire::bind`.
+    #[total]
+    pub fn bind(
+        &mut self,
+        portal: &[u8],
+        statement: &[u8],
+        formats: &[Format],
+        params: &[Option<&[u8]>],
+        results: &[Format],
+    ) -> Result<(), EncodeError>
+        ensures {
+            (self.new, result)
+                ≡ specs.added (specs.forget self.old) specs.Bind false
+                    (specs.bind portal.now statement.now formats.now params.now results.now)
+        }
+    {
+        self.portal = None;
+        self.add(Request::Bind, false, pgwire::bind(portal, statement, formats, params, results))
+    }
+
+    /// Describe, for a statement.
+    #[total]
+    pub fn describe_statement(&mut self, name: &[u8]) -> Result<(), EncodeError>
+        ensures {
+            (self.new, result)
+                ≡ specs.added self.old specs.DescribeStatement false (specs.about 68 specs.Statement name.now)
+        }
+    {
+        self.add(Request::DescribeStatement, false, pgwire::describe(Target::Statement, name))
+    }
+
+    /// Describe, for a portal. The rows of the next Execute of the same portal have to fit the answer.
+    #[total]
+    pub fn describe_portal(&mut self, name: &[u8]) -> Result<(), EncodeError>
+        ensures {
+            (self.new, result)
+                ≡ specs.added (specs.remember name.now self.old) specs.DescribePortal false
+                    (specs.about 68 specs.Portal name.now)
+        }
+    {
+        self.portal = Some(copied(name));
+        self.add(Request::DescribePortal, false, pgwire::describe(Target::Portal, name))
+    }
+
+    /// Execute: see `pgwire::execute`.
+    #[total]
+    pub fn execute(&mut self, portal: &[u8], rows: u32) -> Result<(), EncodeError>
+        ensures {
+            (self.new, result)
+                ≡ specs.added self.old specs.Execute (specs.is_portal self.old.3 portal.now)
+                    (specs.execute portal.now rows)
+        }
+    {
+        let described = is_portal(&self.portal, portal);
+        self.add(Request::Execute, described, pgwire::execute(portal, rows))
+    }
+
+    /// Close, for a statement or a portal.
+    #[total]
+    pub fn close(&mut self, target: Target, name: &[u8]) -> Result<(), EncodeError>
+        ensures { (self.new, result) ≡ specs.added self.old specs.Close false (specs.about 67 target name.now) }
+    {
+        self.add(Request::Close, false, pgwire::close(target, name))
+    }
+
+    /// Flush: the server sends the answers so far. It has no answer of its own, so it is no request.
+    #[total]
+    pub fn flush(&mut self)
+        ensures { self.new ≡ specs.flushed self.old }
+    {
+        append(&mut self.bytes, &pgwire::FLUSH);
+    }
+
+    /// Ends the batch with a Sync.
+    #[total]
+    pub fn sync(self) -> Batch
+        ensures { result ≡ specs.synced self }
+    {
+        let BatchBuilder { bytes, requests, described, portal: _ } = self;
+        let mut bytes = bytes;
+        let mut requests = requests;
+        let mut described = described;
+        append(&mut bytes, &pgwire::SYNC);
+        requests.push(Request::Sync);
+        described.push(false);
+        Batch { bytes, requests, described }
+    }
+}
+
+impl Batch {
+    #[total]
+    pub fn bytes(&self) -> &[u8]
+        ensures { result.now ≡ self.now.0 }
+    {
+        &self.bytes
+    }
+
+    #[total]
+    pub fn requests(&self) -> &[Request]
+        ensures { result.now ≡ self.now.1 }
+        ensures one_sync { specs.EndsWithItsOnlySync result.now }
+        ensures agree { specs.Agree result.now self.now.0 }
+    {
+        &self.requests
+    }
+
+    /// For each request, whether it is an Execute of the portal that was described last.
+    #[total]
+    pub fn described(&self) -> &[bool]
+        ensures { result.now ≡ self.now.2 }
+    {
+        &self.described
+    }
+}

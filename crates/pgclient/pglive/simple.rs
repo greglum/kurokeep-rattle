@@ -1,7 +1,8 @@
 //! Simple queries.
 
 use crate::Scenario;
-use crate::server::{Server, Verdict, ensure, expect_end, prepare, query, still_works};
+use crate::faults::is_poisoned;
+use crate::server::{Server, Verdict, ensure, expect, expect_end, prepare, query, still_works};
 use pgclient::Event;
 
 pub const SCENARIOS: &[Scenario] = &[
@@ -47,7 +48,9 @@ fn column_details(server: &Server) -> Verdict {
     let mut connection = server.open()?;
     prepare(&mut connection, "create temp table details (i int, v varchar(10), n numeric(8, 2))")?;
     let answer = connection.query(b"select v, n, i, 1::int8 as c, 'details'::regclass::oid as t from details");
+    expect(&connection, &answer, "columns v:1043 n:1700 i:23 c:20 t:26 / done SELECT 0 / ready I")?;
     let Some(Event::Columns(columns)) = answer.events.first() else { return Err(String::from("no columns")) };
+    ensure(columns.len() == 5 && columns.iter().all(|it| it.format == 0), "not five columns in the text format")?;
     let of = |i: usize| (columns[i].attribute, columns[i].type_id, columns[i].type_size, columns[i].type_modifier);
     ensure(of(0) == (2, 1043, 65535, 14), "varchar(10) differs")?;
     ensure(of(1) == (3, 1700, 65535, 524294), "numeric(8, 2) differs")?;
@@ -55,9 +58,7 @@ fn column_details(server: &Server) -> Verdict {
     ensure(of(3) == (0, 20, 8, 4294967295) && columns[3].table == 0, "a computed column differs")?;
     let expected = columns[0].table;
     let answer = connection.query(b"select 'details'::regclass::oid as t");
-    let Some(Event::Row(values)) = answer.events.get(1) else { return Err(String::from("no row")) };
-    let table = values[0].as_ref().and_then(|text| pgwire::int8(text));
-    ensure(table == Some(expected as i64), "the table differs")
+    expect(&connection, &answer, &format!("columns t:26 / row {expected} / done SELECT 1 / ready I"))
 }
 
 fn empty_text(server: &Server) -> Verdict {
@@ -146,5 +147,6 @@ fn bytea_is_hex(server: &Server) -> Verdict {
 fn copy_is_refused(server: &Server) -> Verdict {
     let mut connection = server.open()?;
     let answer = connection.query(b"copy (select 1) to stdout");
-    expect_end(&connection, &answer, "", "undecodable: unsupported type H")
+    expect_end(&connection, &answer, "", "undecodable: unsupported type H")?;
+    is_poisoned(&mut connection)
 }

@@ -1,9 +1,10 @@
 //! Extended queries: parameters, values, descriptions, portals.
 
 use crate::Scenario;
-use crate::batch::{Batch, whole};
+use crate::batch::{Draft, whole};
 use crate::server::{Server, Verdict, ensure, expect, still_works};
-use pgclient::{Answer, Connection, Event};
+use crate::show;
+use pgclient::{Answer, Batch, Connection, Event};
 use pgwire::{Format, Target};
 
 pub const SCENARIOS: &[Scenario] = &[
@@ -35,6 +36,16 @@ pub const SCENARIOS: &[Scenario] = &[
     ),
     ("extended_flush", "Flush has no answer of its own", flush),
     ("portal_limit_in_one_batch", "PortalSuspended, and the same portal goes on", limit_in_one_batch),
+    (
+        "describe_a_statement_and_run_another",
+        "what a server says about a statement is about no row that follows",
+        describe_one_run_another,
+    ),
+    (
+        "describe_a_portal_and_run_two",
+        "the first stops at its limit, and the second has other columns",
+        describe_one_run_two,
+    ),
     ("portal_limit_met_exactly", "a limit that is just the number of rows suspends too", limit_met_exactly),
 ];
 
@@ -43,7 +54,7 @@ const TYPED: &str = "select $1 as i8, $2 as i4, $3 as b, $4 as raw, $5 as t";
 const TYPES: [u32; 5] = [20, 23, 16, 17, 25];
 
 pub fn run(connection: &mut Connection, batch: &Batch) -> Answer {
-    connection.extended(&batch.bytes, &batch.requests)
+    connection.extended(batch)
 }
 
 fn only_row(answer: &Answer) -> Result<&Vec<Option<Vec<u8>>>, String> {
@@ -74,12 +85,20 @@ fn there_and_back(server: &Server, i8: i64, i4: i32, b: bool, raw: &[u8], t: &st
         [Some(first.as_bytes()), Some(second.as_bytes()), Some(third), Some(&fourth[..]), Some(t.as_bytes())];
     let answer = run(&mut connection, &whole(TYPED, &TYPES, &params)?);
     let row = only_row(&answer)?;
-    let text = |i: usize| row[i].as_deref().unwrap_or(b"NULL");
-    ensure(pgwire::int8(text(0)) == Some(i8), "int8 differs")?;
-    ensure(pgwire::int4(text(1)) == Some(i4), "int4 differs")?;
-    ensure(pgwire::boolean(text(2)) == Some(b), "boolean differs")?;
-    ensure(pgwire::bytea(text(3)) == Some(raw.to_vec()), "bytea differs")?;
-    ensure(text(4) == t.as_bytes(), "text differs")?;
+    let [Some(one), Some(two), Some(three), Some(four), Some(five)] = &row[..] else {
+        return Err(format!("not five values: {}", show::row(row)));
+    };
+    ensure(pgwire::int8(one) == Some(i8), "int8 differs")?;
+    ensure(pgwire::int4(two) == Some(i4), "int4 differs")?;
+    ensure(pgwire::boolean(three) == Some(b), "boolean differs")?;
+    ensure(pgwire::bytea(four) == Some(raw.to_vec()), "bytea differs")?;
+    ensure(five == t.as_bytes(), "text differs")?;
+    // The row was just looked at. The rest is as for every query.
+    let events = format!(
+        "parsed / bound / columns i8:20 i4:23 b:16 raw:17 t:25 / {} / done SELECT 1 / ready I",
+        show::row(row)
+    );
+    expect(&connection, &answer, &events)?;
     still_works(&mut connection)
 }
 
@@ -107,13 +126,13 @@ fn binary_format(server: &Server) -> Verdict {
     let mut connection = server.open()?;
     let raw: Vec<u8> = (0..=255).rev().collect();
     let number = (-2i64).to_be_bytes();
-    let mut batch = Batch::new();
+    let mut batch = Draft::new();
     batch.parse("", "select $1 as raw, $2 as n, $3 as t", &[17, 20, 25])?;
     let formats = [Format::Binary, Format::Binary, Format::Text];
     batch.bind_as("", "", &formats, &[Some(&raw), Some(&number), Some(b"x")], &[Format::Binary])?;
     batch.describe_portal("")?;
     batch.execute("", 0)?;
-    batch.sync();
+    let batch = batch.sync();
     let answer = run(&mut connection, &batch);
     let row = only_row(&answer)?;
     ensure(row[0].as_deref() == Some(&raw[..]), "bytea differs")?;
@@ -142,12 +161,12 @@ fn many(server: &Server, count: usize) -> Verdict {
     let numbers: Vec<String> = (1..=count).map(|i| i.to_string()).collect();
     let params: Vec<Option<&[u8]>> = numbers.iter().map(|it| Some(it.as_bytes())).collect();
 
-    let mut batch = Batch::new();
+    let mut batch = Draft::new();
     batch.parse("", &text, &vec![23; count])?;
     batch.describe_statement("")?;
     batch.bind("", "", &params)?;
     batch.execute("", 0)?;
-    batch.sync();
+    let batch = batch.sync();
     let mut connection = server.open()?;
     let answer = run(&mut connection, &batch);
     let total = count * (count + 1) / 2;
@@ -164,20 +183,20 @@ fn many(server: &Server, count: usize) -> Verdict {
 
 /// One more can't be counted in 16 bits, so `bind` refuses it before anything is sent.
 fn too_many(_server: &Server) -> Verdict {
-    let mut batch = Batch::new();
+    let mut batch = Draft::new();
     let refused = batch.bind("", "", &vec![None; 65536]);
     ensure(refused == Err(String::from("not written: too many")), "it was written")
 }
 
 fn describe_statement(server: &Server) -> Verdict {
     let mut connection = server.open()?;
-    let mut batch = Batch::new();
+    let mut batch = Draft::new();
     // The server finds the types itself.
     batch.parse("q", "select $1::int8 + 1 as a, $2::bytea as b", &[])?;
     batch.describe_statement("q")?;
     batch.parse("i", "create temp table described (x int)", &[])?;
     batch.describe_statement("i")?;
-    batch.sync();
+    let batch = batch.sync();
     let answer = run(&mut connection, &batch);
     expect(
         &connection,
@@ -188,7 +207,7 @@ fn describe_statement(server: &Server) -> Verdict {
 
 fn describe_portal(server: &Server) -> Verdict {
     let mut connection = server.open()?;
-    let mut batch = Batch::new();
+    let mut batch = Draft::new();
     batch.parse("", "select $1::text as a", &[])?;
     batch.bind("p", "", &[Some(b"x")])?;
     batch.describe_portal("p")?;
@@ -197,7 +216,7 @@ fn describe_portal(server: &Server) -> Verdict {
     batch.bind("", "", &[])?;
     batch.describe_portal("")?;
     batch.execute("", 0)?;
-    batch.sync();
+    let batch = batch.sync();
     let answer = run(&mut connection, &batch);
     expect(
         &connection,
@@ -209,13 +228,13 @@ fn describe_portal(server: &Server) -> Verdict {
 
 fn empty_text(server: &Server) -> Verdict {
     let mut connection = server.open()?;
-    let mut batch = Batch::new();
+    let mut batch = Draft::new();
     batch.parse("", "", &[])?;
     batch.describe_statement("")?;
     batch.bind("", "", &[])?;
     batch.describe_portal("")?;
     batch.execute("", 0)?;
-    batch.sync();
+    let batch = batch.sync();
     let answer = run(&mut connection, &batch);
     expect(&connection, &answer, "parsed / takes / no columns / bound / no columns / empty / ready I")?;
     still_works(&mut connection)
@@ -245,37 +264,37 @@ fn two_commands(server: &Server) -> Verdict {
 /// A named statement outlives its Sync, until it is closed.
 fn reused(server: &Server) -> Verdict {
     let mut connection = server.open()?;
-    let mut batch = Batch::new();
+    let mut batch = Draft::new();
     batch.parse("twice", "select 2 * $1 as n", &[23])?;
-    batch.sync();
+    let batch = batch.sync();
     let answer = run(&mut connection, &batch);
     expect(&connection, &answer, "parsed / ready I")?;
     for (given, doubled) in [("4", "8"), ("5", "10")] {
-        let mut batch = Batch::new();
+        let mut batch = Draft::new();
         batch.bind("", "twice", &[Some(given.as_bytes())])?;
         batch.execute("", 0)?;
-        batch.sync();
+        let batch = batch.sync();
         let answer = run(&mut connection, &batch);
         expect(&connection, &answer, &format!("bound / row {doubled} / done SELECT 1 / ready I"))?;
     }
-    let mut batch = Batch::new();
+    let mut batch = Draft::new();
     batch.close(Target::Statement, "twice")?;
     batch.close(Target::Portal, "never_there")?;
     batch.bind("", "twice", &[Some(b"6")])?;
-    batch.sync();
+    let batch = batch.sync();
     let answer = run(&mut connection, &batch);
     expect(&connection, &answer, "closed / closed / error ERROR 26000 / ready I")
 }
 
 fn flush(server: &Server) -> Verdict {
     let mut connection = server.open()?;
-    let mut batch = Batch::new();
+    let mut batch = Draft::new();
     batch.parse("", "select 3 as n", &[])?;
     batch.flush();
     batch.bind("", "", &[])?;
     batch.flush();
     batch.execute("", 0)?;
-    batch.sync();
+    let batch = batch.sync();
     let answer = run(&mut connection, &batch);
     expect(&connection, &answer, "parsed / bound / row 3 / done SELECT 1 / ready I")
 }
@@ -283,13 +302,13 @@ fn flush(server: &Server) -> Verdict {
 /// The same portal is executed again and again, before one Sync.
 fn portions(server: &Server, rows: u32, executes: usize) -> Result<(Connection, Answer), String> {
     let mut connection = server.open()?;
-    let mut batch = Batch::new();
+    let mut batch = Draft::new();
     batch.parse("", &format!("select n from generate_series(1, {rows}) as n"), &[])?;
     batch.bind("", "", &[])?;
     for _ in 0..executes {
         batch.execute("", 2)?;
     }
-    batch.sync();
+    let batch = batch.sync();
     let answer = run(&mut connection, &batch);
     Ok((connection, answer))
 }
@@ -307,4 +326,42 @@ fn limit_in_one_batch(server: &Server) -> Verdict {
 fn limit_met_exactly(server: &Server) -> Verdict {
     let (connection, answer) = portions(server, 2, 2)?;
     expect(&connection, &answer, "parsed / bound / row 1 / row 2 / suspended / done SELECT 0 / ready I")
+}
+
+/// Two columns are described, and then a query with one column runs in the same batch.
+fn describe_one_run_another(server: &Server) -> Verdict {
+    let mut connection = server.open()?;
+    let mut batch = Draft::new();
+    batch.parse("s", "select 1 as a, 2 as b", &[])?;
+    batch.describe_statement("s")?;
+    batch.parse("", "select 3 as c", &[])?;
+    batch.bind("", "", &[])?;
+    batch.execute("", 0)?;
+    let answer = run(&mut connection, &batch.sync());
+    expect(
+        &connection,
+        &answer,
+        "parsed / takes / columns a:23 b:23 / parsed / bound / row 3 / done SELECT 1 / ready I",
+    )?;
+    still_works(&mut connection)
+}
+
+/// The portal `p1` has two columns and stops after one row. Then `p2` runs, and has one.
+fn describe_one_run_two(server: &Server) -> Verdict {
+    let mut connection = server.open()?;
+    let mut batch = Draft::new();
+    batch.parse("one", "select n as a, -n as b from generate_series(1, 3) as n", &[])?;
+    batch.parse("two", "select 3 as c", &[])?;
+    batch.bind("p1", "one", &[])?;
+    batch.bind("p2", "two", &[])?;
+    batch.describe_portal("p1")?;
+    batch.execute("p1", 1)?;
+    batch.execute("p2", 0)?;
+    let answer = run(&mut connection, &batch.sync());
+    expect(
+        &connection,
+        &answer,
+        "parsed / parsed / bound / bound / columns a:23 b:23 / row 1|-1 / suspended / row 3 / done SELECT 1 / ready I",
+    )?;
+    still_works(&mut connection)
 }

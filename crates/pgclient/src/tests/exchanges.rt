@@ -1,0 +1,188 @@
+//! Whole exchanges, message by message, without a socket.
+
+use pgwire::{EncodeError, ExtendedState, IdleState, Kind, Request, SimpleState, Status};
+
+use super::answers::*;
+use crate::*;
+
+/// How it ended, and how many events there were. `None` if it wants more bytes.
+#[total]
+fn follow(batch: &Batch, budget: Budget, input: &[u8]) -> (Option<End>, usize) {
+    follow_from(batch.requests(), batch.described(), Machine::Extended(ExtendedState::Awaiting(0)), budget, input)
+}
+
+#[total]
+fn follow_from(
+    requests: &[Request],
+    described: &[bool],
+    machine: Machine,
+    budget: Budget,
+    input: &[u8],
+) -> (Option<End>, usize) {
+    let mut inbox = Inbox::new();
+    inbox.put(input);
+    let mut events = Vec::new();
+    let mut trace = Trace::new();
+    let mut track = Track { machine, width: Width::AnyWidth, left: budget };
+    for _ in 0..100 {
+        let (after, advance) = pursue(requests, described, track, &mut inbox, &mut events, &mut trace);
+        track = after;
+        match advance {
+            Advance::KeepOn => {}
+            Advance::ReadMore => return (None, events.len()),
+            Advance::Stopped(end) => return (Some(end), events.len()),
+        }
+    }
+    (None, events.len())
+}
+
+/// A statement `s` is described, and then another one runs.
+#[total]
+fn describe_one_run_another() -> Result<Batch, EncodeError> {
+    let mut batch = BatchBuilder::new();
+    batch.parse(b"s", b"select 1, 2", &[])?;
+    batch.describe_statement(b"s")?;
+    batch.parse(b"", b"select 3", &[])?;
+    batch.bind(b"", b"", &[], &[], &[])?;
+    batch.execute(b"", 0)?;
+    Ok(batch.sync())
+}
+
+#[test]
+fn a_statement_described_says_nothing_of_the_next_rows() {
+    let batch = describe_one_run_another().unwrap();
+    let start = joined(&[&PARSED, &NO_PARAMETERS, &columns(2), &PARSED, &BOUND]);
+    let good = joined(&[&start, &row(1), &row(1), &DONE, &READY]);
+    assert!(follow(&batch, DEFAULT_BUDGET, &good) == (Some(End::ReadyAgain), 9));
+    // The second row is as long as the first.
+    let bad = joined(&[&start, &row(1), &row(2), &DONE, &READY]);
+    assert!(follow(&batch, DEFAULT_BUDGET, &bad) == (Some(End::Broke(Failure::WrongWidth)), 6));
+}
+
+/// The portal `p1` is described and stops after a row. Then `p2` runs, which has other columns.
+#[total]
+fn two_portals() -> Result<Batch, EncodeError> {
+    let mut batch = BatchBuilder::new();
+    batch.bind(b"p1", b"a", &[], &[], &[])?;
+    batch.bind(b"p2", b"b", &[], &[], &[])?;
+    batch.describe_portal(b"p1")?;
+    batch.execute(b"p1", 1)?;
+    batch.execute(b"p2", 0)?;
+    Ok(batch.sync())
+}
+
+#[test]
+fn a_portal_that_stops_says_nothing_of_the_next_one() {
+    let batch = two_portals().unwrap();
+    let start = joined(&[&BOUND, &BOUND, &columns(2)]);
+    let good = joined(&[&start, &row(2), &SUSPENDED, &row(1), &DONE, &READY]);
+    assert!(follow(&batch, DEFAULT_BUDGET, &good) == (Some(End::ReadyAgain), 8));
+    let bad = joined(&[&start, &row(1), &SUSPENDED, &row(1), &DONE, &READY]);
+    assert!(follow(&batch, DEFAULT_BUDGET, &bad) == (Some(End::Broke(Failure::WrongWidth)), 3));
+}
+
+/// One portal is described, and another one runs.
+#[total]
+fn describe_and_run(described: &[u8], runs: &[u8]) -> Result<Batch, EncodeError> {
+    let mut batch = BatchBuilder::new();
+    batch.describe_portal(described)?;
+    batch.execute(runs, 0)?;
+    Ok(batch.sync())
+}
+
+#[test]
+fn a_description_is_for_its_own_portal() {
+    let input = joined(&[&columns(2), &row(1), &DONE, &READY]);
+    let other = describe_and_run(b"p1", b"p2").unwrap();
+    assert!(other.described() == &[false, false, false]);
+    assert!(follow(&other, DEFAULT_BUDGET, &input) == (Some(End::ReadyAgain), 4));
+    let same = describe_and_run(b"p1", b"p1").unwrap();
+    assert!(same.described() == &[false, true, false]);
+    assert!(follow(&same, DEFAULT_BUDGET, &input) == (Some(End::Broke(Failure::WrongWidth)), 1));
+}
+
+#[test]
+fn no_row_comes_after_no_data() {
+    let batch = describe_and_run(b"", b"").unwrap();
+    let none = joined(&[&NO_DATA, &DONE, &READY]);
+    assert!(follow(&batch, DEFAULT_BUDGET, &none) == (Some(End::ReadyAgain), 3));
+    // Not even one without a value.
+    let one = joined(&[&NO_DATA, &row(0), &DONE, &READY]);
+    assert!(follow(&batch, DEFAULT_BUDGET, &one) == (Some(End::Broke(Failure::WrongWidth)), 1));
+}
+
+#[test]
+fn a_message_that_fails_adds_nothing() {
+    let mut batch = BatchBuilder::new();
+    assert!(batch.parse(b"a\0b", b"", &[]) == Err(EncodeError::NulInString));
+    batch.flush();
+    let batch = batch.sync();
+    assert!(batch.requests() == &[Request::Sync]);
+    assert!(batch.bytes() == &[72, 0, 0, 0, 4, 83, 0, 0, 0, 4]);
+}
+
+#[test]
+fn a_budget_ends_an_exchange() {
+    let batch = describe_and_run(b"", b"").unwrap();
+    let input = joined(&[&columns(1), &row(1), &row(1), &DONE, &READY]);
+    let over = Some(End::Broke(Failure::OverBudget));
+    assert!(follow(&batch, Budget { messages: 5, bytes: 1000 }, &input) == (Some(End::ReadyAgain), 5));
+    assert!(follow(&batch, Budget { messages: 2, bytes: 1000 }, &input) == (over, 2));
+    assert!(follow(&batch, Budget { messages: 5, bytes: input.len() }, &input) == (Some(End::ReadyAgain), 5));
+    assert!(follow(&batch, Budget { messages: 5, bytes: input.len().saturating_sub(1) }, &input) == (over, 4));
+}
+
+#[test]
+fn a_simple_query_can_have_more_than_one_table() {
+    let sent = Machine::Simple(SimpleState::Sent);
+    let input = joined(&[&columns(2), &row(2), &DONE, &columns(1), &row(1), &DONE, &READY]);
+    assert!(follow_from(&[], &[], sent, DEFAULT_BUDGET, &input) == (Some(End::ReadyAgain), 7));
+    let bad = joined(&[&columns(2), &row(1)]);
+    assert!(follow_from(&[], &[], sent, DEFAULT_BUDGET, &bad) == (Some(End::Broke(Failure::WrongWidth)), 1));
+}
+
+#[test]
+fn no_answer_comes_without_a_question() {
+    let idle = Machine::Idle(IdleState::IdleReady);
+    assert!(follow_from(&[], &[], idle, DEFAULT_BUDGET, &NOTICE) == (None, 1));
+    assert!(follow_from(&[], &[], idle, DEFAULT_BUDGET, &READY) == (Some(End::Broke(Failure::Unexpected)), 0));
+}
+
+// ---- Logging in
+
+/// What the first message of a login leads to: whether it was refused, and why.
+#[total]
+fn refused(now: Login, left: Budget, input: &[u8]) -> Option<Failure> {
+    let mut inbox = Inbox::new();
+    inbox.put(input);
+    let mut events = Vec::new();
+    match admit(now, left, b"nonce", b"password", &mut inbox, &mut events) {
+        Admission::Rejected(failure) => return Some(failure),
+        _ => return None,
+    }
+}
+
+#[test]
+fn a_session_opens_only_at_rest() {
+    let idle = Login { wire: StartupState::LoggedIn, server: Server::Verified };
+    assert!(refused(idle, LOGIN_BUDGET, &READY).is_none());
+    let busy = Login { wire: StartupState::LoggedIn, server: Server::Verified };
+    let why = LoginFault::NotIdle(Status::InTransaction);
+    assert!(refused(busy, LOGIN_BUDGET, &READY_IN_TRANSACTION) == Some(Failure::LoginFailed(why)));
+    let stranger = Login { wire: StartupState::LoggedIn, server: Server::Unknown };
+    assert!(refused(stranger, LOGIN_BUDGET, &READY) == Some(Failure::LoginFailed(LoginFault::NotVerified)));
+    let why = LoginFault::OutOfPlace(Kind::ReadyForNext);
+    assert!(refused(Login::new(), LOGIN_BUDGET, &READY) == Some(Failure::LoginFailed(why)));
+}
+
+#[test]
+fn a_stranger_can_send_only_little() {
+    assert!(refused(Login::new(), LOGIN_BUDGET, &NOTICE).is_none());
+    assert!(refused(Login::new(), Budget { messages: 0, bytes: 1000 }, &NOTICE) == Some(Failure::OverBudget));
+    assert!(refused(Login::new(), Budget { messages: 1, bytes: 8 }, &NOTICE) == Some(Failure::OverBudget));
+    // The header is enough. A row has no place here, and 65537 bytes are too many for a notice.
+    let too_large = Some(Failure::Undecodable(Error::TooLarge));
+    assert!(refused(Login::new(), LOGIN_BUDGET, &[68, 0, 0, 0, 6]) == too_large);
+    assert!(refused(Login::new(), LOGIN_BUDGET, &[78, 0, 1, 0, 1]) == too_large);
+    assert!(refused(Login::new(), LOGIN_BUDGET, &[78, 0, 1, 0, 0]).is_none());
+}

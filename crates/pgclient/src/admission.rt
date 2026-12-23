@@ -1,0 +1,82 @@
+//! One message of a login, from the bytes that wait to what has to be sent. `connection` only reads and writes.
+
+use pgwire::{Decoded, decode_backend};
+
+use crate::exchange::spend;
+use crate::login::login_step;
+use crate::views::event_of;
+use crate::{Admission, Budget, Event, Failure, Inbox, Login, LoginStep};
+
+/// Nobody is verified yet, so little is read: 64 KiB for a message, and nothing for a DataRow, which has no place in a
+/// login. A longer message is refused on its header.
+#[total]
+fn login_limits() -> pgwire::Limits
+    ensures { result ≡ specs.login_limits }
+{
+    pgwire::Limits { data_row: 0, other: 65536 }
+}
+
+/// What a step of the login means for the one who sends and reads.
+#[total]
+fn carried(step: LoginStep, left: Budget) -> Admission
+    ensures { result ≡ specs.carried left step }
+{
+    match step {
+        LoginStep::Open => return Admission::Admitted,
+        LoginStep::Stop(fault) => return Admission::Rejected(Failure::LoginFailed(fault)),
+        LoginStep::Proceed(after, bytes) => return Admission::Reply(after, left, bytes),
+    }
+}
+
+/// Does what was decoded: the message goes to `login_step` with the bytes that it was decoded from, and then leaves
+/// them.
+#[total]
+fn take_in(
+    now: Login,
+    left: Budget,
+    nonce: &[u8],
+    password: &[u8],
+    inbox: &mut Inbox,
+    events: &mut Vec<Event>,
+    found: Decoded,
+) -> Admission
+    ensures {
+        (result, inbox.new, events.new) ≡ specs.taken_in now left nonce.now password.now inbox.old events.old found
+    }
+{
+    match found {
+        Decoded::Incomplete => return Admission::Await(now),
+        Decoded::Invalid(error) => return Admission::Rejected(Failure::Undecodable(error)),
+        Decoded::Complete(message, size) => {
+            let Some(rest) = spend(left, size) else {
+                return Admission::Rejected(Failure::OverBudget);
+            };
+            let event = event_of(inbox.waiting(), &message);
+            let step = login_step(now, scram::DEFAULT_LIMITS, nonce, password, inbox.waiting(), &message);
+            inbox.take(size);
+            events.push(event);
+            return carried(step, rest);
+        }
+    }
+}
+
+/// Looks at the message that the waiting bytes start with, and does all that it asks for but to read and to send.
+#[total]
+pub fn admit(
+    now: Login,
+    left: Budget,
+    nonce: &[u8],
+    password: &[u8],
+    inbox: &mut Inbox,
+    events: &mut Vec<Event>,
+) -> Admission
+    ensures {
+        (found : specs.Decoded)
+            × specs.Decodes specs.login_limits inbox.old found
+            × ((result, inbox.new, events.new)
+                ≡ specs.taken_in now left nonce.now password.now inbox.old events.old found)
+    }
+{
+    let found = decode_backend(inbox.waiting(), login_limits());
+    take_in(now, left, nonce, password, inbox, events, found)
+}

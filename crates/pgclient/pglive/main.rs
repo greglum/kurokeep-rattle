@@ -7,6 +7,7 @@
 
 mod batch;
 mod extended;
+mod faults;
 mod limits;
 mod logins;
 mod raw;
@@ -15,6 +16,7 @@ mod server;
 mod sessions;
 mod show;
 mod simple;
+mod strangers;
 mod transactions;
 
 use server::{Server, Verdict};
@@ -57,13 +59,14 @@ fn main() {
     let groups: Vec<&[Scenario]> = match args.get(5).map(|it| it.as_str()) {
         None => vec![
             logins::SCENARIOS,
-            relay::SCENARIOS,
+            strangers::SCENARIOS,
             raw::SCENARIOS,
             simple::SCENARIOS,
             extended::SCENARIOS,
             transactions::SCENARIOS,
             sessions::SCENARIOS,
             limits::SCENARIOS,
+            faults::SCENARIOS,
         ],
         Some("trust") => vec![logins::TRUST],
         Some("md5") => vec![logins::MD5],

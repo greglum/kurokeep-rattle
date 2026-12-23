@@ -1,0 +1,117 @@
+//! One message of an exchange, from the bytes that wait to what the caller gets. `connection` only reads, and calls
+//! `pursue` again.
+
+use pgwire::{DEFAULT_LIMITS, Request};
+
+use crate::trace::line;
+use crate::turns::next;
+use crate::views::event_of;
+use crate::widths::width_after;
+use crate::{Advance, Budget, End, Event, Failure, Inbox, Machine, Outcome, Trace, Track, Turn};
+
+/// Takes a message of `size` bytes from what may still come, or `None` if that is too much.
+#[total]
+pub fn spend(left: Budget, size: usize) -> Option<Budget>
+    ensures { result ≡ specs.spend left size }
+{
+    if left.messages == 0 || left.bytes < size {
+        return None;
+    }
+    Some(Budget { messages: left.messages - 1, bytes: left.bytes - size })
+}
+
+/// Where the exchange is after a message, and whether it goes on.
+#[total]
+fn judged(
+    described: &[bool],
+    track: Track,
+    event: &Event,
+    after: Machine,
+    outcome: Outcome,
+    left: Budget,
+) -> (Track, Advance)
+    ensures { result ≡ specs.judged described.now track event.now after outcome left }
+{
+    match outcome {
+        Outcome::Finished => return (track, Advance::Stopped(End::ReadyAgain)),
+        Outcome::SessionOver => return (track, Advance::Stopped(End::Over)),
+        Outcome::Misplaced => return (track, Advance::Stopped(End::Broke(Failure::Unexpected))),
+        Outcome::GoOn => match width_after(described, track.machine, track.width, event) {
+            None => return (track, Advance::Stopped(End::Broke(Failure::WrongWidth))),
+            Some(width) => return (Track { machine: after, width, left }, Advance::KeepOn),
+        },
+    }
+}
+
+/// A message that ends the exchange as broken is no event, so a caller never sees a row that doesn't fit.
+#[total]
+fn join(events: &mut Vec<Event>, event: Event, advance: Advance)
+    ensures { events.new ≡ specs.joined events.old event advance }
+{
+    match advance {
+        Advance::ReadMore => events.push(event),
+        Advance::KeepOn => events.push(event),
+        Advance::Stopped(end) => match end {
+            End::Broke(_) => {}
+            _ => events.push(event),
+        },
+    }
+}
+
+/// Does what a turn says: the message leaves the bytes that wait, and joins the events if it is good.
+#[total]
+fn absorb(
+    described: &[bool],
+    track: Track,
+    inbox: &mut Inbox,
+    events: &mut Vec<Event>,
+    trace: &mut Trace,
+    turn: Turn,
+) -> (Track, Advance)
+    ensures {
+        (result, inbox.new, events.new, trace.new)
+            ≡ specs.absorbed described.now track inbox.old events.old trace.old turn
+    }
+{
+    match turn {
+        Turn::More => return (track, Advance::ReadMore),
+        Turn::Refused(error) => {
+            trace.note(line(true, inbox.waiting(), 0));
+            return (track, Advance::Stopped(End::Broke(Failure::Undecodable(error))));
+        }
+        Turn::Took(message, size, after, outcome) => {
+            trace.note(line(true, inbox.waiting(), size));
+            let Some(left) = spend(track.left, size) else {
+                return (track, Advance::Stopped(End::Broke(Failure::OverBudget)));
+            };
+            let event = event_of(inbox.waiting(), &message);
+            let (next, advance) = judged(described, track, &event, after, outcome, left);
+            inbox.take(size);
+            join(events, event, advance);
+            return (next, advance);
+        }
+    }
+}
+
+/// Looks at the message that the waiting bytes start with, and does all that it asks for but to read more.
+///
+/// `requests` and `described` are those of the batch, or empty.
+#[total]
+pub fn pursue(
+    requests: &[Request],
+    described: &[bool],
+    track: Track,
+    inbox: &mut Inbox,
+    events: &mut Vec<Event>,
+    trace: &mut Trace,
+) -> (Track, Advance)
+    ensures {
+        (turn : types.Turn)
+            × specs.Next specs.query_limits requests.now track.machine inbox.old turn
+            × ((result, inbox.new, events.new, trace.new)
+                ≡ specs.absorbed described.now track inbox.old events.old trace.old turn)
+    }
+{
+    let turn = next(DEFAULT_LIMITS, requests, track.machine, inbox.waiting());
+    absorb(described, track, inbox, events, trace, turn)
+}

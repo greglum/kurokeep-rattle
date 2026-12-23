@@ -1,7 +1,7 @@
 //! Transactions, and portals that live as long as one.
 
 use crate::Scenario;
-use crate::batch::{Batch, whole};
+use crate::batch::{Draft, whole};
 use crate::extended::run;
 use crate::server::{Server, Verdict, expect, prepare, query, still_works};
 use pgwire::Target;
@@ -82,21 +82,21 @@ fn deferred_at_sync(server: &Server) -> Verdict {
 fn limit_across_syncs(server: &Server) -> Verdict {
     let mut connection = server.open()?;
     query(&mut connection, "begin", "done BEGIN / ready T")?;
-    let mut batch = Batch::new();
+    let mut batch = Draft::new();
     batch.parse("s", "select n from generate_series(1, $1) as n", &[23])?;
     batch.bind("p", "s", &[Some(b"5")])?;
     batch.execute("p", 2)?;
-    batch.sync();
+    let batch = batch.sync();
     let answer = run(&mut connection, &batch);
     expect(&connection, &answer, "parsed / bound / row 1 / row 2 / suspended / ready T")?;
     // Another query in between leaves the portal alone.
     query(&mut connection, "select 0 as z", "columns z:23 / row 0 / done SELECT 1 / ready T")?;
-    let mut batch = Batch::new();
+    let mut batch = Draft::new();
     batch.describe_portal("p")?;
     batch.execute("p", 0)?;
     batch.close(Target::Portal, "p")?;
     batch.close(Target::Statement, "s")?;
-    batch.sync();
+    let batch = batch.sync();
     let answer = run(&mut connection, &batch);
     expect(
         &connection,
@@ -109,16 +109,16 @@ fn limit_across_syncs(server: &Server) -> Verdict {
 /// Without a BEGIN, the transaction ends at the Sync, and its portals with it.
 fn gone_after_sync(server: &Server) -> Verdict {
     let mut connection = server.open()?;
-    let mut batch = Batch::new();
+    let mut batch = Draft::new();
     batch.parse("", "select n from generate_series(1, 5) as n", &[])?;
     batch.bind("p", "", &[])?;
     batch.execute("p", 2)?;
-    batch.sync();
+    let batch = batch.sync();
     let answer = run(&mut connection, &batch);
     expect(&connection, &answer, "parsed / bound / row 1 / row 2 / suspended / ready I")?;
-    let mut batch = Batch::new();
+    let mut batch = Draft::new();
     batch.execute("p", 0)?;
-    batch.sync();
+    let batch = batch.sync();
     let answer = run(&mut connection, &batch);
     expect(&connection, &answer, "error ERROR 34000 / ready I")
 }

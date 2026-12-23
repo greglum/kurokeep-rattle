@@ -1,0 +1,62 @@
+-- How much a server can make this client keep, and how long it can make it wait.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, length, ltb, min, refl, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.core.specs.Numbers.Int.Duration use nanos
+from Rattle.core.types use time-Duration as Duration
+from Rattle.pgclient.specs.Admissions use login_limits
+from Rattle.pgclient.specs.Clock use wait_for
+from Rattle.pgclient.specs.Exchanges use spend
+from Rattle.pgclient.types use Budget
+from Rattle.pgwire.specs.Framing use after_length, after_type, fixed_length, frame_of, is_wrong, limit_for
+from Rattle.pgwire.types use Refused, TooLarge
+
+abbrev pub if_some : Option Budget → (Budget → Option Budget) → Option Budget
+if_some None _ = None
+if_some (Some left) rest = rest left
+
+-- The budget after messages with these sizes, or `None` if one of them was too much.
+abbrev pub spend_all : List ℕ → Budget → Option Budget
+spend_all [] left = Some left
+spend_all (size ∷ sizes) left = if_some (spend left size) (spend_all sizes)
+
+abbrev pub sum : List ℕ → ℕ
+sum [] = 0
+sum (size ∷ sizes) = size + sum sizes
+
+pub spent : (left rest : Budget) (size : ℕ) → spend left size ≡ Some rest
+    → (rest.messages + 1 ≡ left.messages) × (rest.bytes + size ≡ left.bytes)
+spent left rest size h = grind
+
+abbrev pub Adds : List ℕ → Budget → Budget → Type 0
+Adds sizes left rest = (rest.messages + length sizes ≡ left.messages) × (rest.bytes + sum sizes ≡ left.bytes)
+
+spent_more : (sizes : List ℕ) (size : ℕ) (left rest : Budget) (found : Option Budget)
+    → ((after : Budget) → spend_all sizes after ≡ Some rest → Adds sizes after rest)
+    → spend left size ≡ found → if_some found (spend_all sizes) ≡ Some rest → Adds (size ∷ sizes) left rest
+spent_more sizes size left rest None others is h = grind
+spent_more sizes size left rest (Some after) others is h =
+  let one = spent left after size is in
+  let more = others after h in
+  grind
+
+-- However many messages are taken, what they cost and what is left make up the budget.
+pub spent_all : (sizes : List ℕ) (left rest : Budget) → spend_all sizes left ≡ Some rest → Adds sizes left rest
+spent_all [] left rest h = grind
+spent_all (size ∷ sizes) left rest h =
+  spent_more sizes size left rest (spend left size) (λ after is. spent_all sizes after rest is) refl h
+
+-- During a login, a DataRow is refused as soon as its length is there. A shorter length is refused for being too short.
+pub no_rows_at_login : (a b c d : ℕ) (after : List ℕ) → 4 ≤ 16777216 * a + 65536 * b + 256 * c + d
+    → frame_of login_limits (68 ∷ a ∷ b ∷ c ∷ d ∷ after) ≡ Refused TooLarge
+no_rows_at_login a b c d after h = grind
+
+-- A wait is never for nothing, which would be for ever, and never longer than what is left.
+pub wait_is_bounded : (left : Duration) (quiet : Option Duration) (is_empty : Bool)
+    → 0 < nanos left → ((silence : Duration) → quiet ≡ Some silence → 0 < nanos silence)
+    → (0 < nanos (wait_for left quiet is_empty)) × (nanos (wait_for left quiet is_empty) ≤ nanos left)
+wait_is_bounded left None is_empty some usable = (some, grind)
+wait_is_bounded left (Some silence) is_empty some usable =
+  let more = usable silence refl in
+  grind

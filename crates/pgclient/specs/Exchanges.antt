@@ -1,0 +1,57 @@
+-- One message of an exchange: what it costs, whether its row fits, and what the caller gets.
+
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, ltb, true, ℕ, ◌++◌, ◌-◌, ◌||◌, ◌∷◌
+from Rattle.pgclient.specs.Tracing use line, noted
+from Rattle.pgclient.specs.Views use event_of
+from Rattle.pgclient.specs.Widths use width_after
+from Rattle.pgclient.types use
+    Advance, Broke, Budget, End, Event, Finished, GoOn, KeepOn, Line, Machine, Misplaced, More, Outcome, Over,
+    OverBudget, ReadMore, ReadyAgain, Refused, SessionOver, Stopped, Took, Track, Turn, Undecodable, Unexpected,
+    Width, WrongWidth
+from Rattle.pgwire.types use Limits, Message
+
+-- 64 MiB for a DataRow, and 1 MiB for every other message.
+abbrev pub query_limits : Limits
+query_limits = record { data_row = 67108864; other = 1048576 }
+
+abbrev pub spend : Budget → (size : ℕ) → Option Budget
+spend left size =
+  cond (eqb left.messages 0 || ltb left.bytes size) None
+    (Some (record { messages = left.messages - 1; bytes = left.bytes - size }))
+
+abbrev pub go_on : Track → Machine → Budget → Option Width → Track × Advance
+go_on track _ _ None = (track, Stopped (Broke WrongWidth))
+go_on _ after left (Some width) = (record { machine = after; width = width; left = left }, KeepOn)
+
+abbrev pub judged : (described : List Bool) → Track → Event → (after : Machine) → Outcome → Budget → Track × Advance
+judged _ track _ _ Finished _ = (track, Stopped ReadyAgain)
+judged _ track _ _ SessionOver _ = (track, Stopped Over)
+judged _ track _ _ Misplaced _ = (track, Stopped (Broke Unexpected))
+judged described track event after GoOn left =
+  go_on track after left (width_after described track.machine track.width event)
+
+-- A message that breaks the exchange is no event.
+abbrev pub joined : List Event → Event → Advance → List Event
+joined events _ (Stopped (Broke _)) = events
+joined events event _ = events ++ [ event ]
+
+-- The place and what to do, then the bytes that wait, the events and the trace.
+abbrev pub State : Type 0
+State = (Track × Advance) × List ℕ × List Event × (Bool × List Line)
+
+abbrev pub kept : List Bool → Track → List ℕ → List Event → Bool × List Line → Message → ℕ → Machine → Outcome
+    → Option Budget → State
+kept _ track waiting events trace _ _ _ _ None = ((track, Stopped (Broke OverBudget)), waiting, events, trace)
+kept described track waiting events trace message size after outcome (Some left) =
+  let event = event_of waiting message in
+  let verdict = judged described track event after outcome left in
+  (verdict, drop size waiting, joined events event verdict.1, trace)
+
+abbrev pub absorbed : List Bool → Track → List ℕ → List Event → Bool × List Line → Turn → State
+absorbed _ track waiting events trace More = ((track, ReadMore), waiting, events, trace)
+absorbed _ track waiting events trace (Refused error) =
+  ((track, Stopped (Broke (Undecodable error))), waiting, events, noted trace (line true waiting 0))
+absorbed described track waiting events trace (Took message size after outcome) =
+  kept described track waiting events (noted trace (line true waiting size)) message size after outcome
+    (spend track.left size)

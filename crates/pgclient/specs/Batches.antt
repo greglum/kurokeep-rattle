@@ -1,0 +1,108 @@
+-- A batch of the extended protocol: what it means that its bytes and its list of requests agree.
+
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, false, true, ℕ, ⊤, ◌++◌, ◌||◌, ◌∷◌, ◌≡◌
+from Rattle.pgwire.specs.Frontend use about, bind, execute, parse
+from Rattle.pgwire.types use
+    Bind, Close, DescribePortal, DescribeStatement, EncodeError, Execute, Format, Parse, Portal, Request,
+    Statement, Sync, Target
+from Rattle.scram.specs.Syntax use same
+from RattleOwnership.References use RefValue
+
+-- Sync and Flush are their type, `S` or `H`, and the length 4.
+abbrev pub sync_message : List ℕ
+sync_message = [ 83, 0, 0, 0, 4 ]
+
+abbrev pub flush_message : List ℕ
+flush_message = [ 72, 0, 0, 0, 4 ]
+
+-- The message is one that `pgwire` writes for this request. 68 is `D` and 67 is `C`.
+abbrev pub Writes : Request → List ℕ → Type 0
+Writes Parse message = (name text types : List ℕ) × (parse name text types ≡ Ok message)
+Writes Bind message =
+  (portal statement : List ℕ) × (formats : List Format) × (params : List (Option (RefValue (List ℕ))))
+    × (results : List Format) × (bind portal statement formats params results ≡ Ok message)
+Writes DescribeStatement message = (name : List ℕ) × (about 68 Statement name ≡ Ok message)
+Writes DescribePortal message = (name : List ℕ) × (about 68 Portal name ≡ Ok message)
+Writes Execute message = (portal : List ℕ) × (rows : ℕ) × (execute portal rows ≡ Ok message)
+Writes Close message = (target : Target) × (name : List ℕ) × (about 67 target name ≡ Ok message)
+Writes Sync message = message ≡ sync_message
+
+abbrev pub WritesIfOk : Request → Result (List ℕ) EncodeError → Type 0
+WritesIfOk _ (Err _) = ⊤
+WritesIfOk request (Ok message) = Writes request message
+
+-- One message of a batch: a request with its bytes, or a Flush, which is no request.
+pub data Part : Type 0 where
+  asks : Request → List ℕ → Part
+  flushes : Part
+
+abbrev pub part_bytes : Part → List ℕ
+part_bytes (asks _ message) = message
+part_bytes flushes = flush_message
+
+abbrev pub part_requests : Part → List Request
+part_requests (asks request _) = [ request ]
+part_requests flushes = []
+
+abbrev pub IsPart : Part → Type 0
+IsPart (asks request message) = Writes request message
+IsPart flushes = ⊤
+
+abbrev pub all_bytes : List Part → List ℕ
+all_bytes [] = []
+all_bytes (part ∷ rest) = part_bytes part ++ all_bytes rest
+
+abbrev pub all_requests : List Part → List Request
+all_requests [] = []
+all_requests (part ∷ rest) = part_requests part ++ all_requests rest
+
+abbrev pub AreParts : List Part → Type 0
+AreParts [] = ⊤
+AreParts (part ∷ rest) = IsPart part × AreParts rest
+
+-- There is a list of messages, each written by `pgwire` for its request, whose bytes are these, one after the other,
+-- and whose requests are these, in the same order.
+abbrev pub Agree : List Request → List ℕ → Type 0
+Agree requests bytes =
+  (parts : List Part) × AreParts parts × (requests ≡ all_requests parts) × (bytes ≡ all_bytes parts)
+
+abbrev pub is_sync : Request → Bool
+is_sync Sync = true
+is_sync _ = false
+
+abbrev pub has_sync : List Request → Bool
+has_sync [] = false
+has_sync (request ∷ rest) = is_sync request || has_sync rest
+
+abbrev pub EndsWithItsOnlySync : List Request → Type 0
+EndsWithItsOnlySync requests = (others : List Request) × (requests ≡ others ++ [ Sync ]) × (has_sync others ≡ false)
+
+-- ---- Writing one
+
+-- The bytes, the requests, for each request whether it is an Execute of the portal that was described last, and that
+-- portal.
+abbrev pub Draft : Type 0
+Draft = List ℕ × List Request × List Bool × Option (List ℕ)
+
+abbrev pub is_portal : Option (List ℕ) → List ℕ → Bool
+is_portal None _ = false
+is_portal (Some portal) name = same portal name
+
+-- Nothing is added if the message can't be written.
+abbrev pub added : Draft → Request → Bool → Result (List ℕ) EncodeError → Draft × Result ⊤ EncodeError
+added draft _ _ (Err why) = (draft, Err why)
+added (bytes, requests, described, portal) request mark (Ok message) =
+  ((bytes ++ message, requests ++ [ request ], described ++ [ mark ], portal), Ok tt)
+
+abbrev pub forget : Draft → Draft
+forget (bytes, requests, described, _) = (bytes, requests, described, None)
+
+abbrev pub remember : List ℕ → Draft → Draft
+remember portal (bytes, requests, described, _) = (bytes, requests, described, Some portal)
+
+abbrev pub flushed : Draft → Draft
+flushed (bytes, requests, described, portal) = (bytes ++ flush_message, requests, described, portal)
+
+abbrev pub synced : Draft → List ℕ × List Request × List Bool
+synced (bytes, requests, described, _) = (bytes ++ sync_message, requests ++ [ Sync ], described ++ [ false ])

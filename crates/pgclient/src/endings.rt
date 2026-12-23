@@ -1,26 +1,35 @@
-//! How an exchange ended, where that takes more than the outcome of its last message.
+//! How an exchange ended, and whether the connection can still be used after it.
 
 use std::io::ErrorKind;
 
-use crate::{End, Event, Failure, rows_fit};
+use crate::{End, Failure};
 
-/// The query is over, and its rows count only if each has as many values as there are columns.
+/// Whether nothing that comes later can be trusted, so that the connection has to be closed.
+///
+/// It stays open only if the server is at rest, or if nothing was sent. Everything else leaves bytes on the way that
+/// belong to an exchange that nobody follows any more.
 #[total]
-pub fn finished(events: &[Event]) -> End
-    ensures { result ≡ specs.finished events.now }
+pub fn is_fatal(end: End) -> bool
+    ensures { result ≡ specs.is_fatal end }
 {
-    if rows_fit(events) {
-        return End::ReadyAgain;
+    match end {
+        End::ReadyAgain => return false,
+        End::Quiet => return false,
+        End::Over => return true,
+        End::Broke(failure) => match failure {
+            Failure::Unwritable(_) => return false,
+            Failure::ZeroTimeout => return false,
+            _ => return true,
+        },
     }
-    End::Broke(Failure::WrongWidth)
 }
 
 /// Between queries, silence is what one waits for, unless a message has begun.
 #[total]
-pub fn settled(end: End, is_empty: bool) -> End
-    ensures { result ≡ specs.settled is_empty end }
+pub fn settled(is_idle: bool, is_empty: bool, end: End) -> End
+    ensures { result ≡ specs.settled is_idle is_empty end }
 {
-    if !is_empty {
+    if !is_idle || !is_empty {
         return end;
     }
     match end {
@@ -32,15 +41,30 @@ pub fn settled(end: End, is_empty: bool) -> End
     }
 }
 
-/// What a read that failed says. The kernel gives `WouldBlock` for a timeout of a read, and a reset is an end too.
+/// What a read that failed says, or `None` if it has to be done again. The kernel gives `WouldBlock` for a timeout,
+/// and a reset is an end too.
 #[total]
-pub fn read_failure(kind: ErrorKind) -> Failure
+pub fn read_failure(kind: ErrorKind) -> Option<Failure>
     ensures { result ≡ specs.read_failure kind }
 {
     match kind {
-        ErrorKind::WouldBlock => return Failure::TimedOut,
-        ErrorKind::TimedOut => return Failure::TimedOut,
-        ErrorKind::ConnectionReset => return Failure::Ended,
-        _ => return Failure::ReadFailed,
+        ErrorKind::Interrupted => return None,
+        ErrorKind::WouldBlock => return Some(Failure::TimedOut),
+        ErrorKind::TimedOut => return Some(Failure::TimedOut),
+        ErrorKind::ConnectionReset => return Some(Failure::Ended),
+        _ => return Some(Failure::ReadFailed),
+    }
+}
+
+/// The same for a write.
+#[total]
+pub fn write_failure(kind: ErrorKind) -> Option<Failure>
+    ensures { result ≡ specs.write_failure kind }
+{
+    match kind {
+        ErrorKind::Interrupted => return None,
+        ErrorKind::WouldBlock => return Some(Failure::TimedOut),
+        ErrorKind::TimedOut => return Some(Failure::TimedOut),
+        _ => return Some(Failure::WriteFailed),
     }
 }

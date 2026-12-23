@@ -1,0 +1,168 @@
+-- Whole logins: what the server has to have sent if a session is open. Each login begins with `fresh`, the client's
+-- messages are those of `start` and `respond` in the crate scram, and the server's are any.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Result, Some, [], cond, false, inl, inr, refl, true, ℕ, ⊤, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from Rattle.pgclient.specs.Login use
+    act, checked, chosen, first_message, fresh, greet, login_step, misplaced, open_session, prove, proved, ready_on,
+    ready_with, sent, verify
+from Rattle.pgclient.specs.Views use parts
+from Rattle.pgclient.types use
+    BadNonce, Challenged, Greeted, Login, LoginStep, NotVerified, Open, Proceed, Server, Stop, Unknown, Verified
+from Rattle.pgwire.specs.Decoding use part
+from Rattle.pgwire.specs.Frontend use sasl_initial_response, sasl_response
+from Rattle.pgwire.types use
+    Asked, AuthenticationSasl, AuthenticationSaslContinue, AuthenticationSaslFinal, EncodeError, KeyKnown, LoggedIn,
+    Message, NoticeResponse, SaslAnswered, SaslFinished, SaslStarted, StartupState
+from Rattle.scram.specs.Exchange use choose_mechanism, finish, is_offered, mechanism, respond, start
+from Rattle.scram.specs.Syntax use is_nonce
+from Rattle.scram.types use Error, Limits, NoMechanism
+
+-- ---- What is claimed
+
+-- The server's messages in their order, each with the bytes that it was decoded from.
+abbrev pub History : Type 0
+History = List (List ℕ × Message)
+
+-- The client goes on until a step opens the session or stops. It looks at nothing that comes after that.
+abbrev pub onward : LoginStep → (Login → LoginStep) → LoginStep
+onward (Proceed after _) rest = rest after
+onward Open _ = Open
+onward (Stop fault) _ = Stop fault
+
+-- Where a login is after these messages.
+abbrev pub run : (limits : Limits) (nonce password : List ℕ) → History → Login → LoginStep
+run _ _ _ [] now = Proceed now []
+run limits nonce password ((input, message) ∷ rest) now =
+  onward (login_step now limits nonce password input message) (run limits nonce password rest)
+
+-- Notices, and then the server's last message of SCRAM. `finish` accepts it for the signature that the client computed.
+abbrev pub Finishes : (signature : List ℕ) → History → Type 0
+Finishes signature ((_, NoticeResponse _) ∷ rest) = Finishes signature rest
+Finishes signature ((input, AuthenticationSaslFinal span) ∷ _) = finish signature (part input span) ≡ Ok tt
+Finishes _ _ = ⊥
+
+-- Notices, and then the server's first message of SCRAM. The client's answer to it, made from its own nonce and the
+-- password, comes with a signature, and the server finishes with that one.
+abbrev pub Answers : (limits : Limits) (nonce password : List ℕ) → History → Type 0
+Answers limits nonce password ((_, NoticeResponse _) ∷ rest) = Answers limits nonce password rest
+Answers limits nonce password ((input, AuthenticationSaslContinue span) ∷ rest) =
+  (signature last : List ℕ)
+    × (respond (start [] nonce).0 password (part input span) limits ≡ Ok (signature, last))
+    × Finishes signature rest
+Answers _ _ _ _ = ⊥
+
+-- Notices, and then the offer of SCRAM-SHA-256, and then the exchange.
+abbrev pub Authenticates : (limits : Limits) (nonce password : List ℕ) → History → Type 0
+Authenticates limits nonce password ((_, NoticeResponse _) ∷ rest) = Authenticates limits nonce password rest
+Authenticates limits nonce password ((input, AuthenticationSasl spans) ∷ rest) =
+  (is_offered (parts input spans) ≡ true) × Answers limits nonce password rest
+Authenticates _ _ _ _ = ⊥
+
+-- ---- The proof
+
+pub finishes : (limits : Limits) (nonce password signature : List ℕ) (history : History)
+    → run limits nonce password history (record { wire = SaslAnswered; server = Challenged signature }) ≡ Open
+    → Finishes signature history
+finishes limits nonce password signature [] h = grind_qf
+finishes limits nonce password signature ((input, NoticeResponse fields) ∷ rest) h =
+  finishes limits nonce password signature rest h
+finishes limits nonce password signature ((input, AuthenticationSaslFinal span) ∷ rest) h = grind_qf
+finishes limits nonce password signature ((input, message) ∷ rest) h = grind_qf
+
+after_sent : (wire : StartupState) (server : Server) (written : Result (List ℕ) EncodeError) (rest : Login → LoginStep)
+    → onward (sent wire server written) rest ≡ Open → rest (record { wire = wire; server = server }) ≡ Open
+after_sent wire server (Err why) rest h = grind_qf
+after_sent wire server (Ok bytes) rest h = h
+
+after_proof : (limits : Limits) (nonce password : List ℕ) (rest : History) (answer : Result (List ℕ × List ℕ) Error)
+    → onward (proved SaslAnswered answer) (run limits nonce password rest) ≡ Open
+    → (signature last : List ℕ) × (answer ≡ Ok (signature, last)) × Finishes signature rest
+after_proof limits nonce password rest (Err why) h = grind_qf
+after_proof limits nonce password rest (Ok (signature, last)) h =
+  ( signature, last, refl
+  , finishes limits nonce password signature rest
+      (after_sent SaslAnswered (Challenged signature) (sasl_response last) (run limits nonce password rest) h) )
+
+pub answers : (limits : Limits) (nonce password : List ℕ) (history : History)
+    → run limits nonce password history (record { wire = SaslStarted; server = Greeted (start [] nonce).0 }) ≡ Open
+    → Answers limits nonce password history
+answers limits nonce password [] h = grind_qf
+answers limits nonce password ((input, NoticeResponse fields) ∷ rest) h = answers limits nonce password rest h
+answers limits nonce password ((input, AuthenticationSaslContinue span) ∷ rest) h =
+  after_proof limits nonce password rest (respond (start [] nonce).0 password (part input span) limits) h
+answers limits nonce password ((input, message) ∷ rest) h = grind_qf
+
+after_nonce : (is_good : Bool) (step : LoginStep) (rest : Login → LoginStep)
+    → onward (cond is_good step (Stop BadNonce)) rest ≡ Open → onward step rest ≡ Open
+after_nonce false step rest h = grind_qf
+after_nonce true step rest h = h
+
+after_offer : (limits : Limits) (nonce password : List ℕ) (rest : History) (is_there : Bool)
+    → onward (chosen SaslStarted nonce (cond is_there (Ok mechanism) (Err NoMechanism)))
+        (run limits nonce password rest)
+      ≡ Open
+    → (is_there ≡ true) × Answers limits nonce password rest
+after_offer limits nonce password rest false h = grind_qf
+after_offer limits nonce password rest true h =
+  let onwards = run limits nonce password rest in
+  let first = first_message SaslStarted mechanism (start [] nonce) in
+  let written = sasl_initial_response mechanism (Some (start [] nonce).1) in
+  ( refl
+  , answers limits nonce password rest
+      (after_sent SaslStarted (Greeted (start [] nonce).0) written onwards
+        (after_nonce (is_nonce nonce) first onwards h)) )
+
+-- A session is open only if the server went through the whole exchange, and `finish` accepted its last message.
+pub opens_only_for_the_server : (limits : Limits) (nonce password : List ℕ) (history : History)
+    → run limits nonce password history fresh ≡ Open → Authenticates limits nonce password history
+opens_only_for_the_server limits nonce password [] h = grind_qf
+opens_only_for_the_server limits nonce password ((input, NoticeResponse fields) ∷ rest) h =
+  opens_only_for_the_server limits nonce password rest h
+opens_only_for_the_server limits nonce password ((input, AuthenticationSasl spans) ∷ rest) h =
+  after_offer limits nonce password rest (is_offered (parts input spans)) h
+opens_only_for_the_server limits nonce password ((input, message) ∷ rest) h = grind_qf
+
+-- ---- The pairs that come up
+
+-- What is known of the server goes with the place in the start-up.
+abbrev pub Fits : StartupState → Server → Type 0
+Fits Asked Unknown = ⊤
+Fits SaslStarted (Greeted _) = ⊤
+Fits SaslAnswered (Challenged _) = ⊤
+Fits SaslFinished Verified = ⊤
+Fits LoggedIn Verified = ⊤
+Fits KeyKnown Verified = ⊤
+Fits _ _ = ⊥
+
+pub fits_step : (now after : Login) (limits : Limits) (nonce password input bytes : List ℕ) (message : Message)
+    → Fits now.wire now.server → login_step now limits nonce password input message ≡ Proceed after bytes
+    → Fits after.wire after.server
+fits_step now after limits nonce password input bytes message fits h = grind_qf
+
+pub fits_is_enough : (now : Login) (limits : Limits) (nonce password input : List ℕ) (message : Message)
+    → Fits now.wire now.server → login_step now limits nonce password input message ≢ Stop NotVerified
+fits_is_enough now limits nonce password input message fits h = grind_qf
+
+fits_onward : (limits : Limits) (nonce password : List ℕ) (rest : History) (now : Login) (step : LoginStep)
+    → ((after : Login) → Fits after.wire after.server → run limits nonce password rest after ≢ Stop NotVerified)
+    → ((after : Login) (bytes : List ℕ) → step ≡ Proceed after bytes → Fits after.wire after.server)
+    → step ≢ Stop NotVerified → onward step (run limits nonce password rest) ≢ Stop NotVerified
+fits_onward limits nonce password rest now (Proceed after bytes) others fits one = others after (fits after bytes refl)
+fits_onward limits nonce password rest now Open others fits one = one
+fits_onward limits nonce password rest now (Stop fault) others fits one = one
+
+fits_run : (limits : Limits) (nonce password : List ℕ) (history : History) (now : Login)
+    → Fits now.wire now.server → run limits nonce password history now ≢ Stop NotVerified
+fits_run limits nonce password [] now fits = λ h. grind_qf
+fits_run limits nonce password ((input, message) ∷ rest) now fits =
+  fits_onward limits nonce password rest now (login_step now limits nonce password input message)
+    (λ after good. fits_run limits nonce password rest after good)
+    (λ after bytes h. fits_step now after limits nonce password input bytes message fits h)
+    (fits_is_enough now limits nonce password input message fits)
+
+-- So a login never comes to a server that is ready and was not verified.
+pub never_not_verified : (limits : Limits) (nonce password : List ℕ) (history : History)
+    → run limits nonce password history fresh ≢ Stop NotVerified
+never_not_verified limits nonce password history = fits_run limits nonce password history fresh tt

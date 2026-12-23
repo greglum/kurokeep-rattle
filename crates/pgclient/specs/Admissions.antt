@@ -1,0 +1,38 @@
+-- One message of a login: what it costs, what the step makes of it, and what the caller gets.
+
+from RattleGenerated.Prelude use List, None, Option, Some, [], drop, ℕ, ◌++◌, ◌∷◌
+from Rattle.pgclient.specs.Exchanges use spend
+from Rattle.pgclient.specs.Login use login_step
+from Rattle.pgclient.specs.Views use event_of
+from Rattle.pgclient.types use
+    Admission, Admitted, Await, Budget, Event, Login, LoginFailed, LoginStep, Open, OverBudget, Proceed,
+    Rejected, Reply, Stop, Undecodable
+from Rattle.pgwire.types use Complete, Decoded, Incomplete, Invalid, Limits, Message
+from Rattle.scram.types use Limits as ScramLimits
+
+-- No DataRow is short enough, since the length counts its own 4 bytes. Every other message has at most 64 KiB.
+abbrev pub login_limits : Limits
+login_limits = record { data_row = 0; other = 65536 }
+
+abbrev pub scram_limits : ScramLimits
+scram_limits = record { min_iterations = 4096; max_iterations = 600000 }
+
+abbrev pub carried : Budget → LoginStep → Admission
+carried _ Open = Admitted
+carried _ (Stop fault) = Rejected (LoginFailed fault)
+carried left (Proceed after bytes) = Reply after left bytes
+
+-- What to do, then the bytes that wait, and the events.
+abbrev pub weighed : Login → (nonce password waiting : List ℕ) → List Event → Message → ℕ → Option Budget
+    → Admission × List ℕ × List Event
+weighed _ _ _ waiting events _ _ None = (Rejected OverBudget, waiting, events)
+weighed now nonce password waiting events message size (Some left) =
+  (carried left (login_step now scram_limits nonce password waiting message),
+    drop size waiting, events ++ [ event_of waiting message ])
+
+abbrev pub taken_in : Login → Budget → (nonce password waiting : List ℕ) → List Event → Decoded
+    → Admission × List ℕ × List Event
+taken_in now _ _ _ waiting events Incomplete = (Await now, waiting, events)
+taken_in _ _ _ _ waiting events (Invalid error) = (Rejected (Undecodable error), waiting, events)
+taken_in now left nonce password waiting events (Complete message size) =
+  weighed now nonce password waiting events message size (spend left size)

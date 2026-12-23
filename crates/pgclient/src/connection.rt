@@ -1,60 +1,200 @@
-//! The unconfined shell: a socket, and the loops that pass what comes over it to the total functions.
+//! The unconfined shell: a socket, a clock, and the loops that pass what comes to the total functions.
 //!
-//! Nothing here is proved but that it has no undefined behavior and doesn't panic. What it has to get right is said
-//! in the README: it hands over the bytes as they came, and does what the outcome says.
+//! Nothing here is proved but that it has no undefined behavior and doesn't panic. The README says what to check by
+//! reading.
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
-use std::time::Duration;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::{Duration, Instant};
 
-use pgwire::{DEFAULT_LIMITS, Decoded, ExtendedState, IdleState, Limits, Request, SimpleState};
+use pgwire::{ExtendedState, IdleState, Request, SimpleState};
 
-use crate::endings::{finished, read_failure, settled};
-use crate::inbox::front;
-use crate::views::line;
+use crate::clock::{is_usable, time_left, wait_for};
+use crate::endings::{is_fatal, read_failure, settled, write_failure};
+use crate::inbox::{front, past};
+use crate::trace::line;
 use crate::{
-    Answer, End, Event, Failure, Inbox, Line, Login, LoginStep, Machine, Outcome, Turn, event_of, login_step,
-    next, nonce_text,
+    Admission, Advance, Answer, Batch, Budget, DEFAULT_BUDGET, End, Event, Failure, Inbox, LOGIN_BUDGET, Line, Login,
+    Machine, Trace, Track, Width, admit, nonce_text, pursue,
 };
 
-/// A session with a server that was verified and is ready.
+/// A socket, and what came from it and was not used yet. The two are dropped together.
 #[derive(Drop)]
-pub struct Connection {
-    stream: TcpStream,
-    inbox: Inbox,
-    pub lines: Vec<Line>,
-}
-
-/// Reads once.
 #[partial]
 #[never_panics]
-#[unconfined]
-fn refill(stream: &mut TcpStream, inbox: &mut Inbox) -> Option<Failure> {
-    let mut chunk = [0u8; 65536];
-    match stream.read(&mut chunk) {
-        Ok(0) => return Some(Failure::Ended),
-        Ok(count) => {
-            inbox.put(front(&chunk, count));
-            return None;
+struct Link {
+    stream: TcpStream,
+    inbox: Inbox,
+}
+
+/// A session with a server that was verified.
+///
+/// It is closed for good by every ending for which `is_fatal` holds: whatever came later could belong to an exchange
+/// that was given up. After that each call gives `Failure::AlreadyClosed`.
+#[derive(Drop)]
+pub struct Connection {
+    /// `None` if it is closed.
+    link: Option<Link>,
+    timeout: Duration,
+    budget: Budget,
+    trace: Trace,
+}
+
+/// When a call began, and how long all of it may take.
+#[derive(Copy, Clone)]
+struct Deadline {
+    start: Instant,
+    allowed: Duration,
+}
+
+impl Deadline {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn new(allowed: Duration) -> Result<Deadline, Failure> {
+        match Instant::try_now() {
+            Ok(start) => return Ok(Deadline { start, allowed }),
+            Err(_) => return Err(Failure::NoClock),
         }
-        Err(error) => return Some(read_failure(error.kind())),
+    }
+
+    /// How much time is left, which is never nothing.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn left(self) -> Result<Duration, Failure> {
+        let Ok(now) = Instant::try_now() else {
+            return Err(Failure::NoClock);
+        };
+        match time_left(self.allowed, now.saturating_duration_since(self.start)) {
+            Some(left) => return Ok(left),
+            None => return Err(Failure::TimedOut),
+        }
     }
 }
 
+/// Tries each address that the name stands for. To look up the name takes its own time, which the deadline doesn't cut
+/// short.
 #[partial]
 #[never_panics]
 #[unconfined]
-fn send(stream: &mut TcpStream, bytes: &[u8]) -> Option<Failure> {
-    match stream.write_all(bytes) {
-        Ok(()) => return None,
-        Err(_) => return Some(Failure::WriteFailed),
+fn connect(address: &str, deadline: Deadline) -> Result<TcpStream, Failure> {
+    let Ok(places) = address.to_socket_addrs() else {
+        return Err(Failure::NotConnected);
+    };
+    for place in places {
+        if let Ok(stream) = TcpStream::connect_timeout(&place, deadline.left()?) {
+            // Without it, small messages may wait for each other. That is slow, and nothing worse.
+            let _ = stream.set_nodelay(true);
+            return Ok(stream);
+        }
+    }
+    // Out of time, or refused.
+    deadline.left()?;
+    Err(Failure::NotConnected)
+}
+
+/// Reads once, and once more after a signal.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn refill(link: &mut Link, deadline: Deadline, quiet: Option<Duration>) -> Result<(), Failure> {
+    let mut chunk = [0u8; 65536];
+    loop {
+        let wait = wait_for(deadline.left()?, quiet, link.inbox.waiting().len() == 0);
+        if link.stream.set_read_timeout(Some(wait)).is_err() {
+            return Err(Failure::TimeoutRefused);
+        }
+        match link.stream.read(&mut chunk) {
+            Ok(0) => return Err(Failure::Ended),
+            Ok(count) => {
+                link.inbox.put(front(&chunk, count));
+                return Ok(());
+            }
+            Err(error) => {
+                if let Some(failure) = read_failure(error.kind()) {
+                    return Err(failure);
+                }
+            }
+        }
+    }
+}
+
+/// Sends all the bytes, or fails.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn send(link: &mut Link, bytes: &[u8], deadline: Deadline) -> Result<(), Failure> {
+    let mut rest = bytes;
+    while rest.len() > 0 {
+        if link.stream.set_write_timeout(Some(deadline.left()?)).is_err() {
+            return Err(Failure::TimeoutRefused);
+        }
+        match link.stream.write(rest) {
+            Ok(0) => return Err(Failure::WriteFailed),
+            Ok(count) => rest = past(rest, count),
+            Err(error) => {
+                if let Some(failure) = write_failure(error.kind()) {
+                    return Err(failure);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The login itself. `events` gets what came, also if it fails.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn log_in(
+    address: &str,
+    user: &[u8],
+    database: &[u8],
+    application: &[u8],
+    password: &[u8],
+    timeout: Duration,
+    events: &mut Vec<Event>,
+) -> Result<Link, Failure> {
+    if !is_usable(timeout) {
+        return Err(Failure::ZeroTimeout);
+    }
+    let hello = match pgwire::startup(user, database, application) {
+        Ok(bytes) => bytes,
+        Err(why) => return Err(Failure::Unwritable(why)),
+    };
+    let Ok(random) = random::array::<24>() else {
+        return Err(Failure::NoRandomness);
+    };
+    let Some(nonce) = nonce_text(&random) else {
+        return Err(Failure::NoRandomness);
+    };
+    let deadline = Deadline::new(timeout)?;
+    let mut link = Link { stream: connect(address, deadline)?, inbox: Inbox::new() };
+    send(&mut link, &hello, deadline)?;
+    let mut now = Login::new();
+    let mut left = LOGIN_BUDGET;
+    loop {
+        match admit(now, left, &nonce, password, &mut link.inbox, events) {
+            Admission::Await(same) => {
+                now = same;
+                refill(&mut link, deadline, None)?;
+            }
+            Admission::Reply(after, rest, bytes) => {
+                now = after;
+                left = rest;
+                send(&mut link, &bytes, deadline)?;
+            }
+            Admission::Admitted => return Ok(link),
+            Admission::Rejected(failure) => return Err(failure),
+        }
     }
 }
 
 /// Opens a session. The answer has what came until it was open, or until it failed.
 ///
-/// The server has to know the password: whatever asks for less than SCRAM-SHA-256 is refused. `timeout` is for each
-/// read, now and later.
+/// The server has to know the password: whatever asks for less than SCRAM-SHA-256 is refused. `timeout` is for the
+/// whole login, and then for each whole call, until `set_timeout` changes it.
 #[partial]
 #[never_panics]
 #[unconfined]
@@ -67,108 +207,77 @@ pub fn login(
     timeout: Duration,
 ) -> (Option<Connection>, Answer) {
     let mut events = Vec::new();
-    let Ok(mut stream) = TcpStream::connect(address) else {
-        return (None, Answer { events, end: End::Broke(Failure::NotConnected) });
-    };
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_nodelay(true);
-    let Ok(random) = random::array::<24>() else {
-        return (None, Answer { events, end: End::Broke(Failure::NoRandomness) });
-    };
-    let Some(nonce) = nonce_text(&random) else {
-        return (None, Answer { events, end: End::Broke(Failure::NoRandomness) });
-    };
-    let hello = match pgwire::startup(user, database, application) {
-        Ok(bytes) => bytes,
-        Err(why) => return (None, Answer { events, end: End::Broke(Failure::Unwritable(why)) }),
-    };
-    if let Some(failure) = send(&mut stream, &hello) {
-        return (None, Answer { events, end: End::Broke(failure) });
+    match log_in(address, user, database, application, password, timeout, &mut events) {
+        Ok(link) => {
+            let connection = Connection { link: Some(link), timeout, budget: DEFAULT_BUDGET, trace: Trace::new() };
+            return (Some(connection), Answer { events, end: End::ReadyAgain });
+        }
+        Err(failure) => return (None, Answer { events, end: End::Broke(failure) }),
     }
+}
 
-    let mut inbox = Inbox::new();
-    let mut lines = Vec::new();
-    let mut now = Login::new();
+/// Sends the bytes, and then follows the machine until it says that this is over, or until something fails.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn converse(
+    link: &mut Link,
+    bytes: &[u8],
+    requests: &[Request],
+    described: &[bool],
+    start: Track,
+    quiet: Option<Duration>,
+    timeout: Duration,
+    events: &mut Vec<Event>,
+    trace: &mut Trace,
+) -> Result<End, Failure> {
+    let deadline = Deadline::new(timeout)?;
+    send(link, bytes, deadline)?;
+    let mut track = start;
     loop {
-        match pgwire::decode_backend(inbox.waiting(), DEFAULT_LIMITS) {
-            Decoded::Incomplete => {
-                if let Some(failure) = refill(&mut stream, &mut inbox) {
-                    return (None, Answer { events, end: End::Broke(failure) });
-                }
-            }
-            Decoded::Invalid(error) => {
-                return (None, Answer { events, end: End::Broke(Failure::Undecodable(error)) });
-            }
-            Decoded::Complete(message, size) => {
-                lines.push(line(true, inbox.waiting(), size));
-                events.push(event_of(inbox.waiting(), &message));
-                let step =
-                    login_step(now, scram::DEFAULT_LIMITS, &nonce, password, inbox.waiting(), &message);
-                inbox.take(size);
-                match step {
-                    LoginStep::Open => {
-                        return (Some(Connection { stream, inbox, lines }), Answer { events, end: End::ReadyAgain });
-                    }
-                    LoginStep::Stop(fault) => {
-                        return (None, Answer { events, end: End::Broke(Failure::LoginFailed(fault)) });
-                    }
-                    LoginStep::Proceed(after, bytes) => {
-                        now = after;
-                        if let Some(failure) = send(&mut stream, &bytes) {
-                            return (None, Answer { events, end: End::Broke(failure) });
-                        }
-                    }
-                }
-            }
+        let (after, advance) = pursue(requests, described, track, &mut link.inbox, events, trace);
+        track = after;
+        match advance {
+            Advance::ReadMore => refill(link, deadline, quiet)?,
+            Advance::KeepOn => {}
+            Advance::Stopped(end) => return Ok(end),
         }
     }
 }
 
 impl Connection {
-    /// Sends these bytes, and nothing else. For a batch, join its messages first.
+    /// The only way to the socket. The link is taken out first, and put back only if it can still be used.
     #[partial]
     #[never_panics]
     #[unconfined]
-    pub fn send(&mut self, bytes: &[u8]) -> Option<Failure> {
-        self.lines.push(line(false, bytes, bytes.len()));
-        send(&mut self.stream, bytes)
-    }
-
-    /// Reads and follows the machine until it says that this is over, or until something fails.
-    #[partial]
-    #[never_panics]
-    #[unconfined]
-    pub fn follow(&mut self, limits: Limits, requests: &[Request], start: Machine) -> Answer {
+    fn exchange(
+        &mut self,
+        bytes: &[u8],
+        requests: &[Request],
+        described: &[bool],
+        machine: Machine,
+        quiet: Option<Duration>,
+    ) -> Answer {
         let mut events = Vec::new();
-        let mut now = start;
-        loop {
-            match next(limits, requests, now, self.inbox.waiting()) {
-                Turn::More => {
-                    if let Some(failure) = refill(&mut self.stream, &mut self.inbox) {
-                        return Answer { events, end: End::Broke(failure) };
-                    }
-                }
-                Turn::Refused(error) => {
-                    self.lines.push(line(true, self.inbox.waiting(), 0));
-                    return Answer { events, end: End::Broke(Failure::Undecodable(error)) };
-                }
-                Turn::Took(message, size, after, outcome) => {
-                    self.lines.push(line(true, self.inbox.waiting(), size));
-                    events.push(event_of(self.inbox.waiting(), &message));
-                    self.inbox.take(size);
-                    now = after;
-                    match outcome {
-                        Outcome::GoOn => {}
-                        Outcome::Finished => {
-                            let end = finished(&events);
-                            return Answer { events, end };
-                        }
-                        Outcome::SessionOver => return Answer { events, end: End::Over },
-                        Outcome::Misplaced => return Answer { events, end: End::Broke(Failure::Unexpected) },
-                    }
-                }
-            }
+        let Some(mut link) = self.link.take() else {
+            return Answer { events, end: End::Broke(Failure::AlreadyClosed) };
+        };
+        if bytes.len() > 0 {
+            self.trace.note(line(false, bytes, bytes.len()));
         }
+        let start = Track { machine, width: Width::AnyWidth, left: self.budget };
+        let came = converse(
+            &mut link, bytes, requests, described, start, quiet, self.timeout, &mut events, &mut self.trace,
+        );
+        let broke = match came {
+            Ok(end) => end,
+            Err(failure) => End::Broke(failure),
+        };
+        let end = settled(quiet.is_some(), link.inbox.waiting().len() == 0, broke);
+        if !is_fatal(end) {
+            self.link = Some(link);
+        }
+        Answer { events, end }
     }
 
     /// A simple query.
@@ -178,35 +287,72 @@ impl Connection {
     pub fn query(&mut self, text: &[u8]) -> Answer {
         match pgwire::query(text) {
             Err(why) => return Answer { events: Vec::new(), end: End::Broke(Failure::Unwritable(why)) },
-            Ok(bytes) => {
-                if let Some(failure) = self.send(&bytes) {
-                    return Answer { events: Vec::new(), end: End::Broke(failure) };
-                }
-            }
+            Ok(bytes) => return self.exchange(&bytes, &[], &[], Machine::Simple(SimpleState::Sent), None),
         }
-        self.follow(DEFAULT_LIMITS, &[], Machine::Simple(SimpleState::Sent))
     }
 
-    /// An extended query: `bytes` has the messages of `requests`, in the same order, with a Sync at the end.
+    /// An extended query.
     #[partial]
     #[never_panics]
     #[unconfined]
-    pub fn extended(&mut self, bytes: &[u8], requests: &[Request]) -> Answer {
-        if let Some(failure) = self.send(bytes) {
-            return Answer { events: Vec::new(), end: End::Broke(failure) };
-        }
-        self.follow(DEFAULT_LIMITS, requests, Machine::Extended(ExtendedState::Awaiting(0)))
+    pub fn extended(&mut self, batch: &Batch) -> Answer {
+        let machine = Machine::Extended(ExtendedState::Awaiting(0));
+        self.exchange(batch.bytes(), batch.requests(), batch.described(), machine, None)
     }
 
-    /// Takes what comes while no query is running, until nothing came for the time `quiet`.
+    /// Takes what comes while no query is running, until nothing came for the time `quiet`, or until the time for a
+    /// whole call is over. A message that has begun is waited for that long too.
     #[partial]
     #[never_panics]
     #[unconfined]
-    pub fn idle(&mut self, quiet: Duration, timeout: Duration) -> Answer {
-        let _ = self.stream.set_read_timeout(Some(quiet));
-        let mut answer = self.follow(DEFAULT_LIMITS, &[], Machine::Idle(IdleState::IdleReady));
-        let _ = self.stream.set_read_timeout(Some(timeout));
-        answer.end = settled(answer.end, self.inbox.waiting().len() == 0);
+    pub fn idle(&mut self, quiet: Duration) -> Answer {
+        if !is_usable(quiet) {
+            return Answer { events: Vec::new(), end: End::Broke(Failure::ZeroTimeout) };
+        }
+        self.exchange(&[], &[], &[], Machine::Idle(IdleState::IdleReady), Some(quiet))
+    }
+
+    /// Ends the session with a Terminate. The server answers by closing the connection, so the good ending is
+    /// `Failure::Ended`. The connection is closed afterwards, whatever came.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn terminate(&mut self) -> Answer {
+        let answer = self.exchange(&pgwire::TERMINATE, &[], &[], Machine::Idle(IdleState::IdleReady), None);
+        self.link = None;
         answer
+    }
+
+    /// Whether an earlier call closed it. A server that closed its side since then is noticed only by the next call.
+    #[total]
+    pub fn is_closed(&self) -> bool {
+        self.link.is_none()
+    }
+
+    /// The time for each whole call from now on. A timeout of nothing is refused, and changes nothing.
+    #[total]
+    pub fn set_timeout(&mut self, timeout: Duration) -> Result<(), Failure> {
+        if !is_usable(timeout) {
+            return Err(Failure::ZeroTimeout);
+        }
+        self.timeout = timeout;
+        Ok(())
+    }
+
+    /// How much each call from now on may bring.
+    #[total]
+    pub fn set_budget(&mut self, budget: Budget) {
+        self.budget = budget;
+    }
+
+    /// From now on, `trace` has the last 16 messages.
+    #[total]
+    pub fn keep_trace(&mut self) {
+        self.trace.turn_on();
+    }
+
+    #[total]
+    pub fn trace(&self) -> &[Line] {
+        self.trace.lines()
     }
 }

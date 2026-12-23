@@ -4,7 +4,7 @@
 
 use crate::views::part;
 use crate::{Login, LoginFault, LoginStep, Server};
-use pgwire::{Message, Policy, Span, StartupAction, StartupState, kind_of, startup_step};
+use pgwire::{Message, Policy, Span, StartupAction, StartupState, Status, kind_of, startup_step};
 use scram::Limits;
 
 /// The names of the mechanisms that the server offers.
@@ -90,13 +90,20 @@ fn verify(wire: StartupState, server: Server, input: &[u8], message: &Message) -
     }
 }
 
+/// On a ReadyForQuery: the session is open if the server is verified and no transaction is.
 #[total]
-fn open(server: Server) -> LoginStep
-    ensures { result ≡ specs.open_session server }
+fn open(server: Server, message: &Message) -> LoginStep
+    ensures { result ≡ specs.open_session server message.now }
 {
-    match server {
-        Server::Verified => return LoginStep::Open,
-        _ => return LoginStep::Stop(LoginFault::NotVerified),
+    let Server::Verified = server else {
+        return LoginStep::Stop(LoginFault::NotVerified);
+    };
+    let Message::ReadyForQuery(status) = message else {
+        return LoginStep::Stop(LoginFault::OutOfPlace(kind_of(message)));
+    };
+    match *status {
+        Status::Idle => return LoginStep::Open,
+        other => return LoginStep::Stop(LoginFault::NotIdle(other)),
     }
 }
 
@@ -123,7 +130,7 @@ pub fn login_step(
         StartupAction::SendSaslInitialResponse => return greet(after, nonce, input, message),
         StartupAction::SendSaslResponse => return prove(after, server, limits, password, input, message),
         StartupAction::CheckServer => return verify(after, server, input, message),
-        StartupAction::StartupDone => return open(server),
+        StartupAction::StartupDone => return open(server, message),
         StartupAction::ServerRefused => return LoginStep::Stop(LoginFault::TurnedAway),
         StartupAction::MethodRefused => return LoginStep::Stop(LoginFault::WrongMethod(kind)),
         StartupAction::SendPassword => return LoginStep::Stop(LoginFault::WrongMethod(kind)),

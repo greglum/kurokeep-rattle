@@ -31,6 +31,11 @@ fn report(what: &str, it: &Report, with_text: bool) -> String {
     if with_text { format!("{start} {}", optional(&it.text)) } else { start }
 }
 
+pub fn row(values: &[Option<Vec<u8>>]) -> String {
+    let shown: Vec<String> = values.iter().map(optional).collect();
+    format!("row {}", shown.join("|"))
+}
+
 fn event(event: &Event) -> String {
     match event {
         Event::Columns(columns) => {
@@ -43,16 +48,7 @@ fn event(event: &Event) -> String {
             }
             out
         }
-        Event::Row(values) => {
-            let mut out = String::from("row ");
-            for (i, value) in values.iter().enumerate() {
-                if i > 0 {
-                    out.push('|');
-                }
-                out.push_str(&optional(value));
-            }
-            out
-        }
+        Event::Row(values) => row(values),
         Event::Completed(tag) => format!("done {}", text(tag)),
         Event::EmptyQuery => String::from("empty"),
         // The text of an error depends on the version and the language, so only the code counts.
@@ -98,6 +94,7 @@ fn kind(kind: Kind) -> &'static str {
         Kind::AuthOk => "AuthenticationOk",
         Kind::AuthCleartext => "AuthenticationCleartextPassword",
         Kind::AuthMd5 => "AuthenticationMD5Password",
+        Kind::AuthSasl => "AuthenticationSASL",
         Kind::AuthOther => "another method",
         Kind::Failure => "ErrorResponse",
         _ => "another message",
@@ -138,6 +135,7 @@ fn login(fault: LoginFault) -> String {
         LoginFault::BadNonce => String::from("login: bad nonce"),
         LoginFault::NotWritten(_) => String::from("login: an answer can't be written"),
         LoginFault::NotVerified => String::from("login: not verified"),
+        LoginFault::NotIdle(_) => String::from("login: not idle"),
     }
 }
 
@@ -147,8 +145,13 @@ pub fn end(end: End) -> String {
         End::Quiet => String::from("quiet"),
         End::Over => String::from("session over"),
         End::Broke(Failure::NotConnected) => String::from("not connected"),
+        End::Broke(Failure::AlreadyClosed) => String::from("already closed"),
         End::Broke(Failure::Ended) => String::from("connection closed"),
         End::Broke(Failure::TimedOut) => String::from("timed out"),
+        End::Broke(Failure::ZeroTimeout) => String::from("zero timeout"),
+        End::Broke(Failure::TimeoutRefused) => String::from("timeout refused"),
+        End::Broke(Failure::NoClock) => String::from("no clock"),
+        End::Broke(Failure::OverBudget) => String::from("over budget"),
         End::Broke(Failure::ReadFailed) => String::from("read failed"),
         End::Broke(Failure::WriteFailed) => String::from("write failed"),
         End::Broke(Failure::NoRandomness) => String::from("no random bytes"),
@@ -160,16 +163,12 @@ pub fn end(end: End) -> String {
     }
 }
 
-/// The last messages both ways, as the hex of how each starts: `>` to the server and `<` from it.
+/// The last messages both ways, as the type and the size: `>` to the server and `<` from it.
 pub fn trace(connection: &Connection) -> String {
     let mut out = String::new();
-    let first = connection.lines.len().saturating_sub(12);
-    for line in &connection.lines[first..] {
+    for line in connection.trace() {
         out.push_str(if line.from_server { " <" } else { " >" });
-        for byte in &line.start {
-            out.push_str(&format!("{byte:02x}"));
-        }
-        out.push_str(&format!("({})", line.size));
+        out.push_str(&format!("{}({})", text(&[line.kind]), line.size));
     }
     out
 }

@@ -1,27 +1,40 @@
 //! A small blocking client for PostgreSQL, which puts the proved crates `pgwire` and `scram` before a real server.
 //!
-//! What to do with a message is decided in total functions with contracts: `login_step` for the start of a session,
-//! and `next` for queries and the time between them. `connection` is the unconfined shell. It moves bytes between
-//! the socket and those functions, and does what they say.
+//! Every decision is in a total function with a contract. `admit` takes one message of a login, and `pursue` one
+//! message of a query or of the time between queries. `is_fatal` says when a connection has to be closed. `connection`
+//! is the unconfined shell. It reads and writes bytes, looks at the clock, and does what those functions say.
 //!
 //! There is no TLS here, so use it only where nobody else can read or change what goes over the wire.
 
 #![targets("x86_64-linux")]
 
+mod admission;
+mod batch;
+mod clock;
 mod connection;
 mod endings;
+mod exchange;
 mod inbox;
 mod login;
 mod nonce;
+mod trace;
 mod turns;
 mod views;
+mod widths;
 
+pub use admission::admit;
+pub use batch::{Batch, BatchBuilder};
+pub use clock::{is_usable, time_left, wait_for};
 pub use connection::{Connection, login};
+pub use endings::is_fatal;
+pub use exchange::{pursue, spend};
 pub use inbox::Inbox;
 pub use login::login_step;
 pub use nonce::nonce_text;
+pub use trace::Trace;
 pub use turns::next;
-pub use views::{event_of, rows_fit};
+pub use views::event_of;
+pub use widths::width_after;
 
 use pgwire::{EncodeError, Error, ExtendedState, IdleState, Kind, Message, SimpleState, StartupState, Status};
 use scram::{Answered, Started};
@@ -62,9 +75,11 @@ pub enum LoginFault {
     BadNonce,
     /// An answer can't be written.
     NotWritten(EncodeError),
-    /// The server is ready, and it never proved that it knows the password. `Promises.never_unverified` says that
-    /// this can't come up.
+    /// The server is ready, and it never proved that it knows the password. In a login that begins with `Login::new()`
+    /// this can't come up: see `Sessions.never_not_verified`. From a `Login` that was put together by hand it can.
     NotVerified,
+    /// The server is ready and verified, and says that a transaction is open. A new session has none.
+    NotIdle(Status),
 }
 
 /// What to do after a message.
@@ -77,7 +92,44 @@ pub enum LoginStep {
     Stop(LoginFault),
 }
 
+/// What to do after a look at the bytes that wait during a login.
+#[derive(Drop)]
+pub enum Admission {
+    /// Read more. The login is where it was.
+    Await(Login),
+    /// Send these bytes if there are any, and look again. The budget is what is left of it.
+    Reply(Login, Budget, Vec<u8>),
+    /// The session is open.
+    Admitted,
+    Rejected(Failure),
+}
+
 // ---- Queries, and the time between them
+
+/// How much an exchange may bring before it is given up. All of it is kept in memory until the caller has the answer.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct Budget {
+    pub messages: usize,
+    /// The sizes of the messages on the wire. In memory, rows of very short values take many times as much: see the
+    /// README.
+    pub bytes: usize,
+}
+
+/// For a login: 256 messages and 1 MiB.
+pub const LOGIN_BUDGET: Budget = Budget { messages: 256, bytes: 1048576 };
+
+/// For everything else, unless `Connection::set_budget` says otherwise: 1,000,000 messages and 128 MiB.
+pub const DEFAULT_BUDGET: Budget = Budget { messages: 1000000, bytes: 134217728 };
+
+/// What is known of the number of values in the next row.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Width {
+    /// Nothing. The first row of an execution says it for the others.
+    AnyWidth,
+    /// There are no rows, says a NoData.
+    NoRowsDue,
+    Exactly(usize),
+}
 
 /// Which of the state machines of `pgwire` is running, and where it is.
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -109,6 +161,33 @@ pub enum Turn {
     Refused(Error),
     /// A message, how many bytes it takes, where the machine is after it, and what it means.
     Took(Message, usize, Machine, Outcome),
+}
+
+/// Where an exchange is.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct Track {
+    pub machine: Machine,
+    pub width: Width,
+    pub left: Budget,
+}
+
+/// What to do after a look at the bytes that wait.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Advance {
+    ReadMore,
+    /// A message was taken. Look again.
+    KeepOn,
+    Stopped(End),
+}
+
+/// One message in a trace. It has nothing of what the message says.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct Line {
+    pub from_server: bool,
+    /// The first byte. For a batch that is the type of its first message.
+    pub kind: u8,
+    /// How many bytes went over the wire, or 0 for a message that was refused.
+    pub size: usize,
 }
 
 // ---- Messages with their own bytes
@@ -171,26 +250,37 @@ pub enum Event {
 
 // ---- Whole exchanges
 
-/// Why there is no answer, or none that can be used. After any of these, drop the connection.
+/// Why there is no answer, or none that can be used. After all of these but `Unwritable` and `ZeroTimeout` the
+/// connection is closed.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum Failure {
     /// No socket: the address is wrong, or nobody listens there.
     NotConnected,
+    /// The connection was closed before, by the end of an earlier call. Nothing was sent.
+    AlreadyClosed,
     /// The server closed the connection.
     Ended,
-    /// Nothing came for as long as the timeout says.
+    /// The time for the whole call is over.
     TimedOut,
+    /// A timeout of nothing was asked for. Nothing was sent.
+    ZeroTimeout,
+    /// The system doesn't take the timeout.
+    TimeoutRefused,
+    /// The system doesn't say what time it is.
+    NoClock,
     ReadFailed,
     WriteFailed,
     /// The system gave no random bytes.
     NoRandomness,
-    /// A message can't be written.
+    /// A message can't be written. Nothing was sent.
     Unwritable(EncodeError),
     /// The decoder refuses what came.
     Undecodable(Error),
+    /// More came than the budget allows.
+    OverBudget,
     /// A message came that doesn't belong here.
     Unexpected,
-    /// A row has more or fewer values than there are columns.
+    /// A row has more or fewer values than it should.
     WrongWidth,
     LoginFailed(LoginFault),
 }
@@ -200,14 +290,16 @@ pub enum Failure {
 pub enum End {
     /// With a ReadyForQuery.
     ReadyAgain,
-    /// Between queries: nothing more came for the time that was asked for.
+    /// Between queries: no message has begun, and nothing came for the time that was asked for, or the time for the
+    /// whole call is over.
     Quiet,
     /// Between queries: the server said that it ends the session.
     Over,
     Broke(Failure),
 }
 
-/// Everything that came, in order, and how it ended.
+/// What came, in order, and how it ended. After a login, a message that is out of place is the last event. In a query
+/// it is no event, and neither is a row that doesn't fit.
 #[derive(Drop)]
 pub struct Answer {
     pub events: Vec<Event>,
@@ -216,12 +308,3 @@ pub struct Answer {
 
 #[cfg(test)]
 mod tests;
-
-/// The start of what went one way, for a report.
-#[derive(Drop)]
-pub struct Line {
-    pub from_server: bool,
-    /// At most 48 bytes.
-    pub start: Vec<u8>,
-    pub size: usize,
-}

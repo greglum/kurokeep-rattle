@@ -97,7 +97,7 @@ fn unknown_database(server: &Server) -> Verdict {
 /// A role with this password. The password goes in a parameter, and never in the text of a query.
 fn make_role(connection: &mut Connection, name: &str, password: &[u8]) -> Verdict {
     let batch = whole("select set_config('pglive.password', $1, false) is null as x", &[25], &[Some(password)])?;
-    let answer = connection.extended(&batch.bytes, &batch.requests);
+    let answer = connection.extended(&batch);
     expect(connection, &answer, "parsed / bound / columns x:16 / row f / done SELECT 1 / ready I")?;
     prepare(connection, &format!("drop role if exists {name}"))?;
     prepare(

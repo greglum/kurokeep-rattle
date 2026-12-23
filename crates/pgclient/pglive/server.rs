@@ -11,6 +11,7 @@ pub const TIMEOUT: Duration = Duration::from_secs(20);
 /// How long nothing may come before a session counts as quiet.
 pub const QUIET: Duration = Duration::from_millis(400);
 
+#[derive(Clone)]
 pub struct Server {
     pub address: String,
     pub user: String,
@@ -20,7 +21,12 @@ pub struct Server {
 
 impl Server {
     pub fn login(&self, user: &str, database: &str, password: &[u8]) -> (Option<Connection>, Answer) {
-        pgclient::login(&self.address, user.as_bytes(), database.as_bytes(), b"pglive", password, TIMEOUT)
+        let (mut connection, answer) =
+            pgclient::login(&self.address, user.as_bytes(), database.as_bytes(), b"pglive", password, TIMEOUT);
+        if let Some(it) = &mut connection {
+            it.keep_trace();
+        }
+        (connection, answer)
     }
 
     pub fn open(&self) -> Result<Connection, String> {

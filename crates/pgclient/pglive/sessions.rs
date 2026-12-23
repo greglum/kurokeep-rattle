@@ -3,9 +3,9 @@
 use crate::Scenario;
 use crate::batch::whole;
 use crate::extended::run;
-use crate::server::{QUIET, Server, TIMEOUT, Verdict, ensure, expect, expect_end, prepare, query, still_works};
-use pgclient::{Connection, Event, Machine};
-use pgwire::{DEFAULT_LIMITS, SimpleState};
+use crate::faults::is_poisoned;
+use crate::server::{QUIET, Server, Verdict, ensure, expect, expect_end, prepare, query, still_works};
+use pgclient::{Connection, Event};
 use std::time::Duration;
 
 pub const SCENARIOS: &[Scenario] = &[
@@ -25,7 +25,7 @@ const SOON: Duration = Duration::from_millis(300);
 
 fn quiet(server: &Server) -> Verdict {
     let mut connection = server.open()?;
-    let answer = connection.idle(QUIET, TIMEOUT);
+    let answer = connection.idle(QUIET);
     expect_end(&connection, &answer, "", "quiet")?;
     still_works(&mut connection)
 }
@@ -44,7 +44,7 @@ fn notify_between(server: &Server) -> Verdict {
     query(&mut connection, "listen news", "done LISTEN / ready I")?;
     notify(server, "first")?;
     notify(server, "")?;
-    let answer = connection.idle(QUIET, TIMEOUT);
+    let answer = connection.idle(QUIET);
     expect_end(&connection, &answer, "notified news first / notified news ", "quiet")?;
     still_works(&mut connection)
 }
@@ -96,25 +96,27 @@ fn terminate(server: &Server, process: u32) -> Verdict {
     expect(&other, &answer, "parsed / bound / columns t:16 / row t / done SELECT 1 / ready I")
 }
 
-/// First the FATAL error, which ends the session, and then the end of the stream.
+/// The FATAL error ends the session, so the connection is closed, whether or not the server got to close its side.
 fn terminated_while_idle(server: &Server) -> Verdict {
     let (mut connection, process) = with_process(server)?;
     terminate(server, process)?;
-    let answer = connection.idle(QUIET, TIMEOUT);
+    let answer = connection.idle(QUIET);
     expect_end(&connection, &answer, "error FATAL 57P01", "session over")?;
-    let answer = connection.idle(QUIET, TIMEOUT);
-    expect_end(&connection, &answer, "", "connection closed")
+    is_poisoned(&mut connection)
 }
 
 /// The error is taken as that of the query, and then no ReadyForQuery comes but the end of the stream.
 fn terminated_during(server: &Server) -> Verdict {
     let (mut connection, process) = with_process(server)?;
-    let text = pgwire::query(b"select pg_sleep(30) as z").map_err(|_| String::from("not written"))?;
-    ensure(connection.send(&text).is_none(), "not sent")?;
-    std::thread::sleep(SOON);
-    terminate(server, process)?;
-    let answer = connection.follow(DEFAULT_LIMITS, &[], Machine::Simple(SimpleState::Sent));
-    expect_end(&connection, &answer, "columns z:2278 / error FATAL 57P01", "connection closed")
+    let server = server.clone();
+    let other = std::thread::spawn(move || {
+        std::thread::sleep(SOON);
+        terminate(&server, process)
+    });
+    let answer = connection.query(b"select pg_sleep(15) as z");
+    other.join().map_err(|_| String::from("the other session failed"))??;
+    expect_end(&connection, &answer, "columns z:2278 / error FATAL 57P01", "connection closed")?;
+    is_poisoned(&mut connection)
 }
 
 /// Who doesn't look before it sends a query gets the error as the answer.
@@ -122,19 +124,20 @@ fn terminated_then_query(server: &Server) -> Verdict {
     let (mut connection, process) = with_process(server)?;
     terminate(server, process)?;
     let answer = connection.query(b"select 1 as a");
-    expect_end(&connection, &answer, "error FATAL 57P01", "connection closed")
+    expect_end(&connection, &answer, "error FATAL 57P01", "connection closed")?;
+    is_poisoned(&mut connection)
 }
 
 fn idle_timeout(server: &Server) -> Verdict {
     let mut connection = server.open()?;
     prepare(&mut connection, "set idle_session_timeout = '200ms'")?;
-    let answer = connection.idle(Duration::from_secs(5), TIMEOUT);
+    let answer = connection.idle(Duration::from_secs(5));
     expect_end(&connection, &answer, "error FATAL 57P05", "session over")
 }
 
 fn terminate_closes(server: &Server) -> Verdict {
     let mut connection = server.open()?;
-    ensure(connection.send(&pgwire::TERMINATE).is_none(), "not sent")?;
-    let answer = connection.idle(Duration::from_secs(5), TIMEOUT);
-    expect_end(&connection, &answer, "", "connection closed")
+    let answer = connection.terminate();
+    expect_end(&connection, &answer, "", "connection closed")?;
+    is_poisoned(&mut connection)
 }
