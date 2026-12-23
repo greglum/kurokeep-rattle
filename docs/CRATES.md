@@ -1,0 +1,68 @@
+# Crates
+
+The committed crates on 2026-12-22. Layers are those of [ARCHITECTURE.md](ARCHITECTURE.md). Each
+crate's README has the full statement of what it promises; a proof shows that the code meets that
+statement, not that the statement is the right one.
+
+"Unit tests" is the number of tests that the crate's README states; they were not rerun for this
+page. "Vector cases" is the number of cases that [the vector runner](../tools/vectors/README.md)
+takes from files under `vectors/`, skipped ones included, as its run reported (see
+[Vector results](#vector-results)).
+
+| Crate | Layer | What is proved | Standard | Depends on | Unit tests | Vector cases | Explicitly not proved |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| [`hex`](../crates/hex/README.md) | L0 | Lowercase encoder and strict decoder equal the definitions and are exact inverses | RFC 4648, section 8, in lowercase | none | count not stated | 7 | Timing |
+| [`utf8`](../crates/utf8/README.md) | L0 | Validation, decoding and encoding match the definitions; only well-formed, shortest forms pass | RFC 3629 | none | count not stated | 12 | Timing, resource exhaustion |
+| [`base64`](../crates/base64/README.md) | L0 | Encoders and decoders equal the definitions; a text decodes only if it is what the encoder writes | RFC 4648, sections 4 and 5 | none | count not stated | 7, none for the URL-safe form | Timing, resource exhaustion |
+| [`json`](../crates/json/README.md) | L0 | The parser accepts only what the specification accepts, within depth and size limits; parsing a canonical print gives the value back (proved for the specification without the limits) | RFC 8259 | `utf8` | 7 | 311 | Timing, resource exhaustion |
+| [`ct`](../crates/ct/README.md) | L1 | `equal` is true exactly for equal byte strings, `is_zero` exactly for all zeros | none | none | 5, handwritten | none | Timing, although avoiding early exit is the purpose |
+| [`sha256`](../crates/sha256/README.md) | L1 | One-shot and streaming digests equal the specification, for messages below 2^61 bytes | FIPS 180-4 | none | 16 | 78 | Timing, memory wiping |
+| [`sha512`](../crates/sha512/README.md) | L1 | SHA-512 and SHA-384, one-shot and streaming, equal the specification, for messages below 2^125 bytes | FIPS 180-4 | none | 26 | 278 | Timing, memory wiping |
+| [`kdf`](../crates/kdf/README.md) | L1 | HMAC, HKDF, HKDF-Expand-Label and PBKDF2 over SHA-256 equal the definitions | RFC 2104, 5869, 8018 and 8446 section 7.1 | `ct`, `hex`, `sha256` | 57 | 417 | Security, timing, memory wiping, strength of passwords and salts |
+| [`chacha20poly1305`](../crates/chacha20poly1305/README.md) | L1 | Cipher, authenticator and AEAD equal the specification; what opens is exactly what sealing makes | RFC 8439 | `ct`, `hex` | 52 | 345 | Security, fresh nonces, timing, memory wiping |
+| [`x25519`](../crates/x25519/README.md) | L1 | The code computes the function of the standard. The caller must refuse an all-zero result. Nothing about the group law | RFC 7748 | `ct`, `hex` | 27 | 526 | Security, timing, memory wiping |
+| [`ed25519`](../crates/ed25519/README.md) | L1 | Signature verification equals the specification (cofactorless equation); the lemmas prove that p is prime and that the curve points form a group | RFC 8032, section 5.1.7 | `hex`, `sha512` | 42 | not in the runner | Security, timing (variable time, public inputs only), refusal of small-order keys |
+| [`http1`](../crates/http1/README.md) | L4 | Head, chunk-line and trailer parsers against a written grammar; no input has two accepted readings; no accepted head mixes `Content-Length` and `Transfer-Encoding` | RFC 9110 and 9112 | none | count not stated | not in the runner | Timing, allocation failure, agreement of the grammar with the text of the RFCs |
+| [`vecrun`](../crates/vecrun/README.md) | test tool | Nothing of its own: it has no contracts beyond the bounds that its calls need | none | the crates above except `http1` | none | runs them | Everything about its own input handling |
+| `m0_echo` | toolchain check | Nothing beyond memory safety: a TCP echo server that shows the toolchain works | none | none | none | none | What the server does; it has no contracts and no README |
+
+No crate has a proof about stack or heap exhaustion at run time.
+
+## Vector results
+
+The run of 2026-12-22 used a `vecrun` built from the crates of commit `7595788`. It ran 1,981
+cases from `vectors/`: 1,967 passed, none failed and 14 were skipped. The skipped ones are 4 HKDF
+cases with SHA-1, 9 ChaCha20-Poly1305 nonces that are not 96 bits and the 1,000-round X25519 case.
+The runner's 24 handwritten self-check cases, which are not vectors, passed too. `http1` is not in
+the runner.
+
+A case is what the runner counts, not always one entry of a file. The 12 UTF-8 cases are also among
+the 283 of the JSON test suite, and `tls13/rfc8448.json` counts one case per derived value: 80 from
+its 5 traces.
+
+## Independent review
+
+| State | Crates |
+| --- | --- |
+| Reviewed | `hex`, `utf8`, `base64`, `sha256`, `chacha20poly1305` |
+| Reviewed, fixes open | `ct`, `http1`, `json`, `kdf`, `x25519` |
+| Not yet reviewed | `ed25519`, `sha512`, `vecrun` |
+
+No review is recorded for `m0_echo`. A review is a second reading of the contracts and code. It is
+not a security audit, and Rattle itself is a research preview that is not security audited.
+
+## Check it yourself
+
+Rattle builds only on x86-64 Linux with AVX2. On other hosts, run the `bazel` commands inside the
+toolchain container that `tools/bootstrap-toolchain.sh` creates.
+
+```sh
+bazel build //crates/kdf:all      # compiles one crate and checks its proofs
+bazel test //crates/kdf:all       # its unit tests
+bazel build //crates/...          # every crate
+bazel test //crates/...
+python3 tools/vectors/run.py      # the vector cases, from the repository root on the host
+```
+
+A build that exits 0 and prints no line about an axiom is the verdict. Unit tests and vector cases
+are tests of particular inputs, not proofs.

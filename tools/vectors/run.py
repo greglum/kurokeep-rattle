@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 
 from cases import FILES, load_cases
+from core import Case, Check
 
 ROOT = Path(__file__).resolve().parents[2]
 IN_CONTAINER_ROOT = f"/work/{ROOT.name}"
@@ -79,19 +80,46 @@ def shorten(text: str | None, limit: int = 400) -> str:
     return f"{text[:limit]}... ({len(text)} characters)"
 
 
+def run_cases(
+    container: str, cases: list[Case]
+) -> tuple[list[tuple[Case, list[str | None], list[tuple[Check, str | None]]]], list[str]]:
+    """Run the cases side by side, one batch of requests per step. A case goes on to its next step
+    only if every check of this one held. Returns each case with its answers and failed checks."""
+    results = [(case, [], []) for case in cases]
+    live = {}
+    for index, case in enumerate(cases):
+        steps = case.steps()
+        live[index] = (steps, next(steps))
+    crashes: list[str] = []
+    while live:
+        batch = [check.request for _, checks in live.values() for check in checks]
+        answers, crashed = ask(container, batch)
+        crashes.extend(crashed)
+        remaining = iter(answers)
+        for index, (steps, checks) in list(live.items()):
+            got = [next(remaining) for _ in checks]
+            _, seen, bad = results[index]
+            seen.extend(got)
+            bad.extend((check, a) for check, a in zip(checks, got) if not check.holds(a))
+            if not bad:
+                try:
+                    live[index] = (steps, steps.send(got))
+                    continue
+                except StopIteration:
+                    pass
+            del live[index]
+    return results, crashes
+
+
 def run_file(container: str, name: str, verbose: bool) -> int:
     """Print the file's totals and failures. Returns the number of failures."""
     cases = load_cases(ROOT / "vectors", name)
-    runnable = [case for case in cases if case.skip is None]
-    answers, crashes = ask(container, [c.request for case in runnable for c in case.checks])
-    remaining = iter(answers)
+    results, crashes = run_cases(container, [case for case in cases if case.skip is None])
 
     passed, failures, informational = 0, [], []
-    for case in runnable:
-        results = [(check, next(remaining)) for check in case.checks]
-        bad = [(check, answer) for check, answer in results if not check.holds(answer)]
+    for case, answers, bad in results:
         if case.informational:
-            informational.append((case.id, [answer for _, answer in results]))
+            informational.append((case.id, answers))
         elif bad:
             failures.append((case.id, bad))
         else:

@@ -21,7 +21,7 @@ Lower layers never depend on higher ones.
 
 ```
 L0 text      bytes, ascii, utf8, hex, base64, decimal, json
-L1 crypto    sha2, hmac, hkdf, pbkdf2, chacha20poly1305, aesgcm,
+L1 crypto    ct, sha2, kdf (hmac, hkdf, pbkdf2), chacha20poly1305, aesgcm,
              x25519, p256, rsa-verify, ed25519, random (getrandom)
 L2 pki       der, x509, chain validation, trust store
 L3 tls       tls13 record layer, handshake (client, server), alerts
@@ -36,6 +36,9 @@ L9 bin       `kurokeep` binary: serve, migrate, check-config, pack, backup, ...
 ```
 
 ## What the contracts say
+
+This table states what each crate's contracts are meant to say, planned crates included.
+[CRATES.md](CRATES.md) says what is proved today.
 
 | Crate | Contract in plain words |
 | --- | --- |

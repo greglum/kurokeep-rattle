@@ -1,14 +1,13 @@
-//! The line protocol: one handler per request. The crate's README describes it.
+//! The line protocol: parsing of fields, and one dispatch line per request. The handlers are in
+//! `ciphers`, `keys` and `text`. The crate's README describes the protocol.
 
-use crate::guard;
+use crate::{ciphers, keys, text};
 
 const MAX_LINE: usize = 4 * 1024 * 1024;
-const JSON_MAX_DEPTH: usize = 128;
-const JSON_MAX_SIZE: usize = 1024 * 1024;
 
-type Answer = Result<Vec<u8>, &'static str>;
+pub type Answer = Result<Vec<u8>, &'static str>;
 
-const ARITY: &str = "wrong number of fields";
+pub const ARITY: &str = "wrong number of fields";
 
 pub fn answer(line: &[u8]) -> Vec<u8> {
     match dispatch(line) {
@@ -28,18 +27,30 @@ fn dispatch(line: &[u8]) -> Answer {
     let fields = split(line);
     let args = &fields[1..];
     match fields[0] {
-        b"sha256" => sha256_digest(args),
-        b"chacha20" => chacha20(args),
-        b"poly1305" => poly1305(args),
-        b"aead-seal" => aead_seal(args),
-        b"aead-open" => aead_open(args),
-        b"x25519" => x25519_shared(args),
-        b"base64-encode" => base64_encode(args),
-        b"base64-decode" => base64_decode(args),
-        b"hex-encode" => hex_encode(args),
-        b"hex-decode" => hex_decode(args),
-        b"utf8-validate" => utf8_validate(args),
-        b"json-parse-print" => json_parse_print(args),
+        b"sha256" => ciphers::sha256_digest(args),
+        b"sha384" => ciphers::sha384_digest(args),
+        b"sha512" => ciphers::sha512_digest(args),
+        b"chacha20" => ciphers::chacha20(args),
+        b"poly1305" => ciphers::poly1305(args),
+        b"aead-seal" => ciphers::aead_seal(args),
+        b"aead-open" => ciphers::aead_open(args),
+        b"x25519" => ciphers::x25519_shared(args),
+        b"hmac-sha256" => keys::hmac_sha256(args),
+        b"hmac-verify" => keys::hmac_verify(args),
+        b"hkdf-extract" => keys::hkdf_extract(args),
+        b"hkdf-expand" => keys::hkdf_expand(args),
+        b"hkdf-expand-label" => keys::hkdf_expand_label(args),
+        b"pbkdf2" => keys::pbkdf2(args),
+        b"ct-equal" => keys::ct_equal(args),
+        b"ct-is-zero" => keys::ct_is_zero(args),
+        b"base64-encode" => text::base64_encode(args),
+        b"base64-decode" => text::base64_decode(args),
+        b"base64url-encode" => text::base64url_encode(args),
+        b"base64url-decode" => text::base64url_decode(args),
+        b"hex-encode" => text::hex_encode(args),
+        b"hex-decode" => text::hex_decode(args),
+        b"utf8-validate" => text::utf8_validate(args),
+        b"json-parse-print" => text::json_parse_print(args),
         _ => Err("unknown request"),
     }
 }
@@ -59,7 +70,7 @@ fn split(line: &[u8]) -> Vec<&[u8]> {
 }
 
 /// A byte string field: lowercase hex, or `-` when empty.
-fn bytes(field: &[u8]) -> Result<Vec<u8>, &'static str> {
+pub fn bytes(field: &[u8]) -> Result<Vec<u8>, &'static str> {
     if field == b"-" {
         return Ok(Vec::new());
     }
@@ -70,7 +81,7 @@ fn bytes(field: &[u8]) -> Result<Vec<u8>, &'static str> {
 }
 
 /// A byte string field of exactly `N` bytes.
-fn block<const N: usize>(field: &[u8]) -> Result<[u8; N], &'static str> {
+pub fn block<const N: usize>(field: &[u8]) -> Result<[u8; N], &'static str> {
     let bytes = bytes(field)?;
     if bytes.len() != N {
         return Err("wrong length");
@@ -83,7 +94,7 @@ fn block<const N: usize>(field: &[u8]) -> Result<[u8; N], &'static str> {
 }
 
 /// A decimal number that fits in 32 bits.
-fn number(field: &[u8]) -> Result<u32, &'static str> {
+pub fn number(field: &[u8]) -> Result<u32, &'static str> {
     if field.is_empty() {
         return Err("bad number");
     }
@@ -100,100 +111,13 @@ fn number(field: &[u8]) -> Result<u32, &'static str> {
     Ok(value as u32)
 }
 
-fn hexed(bytes: &[u8]) -> Vec<u8> {
+pub fn hexed(bytes: &[u8]) -> Vec<u8> {
     if bytes.is_empty() { b"-".to_vec() } else { hex::encode(bytes) }
 }
 
-fn hexed_or_none(bytes: Option<Vec<u8>>) -> Vec<u8> {
+pub fn hexed_or_none(bytes: Option<Vec<u8>>) -> Vec<u8> {
     match bytes {
         Some(bytes) => hexed(&bytes),
         None => b"none".to_vec(),
     }
-}
-
-fn sha256_digest(args: &[&[u8]]) -> Answer {
-    let [message] = args else { return Err(ARITY) };
-    Ok(hexed(&sha256::digest(&bytes(message)?)))
-}
-
-fn chacha20(args: &[&[u8]]) -> Answer {
-    let [key, counter, nonce, data] = args else { return Err(ARITY) };
-    let key = block::<32>(key)?;
-    let nonce = block::<12>(nonce)?;
-    let counter = number(counter)?;
-    let mut data = bytes(data)?;
-    if !guard::chacha20(&key, counter, &nonce, &mut data) {
-        return Err("data too long");
-    }
-    Ok(hexed(&data))
-}
-
-fn poly1305(args: &[&[u8]]) -> Answer {
-    let [key, message] = args else { return Err(ARITY) };
-    let key = block::<32>(key)?;
-    Ok(hexed(&chacha20poly1305::poly1305(&key, &bytes(message)?)))
-}
-
-fn aead_seal(args: &[&[u8]]) -> Answer {
-    let [key, nonce, aad, plaintext] = args else { return Err(ARITY) };
-    let key = block::<32>(key)?;
-    let nonce = block::<12>(nonce)?;
-    match guard::seal(&key, &nonce, &bytes(aad)?, &bytes(plaintext)?) {
-        Some(sealed) => Ok(hexed(&sealed)),
-        None => Err("plaintext too long"),
-    }
-}
-
-fn aead_open(args: &[&[u8]]) -> Answer {
-    let [key, nonce, aad, sealed] = args else { return Err(ARITY) };
-    let key = block::<32>(key)?;
-    let nonce = block::<12>(nonce)?;
-    Ok(hexed_or_none(guard::open(&key, &nonce, &bytes(aad)?, &bytes(sealed)?)))
-}
-
-fn x25519_shared(args: &[&[u8]]) -> Answer {
-    let [scalar, u] = args else { return Err(ARITY) };
-    let scalar = block::<32>(scalar)?;
-    let u = block::<32>(u)?;
-    Ok(hexed(&x25519::x25519(&scalar, &u)))
-}
-
-fn base64_encode(args: &[&[u8]]) -> Answer {
-    let [data] = args else { return Err(ARITY) };
-    Ok(hexed(&base64::encode(&bytes(data)?)))
-}
-
-fn base64_decode(args: &[&[u8]]) -> Answer {
-    let [text] = args else { return Err(ARITY) };
-    Ok(hexed_or_none(base64::decode(&bytes(text)?)))
-}
-
-fn hex_encode(args: &[&[u8]]) -> Answer {
-    let [data] = args else { return Err(ARITY) };
-    Ok(hexed(&hex::encode(&bytes(data)?)))
-}
-
-fn hex_decode(args: &[&[u8]]) -> Answer {
-    let [text] = args else { return Err(ARITY) };
-    Ok(hexed_or_none(hex::decode(&bytes(text)?)))
-}
-
-fn utf8_validate(args: &[&[u8]]) -> Answer {
-    let [data] = args else { return Err(ARITY) };
-    let verdict: &[u8] = if utf8::validate(&bytes(data)?) { b"ok" } else { b"bad" };
-    Ok(verdict.to_vec())
-}
-
-fn json_parse_print(args: &[&[u8]]) -> Answer {
-    let [text] = args else { return Err(ARITY) };
-    let limits = json::Limits { max_depth: JSON_MAX_DEPTH, max_size: JSON_MAX_SIZE };
-    let printed = match json::parse(&bytes(text)?, limits) {
-        Ok(value) => {
-            let mut out = Vec::new();
-            json::print(&value, &mut out);
-            Some(out)
-        }
-        Err(_) => None,
-    };
-    Ok(hexed_or_none(printed))
 }

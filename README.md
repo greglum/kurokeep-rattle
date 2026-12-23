@@ -14,6 +14,13 @@ resources, MCP, and hosting for app frontends.
 > should not be used for deployment. The same applies to this project. Do not put it in
 > front of real credentials or real traffic.
 
+## Status
+
+Library crates for text, cryptography and HTTP/1.1 parsing are written and proved. There is no
+gateway binary yet. [docs/CRATES.md](docs/CRATES.md) lists each committed crate: what its proofs
+cover, what they do not, how it is tested and whether it has had an independent review. The
+[roadmap](docs/ROADMAP.md) says what remains.
+
 ## Why rebuild it in Rattle
 
 A gateway sits between every app and every vendor key. Its worst failures are logic
@@ -41,8 +48,8 @@ Decided 2026-12-18. See [docs/DECISIONS.md](docs/DECISIONS.md).
 | `crates/` | Rattle crates. Each keeps code in `src/`, definitions in `specs/` and proofs in `proofs/` |
 | `conformance/` | Black-box HTTP suite that any Kurokeep build must pass |
 | `vectors/` | Published test vectors for the cryptography and protocol crates |
-| `tools/` | Toolchain bootstrap and repository checks |
-| `docs/` | [Architecture](docs/ARCHITECTURE.md), [glossary](docs/GLOSSARY.md), [roadmap](docs/ROADMAP.md), [decisions](docs/DECISIONS.md) |
+| `tools/` | Toolchain bootstrap, repository checks and the [vector runner](tools/vectors/README.md) |
+| `docs/` | [Architecture](docs/ARCHITECTURE.md), [crates](docs/CRATES.md), [glossary](docs/GLOSSARY.md), [roadmap](docs/ROADMAP.md), [decisions](docs/DECISIONS.md) |
 
 ## Building
 
