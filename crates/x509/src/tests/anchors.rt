@@ -12,21 +12,34 @@ fn limits_of_a_root() {
     let der = hex::decode(ED_ROOT).unwrap();
     let anchor = root(&der);
     let certificate = parsed(&der);
-    assert!(anchor.name == certificate.body().subject());
-    let Some(limits) = anchor.limits else { panic!() };
-    assert!(limits.not_before == der::UNIX_EPOCH + 1767225600);
-    assert!(limits.not_after == der::UNIX_EPOCH + 2713910399);
-    assert!(limits.for_servers);
-    assert!(limits.path_len == None);
-    assert!(!limits.constrained);
+    assert!(anchor.name() == certificate.body().subject());
+    let Some(limits) = anchor.limits() else { panic!() };
+    assert!(limits.not_before() == UNIX_EPOCH + 1767225600);
+    assert!(limits.not_after() == UNIX_EPOCH + 2713910399);
+    assert!(limits.for_servers());
+    assert!(limits.path_len() == None);
+    assert!(limits.name_constraints().is_none());
+    assert!(!limits.constraints_critical());
+}
+
+// The same from a certificate that was read already.
+#[test]
+fn an_anchor_of_a_certificate() {
+    let der = hex::decode(ED_ROOT).unwrap();
+    let certificate = parsed(&der);
+    let Ok(anchor) = anchor_of(&certificate) else { panic!() };
+    assert!(anchor.name() == certificate.body().subject());
+    assert!(anchor.limits().is_some());
+    let leaf = hex::decode(ED_LEAF).unwrap();
+    assert!(anchor_of(&parsed(&leaf)).err() == Some(Error::AnchorNotAuthority));
 }
 
 #[test]
 fn limits_of_an_intermediate() {
     let der = hex::decode(ED_INT).unwrap();
-    let Some(limits) = root(&der).limits else { panic!() };
-    assert!(limits.for_servers);
-    assert!(limits.path_len == Some(0));
+    let Some(limits) = root(&der).limits() else { panic!() };
+    assert!(limits.for_servers());
+    assert!(limits.path_len() == Some(0));
 }
 
 /// Only the name and the key of the root are trusted.
@@ -36,7 +49,7 @@ fn with_bare_anchor(now: u64) -> Option<ChainError> {
     let top = hex::decode(ED_ROOT).unwrap();
     let body = parsed(&top).body();
     let anchor = bare_anchor(body.subject(), body.key());
-    assert!(anchor.limits.is_none());
+    assert!(anchor.limits().is_none());
     let mut intermediates = Vec::new();
     intermediates.push(parsed(&middle));
     let server = host(b"server.example.com");
@@ -62,10 +75,19 @@ fn limited(limits: Limits) -> Option<ChainError> {
 #[test]
 fn each_limit() {
     let now = NOW + der::UNIX_EPOCH;
-    let good = Limits { not_before: now, not_after: now, for_servers: true, path_len: Some(0), constrained: false };
+    let good = Limits { not_before: now, not_after: now, for_servers: true, path_len: Some(0), constraints: None, critical: false };
     assert!(limited(good) == None);
     assert!(limited(Limits { not_before: now + 1, ..good }) == Some(ChainError::AnchorNotYetValid));
     assert!(limited(Limits { not_after: now - 1, ..good }) == Some(ChainError::AnchorExpired));
     assert!(limited(Limits { for_servers: false, ..good }) == Some(ChainError::AnchorPurpose));
-    assert!(limited(Limits { constrained: true, ..good }) == Some(ChainError::ConstrainedAnchor));
+    // Every dNSName is excluded, then a form that the leaf doesn't have (uniformResourceIdentifier), then one that it has
+    // (rfc822Name), and then something that can't be read.
+    let names = hex::decode(b"3006a10430028200").unwrap();
+    assert!(limited(Limits { constraints: Some(&names), ..good }) == Some(ChainError::ForbiddenName));
+    let links = hex::decode(b"3006a10430028600").unwrap();
+    assert!(limited(Limits { constraints: Some(&links), ..good }) == None);
+    assert!(limited(Limits { constraints: Some(&links), critical: true, ..good }) == Some(ChainError::UnsupportedConstraints));
+    let mail = hex::decode(b"3006a10430028100").unwrap();
+    assert!(limited(Limits { constraints: Some(&mail), ..good }) == Some(ChainError::UnsupportedConstraints));
+    assert!(limited(Limits { constraints: Some(b"0"), ..good }) == Some(ChainError::UnsupportedConstraints));
 }

@@ -1,27 +1,28 @@
 -- What is asked of one certificate of a chain: the functions of `Chain.antt` accept just what `WrittenChain.antt` says.
 
 from Rattle.x509.specs.Chain use
-    check_authority, check_dates, check_leaf, path_fits, usage_allows, usage_sets
+    check_authority, check_dates, check_leaf, lasts_at_most, path_fits
 from Rattle.x509.specs.Extensions use is_authority
 from Rattle.x509.specs.Keys use is_good_key
 from Rattle.x509.specs.Names use matches
-from Rattle.x509.specs.Purposes use epoch, has_purpose, is_absent, is_for_servers, lists, server_auth
+from Rattle.x509.specs.Purposes use
+    epoch, has_purpose, is_absent, is_for_servers, lists, server_auth, usage_allows, usage_sets
 from Rattle.x509.specs.Reading use Slice, and_then, same_bytes
 from Rattle.x509.specs.WrittenChain use
-    Allows, IsAuthority, IsCurrent, IsFor, IsLeaf, IsMeantBy, IsMeantFor, Omits
+    IsAuthority, IsCurrent, IsFor, IsLeaf, IsMeantBy, IsMeantFor, LastsAtMost, Omits
 from Rattle.x509.specs.WrittenNames use In
+from Rattle.x509.specs.Lemmas.Usage use usage_bit-sound, usage_bit-written
 from Rattle.x509.specs.Lemmas.ExtensionsExact use authority-by, authority-yes
 from Rattle.x509.specs.Lemmas.Extension use cond_no
 from Rattle.x509.specs.Lemmas.Keys use good_key-exact
 from Rattle.x509.specs.Lemmas.Matching use ip-exact, named-exact
 from Rattle.x509.specs.Lemmas.PathLength use FitsOne, fits_one-sound, fits_one-written
 from Rattle.x509.specs.Lemmas.Steps use
-    and_then_is, and_then_ok, at_most_is, at_most_yes, cond_ok, cond_yes, equal_number, equal_yes, or_left, or_right,
+    and_then_is, and_then_ok, at_most_is, at_most_yes, below_is, below_yes, cond_ok, cond_yes, equal_number, equal_yes, or_left, or_right,
     or_true, same_bytes_is, same_bytes_yes
 from Rattle.x509.types use
     Address, BadKey, BasicConstraints, Certificate, ChainError, Expired, Host, IfPresent, LeafIsAuthority, LeafPurpose,
-    NameConstraints,
-    NotAuthority, NotYetValid, PathTooLong, Policy, Required, ServerName, WrongName, WrongPurpose, WrongUsage
+    LifetimeTooLong, NameConstraints, NotAuthority, NotYetValid, PathTooLong, Policy, Required, ServerName, WrongName, WrongPurpose, WrongUsage
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -49,15 +50,16 @@ dates-written c now (from, until) =
     cond_yes (leb c.body.not_before (now + epoch)) _ (Err NotYetValid) (at_most_yes _ _ from)
       ∙ cond_yes (leb (now + epoch) c.body.not_after) (Ok tt) (Err Expired) (at_most_yes _ _ until)
 
-usage-sound : (usage : Option ℕ) (value : ℕ) → usage_allows usage value ≡ true → Allows usage value
-usage-sound None value h bits is = absurd (cc only is)
-usage-sound (Some u) value h bits is =
-    let same : u ≡ bits = cc only is in
-    subst (λ u. u / value % 2 ≡ 1) same (equal_number _ 1 h)
+lasts-sound : (c : Certificate) (limit : Option ℕ) → lasts_at_most c limit ≡ true → LastsAtMost c limit
+lasts-sound c None h most is = absurd (cc only is)
+lasts-sound c (Some n) h most is =
+    let same : n ≡ most = cc only is in
+    let less = below_is c.body.not_after (c.body.not_before + n) h in
+    omega only (same, less)
 
-usage-written : (usage : Option ℕ) (value : ℕ) → Allows usage value → usage_allows usage value ≡ true
-usage-written None value h = refl
-usage-written (Some u) value h = equal_yes _ 1 (h u refl)
+lasts-written : (c : Certificate) (limit : Option ℕ) → LastsAtMost c limit → lasts_at_most c limit ≡ true
+lasts-written c None h = refl
+lasts-written c (Some n) h = let less = h n refl in below_yes _ _ (omega only less)
 
 -- A bit is 0 or 1.
 omits-sound : (usage : Option ℕ) (value : ℕ) → usage_sets usage value ≡ false → Omits usage value
@@ -112,7 +114,7 @@ purpose-written Required o (list, is, right) = ap (has_purpose Required) is ∙ 
 purpose-written IfPresent None h = refl
 purpose-written IfPresent (Some list) h = servers-written (Some list) h
 
-absent-is : (o : Option Slice) → is_absent o ≡ true → o ≡ None
+absent-is : {A : Type 0} (o : Option A) → is_absent o ≡ true → o ≡ None
 absent-is None h = refl
 absent-is (Some _) h = absurd (cc only h)
 
@@ -140,28 +142,30 @@ pub leaf-sound : (leaf : Certificate) (now : ℕ) (server : ServerName) (policy 
 unfolding check_leaf
 leaf-sound leaf now server policy h =
     let a = and_then_ok (check_dates leaf now) _ tt h in
-    let b = cond_ok (is_absent leaf.extensions.name_constraints) _ NameConstraints tt a.2 in
+    let l = cond_ok (lasts_at_most leaf policy.max_lifetime) _ LifetimeTooLong tt a.2 in
+    let b = cond_ok (is_absent leaf.extensions.name_constraints) _ NameConstraints tt l.1 in
     let c = cond_past (is_authority leaf.extensions.basic) LeafIsAuthority _ tt b.1 in
     let d = cond_ok (usage_allows leaf.extensions.key_usage 0x8000) _ WrongUsage tt c.1 in
     let e = cond_past (usage_sets leaf.extensions.key_usage 0x0400) WrongUsage _ tt d.1 in
     let f = cond_ok (has_purpose policy.purpose leaf.extensions.purposes) _ WrongPurpose tt e.1 in
     let g = cond_ok (matches policy leaf server) _ WrongName tt f.1 in
     let k = cond_ok (is_good_key leaf.body.key) (Ok tt) BadKey tt g.1 in
-    (dates-sound leaf now a.1, absent-is _ b.0,
+    (dates-sound leaf now a.1, lasts-sound leaf policy.max_lifetime l.0, absent-is _ b.0,
       λ basic. not_both _ c.0 (authority-yes leaf.extensions.basic basic),
-      usage-sound _ 0x8000 d.0, omits-sound _ 0x0400 e.0, purpose-sound policy.purpose _ f.0,
+      usage_bit-sound _ 0x8000 d.0, omits-sound _ 0x0400 e.0, purpose-sound policy.purpose _ f.0,
       (for-exact policy leaf server).0 g.0,
       (good_key-exact leaf.body.key).0 k.0)
 
 pub leaf-written : (leaf : Certificate) (now : ℕ) (server : ServerName) (policy : Policy)
     → IsLeaf leaf now server policy → check_leaf leaf now server policy ≡ Ok tt
 unfolding check_leaf
-leaf-written leaf now server policy (current, absent, other, usage, signs, purposes, right, key) =
+leaf-written leaf now server policy (current, lasts, absent, other, usage, signs, purposes, right, key) =
     and_then_is (check_dates leaf now) _ tt (dates-written leaf now current)
+      ∙ cond_yes (lasts_at_most leaf policy.max_lifetime) _ (Err LifetimeTooLong) (lasts-written leaf policy.max_lifetime lasts)
       ∙ cond_yes (is_absent leaf.extensions.name_constraints) _ (Err NameConstraints) (ap is_absent absent)
       ∙ cond_no (is_authority leaf.extensions.basic) (Err LeafIsAuthority) _
           (false_or_true _ (λ h. other (authority-by leaf.extensions.basic h)))
-      ∙ cond_yes (usage_allows leaf.extensions.key_usage 0x8000) _ (Err WrongUsage) (usage-written _ 0x8000 usage)
+      ∙ cond_yes (usage_allows leaf.extensions.key_usage 0x8000) _ (Err WrongUsage) (usage_bit-written _ 0x8000 usage)
       ∙ cond_no (usage_sets leaf.extensions.key_usage 0x0400) (Err WrongUsage) _ (omits-written _ 0x0400 signs)
       ∙ cond_yes (has_purpose policy.purpose leaf.extensions.purposes) _ (Err WrongPurpose)
           (purpose-written policy.purpose _ purposes)
@@ -175,21 +179,19 @@ pub authority-sound : (ca : Certificate) (now below : ℕ) → check_authority c
 unfolding check_authority
 authority-sound ca now below h =
     let a = and_then_ok (check_dates ca now) _ tt h in
-    let b = cond_ok (is_absent ca.extensions.name_constraints) _ NameConstraints tt a.2 in
-    let c = cond_ok (is_authority ca.extensions.basic) _ NotAuthority tt b.1 in
+    let c = cond_ok (is_authority ca.extensions.basic) _ NotAuthority tt a.2 in
     let d = cond_ok (usage_allows ca.extensions.key_usage 0x0400) _ WrongUsage tt c.1 in
     let e = cond_ok (is_for_servers ca.extensions.purposes) _ WrongPurpose tt d.1 in
     let f = cond_ok (path_fits ca.extensions.basic below) (Ok tt) PathTooLong tt e.1 in
-    ((dates-sound ca now a.1, absent-is _ b.0, authority-by _ c.0, usage-sound _ 0x0400 d.0, servers-sound _ e.0),
+    ((dates-sound ca now a.1, authority-by _ c.0, usage_bit-sound _ 0x0400 d.0, servers-sound _ e.0),
       fits_one-sound ca below f.0)
 
 pub authority-written : (ca : Certificate) (now below : ℕ) → IsAuthority ca now → FitsOne ca below
     → check_authority ca now below ≡ Ok tt
 unfolding check_authority
-authority-written ca now below (current, absent, basic, usage, purposes) fits =
+authority-written ca now below (current, basic, usage, purposes) fits =
     and_then_is (check_dates ca now) _ tt (dates-written ca now current)
-      ∙ cond_yes (is_absent ca.extensions.name_constraints) _ (Err NameConstraints) (ap is_absent absent)
       ∙ cond_yes (is_authority ca.extensions.basic) _ (Err NotAuthority) (authority-yes _ basic)
-      ∙ cond_yes (usage_allows ca.extensions.key_usage 0x0400) _ (Err WrongUsage) (usage-written _ 0x0400 usage)
+      ∙ cond_yes (usage_allows ca.extensions.key_usage 0x0400) _ (Err WrongUsage) (usage_bit-written _ 0x0400 usage)
       ∙ cond_yes (is_for_servers ca.extensions.purposes) _ (Err WrongPurpose) (servers-written _ purposes)
       ∙ cond_yes (path_fits ca.extensions.basic below) (Ok tt) (Err PathTooLong) (fits_one-written ca below fits)

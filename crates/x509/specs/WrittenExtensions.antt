@@ -2,21 +2,21 @@
 -- `lemmas/ExtensionsExact.antt` proves that `certificate` in `Extensions.antt` gives `Ok c` exactly if
 -- `IsWhole input c`.
 
-from Rattle.der.specs.Contents use all_ascii, is_named_bits, is_object_identifier
+from Rattle.der.specs.Contents use is_integer, is_named_bits, is_object_identifier
 from Rattle.der.specs.Elements use encode_tlv
-from Rattle.x509.specs.Anchors use limited
-from Rattle.x509.specs.Constraints use IsConstraints
+from Rattle.x509.specs.Anchors use anchor_with
+from Rattle.x509.specs.Constraints use IsConstraints, IsOther
 from Rattle.x509.specs.Extensions use no_extensions
 from Rattle.x509.specs.Lists use Listed
 from Rattle.x509.specs.Reading use Slice
 from Rattle.x509.specs.Strings use all_visible
-from Rattle.x509.specs.Written use IsCertificate, IsName
+from Rattle.x509.specs.Written use IsCertificate
 from Rattle.x509.specs.WrittenNames use In
 from native.List use get_elem?
 from Rattle.x509.types use
     Anchor, BasicConstraints, Body, Certificate, Dns, Extension, Extensions, GeneralName, Ip, Other
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], false, length, true, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+    Bool, List, None, Option, Some, [], false, length, true, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌/◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 
 -- BOOLEAN DEFAULT FALSE
 abbrev pub IsFlag : List ℕ → Bool → Type 0
@@ -60,15 +60,6 @@ abbrev pub IsPurposes : List ℕ → List Slice → Type 0
 IsPurposes value list =
   (content : List ℕ) × (content ≢ []) × Listed IsPurpose content list × (value ≡ encode_tlv 0x30 content)
 
--- The forms of a GeneralName that no server is looked for in, by their tags: rfc822Name and URI are IA5String, directoryName is
--- a Name with its own tag, and registeredID is an OBJECT IDENTIFIER. otherName, x400Address and ediPartyName aren't read.
-abbrev pub IsOther : (tag : ℕ) (value : List ℕ) → Type 0
-IsOther tag value =
-  (((tag ≡ 0x81) ⊎ (tag ≡ 0x86)) × (all_ascii value ≡ true))
-    ⊎ ((tag ≡ 0xA4) × IsName value)
-    ⊎ ((tag ≡ 0x88) × (is_object_identifier value ≡ true))
-    ⊎ ((tag ≡ 0xA0) ⊎ (tag ≡ 0xA3) ⊎ (tag ≡ 0xA5))
-
 -- GeneralNames ::= SEQUENCE SIZE (1..MAX) OF GeneralName
 -- A dNSName has no control characters, and no 0 byte.
 abbrev pub IsGeneralName : List ℕ → GeneralName → Type 0
@@ -90,8 +81,7 @@ abbrev pub AreDistinct : List Extension → Type 0
 AreDistinct list =
   (i j : ℕ) (x y : Extension) → get_elem? list i ≡ Some x → get_elem? list j ≡ Some y → x.oid.now ≡ y.oid.now → i ≡ j
 
--- basicConstraints, keyUsage, extKeyUsage and subjectAltName are read below. A certificate with nameConstraints is refused
--- by `IsTrusted`.
+-- basicConstraints, keyUsage, extKeyUsage, subjectAltName and nameConstraints are read below.
 abbrev pub IsKnown : List ℕ → Type 0
 IsKnown oid = (oid ≡ id_ce 19) ⊎ (oid ≡ id_ce 15) ⊎ (oid ≡ id_ce 37) ⊎ (oid ≡ id_ce 17) ⊎ (oid ≡ id_ce 30)
 
@@ -103,6 +93,37 @@ IsKeyId oid = (oid ≡ id_ce 14) ⊎ (oid ≡ id_ce 35)
 abbrev pub AreUnderstood : (root : Bool) → List Extension → Type 0
 AreUnderstood root list =
   (x : Extension) → In x list → x.critical ≡ true → IsKnown x.oid.now ⊎ ((root ≡ true) × IsKeyId x.oid.now)
+
+-- 4.2.1.11: policyConstraints is critical. It isn't known here, so no certificate has it at all.
+abbrev pub AreMarked : List Extension → Type 0
+AreMarked list = (x : Extension) → In x list → x.oid.now ≡ id_ce 36 → x.critical ≡ true
+
+-- KeyIdentifier ::= OCTET STRING
+abbrev pub IsSubjectKeyId : List ℕ → Type 0
+IsSubjectKeyId value = (key : List ℕ) × (value ≡ encode_tlv 4 key)
+
+-- AuthorityKeyIdentifier ::= SEQUENCE {
+--   keyIdentifier [0] KeyIdentifier OPTIONAL, authorityCertIssuer [1] GeneralNames OPTIONAL,
+--   authorityCertSerialNumber [2] CertificateSerialNumber OPTIONAL }
+-- The last two are both there, or both absent (4.2.1.1).
+abbrev pub IsIssuerAndSerial : List ℕ → Type 0
+IsIssuerAndSerial bytes =
+  (names : List ℕ) × (serial : List ℕ)
+    × (names ≢ []) × ((list : List GeneralName) × Listed IsGeneralName names list) × (is_integer serial ≡ true)
+    × (bytes ≡ encode_tlv 0xA1 names ++ encode_tlv 0x82 serial)
+
+abbrev pub IsAuthorityKeyId : List ℕ → Type 0
+IsAuthorityKeyId value =
+  (key : List ℕ) × (issuer : List ℕ)
+    × ((key ≡ []) ⊎ ((id : List ℕ) × (key ≡ encode_tlv 0x80 id)))
+    × ((issuer ≡ []) ⊎ IsIssuerAndSerial issuer)
+    × (value ≡ encode_tlv 0x30 (key ++ issuer))
+
+-- A critical key identifier, which only a root may have, is one. The value of one that isn't critical may be anything.
+abbrev pub AreIdentified : List Extension → Type 0
+AreIdentified list =
+  (x : Extension) → In x list → x.critical ≡ true
+    → (x.oid.now ≡ id_ce 14 → IsSubjectKeyId x.value.now) × (x.oid.now ≡ id_ce 35 → IsAuthorityKeyId x.value.now)
 
 -- What is said about the extension with this number, which may be absent.
 abbrev pub Says : {A : Type 0} → (List ℕ → A → Type 0) → List Extension → (number : ℕ) → Option A → Type 0
@@ -121,6 +142,8 @@ IsExtensions root input x =
     × (length x.list ≤ 64)
     × AreDistinct x.list
     × AreUnderstood root x.list
+    × AreMarked x.list
+    × AreIdentified x.list
     × Says IsBasic x.list 19 x.basic
     × Says IsUsage x.list 15 x.key_usage
     × Says IsPurposes x.list 37 x.purposes
@@ -152,6 +175,15 @@ IsWholeOf input b x = IsCertificate false input b × IsExtensions false b.raw_ex
 abbrev pub IsWhole : List ℕ → Certificate → Type 0
 IsWhole input c = IsWholeOf input c.body c.extensions
 
+-- If there is a keyUsage, the bit with this value is set.
+abbrev pub Allows : Option ℕ → (value : ℕ) → Type 0
+Allows usage value = (bits : ℕ) → usage ≡ Some bits → bits / value % 2 ≡ 1
+
+-- The certificate doesn't say that it isn't one of an authority: cA isn't FALSE, and keyCertSign (0x0400) is set if there is a
+-- keyUsage. It needn't say that it is one, because a certificate of version 1 can't.
+abbrev pub MayAnchor : Extensions → Type 0
+MayAnchor x = ((basic : BasicConstraints) → x.basic ≡ Some basic → basic.ca ≡ true) × Allows x.key_usage 0x0400
+
 -- What `parse_anchor` reads: the certificate of an authority that is trusted. It may be of version 1, it may have no extensions,
 -- and its key identifiers may be critical. All other rules are those of `IsWhole`.
 abbrev pub IsRootOf : List ℕ → Body → Extensions → Type 0
@@ -162,4 +194,4 @@ IsRootOf input b x =
     × HasNames b x
 
 abbrev pub IsRoot : List ℕ → Anchor → Type 0
-IsRoot input a = (b : Body) × (x : Extensions) × IsRootOf input b x × (a ≡ limited b x)
+IsRoot input a = (b : Body) × (x : Extensions) × IsRootOf input b x × MayAnchor x × (a ≡ anchor_with b x)

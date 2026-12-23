@@ -86,7 +86,7 @@ def fields(folder: Path, pool: dict[str, bytes]) -> list[dict]:
     ]:
         case(ident, expect, why, [ext(17, seq(words))])
 
-    # nameConstraints (section 4.2.1.10). Its form is read, and `validate_chain` refuses every certificate that has it.
+    # nameConstraints (section 4.2.1.10). How it is read. constraints.py has what it means.
     tree = seq(tlv(0x82, b"example.com"))
     for ident, words, expect, why in [
         ("constraints_permitted", seq(tlv(0xA0, tree)), "OK", "permittedSubtrees."),

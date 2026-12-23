@@ -78,6 +78,7 @@ class Certificate:
     subject: bytes
     key: tuple[str, bytes]
     extensions: dict[int, bytes]
+    critical: set[int]
     signature: bytes
 
 
@@ -124,7 +125,8 @@ STRINGS = {
     0x16: ascii_only,
     # Two bytes for each character, and no surrogates: UTF-16 without its pairs.
     0x1E: lambda text: len(text) % 2 == 0 and not any(0xD8 <= high <= 0xDF for high in text[::2]),
-    0x1C: lambda text: len(text) % 4 == 0,
+    # Four bytes for each character, which `utf-32` checks: up to U+10FFFF, and no surrogates.
+    0x1C: lambda text: decodes(text, "utf-32-be"),
 }
 
 
@@ -169,8 +171,33 @@ def check_general_name(tag: int, content: bytes, bad: str) -> None:
         need(is_identifier(content), bad)
 
 
+LETTERS_AND_DIGITS = set(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+
+
+def is_host(name: bytes) -> bool:
+    """The preferred name syntax (RFC 1034, section 3.5, and RFC 1123, section 2.1), without a dot at the end. The underscore
+    isn't in it. A name whose last label is a number would be an address."""
+    labels = name.split(b".")
+    good = all(1 <= len(part) <= 63 and set(part) <= LETTERS_AND_DIGITS | {0x2D} and part[0] != 0x2D and part[-1] != 0x2D
+               for part in labels)
+    return good and len(name) <= 253 and not labels[-1].isdigit()
+
+
+def check_base(tag: int, content: bytes, bad: str) -> None:
+    """The base of a subtree (section 4.2.1.10). A dNSName is a host name or empty: the section has the form with a dot at the
+    start only for URIs. An iPAddress is an address and a mask in the style of RFC 4632, so its ones come first."""
+    if tag == 0x82:
+        need(content == b"" or is_host(content), bad)
+    elif tag == 0x87:
+        need(len(content) in (8, 32), bad)
+        mask = "".join(f"{byte:08b}" for byte in content[len(content) // 2 :])
+        need("01" not in mask, bad)
+    else:
+        check_general_name(tag, content, bad)
+
+
 def check_constraints(value: bytes, bad: str) -> None:
-    """The form of nameConstraints (section 4.2.1.10), without the names in it."""
+    """nameConstraints (section 4.2.1.10): one or two lists of subtrees, each of which is only a base."""
     fields = elements(one(value, 0x30, bad), bad)
     need([f[0] for f in fields] in ([0xA0], [0xA1], [0xA0, 0xA1]), bad)
     for _, subtrees, _ in fields:
@@ -178,7 +205,8 @@ def check_constraints(value: bytes, bad: str) -> None:
         need(len(trees) > 0, bad)
         for tag, tree, _ in trees:
             base = elements(tree, bad) if tag == 0x30 else []
-            need(len(base) == 1 and base[0][0] in (0xA0, 0x81, 0x82, 0xA3, 0xA4, 0xA5, 0x86, 0x87, 0x88), bad)
+            need(len(base) == 1, bad)
+            check_base(base[0][0], base[0][1], bad)
 
 
 def check_extension(number: int, value: bytes) -> None:
@@ -205,6 +233,23 @@ def check_extension(number: int, value: bytes) -> None:
         check_constraints(value, bad)
 
 
+def check_key_id(number: int, value: bytes, bad: str) -> None:
+    """subjectKeyIdentifier (section 4.2.1.2) or authorityKeyIdentifier (section 4.2.1.1). Nothing uses them, so they are only
+    read if they are critical, which they may be in the certificate of a root."""
+    if number == 14:
+        one(value, 4, bad)
+        return
+    parts = elements(one(value, 0x30, bad), bad)
+    # authorityCertIssuer and authorityCertSerialNumber: both or none.
+    need([p[0] for p in parts] in ([], [0x80], [0xA1, 0x82], [0x80, 0xA1, 0x82]), bad)
+    if len(parts) >= 2:
+        names = elements(parts[-2][1], bad)
+        need(len(names) > 0, bad)
+        for tag, content, _ in names:
+            check_general_name(tag, content, bad)
+        need(shortest(parts[-1][1]), bad)
+
+
 def read_extensions(items: bytes, root: bool) -> tuple[dict[int, bytes], set[int]]:
     """The values of the extensions under id-ce, by their last number, and which of them are critical."""
     bad = "BadExtension"
@@ -227,6 +272,10 @@ def read_extensions(items: bytes, root: bool) -> tuple[dict[int, bytes], set[int
         if standard:
             found[oid[2]] = value
             critical += [oid[2]] if is_critical else []
+    # policyConstraints has to be critical (section 4.2.1.11), and a critical one isn't known here.
+    need(36 not in found, "NotCritical")
+    for number in {14, 35} & set(critical):
+        check_key_id(number, found[number], bad)
     for number, value in found.items():
         check_extension(number, value)
     return found, set(critical)
@@ -269,4 +318,8 @@ def read(der: bytes, root: bool = False) -> Certificate:
     issuer, subject = fields[2], fields[4]
     named = len(subject[1]) > 0 or 17 in critical and not is_authority(extensions)
     need(len(issuer[1]) > 0 and named, "EmptyName")
-    return Certificate(outer[0][2], fields[1][2], issuer[2], start, end, subject[2], key, extensions, outer[2][1][1:])
+    if root:
+        # What says that it isn't one of an authority: cA is FALSE, or there is a keyUsage without keyCertSign.
+        need(19 not in extensions or is_authority(extensions), "AnchorNotAuthority")
+        need(15 not in extensions or one(extensions[15], 3)[1] & 0x04 != 0, "AnchorNotAuthority")
+    return Certificate(outer[0][2], fields[1][2], issuer[2], start, end, subject[2], key, extensions, critical, outer[2][1][1:])

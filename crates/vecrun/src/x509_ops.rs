@@ -3,7 +3,7 @@
 //! `anchor:`, before the crate's `Error`. A refused chain is named by the crate's `ChainError`.
 
 use crate::requests::{ARITY, Answer, Stop, accept_if, bytes, hexed, number};
-use x509::{Certificate, ChainError, Error, GeneralName, LeafPurpose, Policy, PublicKey, ServerName};
+use x509::{Certificate, ChainError, Error, GeneralName, LeafPurpose, Policy, PublicKey, ServerName, UNIX_EPOCH};
 
 fn error_name(error: Error) -> &'static str {
     match error {
@@ -16,7 +16,9 @@ fn error_name(error: Error) -> &'static str {
         Error::UnknownCriticalExtension => "UnknownCriticalExtension",
         Error::UnsupportedAlgorithm => "UnsupportedAlgorithm",
         Error::UnsupportedParameters => "UnsupportedParameters",
+        Error::NotCritical => "NotCritical",
         Error::EmptyName => "EmptyName",
+        Error::AnchorNotAuthority => "AnchorNotAuthority",
     }
 }
 
@@ -25,7 +27,11 @@ fn chain_name(error: ChainError) -> &'static str {
         ChainError::TooLong => "TooLong",
         ChainError::NotYetValid => "NotYetValid",
         ChainError::Expired => "Expired",
+        ChainError::LifetimeTooLong => "LifetimeTooLong",
         ChainError::NameConstraints => "NameConstraints",
+        ChainError::ForbiddenName => "ForbiddenName",
+        ChainError::UnsupportedConstraints => "UnsupportedConstraints",
+        ChainError::TooMuchWork => "TooMuchWork",
         ChainError::LeafIsAuthority => "LeafIsAuthority",
         ChainError::WrongUsage => "WrongUsage",
         ChainError::WrongPurpose => "WrongPurpose",
@@ -38,7 +44,6 @@ fn chain_name(error: ChainError) -> &'static str {
         ChainError::UnsupportedParameters => "UnsupportedParameters",
         ChainError::BadSignature => "BadSignature",
         ChainError::UntrustedRoot => "UntrustedRoot",
-        ChainError::ConstrainedAnchor => "ConstrainedAnchor",
         ChainError::AnchorNotYetValid => "AnchorNotYetValid",
         ChainError::AnchorExpired => "AnchorExpired",
         ChainError::AnchorPurpose => "AnchorPurpose",
@@ -70,11 +75,11 @@ fn decimal(out: &mut Vec<u8>, value: u64) {
 
 /// Seconds since 1970, from the crate's count since the year 0.
 fn moment(out: &mut Vec<u8>, seconds: u64) {
-    if seconds >= der::UNIX_EPOCH {
-        decimal(out, seconds - der::UNIX_EPOCH);
+    if seconds >= UNIX_EPOCH {
+        decimal(out, seconds - UNIX_EPOCH);
     } else {
         out.push(b'-');
-        decimal(out, der::UNIX_EPOCH - seconds);
+        decimal(out, UNIX_EPOCH - seconds);
     }
 }
 
@@ -181,14 +186,21 @@ pub fn anchor(args: &[&[u8]]) -> Answer {
         Err(error) => return Err(Stop::RefusedAt("anchor", error_name(error))),
     };
     let mut out = Vec::new();
-    hex_field(&mut out, "subject=", anchor.name);
-    key_field(&mut out, anchor.key);
-    match anchor.limits {
+    hex_field(&mut out, "subject=", anchor.name());
+    key_field(&mut out, anchor.key());
+    match anchor.limits() {
         Some(limits) => {
-            dates(&mut out, limits.not_before, limits.not_after);
-            out.extend_from_slice(if limits.for_servers { b" servers=true" } else { b" servers=false" });
-            path_field(&mut out, limits.path_len);
-            out.extend_from_slice(if limits.constrained { b" constrained=true" } else { b" constrained=false" });
+            dates(&mut out, limits.not_before(), limits.not_after());
+            out.extend_from_slice(if limits.for_servers() { b" servers=true" } else { b" servers=false" });
+            path_field(&mut out, limits.path_len());
+            out.extend_from_slice(b" constraints=");
+            if limits.constraints_critical() {
+                out.extend_from_slice(b"critical:");
+            }
+            match limits.name_constraints() {
+                Some(value) => out.extend_from_slice(&hexed(value)),
+                None => out.push(b'-'),
+            }
         }
         None => out.extend_from_slice(b" limits=-"),
     }
@@ -241,12 +253,14 @@ fn items(field: &[u8]) -> Result<Vec<Vec<u8>>, Stop> {
 }
 
 /// The fields before the certificates.
-const ASKED: usize = 8;
+const ASKED: usize = 10;
 
-/// `<now> <most> required|if-present wildcards|no-wildcards <suffixes> dns|ip <name> <count> <leaf>
-/// <count intermediates> <anchors>`. An anchor is read with `parse_anchor`. One that cannot be read is
-/// left out, as a store of anchors would be loaded; if then no anchor signed the chain, the answer
-/// says why one was left out.
+/// `<now> <most> required|if-present wildcards|no-wildcards <suffixes> <lifetime> <work> dns|ip
+/// <name> <count> <leaf> <count intermediates> <anchors>`. The suffixes are rules of a public suffix
+/// list, the lifetime is in seconds, or `-` for no limit, and the work is the limit for name
+/// constraints. An anchor is read with `parse_anchor`. One that cannot be read is left out, as a
+/// store of anchors would be loaded; if then no anchor signed the chain, the answer says why one was
+/// left out.
 pub fn chain(args: &[&[u8]]) -> Answer {
     if args.len() < ASKED + 1 {
         return Err(ARITY);
@@ -272,16 +286,24 @@ pub fn chain(args: &[&[u8]]) -> Answer {
     for i in 0..listed.len() {
         suffixes.push(&listed[i]);
     }
-    let policy = Policy { purpose, wildcards, suffixes: &suffixes, most };
-    let name = bytes(args[6])?;
-    let server = if args[5] == b"dns" {
+    let Some(suffixes) = x509::suffix_rules(&suffixes) else {
+        return Err(Stop::Refused("BadSuffixRules"));
+    };
+    let max_lifetime = if args[5] == b"-" { None } else { Some(number(args[5])? as u64) };
+    let work = number(args[6])? as u64;
+    if work > u32::MAX as u64 {
+        return Err(Stop::Protocol("the work has more than 32 bits"));
+    }
+    let policy = Policy { purpose, wildcards, suffixes, max_lifetime, most, work: work as u32 };
+    let name = bytes(args[8])?;
+    let server = if args[7] == b"dns" {
         ServerName::Host { name: &name }
-    } else if args[5] == b"ip" {
+    } else if args[7] == b"ip" {
         ServerName::Address { bytes: &name }
     } else {
         return Err(Stop::Protocol("unknown server kind"));
     };
-    let count = number(args[7])? as usize;
+    let count = number(args[9])? as usize;
     if count > args.len() - ASKED - 1 {
         return Err(ARITY);
     }

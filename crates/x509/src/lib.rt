@@ -4,6 +4,7 @@
 
 mod access;
 mod algorithm;
+mod allowed;
 mod anchor;
 mod body;
 mod certificate;
@@ -13,6 +14,7 @@ mod directory;
 mod extension;
 mod extensions;
 mod key;
+mod key_ids;
 mod key_policy;
 mod lists;
 mod meaning;
@@ -21,13 +23,19 @@ mod pss;
 mod read;
 mod signature;
 mod strings;
+mod suffixes;
+mod work;
 
 pub use algorithm::signature_algorithm;
 pub use anchor::{anchor_of, bare_anchor, parse_anchor};
 pub use certificate::parse_certificate;
-pub use chain::{USUAL_LENGTH, public_policy, validate_chain};
+pub use chain::{USUAL_LENGTH, USUAL_WORK, private_policy, public_policy, validate_chain};
+/// The start of the year 1970 in seconds since the start of the year 0. The moments in `Body` and `Limits` count from the
+/// year 0, and `now` counts from 1970.
+pub use der::UNIX_EPOCH;
 pub use names::{is_host_name, matches_dns_name, matches_ip_address};
 pub use signature::verify_signed_by;
+pub use suffixes::suffix_rules;
 
 /// The public key of a certificate, in the four forms that are known here.
 #[derive(Copy, Clone)]
@@ -90,6 +98,25 @@ pub enum GeneralName<'a> {
     Other { tag: u8, value: &'a [u8] },
 }
 
+/// One of the subtrees of nameConstraints (RFC 5280, section 4.2.1.10).
+#[derive(Copy, Clone)]
+pub enum Subtree<'a> {
+    /// dNSName: the names that are this one or end with it at a dot. It is a host name, or empty, which means each name.
+    Domain { name: &'a [u8] },
+    /// iPAddress: the addresses that have the same bits as `address` where `mask` has a 1. Both have 4 bytes, or both 16, and in
+    /// the mask no 1 comes after a 0.
+    Network { address: &'a [u8], mask: &'a [u8] },
+    /// Another form, with its tag, as in `GeneralName`.
+    Unread { tag: u8, value: &'a [u8] },
+}
+
+/// nameConstraints. At least one of the lists has something in it.
+#[derive(Drop)]
+pub struct Constraints<'a> {
+    permitted: Vec<Subtree<'a>>,
+    excluded: Vec<Subtree<'a>>,
+}
+
 /// What the extensions of a certificate say. The fields are read with the functions of the same names, in
 /// src/access.rt. `None` means that the extension is absent.
 #[derive(Drop)]
@@ -99,7 +126,7 @@ pub struct Extensions<'a> {
     key_usage: Option<u16>,
     purposes: Option<Vec<&'a [u8]>>,
     names: Option<Vec<GeneralName<'a>>>,
-    name_constraints: Option<&'a [u8]>,
+    name_constraints: Option<Constraints<'a>>,
     authority_key: Option<&'a [u8]>,
     subject_key: Option<&'a [u8]>,
 }
@@ -158,6 +185,8 @@ pub enum Error {
     DuplicateExtension,
     /// A critical extension isn't one that is read here.
     UnknownCriticalExtension,
+    /// policyConstraints is there and isn't critical, as it has to be. If it is, the reason is `UnknownCriticalExtension`.
+    NotCritical,
     /// The issuer is empty, or the subject is although the certificate is one of an authority or has no critical
     /// subjectAltName.
     EmptyName,
@@ -165,33 +194,40 @@ pub enum Error {
     UnsupportedAlgorithm,
     /// The algorithm is known, but not with these parameters. `parse_certificate` doesn't say this either.
     UnsupportedParameters,
+    /// The certificate can't be the one of a trust anchor, because it says that it isn't one of an authority: cA of its
+    /// basicConstraints is FALSE, or its keyUsage has no keyCertSign. Only `parse_anchor` and `anchor_of` say this.
+    AnchorNotAuthority,
 }
 
 /// A name and a key that are trusted for signing certificates (RFC 5280, section 6.1.1 (d)), and for how long and for
-/// what. `anchor_of` and `parse_anchor` make one from a certificate, and `bare_anchor` from a name and a key.
+/// what. `anchor_of` and `parse_anchor` make one from a certificate, with the limits that it states. Only `bare_anchor` makes
+/// one without limits, from a name and a key. The fields are read with the functions of the same names, in src/access.rt.
 #[derive(Copy, Clone)]
 pub struct Anchor<'a> {
-    /// The Name with its tag and its length.
-    pub name: &'a [u8],
-    pub key: PublicKey<'a>,
-    /// What the certificate of the authority said. `None` means that the anchor was no certificate, only a name and a
-    /// key: then it is trusted at any time and for everything.
-    pub limits: Option<Limits>,
+    name: &'a [u8],
+    key: PublicKey<'a>,
+    limits: Option<Limits<'a>>,
 }
 
-/// What the certificate of a trust anchor says about its use.
+/// What the certificate of a trust anchor says about its use. The fields are read with the functions of the same names, in
+/// src/access.rt.
 #[derive(Copy, Clone)]
-pub struct Limits {
-    /// In seconds since the start of the year 0, as in `Body`.
-    pub not_before: u64,
-    pub not_after: u64,
-    /// Whether it may be used for servers: extKeyUsage has serverAuth, or is absent.
-    pub for_servers: bool,
-    /// pathLenConstraint: how many certificates may be between the anchor and the leaf, without the self-issued ones.
-    pub path_len: Option<u8>,
-    /// Whether the authority is only trusted for some names, because its certificate has nameConstraints. They aren't
-    /// processed here, so no chain that ends at this anchor is accepted.
-    pub constrained: bool,
+pub struct Limits<'a> {
+    not_before: u64,
+    not_after: u64,
+    for_servers: bool,
+    path_len: Option<u8>,
+    constraints: Option<&'a [u8]>,
+    critical: bool,
+}
+
+/// How many names and subtrees the certificates of a chain have, each number at most 2^32, and how many comparisons the caller
+/// allows.
+#[derive(Copy, Clone)]
+pub(crate) struct Load {
+    names: u64,
+    trees: u64,
+    limit: u32,
 }
 
 /// What the certificate of a server has to say about its purpose.
@@ -204,19 +240,34 @@ pub enum LeafPurpose {
     IfPresent,
 }
 
-/// What the caller asks of a chain apart from the time and the server. `public_policy` makes the one for the public web.
+/// The rules of a public suffix list. Only `suffix_rules` makes one, and it takes nothing but rules, so a list that is written
+/// in another way doesn't count as one that matches no name. `good` says so.
+#[derive(Copy, Clone)]
+pub struct SuffixRules<'a> {
+    rules: &'a [&'a [u8]],
+    pub ghost good: { specs.AreRules rules.now },
+}
+
+/// What the caller asks of a chain apart from the time and the server. `public_policy` makes the one for the public web, and
+/// `private_policy` the one that asks for the least.
 #[derive(Copy, Clone)]
 pub struct Policy<'a> {
     pub purpose: LeafPurpose,
     /// Whether a dNSName with a wildcard counts at all.
     pub wildcards: bool,
-    /// Host names under which anybody can get a name, such as `co.uk`. A wildcard right below one of them doesn't count:
-    /// `*.co.uk` is for no server if `co.uk` is here. The case of ASCII letters doesn't matter. This crate has no such list,
-    /// so an empty one means that nothing is checked. The rules of the Public Suffix List with a `*` or a `!` in them have
-    /// no meaning here.
-    pub suffixes: &'a [&'a [u8]],
+    /// The names right below which anybody can get one, such as `co.uk`, as the rules of the Public Suffix List. A wildcard
+    /// right below one of them doesn't count: `*.co.uk` is for no server if `co.uk` is a rule, or `*.uk`. This crate has no
+    /// such list. Without rules nothing is checked.
+    pub suffixes: SuffixRules<'a>,
+    /// For how long the certificate of the server may be valid at most, in seconds, with both ends of its validity. `None`
+    /// means that any time is allowed.
+    pub max_lifetime: Option<u64>,
     /// How many certificates there may be, with the leaf.
     pub most: usize,
+    /// How much work nameConstraints may be. Each name of the certificates that were sent may have to be compared with each subtree
+    /// of the intermediates that were sent and of the trust anchor. This is the largest product of the two numbers. A name is an
+    /// entry of subjectAltName, of any form.
+    pub work: u32,
 }
 
 /// Why a chain was refused.
@@ -228,8 +279,17 @@ pub enum ChainError {
     NotYetValid,
     /// The time is after notAfter of a certificate.
     Expired,
-    /// A certificate has nameConstraints, which aren't processed here.
+    /// The certificate of the server is valid for longer than `Policy` allows.
+    LifetimeTooLong,
+    /// The certificate of the server has nameConstraints, which only one of an authority may have.
     NameConstraints,
+    /// nameConstraints of an intermediate certificate or of the trust anchor don't allow a name of a certificate below it.
+    ForbiddenName,
+    /// nameConstraints of an intermediate certificate or of the trust anchor are about a form of name that isn't processed here,
+    /// which is each one but dNSName and iPAddress. They are critical, or a certificate below has a name of that form.
+    UnsupportedConstraints,
+    /// There are more names and subtrees to compare than `Policy` allows.
+    TooMuchWork,
     /// The certificate of the server is one of a certification authority.
     LeafIsAuthority,
     /// keyUsage doesn't allow what the key is used for, or the certificate of the server has keyCertSign.
@@ -253,8 +313,6 @@ pub enum ChainError {
     UnsupportedParameters,
     /// The key of the next certificate didn't sign this one.
     BadSignature,
-    /// The trust anchor that signed the last certificate has nameConstraints, which aren't processed here.
-    ConstrainedAnchor,
     /// No trust anchor signed the last certificate or one below it.
     UntrustedRoot,
     /// The time is before notBefore of the trust anchor that signed the last certificate.

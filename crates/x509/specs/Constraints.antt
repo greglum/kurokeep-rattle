@@ -1,64 +1,128 @@
--- The outer form of nameConstraints (RFC 5280, section 4.2.1.10), and the same said by writing it.
--- `lemmas/Constraints.antt` proves that both agree.
+-- nameConstraints (RFC 5280, section 4.2.1.10): the reader, and the same said by writing it. `lemmas/Constraints.antt`
+-- proves that both agree. What the subtrees allow is in `Allowed.antt` and `WrittenAllowed.antt`.
 
+from Rattle.der.specs.Contents use all_ascii, is_object_identifier
 from Rattle.der.specs.Elements use encode_tlv, starts_with
-from Rattle.x509.specs.Directory use is_read
+from Rattle.x509.specs.Directory use is_name
 from Rattle.x509.specs.Lists use Listed, all
+from Rattle.x509.specs.Names use is_host_name
 from Rattle.x509.specs.Reading use Slice, element, is_empty, read, ref, then, whole
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, true, ℕ, ◌++◌, ◌||◌, ◌≡◌, ◌≢◌, ◌⊎◌
-
--- The tags of the nine forms of a GeneralName (4.2.1.6), [0] to [8].
-abbrev pub is_form : ℕ → Bool
-is_form tag =
-  eqb tag 0xA0 || (eqb tag 0x81 || (eqb tag 0x82 || (eqb tag 0xA3 || (eqb tag 0xA4 || (eqb tag 0xA5 || (eqb tag 0x86
-    || (eqb tag 0x87 || eqb tag 0x88)))))))
+from Rattle.x509.specs.Written use IsName
+from Rattle.x509.specs.WrittenNames use HostName
+from Rattle.x509.types use Constraints, Domain, Network, Subtree, Unread
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, length, ltb, take, true, ℕ, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌,
+    ◌/◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 
 -- ---- Read
 
-unfoldable pub subtree : List ℕ → Option (Slice × Slice)
+-- 4.2.1.6: rfc822Name [1] and uniformResourceIdentifier [6] are IA5String, directoryName [4] is a Name with its own tag, and
+-- registeredID [8] is an OBJECT IDENTIFIER. otherName [0], x400Address [3] and ediPartyName [5] aren't read.
+unfoldable pub is_other_form : (tag : ℕ) (value : List ℕ) → Bool
+is_other_form tag value =
+  cond (eqb tag 0x81 || eqb tag 0x86) (all_ascii value)
+    (cond (eqb tag 0xA4) (is_name value)
+      (cond (eqb tag 0x88) (is_object_identifier value) (eqb tag 0xA0 || (eqb tag 0xA3 || eqb tag 0xA5))))
+
+-- One byte of a mask with some bits set from the highest on, but not all.
+abbrev pub is_edge : ℕ → Bool
+is_edge b =
+  eqb b 0 || (eqb b 128 || (eqb b 192 || (eqb b 224 || (eqb b 240 || (eqb b 248 || (eqb b 252 || eqb b 254))))))
+
+-- `ones` says that all bits before this byte are set.
+abbrev pub is_mask : (ones : Bool) → List ℕ → Bool
+is_mask ones [] = true
+is_mask true (b ∷ rest) = cond (eqb b 255) (is_mask true rest) (is_edge b && is_mask false rest)
+is_mask false (b ∷ rest) = eqb b 0 && is_mask false rest
+
+-- 4 or 16 bytes of an address, and as many of a mask.
+unfoldable pub network : List ℕ → Option Subtree
+network value =
+  let half = length value / 2 in
+  cond (eqb (length value) 8 || eqb (length value) 32)
+    (cond (is_mask true (drop half value)) (Some (Network (ref (take half value)) (ref (drop half value)))) None) None
+
+unfoldable pub base : (tag : ℕ) → Slice → Option Subtree
+base tag value =
+  cond (eqb tag 0x82) (cond (is_empty value.now || is_host_name value.now) (Some (Domain value)) None)
+    (cond (eqb tag 0x87) (network value.now) (cond (is_other_form tag value.now) (Some (Unread tag value)) None))
+
+unfoldable pub subtree : List ℕ → Option (Subtree × Slice)
 subtree input =
   then (read 0x30 input) (λ it.
-    then (element it.0.now) (λ base. cond (is_empty base.2.now) (cond (is_form base.0) (Some it) None) None))
+    then (element it.0.now) (λ inner.
+      cond (is_empty inner.2.now) (then (base inner.0 inner.1) (λ one. Some (one, it.1))) None))
 
-unfoldable pub subtrees : List ℕ → Bool
-subtrees content = is_read (all subtree content)
+unfoldable pub subtree_list : List ℕ → Option (List Subtree)
+subtree_list input = all subtree input
 
--- What follows the field with this tag, which may be absent.
-unfoldable pub after_field : (tag : ℕ) → List ℕ → Option Slice
-after_field tag input =
+-- The subtrees in the field with this tag, which may be absent, and what follows it.
+unfoldable pub field : (tag : ℕ) → List ℕ → Option (List Subtree × Slice)
+field tag input =
   cond (starts_with input tag)
-    (then (read tag input) (λ it. cond (is_empty it.0.now) None (cond (subtrees it.0.now) (Some it.1) None)))
-    (Some (ref input))
+    (then (read tag input) (λ it.
+      cond (is_empty it.0.now) None (then (subtree_list it.0.now) (λ list. Some (list, it.1)))))
+    (Some ([], ref input))
 
-unfoldable pub constraints : List ℕ → Option Slice
+unfoldable pub constraints : List ℕ → Option Constraints
 constraints value =
   then (whole 0x30 value) (λ content.
     cond (is_empty content.now) None
-      (then (after_field 0xA0 content.now) (λ after.
-        then (after_field 0xA1 after.now) (λ more. cond (is_empty more.now) (Some (ref value)) None))))
+      (then (field 0xA0 content.now) (λ permitted.
+        then (field 0xA1 permitted.1.now) (λ excluded.
+          cond (is_empty excluded.1.now)
+            (Some (record { permitted = permitted.0; excluded = excluded.0; })) None))))
 
 -- ---- Written
 
+-- The forms of a GeneralName that no server is looked for in, by their tags: rfc822Name and URI are IA5String, directoryName is
+-- a Name with its own tag, and registeredID is an OBJECT IDENTIFIER. otherName, x400Address and ediPartyName aren't read.
+abbrev pub IsOther : (tag : ℕ) (value : List ℕ) → Type 0
+IsOther tag value =
+  (((tag ≡ 0x81) ⊎ (tag ≡ 0x86)) × (all_ascii value ≡ true))
+    ⊎ ((tag ≡ 0xA4) × IsName value)
+    ⊎ ((tag ≡ 0x88) × (is_object_identifier value ≡ true))
+    ⊎ ((tag ≡ 0xA0) ⊎ (tag ≡ 0xA3) ⊎ (tag ≡ 0xA5))
+
+-- The first `bits` bits of so many bytes are 1, and all others are 0.
+abbrev pub first_bits : (bits size : ℕ) → List ℕ
+first_bits bits zero = []
+first_bits bits (suc size) = cond (ltb bits 8) (256 - 2 ^ (8 - bits)) 255 ∷ first_bits (bits - 8) size
+
+abbrev pub IsMask : List ℕ → Type 0
+IsMask mask = (bits : ℕ) × (bits ≤ 8 * length mask) × (mask ≡ first_bits bits (length mask))
+
+-- What a subtree is about.
+--
+-- A dNSName is a host name or empty. A name with a dot at its start isn't one, and neither is one with a star.
+--
+-- An iPAddress is an address and a mask of the same size, 4 bytes for IPv4 and 16 for IPv6, in the style of RFC 4632 (CIDR):
+-- the mask is a number of ones and then zeros. What the address has where the mask is 0 doesn't matter.
+abbrev pub IsBase : (tag : ℕ) (value : List ℕ) → Subtree → Type 0
+IsBase tag value (Domain name) = (tag ≡ 0x82) × (value ≡ name.now) × ((name.now ≡ []) ⊎ HostName name.now)
+IsBase tag value (Network address mask) =
+  (tag ≡ 0x87) × (value ≡ address.now ++ mask.now)
+    × (((length address.now ≡ 4) × (length mask.now ≡ 4)) ⊎ ((length address.now ≡ 16) × (length mask.now ≡ 16)))
+    × IsMask mask.now
+IsBase tag value (Unread form content) = (tag ≡ form) × (value ≡ content.now) × IsOther tag value
+
 -- GeneralSubtree ::= SEQUENCE { base GeneralName, minimum [0] BaseDistance DEFAULT 0, maximum [1] BaseDistance OPTIONAL }
--- minimum has to be 0, which DER leaves out, and maximum has to be absent. What the base says isn't looked at.
-abbrev pub IsSubtree : (bytes : List ℕ) (content : Slice) → Type 0
-IsSubtree bytes content =
-  (form : ℕ) × (base : List ℕ)
-    × (is_form form ≡ true) × (content.now ≡ encode_tlv form base) × (bytes ≡ encode_tlv 0x30 content.now)
+-- minimum has to be 0, which DER leaves out, and maximum has to be absent.
+abbrev pub IsSubtree : (bytes : List ℕ) → Subtree → Type 0
+IsSubtree bytes it =
+  (tag : ℕ) × (value : List ℕ) × IsBase tag value it × (bytes ≡ encode_tlv 0x30 (encode_tlv tag value))
 
 -- GeneralSubtrees ::= SEQUENCE SIZE (1..MAX) OF GeneralSubtree, here with the tag of its field, or absent.
-abbrev pub IsField : (tag : ℕ) (bytes : List ℕ) → Type 0
-IsField tag bytes =
-  (bytes ≡ [])
-    ⊎ ((content : List ℕ) × (content ≢ []) × ((list : List Slice) × Listed IsSubtree content list)
-      × (bytes ≡ encode_tlv tag content))
+abbrev pub IsField : (tag : ℕ) (bytes : List ℕ) → List Subtree → Type 0
+IsField tag bytes [] = bytes ≡ []
+IsField tag bytes (one ∷ more) = (content : List ℕ) × Listed IsSubtree content (one ∷ more) × (bytes ≡ encode_tlv tag content)
 
 -- NameConstraints ::= SEQUENCE {
 --   permittedSubtrees [0] GeneralSubtrees OPTIONAL, excludedSubtrees [1] GeneralSubtrees OPTIONAL }
--- with at least one of the two. The answer is the value itself.
-abbrev pub IsConstraints : (value : List ℕ) (it : Slice) → Type 0
+-- with at least one of the two.
+abbrev pub IsConstraints : (value : List ℕ) → Constraints → Type 0
 IsConstraints value it =
-  (it.now ≡ value)
-    × ((permitted : List ℕ) × (excluded : List ℕ)
-      × IsField 0xA0 permitted × IsField 0xA1 excluded × (permitted ++ excluded ≢ [])
-      × (value ≡ encode_tlv 0x30 (permitted ++ excluded)))
+  (permitted : List ℕ) × (excluded : List ℕ)
+    × IsField 0xA0 permitted it.permitted × IsField 0xA1 excluded it.excluded × (permitted ++ excluded ≢ [])
+    × (value ≡ encode_tlv 0x30 (permitted ++ excluded))

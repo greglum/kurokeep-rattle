@@ -123,8 +123,8 @@ def chains(folder: Path, pool: dict[str, bytes]) -> list[dict]:
     authority("authority_for_clients", "WrongPurpose", "extKeyUsage without serverAuth.", [basic(), CERTIFIES, purposes(CLIENT)])
     authority("authority_for_any", "WrongPurpose", "anyExtendedKeyUsage without serverAuth.", [basic(), CERTIFIES, purposes(oid("551d2500"))])
     constraint = seq(tlv(0xA0, seq(tlv(0x82, b"example.com"))))
-    authority("constrained", "NameConstraints", "nameConstraints that allow the name.", [basic(), CERTIFIES, ext(30, constraint, TRUE)])
-    authority("constrained_not_critical", "NameConstraints", "The same, not critical.", [basic(), CERTIFIES, ext(30, constraint)])
+    authority("constrained", "OK", "nameConstraints that allow the name.", [basic(), CERTIFIES, ext(30, constraint, TRUE)])
+    authority("constrained_not_critical", "OK", "The same, not critical.", [basic(), CERTIFIES, ext(30, constraint)])
     authority("authority_expired", "Expired", "The intermediate certificate ended.", [basic(), CERTIFIES], end=utc("261201000000Z"))
 
     # pathLenConstraint (RFC 5280, sections 4.2.1.9 and 6.1.4 (l)).

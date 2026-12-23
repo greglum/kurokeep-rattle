@@ -1,18 +1,18 @@
 -- Extensions (RFC 5280, section 4.2), read one after the other. `WrittenExtensions.antt` says the same by
 -- writing.
 
-from Rattle.der.specs.Contents use all_ascii, is_named_bits, is_object_identifier
+from Rattle.der.specs.Contents use is_integer, is_named_bits, is_object_identifier
 from Rattle.der.specs.Elements use starts_with
-from Rattle.x509.specs.Constraints use constraints
-from Rattle.x509.specs.Directory use is_name
+from Rattle.x509.specs.Constraints use constraints, is_other_form
+from Rattle.x509.specs.Directory use is_read
 from Rattle.x509.specs.Lists use all
 from Rattle.x509.specs.Reading use
     Slice, and_then, element, identifier, is_empty, or_error, read, ref, same_bytes, then, whole
 from Rattle.x509.specs.Strings use all_visible
 from Rattle.x509.specs.Structure use body
 from Rattle.x509.types use
-    BadExtension, BasicConstraints, Body, Certificate, Dns, DuplicateExtension, EmptyName, Error, Extension, Extensions, GeneralName,
-    Ip, Other, UnknownCriticalExtension
+    BadExtension, BasicConstraints, Body, Certificate, Constraints, Dns, DuplicateExtension, EmptyName, Error, Extension, Extensions, GeneralName,
+    Ip, NotCritical, Other, UnknownCriticalExtension
 from RattleOwnership.References use RefValue
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, length, ltb, not, true, ℕ, ◌&&◌, ◌*◌, ◌+◌,
@@ -42,12 +42,17 @@ extension_list input = all extension input
 
 -- ---- The list
 
+-- What was read passes a test.
+abbrev pub holds : {A : Type 0} → Option A → (A → Bool) → Bool
+holds None test = false
+holds (Some a) test = test a
+
 -- id-ce with this number: {2 5 29 number}.
 abbrev pub is_standard : List ℕ → ℕ → Bool
 is_standard oid number = same_bytes oid [ 0x55, 0x1d, number ]
 
 -- The extensions that may be critical: basicConstraints, keyUsage, extKeyUsage and subjectAltName, which are read below,
--- and nameConstraints, for which `validate_chain` refuses the certificate.
+-- and nameConstraints.
 abbrev pub is_known : List ℕ → Bool
 is_known oid =
   is_standard oid 19 || (is_standard oid 15 || (is_standard oid 37 || (is_standard oid 17 || is_standard oid 30)))
@@ -77,12 +82,18 @@ abbrev pub has_critical : List Extension → ℕ → Bool
 has_critical [] number = false
 has_critical (x ∷ xs) number = (is_standard x.oid.now number && x.critical) || has_critical xs number
 
+-- policyConstraints (36) isn't read here. It has to be critical (4.2.1.11), and then the certificate is refused anyway.
+abbrev pub all_marked : List Extension → Bool
+all_marked [] = true
+all_marked (x ∷ xs) = (not (is_standard x.oid.now 36) || x.critical) && all_marked xs
+
 unfoldable pub usable : (root : Bool) → List ℕ → Result (List Extension) Error
 usable root input =
   and_then (or_error BadExtension (extension_list input)) (λ list.
     cond (eqb (length list) 0) (Err BadExtension)
       (cond (ltb 64 (length list)) (Err BadExtension)
-        (cond (all_distinct list) (cond (all_understood root list) (Ok list) (Err UnknownCriticalExtension))
+        (cond (all_distinct list)
+          (cond (all_understood root list) (cond (all_marked list) (Ok list) (Err NotCritical)) (Err UnknownCriticalExtension))
           (Err DuplicateExtension))))
 
 -- ---- What they say
@@ -126,14 +137,6 @@ unfoldable pub purposes : List ℕ → Option (List Slice)
 purposes value =
   then (whole 0x30 value) (λ content. cond (is_empty content.now) None (identifier_list content.now))
 
--- 4.2.1.6: rfc822Name [1] and uniformResourceIdentifier [6] are IA5String, directoryName [4] is a Name with its own tag, and
--- registeredID [8] is an OBJECT IDENTIFIER. otherName [0], x400Address [3] and ediPartyName [5] aren't read.
-unfoldable pub is_other_form : (tag : ℕ) (value : List ℕ) → Bool
-is_other_form tag value =
-  cond (eqb tag 0x81 || eqb tag 0x86) (all_ascii value)
-    (cond (eqb tag 0xA4) (is_name value)
-      (cond (eqb tag 0x88) (is_object_identifier value) (eqb tag 0xA0 || (eqb tag 0xA3 || eqb tag 0xA5))))
-
 unfoldable pub general_name : List ℕ → Option (GeneralName × Slice)
 general_name input =
   then (element input) (λ it.
@@ -148,6 +151,37 @@ name_list input = all general_name input
 unfoldable pub alternative_names : List ℕ → Option (List GeneralName)
 alternative_names value =
   then (whole 0x30 value) (λ content. cond (is_empty content.now) None (name_list content.now))
+
+-- 4.2.1.2: KeyIdentifier ::= OCTET STRING
+unfoldable pub is_subject_key_id : List ℕ → Bool
+is_subject_key_id value = holds (whole 4 value) (λ _. true)
+
+-- 4.2.1.1: SEQUENCE { keyIdentifier [0] KeyIdentifier OPTIONAL, authorityCertIssuer [1] GeneralNames OPTIONAL,
+-- authorityCertSerialNumber [2] CertificateSerialNumber OPTIONAL }. The last two are both there, or both absent.
+unfoldable pub after_key : List ℕ → Option Slice
+after_key input = cond (starts_with input 0x80) (then (read 0x80 input) (λ it. Some it.1)) (Some (ref input))
+
+unfoldable pub is_issuer_and_serial : List ℕ → Bool
+is_issuer_and_serial input =
+  holds (read 0xA1 input) (λ issuer.
+    cond (is_empty issuer.0.now) false
+      (cond (is_read (name_list issuer.0.now)) (holds (whole 0x82 issuer.1.now) (λ serial. is_integer serial.now)) false))
+
+unfoldable pub is_authority_key_id : List ℕ → Bool
+is_authority_key_id value =
+  holds (whole 0x30 value) (λ content.
+    holds (after_key content.now) (λ rest. is_empty rest.now || is_issuer_and_serial rest.now))
+
+-- The value of a key identifier matters only if it is critical, which it may be in a root. No other is read.
+abbrev pub is_identified : Extension → Bool
+is_identified x =
+  not x.critical
+    || ((not (is_standard x.oid.now 14) || is_subject_key_id x.value.now)
+      && (not (is_standard x.oid.now 35) || is_authority_key_id x.value.now))
+
+abbrev pub all_identified : List Extension → Bool
+all_identified [] = true
+all_identified (x ∷ xs) = is_identified x && all_identified xs
 
 -- ---- All of them
 
@@ -168,13 +202,13 @@ purposes_of list = optional purposes (found list 37)
 unfoldable pub names_of : List Extension → Option (Option (List GeneralName))
 names_of list = optional alternative_names (found list 17)
 
-unfoldable pub constraints_of : List Extension → Option (Option Slice)
+unfoldable pub constraints_of : List Extension → Option (Option Constraints)
 constraints_of list = optional constraints (found list 30)
 
 unfoldable pub extensions : (root : Bool) → List ℕ → Result Extensions Error
 extensions root input =
   and_then (usable root input) (λ list.
-    and_then (or_error BadExtension (basic_of list)) (λ basic.
+    cond (all_identified list) (and_then (or_error BadExtension (basic_of list)) (λ basic.
       and_then (or_error BadExtension (usage_of list)) (λ key_usage.
         and_then (or_error BadExtension (purposes_of list)) (λ purposes.
           and_then (or_error BadExtension (names_of list)) (λ names.
@@ -189,6 +223,7 @@ extensions root input =
                 authority_key = found list 35;
                 subject_key = found list 14;
               })))))))
+      (Err BadExtension))
 
 abbrev pub no_extensions : Extensions
 no_extensions = record {
@@ -232,3 +267,7 @@ certificate input = and_then (read_parts false input) (λ it. Ok (record { body 
 abbrev pub lent : {A : Type 0} → Option (List A) → Option (RefValue (List A))
 lent None = None
 lent (Some list) = Some (record { now = list })
+
+abbrev pub lent_one : {A : Type 0} → Option A → Option (RefValue A)
+lent_one None = None
+lent_one (Some it) = Some (record { now = it })

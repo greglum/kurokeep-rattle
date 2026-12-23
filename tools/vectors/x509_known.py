@@ -36,9 +36,6 @@ FINDINGS: dict[str, tuple[str, str, list[str]]] = {
         "rfc5280::serial::too-long",
         "rfc5280::serial::zero",
     ]),
-    "F6": ("policyConstraints that are not critical are skipped", "ok", [
-        "rfc5280::pc::ica-noncritical-pc",
-    ]),
     "F7": ("the common name is not compared with subjectAltName (CA/B Forum rule)", "ok", [
         "webpki::cn::case-mismatch",
         "webpki::cn::ipv4-hex-mismatch",
@@ -60,16 +57,6 @@ FINDINGS: dict[str, tuple[str, str, list[str]]] = {
         "rfc5280::ca-as-leaf",
         "pathlen::validation-ignores-pathlen-in-leaf",
     ]),
-    "F11": ("an anchor with name constraints is refused, also where they allow the name", "refused ConstrainedAnchor", [
-        "rfc5280::nc::excluded-different-constraint-type",
-        "rfc5280::nc::permitted-different-constraint-type",
-        "rfc5280::nc::permitted-dns-match",
-        "rfc5280::nc::permitted-dns-match-more",
-        "rfc5280::nc::permitted-ipv4-match",
-        "rfc5280::nc::permitted-ipv6-match",
-        "rfc5280::nc::permitted-self-issued",
-        "webpki::nc::permitted-dns-match-noncritical",
-    ]),
     "F12": ("a leaf without extKeyUsage is refused, as the CA/B Forum rules want it and RFC 5280 does not. With "
             "LeafPurpose::IfPresent it is accepted", "refused WrongPurpose", [
         "rfc5280::eku::ee-without-eku",
@@ -81,6 +68,14 @@ FINDINGS: dict[str, tuple[str, str, list[str]]] = {
     "F14": ("the suite names no public suffixes, and the crate checks only those that the caller lists. With co.uk in "
             "the list it refuses this chain, which a probe checks", "ok", [
         "webpki::san::public-suffix-multi-label-wildcard-san",
+    ]),
+    "F15": ("a critical nameConstraints about a form of name that the crate does not process is refused at once, also if no "
+            "name of that form is below", "refused UnsupportedConstraints", [
+        "rfc5280::nc::nc-forbids-othername-noop",
+    ]),
+    "F16": ("nameConstraints that is not critical is processed and not refused, as in the other case about it, "
+            "webpki::nc::permitted-dns-match-noncritical", "ok", [
+        "rfc5280::nc::permitted-dns-match-noncritical",
     ]),
 }
 

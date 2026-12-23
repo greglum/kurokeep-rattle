@@ -3,8 +3,7 @@ and the cases converted from x509-limbo.
 
 A limbo case is classified before it is run, from its own fields and certificates and never from an
 answer. It is skipped only where the crate has to refuse, or cannot be asked, for a reason apart from
-the point of the case. Name constraints that only a trust anchor carries do not skip it: the crate
-reads the certificate of an anchor too, and refuses one with name constraints by itself.
+the point of the case.
 """
 
 from __future__ import annotations
@@ -16,6 +15,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 from core import Case, Check, accepted, check, line, refused
+from limbo_suite import pack, read_suite
 from x509_known import KNOWN
 
 VECTORS = Path(__file__).resolve().parent.parent.parent / "vectors"
@@ -24,7 +24,7 @@ CLIENT = "client authentication; the crate validates servers only"
 NO_NAME = "no server name; validate_chain requires one"
 CRL = "needs CRL or OCSP, which the crate does not do"
 ALGORITHM = "unsupported key or signature algorithm (ML-DSA, DSA, P-192, ECDSA with SHA-1 and others)"
-CONSTRAINTS = "needs name constraints, in the leaf or an intermediate, which the crate refuses"
+NOT_HERE = "has name constraints, and is only in the download of the suite: run with --limbo"
 PATH = "needs path building; the given order is not a chain, and another one is"
 
 KEYS = {
@@ -41,7 +41,6 @@ SIGNATURES = {
     "300a06082a8648ce3d040303",  # ECDSA with SHA-384
     "300506032b6570",  # Ed25519
 }
-NAME_CONSTRAINTS = bytes.fromhex("551d1e")
 
 
 def parts(data: bytes) -> list[tuple[int, bytes, bytes]]:
@@ -67,17 +66,11 @@ def outline(der: bytes) -> dict[str, Any] | None:
         tbs = parts(outer[0][1])
         if tbs[0][0] != 0xA0:
             tbs.insert(0, (0, b"", b""))
-        identifiers = set()
-        for tag, content, _ in tbs[7:]:
-            if tag == 0xA3:
-                for _, extension, _ in parts(parts(content)[0][1]):
-                    identifiers.add(parts(extension)[0][1])
         return {
             "signature": outer[1][2].hex(),
             "issuer": tbs[3][2],
             "subject": tbs[5][2],
             "key": parts(tbs[6][1])[0][2].hex(),
-            "extensions": identifiers,
         }
     except (IndexError, ValueError):
         return None
@@ -125,8 +118,6 @@ def classify(case: dict[str, Any], pool: dict[str, bytes]) -> str | None:
         return ALGORITHM
     if any(c["signature"] not in SIGNATURES for c in [leaf, *middle]):
         return ALGORITHM
-    if any(NAME_CONSTRAINTS in c["extensions"] for c in [leaf, *middle]):
-        return CONSTRAINTS
     if not links(leaf, middle, anchors) and some_path(leaf, middle, anchors):
         return PATH
     return None
@@ -144,13 +135,17 @@ def most_of(case: dict[str, Any], pool: dict[str, bytes]) -> int:
     return case["max_chain_depth"] + 1 + self_issued
 
 
-def asked(purpose: str = "Required", wildcards: bool = True, suffixes: Iterable[str] = ()) -> tuple[str, str, str]:
+def asked(purpose: str = "Required", wildcards: bool = True, suffixes: Iterable[str] = (),
+          lifetime: int | None = None, work: int = 250000) -> tuple[str, str, str, str, str]:
     """The fields of a request that say the policy. Without arguments they are what a client of the public
-    web asks, and there is no list of suffixes."""
+    web asks, without a list of suffixes and without a limit for the lifetime of the leaf: many leaves of
+    x509-limbo are valid for a thousand years."""
     return (
         {"Required": "required", "IfPresent": "if-present"}[purpose],
         "wildcards" if wildcards else "no-wildcards",
         ",".join(suffix.encode("ascii").hex() for suffix in suffixes),
+        "-" if lifetime is None else str(lifetime),
+        str(work),
     )
 
 
@@ -179,6 +174,32 @@ def limbo_request(case: dict[str, Any], doc: dict[str, Any]) -> str:
     )
 
 
+def left_out(doc: dict[str, Any]) -> list[str]:
+    """The cases that a file only counts."""
+    left = doc.get("left_out", {"accept": {}, "refuse": {}})
+    ids = [f"bettertls::{part}::tc{number}"
+           for result in ("accept", "refuse") for part, numbers in left[result].items() for number in numbers]
+    if len(set(ids) | {c["id"] for c in doc["cases"]}) != len(ids) + len(doc["cases"]):
+        raise ValueError("a case is there twice")
+    return ids
+
+
+def downloaded(download: Path) -> Iterator[Case]:
+    """The cases that limbo-bettertls.json only counts, from limbo.json itself."""
+    doc = json.loads((VECTORS / "x509/limbo-bettertls.json").read_text(encoding="utf-8"))
+    wanted = set(left_out(doc))
+    refused_ones = {f"bettertls::{part}::tc{n}" for part, numbers in doc["left_out"]["refuse"].items() for n in numbers}
+    for case in read_suite(download):
+        if case["id"] in wanted:
+            one = pack([case], doc["null_time"])
+            if (one["cases"][0]["expect"] == "refuse") != (case["id"] in refused_ones):
+                raise ValueError(f"{case['id']}: the file says another result")
+            wanted.remove(case["id"])
+            yield from limbo(one)
+    if wanted:
+        raise ValueError(f"{len(wanted)} cases are not in the download")
+
+
 def limbo(doc: dict[str, Any]) -> Iterator[Case]:
     ders = {name: bytes.fromhex(text) for name, text in doc["certificates"].items()}
     for c in doc["cases"]:
@@ -198,16 +219,8 @@ def limbo(doc: dict[str, Any]) -> Iterator[Case]:
             yield Case(c["id"], [Check(request, "ok")])
         else:
             yield Case(c["id"], [Check(request, how="refused-any")])
-    left = doc.get("left_out")
-    if left:
-        ids = [f"bettertls::{part}::tc{number}"
-               for result in ("accept", "refuse")
-               for part, numbers in left[result].items()
-               for number in numbers]
-        if len(set(ids) | {c["id"] for c in doc["cases"]}) != len(ids) + len(doc["cases"]):
-            raise ValueError("a case is there twice")
-        for label in ids:
-            yield Case(label, skip=CONSTRAINTS)
+    for label in left_out(doc):
+        yield Case(label, skip=NOT_HERE)
 
 
 def has_version(der: str) -> bool:

@@ -136,17 +136,24 @@ def field_report(der: bytes) -> str:
     ])
 
 
-def anchor_report(der: bytes) -> str:
-    """The same for `x509-anchor`: what the certificate of a root says about its use. It may be of version 1."""
+def constraints_report(der: bytes) -> str:
+    """The value of nameConstraints, after `critical:` if it is."""
     from cryptography import x509
 
+    try:
+        found = x509.load_der_x509_certificate(der).extensions.get_extension_for_class(x509.NameConstraints)
+    except x509.ExtensionNotFound:
+        return "-"
+    return ("critical:" if found.critical else "") + found.value.public_bytes().hex()
+
+
+def anchor_report(der: bytes) -> str:
+    """The same for `x509-anchor`: what the certificate of a root says about its use. It may be of version 1."""
     said = dict(field.split("=", 1) for field in field_report(der).split(" "))
-    cert = x509.load_der_x509_certificate(der)
-    constrained = any(e.oid == x509.ExtensionOID.NAME_CONSTRAINTS for e in cert.extensions)
     servers = said["eku"] == "-" or der_identifier("1.3.6.1.5.5.7.3.1").hex() in said["eku"].split(",")
     return " ".join([
         f"subject={said['subject']}", f"key={said['key']}", f"from={said['from']}", f"to={said['to']}",
-        f"servers={str(servers).lower()}", f"pathlen={said['pathlen']}", f"constrained={str(constrained).lower()}",
+        f"servers={str(servers).lower()}", f"pathlen={said['pathlen']}", f"constraints={constraints_report(der)}",
     ])
 
 

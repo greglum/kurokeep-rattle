@@ -48,7 +48,8 @@ def policies(folder: Path, pool: dict[str, bytes]) -> list[dict]:
          suffixes=["co.example"])
     case("wildcard_below_the_second_suffix", *wild, "WrongName", "Each suffix counts.", host="a.co.example",
          suffixes=["example", "co.example"])
-    case("suffix_in_capitals", *wild, "WrongName", "The case of letters doesn't count.", host="A.CO.example", suffixes=["Co.Example"])
+    case("suffix_in_capitals", *wild, "WrongName", "The case of the letters of the name doesn't count.", host="A.CO.example",
+         suffixes=["co.example"])
     case("wildcard_without_a_list", *wild, "OK", "No list means no such check.", host="a.co.example")
     case("wildcard_below_other_suffixes", *wild, "OK", "Only the parent of the wildcard is looked for.", host="a.co.example",
          suffixes=["example", "o.example", "shop.co.example"])
@@ -57,6 +58,22 @@ def policies(folder: Path, pool: dict[str, bytes]) -> list[dict]:
     case("name_below_a_suffix", *wild, "OK", "A name without a wildcard.", host="one.co.example", suffixes=["co.example"])
     case("no_wildcards", *wild, "WrongName", "The caller wants none.", host="a.shop.co.example", wildcards=False)
     case("name_without_wildcards", *wild, "OK", "Names without one still count.", host="one.co.example", wildcards=False)
+
+    # The other rules of the Public Suffix List.
+    case("wildcard_rule", *wild, "WrongName", "*.example makes co.example a suffix.", host="a.co.example", suffixes=["*.example"])
+    case("wildcard_rule_two_below", *wild, "OK", "Its star is one label.", host="a.shop.co.example", suffixes=["*.example"])
+    case("exception_rule", *wild, "OK", "co.example is an exception.", host="a.co.example", suffixes=["*.example", "!co.example"])
+    case("exception_for_another", *wild, "WrongName", "The exception is for another name.", host="a.co.example",
+         suffixes=["*.example", "!no.example"])
+    case("longest_rule", *wild, "WrongName", "*.co.example is longer than example.", host="a.shop.co.example",
+         suffixes=["example", "*.co.example"])
+    case("exception_to_the_longest", *wild, "OK", "An exception counts before a longer rule.", host="a.shop.co.example",
+         suffixes=["*.co.example", "co.example", "!shop.co.example"])
+
+    # For how long the leaf is valid: 365 days and one second, because both ends count.
+    year = 365 * 24 * 60 * 60
+    case("lifetime_as_long", "p-leaf", ["p-int"], "OK", "As long as is allowed.", lifetime=year + 1)
+    case("lifetime_too_long", "p-leaf", ["p-int"], "LifetimeTooLong", "One second longer.", lifetime=year)
 
     # The dates of the anchor. Both ends belong to it.
     dated = anchor("dated", ca, start=utc("260701000000Z"), end=utc("261201000000Z"))
@@ -91,7 +108,7 @@ def policies(folder: Path, pool: dict[str, bytes]) -> list[dict]:
 
     # Its name constraints, and roots that only `parse_anchor` reads.
     constraint = ext(30, seq(tlv(0xA0, seq(tlv(0x82, b"example.com")))), TRUE)
-    case("anchor_with_constraints", *one, "ConstrainedAnchor", "nameConstraints that allow the name.", [anchor("limited", [*ca, constraint])])
+    case("anchor_with_constraints", *one, "OK", "nameConstraints that allow the name.", [anchor("limited", [*ca, constraint])])
     old = anchor("v1", None, version=b"")
     case("anchor_of_version_1", *one, "OK", "A root without a version and without extensions.", [old])
     case("anchor_of_version_1_ended", *one, "AnchorExpired", "Its dates count too.", [anchor("v1-ended", None, version=b"", **ENDED)])

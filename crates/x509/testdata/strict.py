@@ -31,9 +31,10 @@ def strict_chains(folder: Path, pool: dict[str, bytes]) -> list[dict]:
     ca = [basic(), CERTIFIES]
     constraint = seq(tlv(0xA0, seq(tlv(0x82, b"example.com"))))
 
-    def case(ident, leaf, middle, expect, why, anchors=("s-root",), now=NOW, most=8, **asked):
+    def case(ident, leaf, middle, expect, why, anchors=("s-root",), now=NOW, most=8, bare=False, **asked):
+        """With `bare` an anchor is only the name and the key of the certificate."""
         out.append(dict(id=ident, kind="chain", why=why, leaf=leaf, intermediates=list(middle), anchors=list(anchors),
-                        now=now, most=most, policy=policy(**asked), expect=expect, host=HOST))
+                        now=now, most=most, policy=policy(**asked), expect=expect, host=HOST, **({"bare": True} if bare else {})))
 
     def add(label, issuer, signer, subject, info, extensions, **change) -> str:
         change.setdefault("serial", integer(bytes([1 + len(pool)])))
@@ -73,7 +74,8 @@ def strict_chains(folder: Path, pool: dict[str, bytes]) -> list[dict]:
     case("no_intermediate_needed", "direct", [], "OK", "The anchor signed the certificate of the server.")
     case("more_than_needed", "direct", ["s-int"], "OK", "What the server sends above that isn't looked at.")
     old = add("s-root-old", "s root", root, "s root", root.info, [SIGNS], start=utc("200101000000Z"), end=utc("210101000000Z"))
-    case("anchor_expired", "s-leaf", ["s-int"], "AnchorExpired", "The only anchor ended.", [old])
+    out.append(dict(id="anchor_expired", kind="root", why="It ended, and its keyUsage has no keyCertSign.", certificate=old,
+                    expect="AnchorNotAuthority"))
     case("expired_root_sent", "s-leaf", ["s-int", old], "OK", "The root of the server ended, and the anchor is the same.")
     cross = add("s-root-cross", "s other", other, "s root", root.info, ca, **AS_LONG)
     far = add("s-far", "s other", other, "s other", other.info, ca, **AS_LONG)
@@ -83,19 +85,20 @@ def strict_chains(folder: Path, pool: dict[str, bytes]) -> list[dict]:
     ended = add("s-int-old", "s root", root, "s int", middle.info, ca, start=utc("200101000000Z"), end=utc("210101000000Z"))
     case("anchor_is_intermediate_expired", "s-leaf", [ended], "Expired", "The same, with one that ended. The server sent it too.", [ended])
     case("anchor_is_intermediate_expired_alone", "s-leaf", [], "AnchorExpired", "The server didn't send it.", [ended])
-    case("anchor_is_leaf", "s-leaf", [], "UntrustedRoot", "Its own key didn't sign it.", ["s-leaf"])
+    case("anchor_is_leaf", "s-leaf", [], "UntrustedRoot", "Its own key didn't sign it.", ["s-leaf"], bare=True)
     own = add("own", "s leaf", leaf, "s leaf", leaf.info, good)
-    case("anchor_is_self_signed_leaf", own, [], "OK", "Its own key signed it.", [own])
+    case("anchor_is_self_signed_leaf", own, [], "OK", "Its own key signed it.", [own], bare=True)
     clients = add("own-for-clients", "s leaf", leaf, "s leaf", leaf.info, [SIGNS, purposes(CLIENT), dns(HOST.encode())])
-    case("anchor_is_leaf_for_clients", clients, [], "WrongPurpose", "The certificate of the server is always checked.", [clients])
+    case("anchor_is_leaf_for_clients", clients, [], "WrongPurpose", "The certificate of the server is always checked.", [clients],
+         bare=True)
 
     # nameConstraints of an anchor.
     limited = add("s-root-limited", "s root", root, "s root", root.info, ca + [ext(30, constraint, TRUE)], **AS_LONG)
     softly = add("s-root-softly", "s root", root, "s root", root.info, ca + [ext(30, constraint)], **AS_LONG)
-    case("constrained_anchor", "s-leaf", ["s-int"], "ConstrainedAnchor", "The anchor has nameConstraints, which allow the name.", [limited])
-    case("constrained_anchor_not_critical", "s-leaf", ["s-int"], "ConstrainedAnchor", "The same, not critical.", [softly])
-    case("constrained_anchor_of_leaf", "direct", [], "ConstrainedAnchor", "It signed the certificate of the server.", [limited])
-    case("constrained_anchor_sent", "s-leaf", ["s-int", limited], "NameConstraints", "The server sent it too.", [limited])
+    case("constrained_anchor", "s-leaf", ["s-int"], "OK", "The anchor has nameConstraints, which allow the name.", [limited])
+    case("constrained_anchor_not_critical", "s-leaf", ["s-int"], "OK", "The same, not critical.", [softly])
+    case("constrained_anchor_of_leaf", "direct", [], "OK", "It signed the certificate of the server.", [limited])
+    case("constrained_anchor_sent", "s-leaf", ["s-int", limited], "OK", "The server sent it too.", [limited])
     case("constrained_and_free_anchor", "s-leaf", ["s-int"], "OK", "The same name and key is trusted without them too.", [limited, "s-root"])
     case("constrained_above_the_anchor", "s-leaf", ["s-int", limited], "OK", "It is above the anchor.", ["s-int"])
 
@@ -205,7 +208,8 @@ def readings(folder: Path, pool: dict[str, bytes]) -> list[dict]:
     }
     for ident, (number, value, words) in unread.items():
         case(f"critical_{ident}", "UnknownCriticalExtension", f"{words} isn't read here.", [*fine, ext(number, value, TRUE)])
-        case(f"plain_{ident}", "OK", f"{words}, not critical.", [*fine, ext(number, value)])
+        # Of these only policyConstraints has to be critical (section 4.2.1.11).
+        case(f"plain_{ident}", "NotCritical" if number == 36 else "OK", f"{words}, not critical.", [*fine, ext(number, value)])
     feature = seq(integer(b"\x05"))
     case("critical_tls_feature", "UnknownCriticalExtension", "RFC 7633.", [*fine, seq(TLS_FEATURE, TRUE, octets(feature))])
     case("plain_tls_feature", "OK", "The same, not critical.", [*fine, seq(TLS_FEATURE, octets(feature))])

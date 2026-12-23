@@ -1,0 +1,109 @@
+-- What nameConstraints ask of the certificates below (RFC 5280, sections 4.2.1.10, 6.1.3 (b) and (c), and 6.1.4 (g)).
+-- `lemmas/Allowed.antt` proves that `check_names` of `Allowed.antt` gives `Ok tt` exactly if `Respects` holds.
+
+from Rattle.x509.specs.Extensions use is_empty_name
+from Rattle.x509.specs.Reading use Slice
+from Rattle.x509.specs.WrittenNames use HostName, In, Within, has_no_dot
+from Rattle.x509.types use Certificate, Constraints, Dns, Domain, GeneralName, Ip, Network, Other, Subtree, Unread
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, false, length, ℕ, ⊤, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+
+-- ---- dNSName
+
+-- "Any DNS name that can be constructed by simply adding zero or more labels to the left-hand side of the name satisfies the
+-- name constraint." The empty constraint is each name. A constraint with a dot at its start isn't read at all: the RFC has
+-- that form for URIs and not here.
+abbrev pub InDomain : (base name : List ℕ) → Type 0
+InDomain base name = (base ≡ []) ⊎ Within base name
+
+-- An entry of subjectAltName stands for itself, and `*.x` for every name that is one label, a dot and `x`.
+abbrev pub StandsFor : (entry name : List ℕ) → Type 0
+StandsFor entry name =
+  (((tail : List ℕ) → entry ≡ 42 ∷ (46 ∷ tail) → ⊥) × (name ≡ entry))
+    ⊎ ((tail : List ℕ) × (label : List ℕ)
+      × (entry ≡ 42 ∷ (46 ∷ tail)) × (label ≢ []) × has_no_dot label × (name ≡ label ++ (46 ∷ tail)))
+
+-- A host name, or `*.` and a host name.
+abbrev pub IsNameOfHosts : List ℕ → Type 0
+IsNameOfHosts entry = HostName entry ⊎ ((tail : List ℕ) × (entry ≡ 42 ∷ (46 ∷ tail)) × HostName tail)
+
+-- ---- iPAddress
+
+-- The bytes, with a 0 for each bit where the mask has a 0.
+abbrev pub masked : (address mask : List ℕ) → List ℕ
+masked [] mask = []
+masked (_ ∷ _) [] = []
+masked (a ∷ as_) (m ∷ ms) = bit_and a m ∷ masked as_ ms
+
+-- An IPv4 network holds no IPv6 address, and the other way around.
+abbrev pub InNetwork : (network mask address : List ℕ) → Type 0
+InNetwork network mask address =
+  (length address ≡ length network) × (length address ≡ length mask) × (masked address mask ≡ masked network mask)
+
+-- ---- One name
+
+abbrev pub SameForm : Subtree → GeneralName → Type 0
+SameForm (Domain _) (Dns _) = ⊤
+SameForm (Domain _) (Ip _) = ⊥
+SameForm (Domain _) (Other _ _) = ⊥
+SameForm (Network _ _) (Dns _) = ⊥
+SameForm (Network _ _) (Ip _) = ⊤
+SameForm (Network _ _) (Other _ _) = ⊥
+SameForm (Unread _ _) entry = ⊥
+
+-- Some name that the entry stands for is in the subtree.
+abbrev pub Touches : Subtree → GeneralName → Type 0
+Touches (Domain base) (Dns entry) = (name : List ℕ) × StandsFor entry.now name × InDomain base.now name
+Touches (Domain _) (Ip _) = ⊥
+Touches (Domain _) (Other _ _) = ⊥
+Touches (Network _ _) (Dns _) = ⊥
+Touches (Network network mask) (Ip address) = InNetwork network.now mask.now address.now
+Touches (Network _ _) (Other _ _) = ⊥
+Touches (Unread _ _) entry = ⊥
+
+-- Every name that the entry stands for is in the subtree, and the entry isn't something else than names.
+abbrev pub Holds : Subtree → GeneralName → Type 0
+Holds (Domain base) (Dns entry) =
+  IsNameOfHosts entry.now × ((name : List ℕ) → StandsFor entry.now name → InDomain base.now name)
+Holds (Domain _) (Ip _) = ⊥
+Holds (Domain _) (Other _ _) = ⊥
+Holds (Network _ _) (Dns _) = ⊥
+Holds (Network network mask) (Ip address) = InNetwork network.now mask.now address.now
+Holds (Network _ _) (Other _ _) = ⊥
+Holds (Unread _ _) entry = ⊥
+
+-- "Any name matching a restriction in the excludedSubtrees field is invalid regardless of information appearing in the
+-- permittedSubtrees." And if there is a permitted subtree of this form, one of them holds the name.
+abbrev pub Admits : Constraints → GeneralName → Type 0
+Admits it entry =
+  ((tree : Subtree) → In tree it.excluded → Touches tree entry → ⊥)
+    × ((tree : Subtree) → In tree it.permitted → SameForm tree entry → (one : Subtree) × In one it.permitted × Holds one entry)
+
+-- ---- One certificate
+
+-- A name of a form that isn't processed, by its tag. A subject that isn't empty is a directoryName (0xA4). If there is no
+-- subjectAltName, the RFC asks the rfc822Name constraints (0x81) of the addresses in the subject: here each subject counts as
+-- if it had one.
+abbrev pub HasForm : Certificate → (form : ℕ) → Type 0
+HasForm c form =
+  ((entries : List GeneralName) × (value : Slice) × (c.extensions.names ≡ Some entries) × In (Other form value) entries)
+    ⊎ ((form ≡ 0xA4) × (is_empty_name c.body.subject.now ≡ false))
+    ⊎ ((form ≡ 0x81) × (c.extensions.names ≡ None) × (is_empty_name c.body.subject.now ≡ false))
+
+abbrev pub IsSelfIssued : Certificate → Type 0
+IsSelfIssued c = c.body.issuer.now ≡ c.body.subject.now
+
+-- 6.1.3 (b) and (c): the names of a self-issued certificate aren't looked at, unless it is the final one, the leaf.
+abbrev pub IsChecked : (leaf : Certificate) (between : List Certificate) → Certificate → Type 0
+IsChecked leaf between c = (leaf ≡ c) ⊎ (In c between × (IsSelfIssued c → ⊥))
+
+-- ---- All of them
+
+-- What these constraints, critical or not, ask of the leaf and of the certificates between: each name is allowed. A form that
+-- isn't processed may only be there if the extension isn't critical and no certificate has a name of that form.
+abbrev pub Respects : Constraints → (critical : Bool) (leaf : Certificate) (between : List Certificate) → Type 0
+Respects it critical leaf between =
+  ((form : ℕ) (value : Slice) → In (Unread form value) it.permitted ⊎ In (Unread form value) it.excluded
+      → (critical ≡ false) × ((c : Certificate) → IsChecked leaf between c → HasForm c form → ⊥))
+    × ((c : Certificate) (entries : List GeneralName) (entry : GeneralName)
+      → IsChecked leaf between c → c.extensions.names ≡ Some entries → In entry entries → Admits it entry)

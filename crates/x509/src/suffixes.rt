@@ -1,0 +1,160 @@
+//! Public suffixes, such as `co.uk`: names right below which anybody can get one. The rules come from the caller, in the form
+//! of the Public Suffix List (https://publicsuffix.org/list/).
+
+use crate::SuffixRules;
+use crate::names::{after_dot, after_star, is_host_name, same_text};
+
+/// Whether `base` is the whole name, or what follows one of its dots. The case of ASCII letters doesn't count.
+#[total]
+pub fn ends_with(name: &[u8], base: &[u8]) -> bool
+    ensures { result ≡ specs.ends_in true base.now name.now }
+{
+    let mut start = true;
+    let mut i: usize = 0;
+    while i < name.len() {
+        if start && same_text(base, &name[i..]) {
+            return true;
+        }
+        start = name[i] == 46;
+        i += 1;
+    }
+    start && base.len() == 0
+}
+
+/// Whether this is an exception rule, `!` and a name, that the name matches.
+#[total]
+fn is_exempt(rule: &[u8], name: &[u8]) -> bool
+    ensures { result ≡ specs.is_exempt rule.now name.now }
+{
+    if !der::is_next(rule, 33) {
+        return false;
+    }
+    ends_with(name, &rule[1..])
+}
+
+#[total]
+fn any_exempt(rules: &[&[u8]], name: &[u8]) -> bool
+    ensures { result ≡ specs.any_exempt rules.now name.now }
+{
+    let mut i: usize = 0;
+    while i < rules.len() {
+        if is_exempt(rules[i], name) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether this is another rule that the name matches, with as many labels as the name.
+#[total]
+fn spans(rule: &[u8], name: &[u8]) -> bool
+    ensures { result ≡ specs.spans rule.now name.now }
+{
+    if der::is_next(rule, 33) {
+        return false;
+    }
+    let Some(tail) = after_star(rule) else { return same_text(rule, name) };
+    let Some(parent) = after_dot(name) else { return false };
+    same_text(tail, parent)
+}
+
+#[total]
+fn any_spans(rules: &[&[u8]], name: &[u8]) -> bool
+    ensures { result ≡ specs.any_spans rules.now name.now }
+{
+    let mut i: usize = 0;
+    while i < rules.len() {
+        if spans(rules[i], name) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether the public suffix of the name is all of it. An exception rule comes first, then the longest rule, and a name that
+/// matches no rule has its last label as the suffix.
+#[total]
+pub fn is_public_suffix(rules: &[&[u8]], name: &[u8]) -> bool
+    ensures { result ≡ specs.is_public_suffix rules.now name.now }
+{
+    if any_exempt(rules, name) {
+        return false;
+    }
+    if any_spans(rules, name) {
+        return true;
+    }
+    after_dot(name).is_none()
+}
+
+#[total]
+fn all_lower(name: &[u8]) -> bool
+    ensures { result ≡ specs.all_lower name.now }
+{
+    let mut i: usize = 0;
+    while i < name.len() {
+        let c = name[i];
+        if c >= 65 && c <= 90 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// A host name without capital letters.
+#[total]
+fn is_rule_name(name: &[u8]) -> bool
+    ensures { result ≡ specs.is_rule_name name.now }
+{
+    is_host_name(name) && all_lower(name)
+}
+
+#[total]
+fn is_rule(rule: &[u8]) -> bool
+    ensures { result ≡ specs.is_rule rule.now }
+{
+    if let Some(tail) = after_star(rule) {
+        return is_rule_name(tail);
+    }
+    if !der::is_next(rule, 33) {
+        return is_rule_name(rule);
+    }
+    let base = &rule[1..];
+    is_rule_name(base) && after_dot(base).is_some()
+}
+
+#[total]
+fn all_rules(rules: &[&[u8]]) -> bool
+    ensures { result ≡ specs.all_rules rules.now }
+{
+    let mut i: usize = 0;
+    while i < rules.len() {
+        if !is_rule(rules[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The rules of a public suffix list for a `Policy`, each one as a line of the list has it: a name (`co.uk`), `*.` and a name
+/// (`*.ck`), or `!` and a name of at least two labels (`!www.ck`).
+///
+/// The names have to be host names in lower case, with internationalized labels in their A-label form (`xn--`) and without a
+/// dot at the end. The answer is `None` if one of the rules is something else, so a list that would match nothing isn't taken.
+/// The caller leaves out the comments and the empty lines, and turns the Unicode names of the list into A-labels.
+/// `suffix_rules(&[])` is a list without rules.
+///
+/// The answer is `Some` exactly if `AreRules` in `specs/WrittenNames.antt` holds.
+#[total]
+pub fn suffix_rules<'a>(rules: &'a [&'a [u8]]) -> Option<SuffixRules<'a>>
+    ensures { result ≡ specs.suffix_rules rules }
+    ensures exact { (it : types.SuffixRules) → (result ≡ Some it) ↔ ((it.rules ≡ rules) × specs.AreRules rules.now) }
+{
+    if !all_rules(rules) {
+        return None;
+    }
+    Some(SuffixRules { rules })
+}

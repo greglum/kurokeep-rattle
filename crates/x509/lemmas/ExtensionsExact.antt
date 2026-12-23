@@ -2,10 +2,10 @@
 
 from Rattle.der.specs.Elements use encode_tlv
 from Rattle.x509.specs.Extensions use
-    all_distinct, all_understood, alternative_names, basic_constraints, basic_of, certificate, constraints_of, extension,
+    all_distinct, all_identified, all_marked, all_understood, alternative_names, basic_constraints, basic_of, certificate, constraints_of, extension,
     extension_list, extensions, found, has_critical, has_names, if_named, is_authority, is_empty_name, is_standard, key_usage,
     names_of, no_extensions, optional, purposes, purposes_of, read_parts, said, usable, usage_of
-from Rattle.x509.specs.Anchors use limited, root_anchor
+from Rattle.x509.specs.Anchors use anchor_of, anchor_with, limited, may_anchor, root_anchor
 from Rattle.x509.specs.Constraints use IsConstraints, constraints
 from Rattle.x509.specs.Lists use Listed, all
 from Rattle.x509.specs.Reading use Slice, and_then, is_empty, or_error, then
@@ -13,24 +13,27 @@ from Rattle.x509.specs.Structure use body
 from Rattle.x509.specs.Written use IsCertificate
 from Rattle.x509.specs.WrittenExtensions use
     HasNames, IsAuthorityBy, IsBasic, IsExtension, IsExtensions, IsNames, IsPurposes, IsRoot, IsUnread, IsUsage, IsWhole,
-    IsWholeOf, Says, no_name
+    IsWholeOf, MayAnchor, Says, no_name
 from Rattle.x509.specs.Lemmas.BodySound use body-sound, step_ok
 from Rattle.x509.specs.Lemmas.BodyWritten use body-written, extensions_small
 from Rattle.x509.specs.Lemmas.Constraints use constraints-sound, constraints-written
 from Rattle.x509.specs.Lemmas.Directory use is_not_empty, not_empty
 from Rattle.x509.specs.Lemmas.Extension use cond_no, extension-long, extension-sound, extension-written
-from Rattle.x509.specs.Lemmas.Fields use fits, fits_after, fits_before, resized
+from Rattle.x509.specs.Lemmas.Fields use fits_after, fits_alone, fits_before, resized
 from Rattle.x509.specs.Lemmas.Found use
     critical-sound, critical-written, distinct-sound, distinct-written, found-absent, found-none, found-sound, found-written,
     understood-sound, understood-written, unread-sound, unread-written
+from Rattle.x509.specs.Lemmas.KeyIds use identified-sound, identified-written, marked-sound, marked-written
 from Rattle.x509.specs.Lemmas.Lists use all-written, many-sound
 from Rattle.x509.specs.Lemmas.Meaning use basic-sound, basic-written, usage-sound, usage-written
 from Rattle.x509.specs.Lemmas.Names use names-sound, names-written, purposes-sound, purposes-written
 from Rattle.x509.specs.Lemmas.Steps use
     and_then_is, and_then_ok, cond_ok, cond_yes, empty_is, or_error_ok, same_bytes_is, same_bytes_yes, then_some
 from Rattle.x509.types use
-    Anchor, BadExtension, BasicConstraints, Body, Certificate, DuplicateExtension, EmptyName, Error, Extension, Extensions, GeneralName,
-    UnknownCriticalExtension
+    Anchor, AnchorNotAuthority, BadExtension, BasicConstraints, Body, Certificate, DuplicateExtension, EmptyName, Error,
+    Extension, Extensions, GeneralName, NotCritical, UnknownCriticalExtension
+from Rattle.x509.specs.WrittenNames use In
+from Rattle.x509.specs.Lemmas.Usage use anchor_may-exact
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -55,7 +58,7 @@ err_or false e r a h = (refl, h)
 abbrev pub Usable : (root : Bool) → List ℕ → List Extension → Type 0
 Usable root input list =
   Listed IsExtension input list × (1 ≤ length list) × (length list ≤ 64) × (all_distinct list ≡ true)
-    × (all_understood root list ≡ true)
+    × (all_understood root list ≡ true) × (all_marked list ≡ true)
 
 usable-sound : (root : Bool) (input : List ℕ) (list : List Extension) → usable root input ≡ Ok list → Usable root input list
 unfolding usable extension_list
@@ -64,11 +67,12 @@ usable-sound root input list h =
     let b = err_or (eqb (length a.0) 0) BadExtension _ list a.2 in
     let c = err_or (ltb 64 (length a.0)) BadExtension _ list b.1 in
     let d = cond_ok (all_distinct a.0) _ DuplicateExtension list c.1 in
-    let e = cond_ok (all_understood root a.0) (Ok a.0) UnknownCriticalExtension list d.1 in
-    let same : a.0 ≡ list = cc only e.1 in
+    let e = cond_ok (all_understood root a.0) _ UnknownCriticalExtension list d.1 in
+    let f = cond_ok (all_marked a.0) (Ok a.0) NotCritical list e.1 in
+    let same : a.0 ≡ list = cc only f.1 in
     subst (Usable root input) same
       (many-sound IsExtension extension extension-sound input (length input) a.0 a.1,
-        some (length a.0) b.0, most (length a.0) c.0, d.0, e.0)
+        some (length a.0) b.0, most (length a.0) c.0, d.0, e.0, f.0)
   where
     some : (n : ℕ) → eqb n 0 ≡ false → 1 ≤ n
     some n h = grind only h
@@ -78,14 +82,15 @@ usable-sound root input list h =
 usable-written : (root : Bool) (input : List ℕ) (list : List Extension) → Usable root input list
     → length input < 16777216 → usable root input ≡ Ok list
 unfolding usable extension_list
-usable-written root input list (listed, some, most, distinct, understood) small =
+usable-written root input list (listed, some, most, distinct, understood, marked) small =
     and_then_is (or_error BadExtension (extension_list input)) _ list
         (ap (or_error BadExtension)
           (all-written IsExtension extension extension-sound extension-long extension-written input list listed small))
       ∙ cond_no (eqb (length list) 0) (Err BadExtension) _ (one (length list) some)
       ∙ cond_no (ltb 64 (length list)) (Err BadExtension) _ (sixty_four (length list) most)
       ∙ cond_yes (all_distinct list) _ (Err DuplicateExtension) distinct
-      ∙ cond_yes (all_understood root list) (Ok list) (Err UnknownCriticalExtension) understood
+      ∙ cond_yes (all_understood root list) _ (Err UnknownCriticalExtension) understood
+      ∙ cond_yes (all_marked list) (Ok list) (Err NotCritical) marked
   where
     one : (n : ℕ) → 1 ≤ n → eqb n 0 ≡ false
     one n h = grind only h
@@ -93,29 +98,21 @@ usable-written root input list (listed, some, most, distinct, understood) small 
     sixty_four n h = grind only h
 
 -- A value is smaller than the list that it is in.
-found_small : (input : List ℕ) (list : List Extension) (number : ℕ) (value : Slice) → Listed IsExtension input list
-    → length input < 16777216 → found list number ≡ Some value → length value.now < 16777216
-found_small input [] number value _ _ h = absurd (cc only h)
-found_small input (x ∷ xs) number value (bytes, rest, is, (mark, _, _, written), more) small h =
-    go (λ h. found_small rest xs number value more (fits_after bytes rest both) h) (is_standard x.oid.now number) h
-  where
-    both : length (bytes ++ rest) < 16777216
-    both = resized input (bytes ++ rest) is small
-    content : List ℕ
-    content = encode_tlv 6 x.oid.now ++ (mark ++ encode_tlv 4 x.value.now)
-    inner : length (content ++ []) < 16777216
-    inner = resized content (content ++ []) (sym (append-nil content))
-      (fits 0x30 content [] (resized bytes (encode_tlv 0x30 content ++ [])
-        (written ∙ sym (append-nil (encode_tlv 0x30 content))) (fits_before bytes rest both))).0
-    here : length x.value.now < 16777216
-    here =
-        let one = resized (content ++ []) content (append-nil content) inner in
-        let two = fits_after mark (encode_tlv 4 x.value.now) (fits_after (encode_tlv 6 x.oid.now) (mark ++ encode_tlv 4 x.value.now) one) in
-        (fits 4 x.value.now [] (resized _ _ (sym (append-nil (encode_tlv 4 x.value.now))) two)).0
-    go : (found xs number ≡ Some value → length value.now < 16777216)
-        → (t : Bool) → cond t (Some x.value) (found xs number) ≡ Some value → length value.now < 16777216
-    go later true h = let same : x.value ≡ value = cc only h in subst (λ (v : Slice). length v.now < 16777216) same here
-    go later false h = later h
+one_small : (bytes : List ℕ) (x : Extension) → IsExtension bytes x → length bytes < 16777216 → length x.value.now < 16777216
+one_small bytes x (mark, _, _, written) small =
+    let last = encode_tlv 4 x.value.now in
+    let content = encode_tlv 6 x.oid.now ++ (mark ++ last) in
+    let one = fits_alone 0x30 content (resized bytes (encode_tlv 0x30 content) written small) in
+    fits_alone 4 x.value.now (fits_after mark last (fits_after (encode_tlv 6 x.oid.now) (mark ++ last) one))
+
+value_small : (input : List ℕ) (list : List Extension) → Listed IsExtension input list → length input < 16777216
+    → (x : Extension) → In x list → length x.value.now < 16777216
+value_small input [] _ _ x there = absurd there
+value_small input (y ∷ rest) (bytes, after, is, one, more) small x (inl same) =
+    subst (λ (x : Extension). length x.value.now < 16777216) same
+      (one_small bytes y one (fits_before bytes after (resized input (bytes ++ after) is small)))
+value_small input (y ∷ rest) (bytes, after, is, one, more) small x (inr there) =
+    value_small after rest more (fits_after bytes after (resized input (bytes ++ after) is small)) x there
 
 -- ---- An extension that may be absent
 
@@ -153,7 +150,8 @@ pub extensions-sound : (root : Bool) (input : List ℕ) (x : Extensions) → ext
 unfolding extensions basic_of usage_of purposes_of names_of constraints_of
 extensions-sound root input x h =
     let a = and_then_ok (usable root input) _ x h in
-    let b = step_ok BadExtension (basic_of a.0) _ x a.2 in
+    let k = cond_ok (all_identified a.0) _ BadExtension x a.2 in
+    let b = step_ok BadExtension (basic_of a.0) _ x k.1 in
     let c = step_ok BadExtension (usage_of a.0) _ x b.2 in
     let d = step_ok BadExtension (purposes_of a.0) _ x c.2 in
     let e = step_ok BadExtension (names_of a.0) _ x d.2 in
@@ -165,6 +163,7 @@ extensions-sound root input x h =
     let same : made ≡ x = cc only f.2 in
     subst (IsExtensions root input) same
       (good.0, good.1, good.2, distinct-sound a.0 good.3, understood-sound root a.0 good.4,
+        marked-sound a.0 good.5, identified-sound a.0 k.0,
         optional-sound IsBasic basic_constraints basic-sound a.0 19 b.0 b.1,
         optional-sound IsUsage key_usage usage-sound a.0 15 c.0 c.1,
         optional-sound IsPurposes purposes purposes-sound a.0 37 d.0 d.1,
@@ -176,14 +175,18 @@ pub extensions-written : (root : Bool) (input : List ℕ) (x : Extensions) → I
     → length input < 16777216 → extensions root input ≡ Ok x
 unfolding extensions basic_of usage_of purposes_of names_of constraints_of
 extensions-written root input x
-    (listed, some, most, distinct, understood, basic, usage, purpose, name, limits, authority, subject) small =
+    (listed, some, most, distinct, understood, marked, identified, basic, usage, purpose, name, limits, authority, subject) small =
     let there = λ (number : ℕ) (value : Slice) (h : found x.list number ≡ Some value).
-          found_small input x.list number value listed small h in
+          let it = found-sound x.list number value h in
+          subst (λ (v : Slice). length v.now < 16777216) it.3 (value_small input x.list listed small it.0 it.1) in
     let one = distinct-written x.list distinct in
     let unread = λ (number : ℕ) (o : Option Slice) (h : Says IsUnread x.list number o).
           sym (unread-written x.list number o one h) in
     and_then_is (usable root input) _ x.list
-        (usable-written root input x.list (listed, some, most, one, understood-written root x.list understood) small)
+        (usable-written root input x.list
+          (listed, some, most, one, understood-written root x.list understood, marked-written x.list marked) small)
+      ∙ cond_yes (all_identified x.list) _ (Err BadExtension)
+          (identified-written x.list identified (value_small input x.list listed small))
       ∙ and_then_is (or_error BadExtension (basic_of x.list)) _ x.basic
           (ap (or_error BadExtension)
             (optional-written IsBasic basic_constraints basic-written x.list 19 x.basic one basic (there 19)))
@@ -317,11 +320,27 @@ certificate-exact input c =
 pub parts-whole : (input : List ℕ) (it : Body × Extensions) → read_parts false input ≡ Ok it → IsWholeOf input it.0 it.1
 parts-whole input it h = parts-sound false input it h
 
+-- ---- Trust anchors
+
+limited-exact : (b : Body) (x : Extensions) (a : Anchor) → (limited b x ≡ Ok a) ↔ (MayAnchor x × (a ≡ anchor_with b x))
+limited-exact b x a =
+    (λ h.
+        let it = cond_ok (may_anchor x) (Ok (anchor_with b x)) AnchorNotAuthority a h in
+        let same : anchor_with b x ≡ a = cc only it.1 in
+        ((anchor_may-exact x).0 it.0, sym same),
+      λ (good, same).
+        cond_yes (may_anchor x) (Ok (anchor_with b x)) (Err AnchorNotAuthority) ((anchor_may-exact x).1 good) ∙ ap Ok (sym same))
+
+pub anchor_of-exact : (c : Certificate) (a : Anchor)
+    → (anchor_of c ≡ Ok a) ↔ (MayAnchor c.extensions × (a ≡ anchor_with c.body c.extensions))
+anchor_of-exact c a = limited-exact c.body c.extensions a
+
 pub root-exact : (input : List ℕ) (a : Anchor) → (root_anchor input ≡ Ok a) ↔ IsRoot input a
 unfolding root_anchor
 root-exact input a =
     (λ h.
         let it = and_then_ok (read_parts true input) _ a h in
-        let same : limited it.0.0 it.0.1 ≡ a = cc only it.2 in
-        (it.0.0, it.0.1, parts-sound true input it.0 it.1, sym same),
-      λ (b, x, is, same). and_then_is (read_parts true input) _ (b, x) (parts-written true input b x is) ∙ ap Ok (sym same))
+        let made = (limited-exact it.0.0 it.0.1 a).0 it.2 in
+        (it.0.0, it.0.1, parts-sound true input it.0 it.1, made.0, made.1),
+      λ (b, x, is, good, same).
+        and_then_is (read_parts true input) _ (b, x) (parts-written true input b x is) ∙ (limited-exact b x a).1 (good, same))

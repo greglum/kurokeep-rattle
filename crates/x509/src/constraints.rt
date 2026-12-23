@@ -1,85 +1,146 @@
-//! The outer form of nameConstraints (RFC 5280, section 4.2.1.10). What the names in it allow isn't worked out anywhere:
-//! `validate_chain` refuses a path with this extension.
+//! nameConstraints (RFC 5280, section 4.2.1.10): the reader. What the subtrees allow is in src/allowed.rt.
 
+use crate::directory::is_name;
+use crate::lists::subtree_list;
+use crate::names::is_host_name;
 use crate::read::{element, read, whole};
+use crate::{Constraints, Subtree};
 
-/// The tags of the nine forms of a GeneralName (section 4.2.1.6).
+/// Whether this is one of the forms that no server is looked for in. rfc822Name and URI are IA5String, directoryName is a
+/// Name with its own tag, and registeredID is an OBJECT IDENTIFIER. otherName, x400Address and ediPartyName aren't read.
 #[total]
-fn is_form(tag: u8) -> bool
-    ensures { result ≡ specs.is_form tag }
+pub fn is_other_form(tag: u8, value: &[u8]) -> bool
+    ensures { result ≡ specs.is_other_form tag value.now }
 {
-    tag == 0xA0
-        || tag == 0x81
-        || tag == 0x82
-        || tag == 0xA3
-        || tag == 0xA4
-        || tag == 0xA5
-        || tag == 0x86
-        || tag == 0x87
-        || tag == 0x88
+    if tag == 0x81 || tag == 0x86 {
+        return der::all_ascii(value);
+    }
+    if tag == 0xA4 {
+        return is_name(value);
+    }
+    if tag == 0x88 {
+        return der::is_object_identifier(value);
+    }
+    tag == 0xA0 || tag == 0xA3 || tag == 0xA5
 }
 
-/// The contents of the next GeneralSubtree. It is a SEQUENCE of its base alone: minimum has to be 0, which DER leaves out,
-/// and maximum has to be absent.
+/// A byte of a mask whose bits are set from the highest on, but not all of them.
 #[total]
-fn subtree(input: &[u8]) -> Option<(&[u8], &[u8])>
-    ensures { result ≡ specs.subtree input.now }
+fn is_edge(b: u8) -> bool
+    ensures { result ≡ specs.is_edge b }
 {
-    let Some((content, rest)) = read(input, 0x30) else { return None };
-    let Some((tag, _, more)) = element(content) else { return None };
-    if more.len() != 0 {
-        return None;
-    }
-    if !is_form(tag) {
-        return None;
-    }
-    Some((content, rest))
+    b == 0 || b == 128 || b == 192 || b == 224 || b == 240 || b == 248 || b == 252 || b == 254
 }
 
-/// Whether these are subtrees, one after the other.
+/// Whether there is no 1 after a 0, as in the masks of CIDR (RFC 4632).
 #[total]
-fn subtrees(content: &[u8]) -> bool
-    ensures { result ≡ specs.subtrees content.now }
+fn is_mask(mask: &[u8]) -> bool
+    ensures { result ≡ specs.is_mask true mask.now }
 {
-    let mut rest = content;
-    while rest.len() > 0 {
-        let Some((_, after)) = subtree(rest) else { return false };
-        rest = after;
+    let mut ones = true;
+    let mut i: usize = 0;
+    while i < mask.len() {
+        let b = mask[i];
+        if ones {
+            if b != 255 {
+                if !is_edge(b) {
+                    return false;
+                }
+                ones = false;
+            }
+        } else {
+            if b != 0 {
+                return false;
+            }
+        }
+        i += 1;
     }
     true
 }
 
-/// What follows the field with this tag, which may be absent. GeneralSubtrees has at least one subtree.
+/// An iPAddress: an address and a mask, each of 4 or of 16 bytes.
 #[total]
-fn after_field(input: &[u8], tag: u8) -> Option<&[u8]>
-    ensures { result ≡ specs.after_field tag input.now }
+fn network<'a>(value: &'a [u8]) -> Option<Subtree<'a>>
+    ensures { result ≡ specs.network value.now }
+{
+    if value.len() != 8 && value.len() != 32 {
+        return None;
+    }
+    let half = value.len() / 2;
+    let address = &value[..half];
+    let mask = &value[half..];
+    if !is_mask(mask) {
+        return None;
+    }
+    Some(Subtree::Network { address, mask })
+}
+
+/// What the subtree is about. A dNSName is a host name, or empty.
+#[total]
+fn base<'a>(tag: u8, value: &'a [u8]) -> Option<Subtree<'a>>
+    ensures { result ≡ specs.base tag value }
+{
+    if tag == 0x82 {
+        if value.len() != 0 {
+            if !is_host_name(value) {
+                return None;
+            }
+        }
+        return Some(Subtree::Domain { name: value });
+    }
+    if tag == 0x87 {
+        return network(value);
+    }
+    if !is_other_form(tag, value) {
+        return None;
+    }
+    Some(Subtree::Unread { tag, value })
+}
+
+/// The next GeneralSubtree. It is a SEQUENCE of its base alone: minimum has to be 0, which DER leaves out, and maximum has to
+/// be absent.
+#[total]
+pub fn subtree<'a>(input: &'a [u8]) -> Option<(Subtree<'a>, &'a [u8])>
+    ensures { result ≡ specs.subtree input.now }
+{
+    let Some((content, rest)) = read(input, 0x30) else { return None };
+    let Some((tag, value, more)) = element(content) else { return None };
+    if more.len() != 0 {
+        return None;
+    }
+    let Some(one) = base(tag, value) else { return None };
+    Some((one, rest))
+}
+
+/// The subtrees in the field with this tag, which may be absent, and what follows it. A field has at least one.
+#[total]
+fn field<'a>(input: &'a [u8], tag: u8) -> Option<(Vec<Subtree<'a>>, &'a [u8])>
+    ensures { result ≡ specs.field tag input.now }
 {
     if !der::is_next(input, tag) {
-        return Some(input);
+        return Some((Vec::new(), input));
     }
     let Some((content, rest)) = read(input, tag) else { return None };
     if content.len() == 0 {
         return None;
     }
-    if !subtrees(content) {
-        return None;
-    }
-    Some(rest)
+    let Some(list) = subtree_list(content) else { return None };
+    Some((list, rest))
 }
 
-/// The value itself, if it is a NameConstraints: permittedSubtrees, excludedSubtrees, or both.
+/// permittedSubtrees, excludedSubtrees, or both.
 #[total]
-pub fn constraints(value: &[u8]) -> Option<&[u8]>
+pub fn constraints<'a>(value: &'a [u8]) -> Option<Constraints<'a>>
     ensures { result ≡ specs.constraints value.now }
 {
     let Some(content) = whole(value, 0x30) else { return None };
     if content.len() == 0 {
         return None;
     }
-    let Some(after) = after_field(content, 0xA0) else { return None };
-    let Some(more) = after_field(after, 0xA1) else { return None };
+    let Some((permitted, after)) = field(content, 0xA0) else { return None };
+    let Some((excluded, more)) = field(after, 0xA1) else { return None };
     if more.len() != 0 {
         return None;
     }
-    Some(value)
+    Some(Constraints { permitted, excluded })
 }

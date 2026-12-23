@@ -11,7 +11,8 @@ import ipaddress
 from typing import Any
 
 from .common import from_hex
-from .x509_read import ED25519, Certificate, Refused, elements, is_authority, need, one, read
+from .x509_constraints import check_names, count_names, count_subtrees
+from .x509_read import ED25519, Certificate, Refused, elements, is_authority, is_host, need, one, read
 
 SERVER = bytes.fromhex("2b06010505070301")
 PSS_SHA256 = bytes.fromhex(
@@ -116,6 +117,22 @@ def for_servers(certificate: Certificate, absent: bool) -> bool:
     return absent if listed is None else any(v == SERVER for _, v in listed)
 
 
+def is_public_suffix(name: str, rules: list[str]) -> bool:
+    """The algorithm of the Public Suffix List, as its page about the format has it. Of all rules that match the end of the
+    name, an exception counts first, and then the one with the most labels. The suffix has as many labels as the rule, and one
+    less for an exception. Its last step, a rule `*` for names without any, is left out: the caller gave no such rule."""
+    labels = name.split(".")[::-1]
+    sizes = {}
+    for rule in rules:
+        words = rule.removeprefix("!").split(".")[::-1]
+        if len(words) <= len(labels) and all(w in ("*", label) for w, label in zip(words, labels)):
+            sizes[rule] = len(words)
+    exceptions = [rule for rule in sizes if rule.startswith("!")]
+    if exceptions:
+        return len(labels) == sizes[exceptions[0]] - 1
+    return bool(sizes) and len(labels) == max(sizes.values())
+
+
 def is_for(certificate: Certificate, case: dict[str, Any]) -> bool:
     names = values(certificate, 17) or []
     if "ip" in case:
@@ -123,8 +140,7 @@ def is_for(certificate: Certificate, case: dict[str, Any]) -> bool:
     host = case["host"].lower()
     wanted = {host}
     parent = host.partition(".")[2]
-    listed = {suffix.lower() for suffix in case["policy"]["suffixes"]}
-    if "." in parent and case["policy"]["wildcards"] and parent not in listed:
+    if "." in parent and case["policy"]["wildcards"] and not is_public_suffix(parent, case["policy"]["suffixes"]):
         wanted.add("*." + parent)
     return any(tag == 0x82 and name.decode("ascii").lower() in wanted for tag, name in names)
 
@@ -136,6 +152,9 @@ def current(certificate: Certificate, now: int, before: str = "NotYetValid", aft
 
 def check_leaf(leaf: Certificate, case: dict[str, Any]) -> None:
     current(leaf, case["now"])
+    # The validity is from notBefore through notAfter (section 4.1.2.5), so both seconds count.
+    most = case["policy"]["lifetime"]
+    need(most is None or leaf.end - leaf.start + 1 <= most, "LifetimeTooLong")
     need(30 not in leaf.extensions, "NameConstraints")
     need(not is_authority(leaf.extensions), "LeafIsAuthority")
     # digitalSignature, and no keyCertSign.
@@ -145,22 +164,25 @@ def check_leaf(leaf: Certificate, case: dict[str, Any]) -> None:
     need(is_good_key(leaf.key), "BadKey")
 
 
-def check_anchor(anchor: Certificate, now: int, below: int) -> None:
-    """What the certificate of a trust anchor says about its use."""
+def check_anchor(anchor: Certificate, now: int, below: int, leaf: Certificate, between: list[Certificate], room: int) -> None:
+    """What the certificate of a trust anchor says about its use, and about the names of the certificates below it. For those
+    `room` is how many of its subtrees may be compared with every name of the chain."""
     current(anchor, now, "AnchorNotYetValid", "AnchorExpired")
-    need(30 not in anchor.extensions, "ConstrainedAnchor")
     need(for_servers(anchor, True), "AnchorPurpose")
     most = path_length(anchor)
     need(most is None or below <= most, "AnchorPathTooLong")
+    need(count_subtrees(anchor) <= room, "TooMuchWork")
+    if 30 in anchor.extensions:
+        check_names(anchor.extensions[30], 30 in anchor.critical, leaf, between)
 
 
-def anchored(child: Certificate, anchors: list[Certificate], now: int, below: int) -> str:
+def anchored(child: Certificate, anchors: list[Certificate], *rest: Any) -> str:
     """OK if an anchor signed the certificate and may be used. Otherwise the reason of the first one that signed it."""
     reasons = []
     for anchor in anchors:
         if anchor.subject == child.issuer and child.algorithm in ALGORITHMS and signed_by(child, anchor.key):
             try:
-                check_anchor(anchor, now, below)
+                check_anchor(anchor, *rest)
                 return "OK"
             except Refused as reason:
                 reasons.append(str(reason))
@@ -172,14 +194,17 @@ def anchored(child: Certificate, anchors: list[Certificate], now: int, below: in
 def walk(leaf: Certificate, middle: list[Certificate], anchors: list[Certificate], case: dict[str, Any]) -> None:
     now = case["now"]
     need(len(middle) < case["most"], "TooLong")
+    # Each name of the chain with each subtree of the chain and of the anchor: so many comparisons are allowed.
+    names, trees, work = count_names(leaf, middle), sum(map(count_subtrees, middle)), case["policy"]["work"]
+    need(names * trees <= work, "TooMuchWork")
+    room = work // names - trees if names else 2**64
     check_leaf(leaf, case)
     child, below = leaf, 0
-    for issuer in middle:
-        if anchored(child, anchors, now, below) == "OK":
+    for at, issuer in enumerate(middle):
+        if anchored(child, anchors, now, below, leaf, middle[:at], room) == "OK":
             return  # What the server sent above that isn't looked at.
         need(child.issuer == issuer.subject, "IssuerMismatch")
         current(issuer, now)
-        need(30 not in issuer.extensions, "NameConstraints")
         need(is_authority(issuer.extensions), "NotAuthority")
         need(usage_bit(issuer, 0x04, True), "WrongUsage")
         # anyExtendedKeyUsage is not serverAuth. The RFC does not say what the extension means on an authority; asking
@@ -187,11 +212,13 @@ def walk(leaf: Certificate, middle: list[Certificate], anchors: list[Certificate
         need(for_servers(issuer, True), "WrongPurpose")
         most = path_length(issuer)
         need(most is None or below <= most, "PathTooLong")
+        if 30 in issuer.extensions:
+            check_names(issuer.extensions[30], 30 in issuer.critical, leaf, middle[:at])
         need(child.algorithm in ALGORITHMS, "UnknownAlgorithm")
         need(signed_by(child, issuer.key), "BadSignature")
         below += issuer.issuer != issuer.subject
         child = issuer
-    end = anchored(child, anchors, now, below)
+    end = anchored(child, anchors, now, below, leaf, middle, room)
     need(end == "OK", end)
 
 
@@ -210,10 +237,16 @@ def check_fields(case: dict[str, Any], pool: dict[str, bytes]) -> None:
     if type(case["now"]) is not int or type(case["most"]) is not int or not isinstance(case["openssl"], str):
         raise ValueError(f"{label}: now and most are numbers, and openssl is a text")
     asked = case["policy"]
-    if set(asked) != {"purpose", "wildcards", "suffixes"} or asked["purpose"] not in ("Required", "IfPresent"):
+    if set(asked) != {"purpose", "wildcards", "suffixes", "lifetime", "work"} or asked["purpose"] not in ("Required", "IfPresent"):
         raise ValueError(f"{label}: the policy has other fields")
     if type(asked["wildcards"]) is not bool or not all(isinstance(s, str) and s.isascii() for s in asked["suffixes"]):
         raise ValueError(f"{label}: wildcards is true or false, and suffixes are names")
+    if asked["lifetime"] is not None and type(asked["lifetime"]) is not int:
+        raise ValueError(f"{label}: lifetime is a number of seconds, or null")
+    if type(asked["work"]) is not int:
+        raise ValueError(f"{label}: work is a number of comparisons")
+    if not all(is_host(s.removeprefix("!" if s[:1] == "!" else "*.").encode()) and s == s.lower() for s in asked["suffixes"]):
+        raise ValueError(f"{label}: one of the suffixes is no rule")
     if ("ip" in case) == ("host" in case):
         raise ValueError(f"{label}: one of ip and host")
     if "ip" in case:

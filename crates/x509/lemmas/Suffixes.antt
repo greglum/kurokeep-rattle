@@ -1,0 +1,340 @@
+-- `is_public_suffix` is true exactly if the algorithm of the list in `WrittenNames.antt` says so, and `suffix_rules` takes
+-- just the lists of rules.
+
+from Rattle.der.specs.Elements use starts_with
+from Rattle.x509.specs.Names use
+    after_dot, after_star, all_lower, all_rules, any_exempt, any_spans, ends_in, is_exempt, is_host_name, is_public_suffix,
+    is_rule, is_rule_by, is_rule_name, is_there, same_text, spans, spans_by, suffix_rules
+from Rattle.x509.specs.Reading use Slice, ref
+from Rattle.x509.specs.WrittenNames use
+    AreRules, HostName, In, IsPublicSuffix, IsRule, IsRuleName, MatchesException, MatchesRule, SuffixSize, Within, count_labels, dots,
+    has_no_dot, lowered
+from Rattle.x509.specs.Lemmas.Dots use
+    dot-sound, dot-written, dots_append, dots_none, dots_same, no_dots, split_text, star-sound, there-sound, there-written,
+    there_dots, within-exact, within_all, within_few, within_text, lowered_append
+from Rattle.x509.specs.Lemmas.Extension use cond_no
+from Rattle.x509.specs.Lemmas.Host use host_name-exact, text-sound, text-written
+from Rattle.x509.specs.Lemmas.Steps use
+    and_true, both_true, cond_some, cond_yes, equal_number, equal_yes, not_true, not_yes, or_left, or_right, or_true,
+    same_truth
+from Rattle.x509.types use SuffixRules
+from RattleOwnership.References use RefValue
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    drop_left, elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append,
+    length-take_of_le, lengths, replicate, set, take-append-drop, take-length, take_left
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- One rule
+
+first_is : (rule : List ℕ) (n : ℕ) → starts_with rule n ≡ true → rule ≡ n ∷ drop 1 rule
+first_is [] n h = absurd (cc only h)
+first_is (c ∷ rest) n h = λ i. equal_number c n h i ∷ rest
+
+first_yes : (rule base : List ℕ) (n : ℕ) → rule ≡ n ∷ base → starts_with rule n ≡ true
+first_yes rule base n is = ap (λ l. starts_with l n) is ∙ equal_yes n n refl
+
+pub not_so : (b : Bool) → (b ≡ true → ⊥) → b ≡ false
+not_so true h = absurd (h refl)
+not_so false _ = refl
+
+exempt-sound : (rule name : List ℕ) → is_exempt rule name ≡ true → (n : ℕ) × MatchesException rule name n
+exempt-sound rule name h =
+    let both = and_true (starts_with rule 33) (ends_in true (drop 1 rule) name) h in
+    (count_labels (drop 1 rule),
+      (drop 1 rule, first_is rule 33 both.0, (within-exact (drop 1 rule) name).0 both.1, refl))
+
+exempt-written : (rule name : List ℕ) (n : ℕ) → MatchesException rule name n → is_exempt rule name ≡ true
+exempt-written rule name n (base, is, within, _) =
+    both_true _ _ (first_yes rule base 33 is)
+      (ap (λ l. ends_in true (drop 1 l) name) is ∙ (within-exact base name).1 within)
+
+exempt_few : (rule name : List ℕ) (n : ℕ) → MatchesException rule name n → n ≤ count_labels name
+exempt_few rule name n (base, _, within, size) =
+    let few = within_few base name within in omega only (few, size)
+
+pub rule_few : (rule name : List ℕ) (n : ℕ) → MatchesRule rule name n → n ≤ count_labels name
+rule_few rule name n (inl (_, _, within, size)) = let few = within_few rule name within in omega only (few, size)
+rule_few rule name n (inr (tail, label, _, none, within, size)) =
+    let few = within_few (label ++ (46 ∷ tail)) name within in
+    let all_ : dots (label ++ (46 ∷ tail)) ≡ dots label + (1 + dots tail) = dots_append label (46 ∷ tail) in
+    omega only (few, size, all_)
+
+rule_some : (rule name : List ℕ) (n : ℕ) → MatchesRule rule name n → 1 ≤ n
+rule_some rule name n (inl (_, _, _, size)) = omega only size
+rule_some rule name n (inr (_, _, _, _, _, size)) = omega only size
+
+spans-sound : (rule name : List ℕ) → spans rule name ≡ true → MatchesRule rule name (count_labels name)
+spans-sound rule name h =
+    let both = and_true (not (starts_with rule 33)) _ h in
+    go (not_true _ both.0) (after_star rule) refl (after_dot name) refl both.1
+  where
+    go : starts_with rule 33 ≡ false
+        → (tail : Option Slice) → after_star rule ≡ tail → (parent : Option Slice) → after_dot name ≡ parent
+        → spans_by tail parent rule name ≡ true → MatchesRule rule name (count_labels name)
+    go other None star _ _ h =
+        let same = text-sound rule name h in
+        let size = dots_same rule name same in
+        inl ((λ base is. cc only (sym other ∙ first_yes rule base 33 is)),
+          (λ tail is. absurd (cc only (sym star ∙ ap after_star is))), inl same, omega only size)
+    go _ (Some tail) _ None _ h = absurd (cc only h)
+    go _ (Some tail) star (Some parent) dot h =
+        let same = text-sound tail.now parent.now h in
+        let it = dot-sound name parent dot in
+        let size = dots_same tail.now parent.now same in
+        let none = no_dots it.0 it.2 in
+        let all_ : dots name ≡ dots it.0 + (1 + dots parent.now) = ap dots it.1 ∙ dots_append it.0 (46 ∷ parent.now) in
+        inr (tail.now, it.0, star-sound rule tail star, it.2,
+          inl (lowered_append it.0 (46 ∷ tail.now) ∙ (λ i. lowered it.0 ++ (46 ∷ same i))
+            ∙ sym (ap lowered it.1 ∙ lowered_append it.0 (46 ∷ parent.now))),
+          omega only (size, none, all_))
+
+spans-written : (rule name : List ℕ) (n : ℕ) → MatchesRule rule name n → count_labels name ≤ n → spans rule name ≡ true
+spans-written rule name n (inl (plain, whole_, within, size)) all_ =
+    both_true _ _ (not_yes _ (not_so _ (λ h. plain (drop 1 rule) (first_is rule 33 h))))
+      (go (after_star rule) refl)
+  where
+    same : same_text rule name ≡ true
+    same = text-written rule name (within_all rule name within (omega only (size, all_)))
+    go : (tail : Option Slice) → after_star rule ≡ tail → spans_by (after_star rule) (after_dot name) rule name ≡ true
+    go None star = ap (λ t. spans_by t (after_dot name) rule name) star ∙ same
+    go (Some tail) star = absurd (whole_ tail.now (star-sound rule tail star))
+spans-written rule name n (inr (tail, label, is, none, within, size)) all_ =
+    let front = no_dots label none in
+    let count : dots (label ++ (46 ∷ tail)) ≡ dots label + (1 + dots tail) = dots_append label (46 ∷ tail) in
+    let same = within_all (label ++ (46 ∷ tail)) name within (omega only (size, all_, front, count)) in
+    let it = split_text (lowered label) name (lowered tail) (sym same ∙ lowered_append label (46 ∷ tail)) in
+    let one : has_no_dot it.0 = dots_none it.0 (dots_same it.0 label it.3 ∙ front) in
+    ap (λ r. spans r name) is
+      ∙ ap (λ p. spans_by (Some (ref tail)) p (42 ∷ (46 ∷ tail)) name) (ap after_dot it.2 ∙ dot-written it.0 it.1 one)
+      ∙ text-written tail it.1 (sym it.4)
+
+-- ---- All of them
+
+any_exempt-sound : (rules : List Slice) (name : List ℕ) → any_exempt rules name ≡ true
+    → (rule : Slice) × In rule rules × ((n : ℕ) × MatchesException rule.now name n)
+any_exempt-sound [] name h = absurd (cc only h)
+any_exempt-sound (x ∷ rest) name h = go (or_true _ _ h) (any_exempt-sound rest name)
+  where
+    Goal : List Slice → Type 0
+    Goal rules = (rule : Slice) × In rule rules × ((n : ℕ) × MatchesException rule.now name n)
+    go : (is_exempt x.now name ≡ true) ⊎ (any_exempt rest name ≡ true) → (any_exempt rest name ≡ true → Goal rest)
+        → Goal (x ∷ rest)
+    go (inl h) _ = (x, inl refl, exempt-sound x.now name h)
+    go (inr h) next = let it = next h in (it.0, inr it.1, it.2)
+
+any_exempt-written : (rules : List Slice) (name : List ℕ) (rule : Slice) (n : ℕ) → In rule rules
+    → MatchesException rule.now name n → any_exempt rules name ≡ true
+any_exempt-written [] name rule n there right = absurd there
+any_exempt-written (x ∷ rest) name rule n (inl is) right =
+    or_left _ _ (ap (λ (x : Slice). is_exempt x.now name) is ∙ exempt-written rule.now name n right)
+any_exempt-written (x ∷ rest) name rule n (inr there) right = or_right _ _ (any_exempt-written rest name rule n there right)
+
+any_spans-sound : (rules : List Slice) (name : List ℕ) → any_spans rules name ≡ true
+    → (rule : Slice) × In rule rules × MatchesRule rule.now name (count_labels name)
+any_spans-sound [] name h = absurd (cc only h)
+any_spans-sound (x ∷ rest) name h = go (or_true _ _ h) (any_spans-sound rest name)
+  where
+    Goal : List Slice → Type 0
+    Goal rules = (rule : Slice) × In rule rules × MatchesRule rule.now name (count_labels name)
+    go : (spans x.now name ≡ true) ⊎ (any_spans rest name ≡ true) → (any_spans rest name ≡ true → Goal rest)
+        → Goal (x ∷ rest)
+    go (inl h) _ = (x, inl refl, spans-sound x.now name h)
+    go (inr h) next = let it = next h in (it.0, inr it.1, it.2)
+
+any_spans-written : (rules : List Slice) (name : List ℕ) (rule : Slice) (n : ℕ) → In rule rules
+    → MatchesRule rule.now name n → count_labels name ≤ n → any_spans rules name ≡ true
+any_spans-written [] name rule n there right all_ = absurd there
+any_spans-written (x ∷ rest) name rule n (inl is) right all_ =
+    or_left _ _ (ap (λ (x : Slice). spans x.now name) is ∙ spans-written rule.now name n right all_)
+any_spans-written (x ∷ rest) name rule n (inr there) right all_ =
+    or_right _ _ (any_spans-written rest name rule n there right all_)
+
+suffix-sound : (rules : List Slice) (name : List ℕ) → is_public_suffix rules name ≡ true → IsPublicSuffix rules name
+unfolding is_public_suffix
+suffix-sound rules name h =
+    let both = and_true (not (any_exempt rules name)) _ h in
+    let none = not_true _ both.0 in
+    inr ((λ rule n there right. cc only (sym none ∙ any_exempt-written rules name rule n there right)),
+      go (any_spans rules name) refl both.1)
+  where
+    Longest : Type 0
+    Longest =
+      ((rule : Slice) × In rule rules × MatchesRule rule.now name (count_labels name)
+          × ((other : Slice) (n : ℕ) → In other rules → MatchesRule other.now name n → n ≤ count_labels name))
+        ⊎ (((rule : Slice) (n : ℕ) → In rule rules → MatchesRule rule.now name n → ⊥) × (count_labels name ≡ 1))
+    go : (t : Bool) → any_spans rules name ≡ t → (t || not (is_there (after_dot name))) ≡ true → Longest
+    go true is _ =
+        let it = any_spans-sound rules name is in
+        inl (it.0, it.1, it.2, λ other n _ right. rule_few other.now name n right)
+    go false is h =
+        let one = there_dots name (not_true _ h) in
+        inr ((λ rule n there right.
+              let some = rule_some rule.now name n right in
+              cc only (sym is ∙ any_spans-written rules name rule n there right (omega only (some, one)))),
+            omega only one)
+
+suffix-written : (rules : List Slice) (name : List ℕ) → IsPublicSuffix rules name → is_public_suffix rules name ≡ true
+unfolding is_public_suffix
+suffix-written rules name (inl (rule, _, right)) =
+    let few = exempt_few rule.now name (count_labels name + 1) right in absurd (omega only few)
+suffix-written rules name (inr (none, longest)) =
+    both_true _ _ (not_yes _ (not_so _ (λ h.
+        let it = any_exempt-sound rules name h in none it.0 it.2.0 it.1 it.2.1)))
+      (go longest)
+  where
+    go : ((rule : Slice) × In rule rules × MatchesRule rule.now name (count_labels name)
+          × ((other : Slice) (n : ℕ) → In other rules → MatchesRule other.now name n → n ≤ count_labels name))
+        ⊎ (((rule : Slice) (n : ℕ) → In rule rules → MatchesRule rule.now name n → ⊥) × (count_labels name ≡ 1))
+        → (any_spans rules name || not (is_there (after_dot name))) ≡ true
+    go (inl (rule, there, right, _)) =
+        or_left _ _ (any_spans-written rules name rule (count_labels name) there right (omega))
+    go (inr (_, one)) =
+        or_right _ _ (not_yes _ (not_so _ (λ h.
+          dots_none name (omega only one) (there-sound name h))))
+
+pub suffix-exact : (rules : List Slice) (name : List ℕ) → (is_public_suffix rules name ≡ true) ↔ IsPublicSuffix rules name
+suffix-exact rules name = (suffix-sound rules name, suffix-written rules name)
+
+-- ---- The case of letters
+
+exception_text : (rule xs ys : List ℕ) (n : ℕ) → lowered xs ≡ lowered ys → MatchesException rule xs n → MatchesException rule ys n
+exception_text rule xs ys n h (base, is, within, size) = (base, is, within_text base xs ys h within, size)
+
+rule_text : (rule xs ys : List ℕ) (n : ℕ) → lowered xs ≡ lowered ys → MatchesRule rule xs n → MatchesRule rule ys n
+rule_text rule xs ys n h (inl (plain, whole_, within, size)) = inl (plain, whole_, within_text rule xs ys h within, size)
+rule_text rule xs ys n h (inr (tail, label, is, none, within, size)) =
+    inr (tail, label, is, none, within_text (label ++ (46 ∷ tail)) xs ys h within, size)
+
+pub is_suffix_text : (rules : List Slice) (xs ys : List ℕ) → lowered xs ≡ lowered ys → IsPublicSuffix rules xs
+    → IsPublicSuffix rules ys
+is_suffix_text rules xs ys h it = subst (λ n. SuffixSize rules ys n) count (go it)
+  where
+    count : count_labels xs ≡ count_labels ys
+    count = ap (λ n. n + 1) (dots_same xs ys h)
+    go : SuffixSize rules xs (count_labels xs) → SuffixSize rules ys (count_labels xs)
+    go (inl (rule, there, right)) = inl (rule, there, exception_text rule.now xs ys _ h right)
+    go (inr (none, inl (rule, there, right, most))) =
+        inr ((λ other n there right. none other n there (exception_text other.now ys xs n (sym h) right)),
+          inl (rule, there, rule_text rule.now xs ys _ h right,
+            λ other n there right. most other n there (rule_text other.now ys xs n (sym h) right)))
+    go (inr (none, inr (nothing, one))) =
+        inr ((λ other n there right. none other n there (exception_text other.now ys xs n (sym h) right)),
+          inr ((λ other n there right. nothing other n there (rule_text other.now ys xs n (sym h) right)), one))
+
+pub suffix-text : (rules : List Slice) (xs ys : List ℕ) → lowered xs ≡ lowered ys
+    → is_public_suffix rules xs ≡ is_public_suffix rules ys
+suffix-text rules xs ys h =
+    same_truth (is_public_suffix rules xs) (is_public_suffix rules ys)
+      (λ a. suffix-written rules ys (is_suffix_text rules xs ys h (suffix-sound rules xs a)),
+        λ a. suffix-written rules xs (is_suffix_text rules ys xs (sym h) (suffix-sound rules ys a)))
+
+-- ---- What `suffix_rules` takes
+
+small-sound : (c : ℕ) → not (leb 65 c && leb c 90) ≡ true → (c < 65) ⊎ (90 < c)
+small-sound c h = go (leb 65 c) refl (leb c 90) refl h
+  where
+    go : (a : Bool) → leb 65 c ≡ a → (b : Bool) → leb c 90 ≡ b → not (a && b) ≡ true → (c < 65) ⊎ (90 < c)
+    go false is _ _ _ = inl (grind only is)
+    go true _ false is _ = inr (grind only is)
+    go true _ true _ h = absurd (cc only h)
+
+small-written : (c : ℕ) → (c < 65) ⊎ (90 < c) → not (leb 65 c && leb c 90) ≡ true
+small-written c (inl h) = grind only h
+small-written c (inr h) = grind only h
+
+lower-sound : (name : List ℕ) → all_lower name ≡ true → (c : ℕ) → In c name → (c < 65) ⊎ (90 < c)
+lower-sound [] h c there = absurd there
+lower-sound (x ∷ rest) h c there = go there (lower-sound rest both.1 c)
+  where
+    both : (not (leb 65 x && leb x 90) ≡ true) × (all_lower rest ≡ true)
+    both = and_true (not (leb 65 x && leb x 90)) (all_lower rest) h
+    go : In c (x ∷ rest) → (In c rest → (c < 65) ⊎ (90 < c)) → (c < 65) ⊎ (90 < c)
+    go (inl is) _ = subst (λ c. (c < 65) ⊎ (90 < c)) is (small-sound x both.0)
+    go (inr there) next = next there
+
+lower-written : (name : List ℕ) → ((c : ℕ) → In c name → (c < 65) ⊎ (90 < c)) → all_lower name ≡ true
+lower-written [] h = refl
+lower-written (x ∷ rest) h =
+    both_true _ _ (small-written x (h x (inl refl))) (lower-written rest (λ c there. h c (inr there)))
+
+rule_name-exact : (name : List ℕ) → (is_rule_name name ≡ true) ↔ IsRuleName name
+unfolding is_rule_name
+rule_name-exact name =
+    (λ h. let both = and_true (is_host_name name) (all_lower name) h in
+        ((host_name-exact name).0 both.0, lower-sound name both.1),
+      λ (host, small). both_true _ _ ((host_name-exact name).1 host) (lower-written name small))
+
+-- A host name starts with neither.
+no_mark : (name rest : List ℕ) → IsRuleName name → (name ≡ 42 ∷ rest) ⊎ (name ≡ 33 ∷ rest) → ⊥
+unfolding is_host_name
+no_mark name rest (host, _) (inl is) =
+    let good = sym (ap is_host_name is) ∙ (host_name-exact name).1 host in
+    cc only (sym (and_true (leb (length (42 ∷ rest)) 253) _ good).1)
+no_mark name rest (host, _) (inr is) =
+    let good = sym (ap is_host_name is) ∙ (host_name-exact name).1 host in
+    cc only (sym (and_true (leb (length (33 ∷ rest)) 253) _ good).1)
+
+rule-sound : (rule : List ℕ) → is_rule rule ≡ true → IsRule rule
+unfolding is_rule
+rule-sound rule h = go (after_star rule) refl h
+  where
+    other : (t : Bool) → starts_with rule 33 ≡ t
+        → cond t (is_rule_name (drop 1 rule) && is_there (after_dot (drop 1 rule))) (is_rule_name rule) ≡ true → IsRule rule
+    other true is h =
+        let both = and_true (is_rule_name (drop 1 rule)) (is_there (after_dot (drop 1 rule))) h in
+        inr (inr (drop 1 rule, first_is rule 33 is, (rule_name-exact (drop 1 rule)).0 both.0,
+          there-sound (drop 1 rule) both.1))
+    other false _ h = inl ((rule_name-exact rule).0 h)
+    go : (tail : Option Slice) → after_star rule ≡ tail → is_rule_by tail rule ≡ true → IsRule rule
+    go None _ h = other (starts_with rule 33) refl h
+    go (Some tail) star h = inr (inl (tail.now, star-sound rule tail star, (rule_name-exact tail.now).0 h))
+
+rule-written : (rule : List ℕ) → IsRule rule → is_rule rule ≡ true
+unfolding is_rule
+rule-written rule (inl name) =
+    ap (λ t. is_rule_by t rule) (go (after_star rule) refl)
+      ∙ cond_no (starts_with rule 33) (is_rule_name (drop 1 rule) && is_there (after_dot (drop 1 rule))) (is_rule_name rule)
+          (not_so _ (λ h. no_mark rule (drop 1 rule) name (inr (first_is rule 33 h))))
+      ∙ (rule_name-exact rule).1 name
+  where
+    go : (tail : Option Slice) → after_star rule ≡ tail → after_star rule ≡ None
+    go None is = is
+    go (Some tail) is = absurd (no_mark rule (46 ∷ tail.now) name (inl (star-sound rule tail is)))
+rule-written rule (inr (inl (tail, is, name))) =
+    ap (λ r. is_rule_by (after_star r) r) is ∙ (rule_name-exact tail).1 name
+rule-written rule (inr (inr (base, is, name, dot))) =
+    ap (λ r. is_rule_by (after_star r) r) is
+      ∙ both_true _ _ ((rule_name-exact base).1 name) (there-written base dot)
+
+pub rules-exact : (rules : List Slice) → (all_rules rules ≡ true) ↔ AreRules rules
+rules-exact rules = (sound rules, written rules)
+  where
+    sound : (rules : List Slice) → all_rules rules ≡ true → AreRules rules
+    sound [] h rule there = absurd there
+    sound (x ∷ rest) h rule (inl is) =
+        subst (λ (r : Slice). IsRule r.now) is (rule-sound x.now (and_true (is_rule x.now) (all_rules rest) h).0)
+    sound (x ∷ rest) h rule (inr there) = sound rest (and_true (is_rule x.now) (all_rules rest) h).1 rule there
+    written : (rules : List Slice) → AreRules rules → all_rules rules ≡ true
+    written [] h = refl
+    written (x ∷ rest) h =
+        both_true _ _ (rule-written x.now (h x (inl refl))) (written rest (λ rule there. h rule (inr there)))
+
+pub suffix_rules-exact : (rules : RefValue (List Slice)) (it : SuffixRules)
+    → (suffix_rules rules ≡ Some it) ↔ ((it.rules ≡ rules) × AreRules rules.now)
+unfolding suffix_rules
+suffix_rules-exact rules it =
+    (λ h.
+        let a = cond_some (all_rules rules.now) (record { rules = rules; }) it h in
+        (ap (λ (r : SuffixRules). r.rules) (sym a.1), (rules-exact rules.now).0 a.0),
+      λ (same, good).
+        cond_yes (all_rules rules.now) (Some (record { rules = rules; })) None ((rules-exact rules.now).1 good)
+          ∙ (λ i. Some (record { rules = sym same i; })))

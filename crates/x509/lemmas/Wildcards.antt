@@ -1,0 +1,142 @@
+-- What the rules of a public suffix list do to wildcards, for each list. `suffix_rules` has checked the ones in a `Policy`, but
+-- nothing here needs that.
+
+from Rattle.x509.specs.Names use
+    after_dot, after_star, allows_wildcard, any_covers, any_exempt, any_spans, covers, is_host_name, is_named, is_public_suffix,
+    is_suffix_there, is_there, lower, matches_dns_name, names_cover, same_text, tails_match, wildcard_covers
+from Rattle.x509.specs.Reading use Slice, ref
+from Rattle.x509.specs.WrittenNames use
+    CoversBy, HostName, In, IsNamedBy, IsPublicSuffix, MatchesException, Wildcard, Within, count_labels, dots, has_no_dot,
+    lowered
+from Rattle.x509.specs.Lemmas.Dots use dots_append, dots_same, no_dots, within_few
+from Rattle.x509.specs.Lemmas.Host use host_name-exact
+from Rattle.x509.specs.Lemmas.Matching use named-exact
+from Rattle.x509.specs.Lemmas.Steps use and_true, not_yes, same_truth
+from Rattle.x509.specs.Lemmas.Suffixes use is_suffix_text, rule_few
+from Rattle.x509.types use Certificate, Dns, GeneralName, Ip, Other, Policy
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    drop_left, elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append,
+    length-take_of_le, lengths, replicate, set, take-append-drop, take-length, take_left
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- A wildcard right below a public suffix
+
+-- The entry is `*.` and a public suffix, in any case of letters.
+abbrev pub IsBelowSuffix : (rules : List Slice) (entry : List ℕ) → Type 0
+IsBelowSuffix rules entry = (tail : List ℕ) × (lowered entry ≡ 42 ∷ (46 ∷ lowered tail)) × IsPublicSuffix rules tail
+
+-- A host name has no star.
+pub no_star : (name rest : List ℕ) → HostName name → lowered name ≡ 42 ∷ rest → ⊥
+unfolding is_host_name
+no_star [] rest host h = cc only h
+no_star (c ∷ name) rest host h =
+    let star = star_is c (ap (λ l. get_or l 0 0) h) in
+    let good = (λ i. is_host_name (sym star i ∷ name)) ∙ (host_name-exact (c ∷ name)).1 host in
+    cc only (sym (and_true (leb (length (42 ∷ name)) 253) _ good).1)
+  where
+    star_is : (c : ℕ) → lower c ≡ 42 → c ≡ 42
+    star_is c h = go (leb 65 c && leb c 90) refl h
+      where
+        go : (t : Bool) → (leb 65 c && leb c 90) ≡ t → cond t (c + 32) c ≡ 42 → c ≡ 42
+        go false _ h = h
+        go true is h = absurd (grind only (is, h))
+
+pub wildcard-below-suffix : (policy : Policy) (entry name : List ℕ) → IsBelowSuffix policy.suffixes.rules.now entry
+    → HostName name → CoversBy policy entry name → ⊥
+wildcard-below-suffix policy entry name (tail, is, _) host (inl same) =
+    no_star name (46 ∷ lowered tail) host (sym same ∙ is)
+wildcard-below-suffix policy entry name (tail, is, suffix) host (inr ((own, _, _, is_entry, _, _, _, _), (_, free))) =
+    let same : lowered tail ≡ lowered own = ap (drop 2) (sym is ∙ ap lowered is_entry) in
+    free own is_entry (is_suffix_text policy.suffixes.rules.now tail own same suffix)
+
+-- A certificate with only such names is for no server with a host name.
+pub suffixes-only : (policy : Policy) (c : Certificate) (name : List ℕ)
+    → ((list : List GeneralName) (entry : Slice) → c.extensions.names ≡ Some list → In (Dns entry) list
+      → IsBelowSuffix policy.suffixes.rules.now entry.now)
+    → is_named policy c name ≡ false
+suffixes-only policy c name below = go (is_named policy c name) refl
+  where
+    go : (t : Bool) → is_named policy c name ≡ t → is_named policy c name ≡ false
+    go false is = is
+    go true is =
+        let (host, (list, entry, there, one, covered)) = (named-exact policy c name).0 is in
+        absurd (wildcard-below-suffix policy entry.now name (below list entry there one) host covered)
+
+-- ---- No rules
+
+-- Then only a name of one label is a public suffix, and a wildcard needs two after it in any case.
+same_cover : (pattern name : List ℕ)
+    → (not (is_suffix_there [] (after_dot name)) && wildcard_covers pattern name) ≡ wildcard_covers pattern name
+unfolding wildcard_covers is_public_suffix
+same_cover pattern name = go (after_dot name)
+  where
+    either : (tail : Option Slice) (parent : Slice) (t : Bool) → is_there (after_dot parent.now) ≡ t
+        → (t && tails_match tail (Some parent)) ≡ tails_match tail (Some parent)
+    either None parent true _ = refl
+    either None parent false _ = refl
+    either (Some tail) parent true _ = refl
+    either (Some tail) parent false is = sym (ap (λ t. t && same_text tail.now parent.now) is)
+    twice : (b : Bool) → not (not b) ≡ b
+    twice true = refl
+    twice false = refl
+    go : (parent : Option Slice)
+        → (not (is_suffix_there [] parent) && tails_match (after_star pattern) parent) ≡ tails_match (after_star pattern) parent
+    go None = refl
+    go (Some parent) =
+        ap (λ t. t && tails_match (after_star pattern) (Some parent)) (twice (is_there (after_dot parent.now)))
+          ∙ either (after_star pattern) parent (is_there (after_dot parent.now)) refl
+
+pub no-rules : (policy : Policy) (c : Certificate) (name : List ℕ) → policy.wildcards ≡ true
+    → policy.suffixes.rules.now ≡ [] → is_named policy c name ≡ matches_dns_name c name
+unfolding is_named matches_dns_name allows_wildcard
+no-rules policy c name set none = ap (λ b. is_host_name name && b) (whole_ c.extensions.names)
+  where
+    allowed : Bool
+    allowed = policy.wildcards && not (is_suffix_there policy.suffixes.rules.now (after_dot name))
+    plain : allowed ≡ not (is_suffix_there [] (after_dot name))
+    plain = λ i. set i && not (is_suffix_there (none i) (after_dot name))
+    one : (entry : GeneralName) → covers allowed entry name ≡ covers true entry name
+    one (Dns pattern) =
+        ap (λ b. same_text pattern.now name || b)
+          (ap (λ t. t && wildcard_covers pattern.now name) plain ∙ same_cover pattern.now name)
+    one (Ip _) = refl
+    one (Other _ _) = refl
+    each : (list : List GeneralName) → any_covers allowed list name ≡ any_covers true list name
+    each [] = refl
+    each (entry ∷ rest) = λ i. one entry i || each rest i
+    whole_ : (o : Option (List GeneralName)) → names_cover allowed o name ≡ names_cover true o name
+    whole_ None = refl
+    whole_ (Some list) = each list
+
+-- ---- Rules with a mark
+
+-- 33 is '!'. The case of letters doesn't matter.
+pub exception-rule : (rules : List Slice) (rule : Slice) (base name : List ℕ) → In rule rules → rule.now ≡ 33 ∷ base
+    → lowered name ≡ lowered base → IsPublicSuffix rules name → ⊥
+exception-rule rules rule base name there is same (inl (other, _, right)) = too_many other.now right
+  where
+    too_many : (rule : List ℕ) → MatchesException rule name (count_labels name + 1) → ⊥
+    too_many rule (base, _, within, size) = let few = within_few base name within in omega only (few, size)
+exception-rule rules rule base name there is same (inr (none, _)) =
+    none rule (count_labels base) there (base, is, inl (sym same), refl)
+
+-- 42 is '*'. Only an exception can take a child of the tail out.
+pub star-rule : (rules : List Slice) (rule : Slice) (tail label name : List ℕ) → In rule rules
+    → rule.now ≡ 42 ∷ (46 ∷ tail) → has_no_dot label → lowered name ≡ lowered (label ++ (46 ∷ tail))
+    → ((other : Slice) (n : ℕ) → In other rules → MatchesException other.now name n → ⊥) → IsPublicSuffix rules name
+star-rule rules rule tail label name there is none same free =
+    let front = no_dots label none in
+    let count : dots name ≡ dots label + (1 + dots tail) =
+      dots_same name (label ++ (46 ∷ tail)) same ∙ dots_append label (46 ∷ tail) in
+    inr (free, inl (rule, there,
+      inr (tail, label, is, none, inl (sym same), omega only (front, count)),
+      λ other n _ right. rule_few other.now name n right))

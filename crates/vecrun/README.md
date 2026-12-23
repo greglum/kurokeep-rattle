@@ -60,7 +60,7 @@ input and `:-` if not, with spaces between. It comes from the same table that di
 | `x509-verify <child> <issuer>` | `ok` if the issuer's key signed the child | `child:<Error>`, `issuer:<Error>`, `signature` |
 | `x509-host-name <name>` | `true` | `not-a-host-name` |
 | `x509-match-dns <der> <name>`, `x509-match-ip <der> <address>` | `true` | `certificate:<Error>`, `no-match` |
-| `x509-chain <now> <most> <purpose> <wildcards> <suffixes> <kind> <name> <count> <leaf> <intermediates> <anchors>` | `ok`. `<purpose>` is `required` or `if-present`, `<wildcards>` is `wildcards` or `no-wildcards`, `<kind>` is `dns` or `ip`. `<suffixes>` are host names as hex with commas between, or `-` for none. `<count>` is the number of intermediates. The rest are certificates | a `ChainError`, `leaf:<Error>`, `intermediate:<Error>`, `anchor:<Error>` |
+| `x509-chain <now> <most> <purpose> <wildcards> <suffixes> <lifetime> <work> <kind> <name> <count> <leaf> <intermediates> <anchors>` | `ok`. `<purpose>` is `required` or `if-present`, `<wildcards>` is `wildcards` or `no-wildcards`, `<kind>` is `dns` or `ip`. `<suffixes>` are rules of a public suffix list as hex with commas between, or `-` for none. `<lifetime>` is a number of seconds, or `-` for no limit, and `<work>` the limit for name constraints. `<count>` is the number of intermediates. The rest are certificates | a `ChainError`, `BadSuffixRules`, `leaf:<Error>`, `intermediate:<Error>`, `anchor:<Error>` |
 | `base64-encode <bytes>`, `base64url-encode <bytes>` | the text, as hex. The URL-safe one has no padding | |
 | `base64-decode <text>`, `base64url-decode <text>` | bytes | `not-base64`, `not-base64url` |
 | `hex-encode <bytes>` | the text, as hex | |

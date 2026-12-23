@@ -5,7 +5,7 @@ from Rattle.x509.specs.Names use lower
 from Rattle.x509.specs.Reading use Slice
 from Rattle.x509.types use Certificate, Dns, GeneralName, Ip, Policy
 from RattleGenerated.Prelude use
-    List, Option, Some, [], length, true, ℕ, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+    List, Option, Some, [], cond, eqb, length, true, ℕ, ◌++◌, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
 
 abbrev pub In : {A : Type 0} → A → List A → Type 0
 In a [] = ⊥
@@ -81,13 +81,82 @@ IsNamed c name =
     × ((list : List GeneralName) × (entry : Slice)
       × (c.extensions.names ≡ Some list) × In (Dns entry) list × Covers entry.now name)
 
+-- ---- Public suffixes
+--
+-- The format of the Public Suffix List and its algorithm (https://publicsuffix.org/list/). All of this is written from
+-- memory of that page, without the page at hand:
+--
+--   * A rule is a name of one label or more. Its first label may be `*`, which stands for any one label. A rule that starts
+--     with `!` is an exception to such a rule. (The page allows a `*` elsewhere too. The list has none, and it is refused.)
+--   * A domain matches a rule if it has at least as many labels, and if from the right each label of the rule is the same as
+--     that of the domain, or is `*`.
+--   * If no rules match, the prevailing rule is `*`.
+--   * If more than one rule matches, the prevailing rule is the one which is an exception rule.
+--   * If there is no matching exception rule, the prevailing rule is the one with the most labels.
+--   * If the prevailing rule is an exception rule, its leftmost label is removed.
+--   * The public suffix is the set of labels of the domain that match the labels of the prevailing rule.
+
+abbrev pub dots : List ℕ → ℕ
+dots [] = 0
+dots (c ∷ rest) = cond (eqb c 46) 1 0 + dots rest
+
+abbrev pub count_labels : List ℕ → ℕ
+count_labels name = dots name + 1
+
+-- From the right, each label of `base` is the same as that of the name: `base` is all of it, or what follows one of its
+-- dots. The case of ASCII letters doesn't matter.
+abbrev pub Within : (base name : List ℕ) → Type 0
+Within base name =
+  (lowered base ≡ lowered name)
+    ⊎ ((front : List ℕ) × (back : List ℕ) × (name ≡ front ++ (46 ∷ back)) × (lowered base ≡ lowered back))
+
+-- The name matches this rule, which is no exception and has so many labels. 33 is '!'.
+abbrev pub MatchesRule : (rule name : List ℕ) (size : ℕ) → Type 0
+MatchesRule rule name size =
+  (((base : List ℕ) → rule ≡ 33 ∷ base → ⊥) × ((tail : List ℕ) → rule ≡ 42 ∷ (46 ∷ tail) → ⊥)
+      × Within rule name × (size ≡ count_labels rule))
+    ⊎ ((tail : List ℕ) × (label : List ℕ)
+      × (rule ≡ 42 ∷ (46 ∷ tail)) × has_no_dot label × Within (label ++ (46 ∷ tail)) name × (size ≡ count_labels tail + 1))
+
+-- The name matches this exception rule, which has so many labels.
+abbrev pub MatchesException : (rule name : List ℕ) (size : ℕ) → Type 0
+MatchesException rule name size = (base : List ℕ) × (rule ≡ 33 ∷ base) × Within base name × (size ≡ count_labels base)
+
+-- The public suffix of the name has so many labels.
+abbrev pub SuffixSize : (rules : List Slice) (name : List ℕ) (size : ℕ) → Type 0
+SuffixSize rules name size =
+  ((rule : Slice) × In rule rules × MatchesException rule.now name (size + 1))
+    ⊎ (((rule : Slice) (n : ℕ) → In rule rules → MatchesException rule.now name n → ⊥)
+      × (((rule : Slice) × In rule rules × MatchesRule rule.now name size
+          × ((other : Slice) (n : ℕ) → In other rules → MatchesRule other.now name n → n ≤ size))
+        ⊎ (((rule : Slice) (n : ℕ) → In rule rules → MatchesRule rule.now name n → ⊥) × (size ≡ 1))))
+
+-- It is all of the name.
+abbrev pub IsPublicSuffix : (rules : List Slice) (name : List ℕ) → Type 0
+IsPublicSuffix rules name = SuffixSize rules name (count_labels name)
+
+-- What `suffix_rules` takes: host names without capital letters, so without a dot at the end and with internationalized
+-- labels in their A-label form, after `*.`, or after `!`. An exception has two labels or more.
+abbrev pub IsRuleName : List ℕ → Type 0
+IsRuleName name = HostName name × ((c : ℕ) → In c name → (c < 65) ⊎ (90 < c))
+
+abbrev pub IsRule : List ℕ → Type 0
+IsRule rule =
+  IsRuleName rule
+    ⊎ ((tail : List ℕ) × (rule ≡ 42 ∷ (46 ∷ tail)) × IsRuleName tail)
+    ⊎ ((base : List ℕ) × (rule ≡ 33 ∷ base) × IsRuleName base × In 46 base)
+
+abbrev pub AreRules : List Slice → Type 0
+AreRules rules = (rule : Slice) → In rule rules → IsRule rule.now
+
+-- ---- The policy
+
 -- What the caller says about wildcards: they count at all, and nobody can get a name right below the parent of this one, which
 -- is what follows "*.".
 abbrev pub AllowsWildcard : Policy → (entry : List ℕ) → Type 0
 AllowsWildcard policy entry =
   (policy.wildcards ≡ true)
-    × ((tail : List ℕ) (suffix : Slice) → entry ≡ 42 ∷ (46 ∷ tail) → In suffix policy.suffixes.now
-      → lowered suffix.now ≡ lowered tail → ⊥)
+    × ((tail : List ℕ) → entry ≡ 42 ∷ (46 ∷ tail) → IsPublicSuffix policy.suffixes.rules.now tail → ⊥)
 
 abbrev pub CoversBy : Policy → (entry name : List ℕ) → Type 0
 CoversBy policy entry name = (lowered entry ≡ lowered name) ⊎ (Wildcard entry name × AllowsWildcard policy entry)

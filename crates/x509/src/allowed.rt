@@ -1,0 +1,326 @@
+//! Name constraints (RFC 5280, sections 4.2.1.10, 6.1.3 (b) and (c), and 6.1.4 (g)): which names the certificates below one may
+//! have. Those for dNSName and iPAddress are processed. A certificate that constrains another form is refused if its
+//! nameConstraints is critical, or if a certificate below it has a name of that form.
+
+use crate::certificate::is_empty_name;
+use crate::names::{after_dot, after_star, is_host_name, same_text};
+use crate::read::same;
+use crate::suffixes::ends_with;
+use crate::{Certificate, ChainError, Constraints, GeneralName, Subtree};
+
+/// Whether the name is `base`, or `base` with more labels before it. The empty base holds each name.
+#[total]
+fn in_domain(name: &[u8], base: &[u8]) -> bool
+    ensures { result ≡ specs.in_domain base.now name.now }
+{
+    base.len() == 0 || ends_with(name, base)
+}
+
+/// Whether `base` is one label, a dot and this name.
+#[total]
+fn is_right_below(base: &[u8], name: &[u8]) -> bool
+    ensures { result ≡ specs.is_right_below base.now name.now }
+{
+    let Some(parent) = after_dot(base) else { return false };
+    !der::is_next(base, 46) && same_text(parent, name)
+}
+
+/// Whether some name that the entry stands for is in the subtree. `*.x` stands for each label, a dot and `x`. All of these are
+/// in the subtree if `x` is, and one is if the subtree starts right below `x`.
+#[total]
+fn touches_name(base: &[u8], entry: &[u8]) -> bool
+    ensures { result ≡ specs.touches_name base.now entry.now }
+{
+    let Some(tail) = after_star(entry) else { return in_domain(entry, base) };
+    in_domain(tail, base) || is_right_below(base, tail)
+}
+
+/// Whether every name that the entry stands for is in the subtree. What is no host name, and no wildcard with one, isn't.
+#[total]
+fn holds_name(base: &[u8], entry: &[u8]) -> bool
+    ensures { result ≡ specs.holds_name base.now entry.now }
+{
+    let name = match after_star(entry) {
+        Some(tail) => tail,
+        None => entry,
+    };
+    is_host_name(name) && in_domain(name, base)
+}
+
+/// Whether the two addresses are the same where the mask has a 1. They have the same length as the mask.
+#[total]
+fn in_network(network: &[u8], mask: &[u8], address: &[u8]) -> bool
+    ensures { result ≡ specs.in_network network.now mask.now address.now }
+{
+    if address.len() != network.len() || address.len() != mask.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < address.len() {
+        if address[i] & mask[i] != network[i] & mask[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[total]
+fn is_same_form(tree: Subtree, entry: GeneralName) -> bool
+    ensures { result ≡ specs.is_same_form tree entry }
+{
+    match tree {
+        Subtree::Domain { name: _ } => match entry {
+            GeneralName::Dns { name: _ } => true,
+            _ => false,
+        },
+        Subtree::Network { address: _, mask: _ } => match entry {
+            GeneralName::Ip { address: _ } => true,
+            _ => false,
+        },
+        Subtree::Unread { tag: _, value: _ } => false,
+    }
+}
+
+/// Whether some of what the entry stands for is in the subtree.
+#[total]
+fn touches(tree: Subtree, entry: GeneralName) -> bool
+    ensures { result ≡ specs.touches tree entry }
+{
+    match tree {
+        Subtree::Domain { name: base } => match entry {
+            GeneralName::Dns { name } => touches_name(base, name),
+            _ => false,
+        },
+        Subtree::Network { address: network, mask } => match entry {
+            GeneralName::Ip { address } => in_network(network, mask, address),
+            _ => false,
+        },
+        Subtree::Unread { tag: _, value: _ } => false,
+    }
+}
+
+/// Whether all of what the entry stands for is in the subtree.
+#[total]
+fn holds_entry(tree: Subtree, entry: GeneralName) -> bool
+    ensures { result ≡ specs.holds_entry tree entry }
+{
+    match tree {
+        Subtree::Domain { name: base } => match entry {
+            GeneralName::Dns { name } => holds_name(base, name),
+            _ => false,
+        },
+        Subtree::Network { address: network, mask } => match entry {
+            GeneralName::Ip { address } => in_network(network, mask, address),
+            _ => false,
+        },
+        Subtree::Unread { tag: _, value: _ } => false,
+    }
+}
+
+#[total]
+fn any_same_form(trees: &[Subtree], entry: GeneralName) -> bool
+    ensures { result ≡ specs.any_same_form trees.now entry }
+{
+    let mut i: usize = 0;
+    while i < trees.len() {
+        if is_same_form(trees[i], entry) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[total]
+fn any_touches(trees: &[Subtree], entry: GeneralName) -> bool
+    ensures { result ≡ specs.any_touches trees.now entry }
+{
+    let mut i: usize = 0;
+    while i < trees.len() {
+        if touches(trees[i], entry) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[total]
+fn any_holds(trees: &[Subtree], entry: GeneralName) -> bool
+    ensures { result ≡ specs.any_holds trees.now entry }
+{
+    let mut i: usize = 0;
+    while i < trees.len() {
+        if holds_entry(trees[i], entry) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// An excluded subtree counts, whatever is permitted. If there are permitted subtrees of this form, one of them has to hold the
+/// name.
+#[total]
+fn is_admitted(it: &Constraints, entry: GeneralName) -> bool
+    ensures { result ≡ specs.is_admitted it.now entry }
+{
+    if any_touches(&it.excluded, entry) {
+        return false;
+    }
+    !any_same_form(&it.permitted, entry) || any_holds(&it.permitted, entry)
+}
+
+#[total]
+fn all_admitted(it: &Constraints, entries: &[GeneralName]) -> bool
+    ensures { result ≡ specs.all_admitted it.now entries.now }
+{
+    let mut i: usize = 0;
+    while i < entries.len() {
+        if !is_admitted(it, entries[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether every name of this certificate is allowed.
+#[total]
+fn passes(it: &Constraints, below: &Certificate) -> bool
+    ensures { result ≡ specs.passes it.now below.now }
+{
+    let Some(entries) = &below.extensions.names else { return true };
+    all_admitted(it, entries)
+}
+
+/// Whether one of the entries is of another form than the two that are processed, with this tag.
+#[total]
+fn any_other(entries: &[GeneralName], form: u8) -> bool
+    ensures { result ≡ specs.any_other entries.now form }
+{
+    let mut i: usize = 0;
+    while i < entries.len() {
+        if let GeneralName::Other { tag, value: _ } = entries[i] {
+            if tag == form {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether the certificate has a name of the form with this tag, one that isn't processed. Its subject is a directoryName (0xA4). If
+/// it has no subjectAltName, the subject may also have the address of a mailbox (0x81), and it isn't looked at whether it does.
+#[total]
+fn has_form(below: &Certificate, form: u8) -> bool
+    ensures { result ≡ specs.has_form below.now form }
+{
+    match &below.extensions.names {
+        Some(entries) => any_other(entries, form) || (form == 0xA4 && !is_empty_name(below.body.subject)),
+        None => (form == 0xA4 || form == 0x81) && !is_empty_name(below.body.subject),
+    }
+}
+
+#[total]
+fn any_unread(trees: &[Subtree]) -> bool
+    ensures { result ≡ specs.any_unread trees.now }
+{
+    let mut i: usize = 0;
+    while i < trees.len() {
+        if let Subtree::Unread { tag: _, value: _ } = trees[i] {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether the certificate has a name of the form of one of these subtrees, and it is one that isn't processed.
+#[total]
+fn any_unread_form(trees: &[Subtree], below: &Certificate) -> bool
+    ensures { result ≡ specs.any_unread_form trees.now below.now }
+{
+    let mut i: usize = 0;
+    while i < trees.len() {
+        if let Subtree::Unread { tag, value: _ } = trees[i] {
+            if has_form(below, tag) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+#[total]
+fn clashes(it: &Constraints, below: &Certificate) -> bool
+    ensures { result ≡ specs.clashes it.now below.now }
+{
+    any_unread_form(&it.permitted, below) || any_unread_form(&it.excluded, below)
+}
+
+/// Section 6.1.3 (b) and (c): nothing is asked of the names of a self-issued certificate, except of the last one, the leaf.
+#[total]
+pub fn is_self_issued(certificate: &Certificate) -> bool
+    ensures { result ≡ specs.is_self_issued certificate.now }
+{
+    same(certificate.body.issuer, certificate.body.subject)
+}
+
+#[total]
+fn any_clashes(it: &Constraints, between: &[Certificate]) -> bool
+    ensures { result ≡ specs.any_clashes it.now between.now }
+{
+    let mut i: usize = 0;
+    while i < between.len() {
+        if !is_self_issued(&between[i]) && clashes(it, &between[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[total]
+fn all_pass(it: &Constraints, between: &[Certificate]) -> bool
+    ensures { result ≡ specs.all_pass it.now between.now }
+{
+    let mut i: usize = 0;
+    while i < between.len() {
+        if !is_self_issued(&between[i]) && !passes(it, &between[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether these constraints can't be processed for the certificates below: they have a form that isn't, and are critical, or a
+/// certificate has a name of that form.
+#[total]
+fn is_unsupported(it: &Constraints, critical: bool, leaf: &Certificate, between: &[Certificate]) -> bool
+    ensures { result ≡ specs.is_unsupported it.now critical leaf.now between.now }
+{
+    if critical && (any_unread(&it.permitted) || any_unread(&it.excluded)) {
+        return true;
+    }
+    clashes(it, leaf) || any_clashes(it, between)
+}
+
+/// What a certificate or a trust anchor with these constraints asks of all the certificates below it: the leaf, and the ones
+/// between.
+#[total]
+pub fn check_names(it: &Constraints, critical: bool, leaf: &Certificate, between: &[Certificate]) -> Result<(), ChainError>
+    ensures { result ≡ specs.check_names it.now critical leaf.now between.now }
+{
+    if is_unsupported(it, critical, leaf, between) {
+        return Err(ChainError::UnsupportedConstraints);
+    }
+    if !passes(it, leaf) || !all_pass(it, between) {
+        return Err(ChainError::ForbiddenName);
+    }
+    Ok(())
+}

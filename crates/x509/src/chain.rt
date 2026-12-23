@@ -2,24 +2,42 @@
 //! up to the first one that a trust anchor signed.
 
 use crate::algorithm::refusal;
+use crate::allowed::{check_names, is_self_issued};
 use crate::anchor::{any_anchor, check_top};
 use crate::certificate::is_authority;
+use crate::extension::has_critical;
 use crate::key_policy::is_good_key;
 use crate::names::matches;
 use crate::read::same;
 use crate::signature::verify_signed_by;
-use crate::{Anchor, BasicConstraints, Certificate, ChainError, LeafPurpose, Policy, PublicKey, ServerName};
+use crate::work::{is_within, load_of};
+use crate::{
+    Anchor, BasicConstraints, Certificate, ChainError, LeafPurpose, Load, Policy, PublicKey, ServerName, SuffixRules,
+};
 
 /// A length for `Policy`, if there is no reason for another one.
 pub const USUAL_LENGTH: usize = 8;
 
-/// What a client asks of a server on the public web: the certificate is meant for servers, and no wildcard stands right below
-/// one of these suffixes. The caller has to bring the list. With an empty one, `*.co.uk` is for each name below `co.uk`.
+/// A limit for the work of nameConstraints in `Policy`, if there is no reason for another one: 100 names with 2,500 subtrees.
+pub const USUAL_WORK: u32 = 250000;
+
+/// What a client asks of a server on the public web: the certificate is meant for servers, it is valid for at most 398 days,
+/// and no wildcard stands right below a public suffix. The caller has to bring the rules, which `suffix_rules` checks. Without
+/// any, `*.co.uk` is for each name below `co.uk`.
 #[total]
-pub fn public_policy<'a>(suffixes: &'a [&'a [u8]]) -> Policy<'a>
+pub fn public_policy<'a>(suffixes: SuffixRules<'a>) -> Policy<'a>
     ensures { result ≡ specs.public_policy suffixes }
 {
-    Policy { purpose: LeafPurpose::Required, wildcards: true, suffixes, most: 8 }
+    Policy { purpose: LeafPurpose::Required, wildcards: true, suffixes, max_lifetime: Some(34387200), most: 8, work: 250000 }
+}
+
+/// What a client may ask of a server of a private authority: extKeyUsage may be absent, the certificate may be valid for any
+/// time, and a wildcard counts below each name of two labels or more that isn't a public suffix.
+#[total]
+pub fn private_policy<'a>(suffixes: SuffixRules<'a>) -> Policy<'a>
+    ensures { result ≡ specs.private_policy suffixes }
+{
+    Policy { purpose: LeafPurpose::IfPresent, wildcards: true, suffixes, max_lifetime: None, most: 8, work: 250000 }
 }
 
 /// id-kp-serverAuth, {1 3 6 1 5 5 7 3 1}.
@@ -40,6 +58,15 @@ fn check_dates(certificate: &Certificate, now: u64) -> Result<(), ChainError>
     Ok(())
 }
 
+/// Whether the validity is no longer than this many seconds. The second of notAfter belongs to it.
+#[total]
+fn lasts_at_most(certificate: &Certificate, most: Option<u64>) -> bool
+    ensures { result ≡ specs.lasts_at_most certificate.now most }
+{
+    let Some(seconds) = most else { return true };
+    (certificate.body.not_after as u128) < certificate.body.not_before as u128 + seconds as u128
+}
+
 /// digitalSignature, which TLS 1.3 needs (RFC 8446, section 4.4.2.2). It is allowed if there is no keyUsage.
 #[total]
 fn may_sign(usage: Option<u16>) -> bool
@@ -51,7 +78,7 @@ fn may_sign(usage: Option<u16>) -> bool
 
 /// keyCertSign (RFC 5280, section 4.2.1.3). It is allowed if there is no keyUsage.
 #[total]
-fn may_certify(usage: Option<u16>) -> bool
+pub fn may_certify(usage: Option<u16>) -> bool
     ensures { result ≡ specs.usage_allows usage 0x0400 }
 {
     let Some(bits) = usage else { return true };
@@ -114,6 +141,9 @@ fn check_leaf(leaf: &Certificate, now: u64, server: ServerName, policy: Policy) 
         Ok(_) => {}
         Err(e) => return Err(e),
     }
+    if !lasts_at_most(leaf, policy.max_lifetime) {
+        return Err(ChainError::LifetimeTooLong);
+    }
     if leaf.extensions.name_constraints.is_some() {
         return Err(ChainError::NameConstraints);
     }
@@ -158,9 +188,6 @@ fn check_authority(ca: &Certificate, now: u64, below: usize) -> Result<(), Chain
         Ok(_) => {}
         Err(e) => return Err(e),
     }
-    if ca.extensions.name_constraints.is_some() {
-        return Err(ChainError::NameConstraints);
-    }
     if !is_authority(ca.extensions.basic) {
         return Err(ChainError::NotAuthority);
     }
@@ -186,15 +213,36 @@ fn check_signature(child: &Certificate, key: PublicKey) -> Result<(), ChainError
     Ok(())
 }
 
-/// One step up. The signature is last, because it costs the most.
+/// Whether the name constraints of this certificate allow the names of the leaf and of the certificates between.
 #[total]
-fn check_step(child: &Certificate, ca: &Certificate, now: u64, below: usize) -> Result<(), ChainError>
-    ensures { result ≡ specs.check_step child.now ca.now now below }
+fn check_ca_names(ca: &Certificate, leaf: &Certificate, between: &[Certificate]) -> Result<(), ChainError>
+    ensures { result ≡ specs.check_ca_names ca.now leaf.now between.now }
+{
+    let Some(it) = &ca.extensions.name_constraints else { return Ok(()) };
+    check_names(it, has_critical(&ca.extensions.list, 30), leaf, between)
+}
+
+/// One step up. The signature is last, because it costs the most. `between` are the certificates between `ca` and the leaf, with
+/// `child`.
+#[total]
+fn check_step(
+    child: &Certificate,
+    ca: &Certificate,
+    now: u64,
+    below: usize,
+    leaf: &Certificate,
+    between: &[Certificate],
+) -> Result<(), ChainError>
+    ensures { result ≡ specs.check_step child.now ca.now now below leaf.now between.now }
 {
     if !same(child.body.issuer, ca.body.subject) {
         return Err(ChainError::IssuerMismatch);
     }
     match check_authority(ca, now, below) {
+        Ok(_) => {}
+        Err(e) => return Err(e),
+    }
+    match check_ca_names(ca, leaf, between) {
         Ok(_) => {}
         Err(e) => return Err(e),
     }
@@ -206,7 +254,7 @@ fn check_step(child: &Certificate, ca: &Certificate, now: u64, below: usize) -> 
 fn counted(ca: &Certificate) -> usize
     ensures { result ≡ specs.counted ca.now }
 {
-    if same(ca.body.issuer, ca.body.subject) {
+    if is_self_issued(ca) {
         return 0;
     }
     1
@@ -214,18 +262,24 @@ fn counted(ca: &Certificate) -> usize
 
 /// From the leaf upwards. As soon as a trust anchor signed a certificate, nothing above it is looked at.
 #[total]
-fn climb(leaf: &Certificate, intermediates: &[Certificate], anchors: &[Anchor], now: u64) -> Result<(), ChainError>
-    ensures { result ≡ specs.climb intermediates.now leaf.now anchors.now now 0 }
+fn climb(
+    leaf: &Certificate,
+    intermediates: &[Certificate],
+    anchors: &[Anchor],
+    now: u64,
+    load: Load,
+) -> Result<(), ChainError>
+    ensures { result ≡ specs.climb intermediates.now leaf.now anchors.now now 0 leaf.now [] load }
 {
     let mut child = leaf;
     let mut below: usize = 0;
     let mut i: usize = 0;
     while i < intermediates.len() {
-        if any_anchor(anchors, child, now, below) {
+        if any_anchor(anchors, child, now, below, leaf, &intermediates[..i], load) {
             return Ok(());
         }
         let ca = &intermediates[i];
-        match check_step(child, ca, now, below) {
+        match check_step(child, ca, now, below, leaf, &intermediates[..i]) {
             Ok(_) => {}
             Err(e) => return Err(e),
         }
@@ -233,15 +287,16 @@ fn climb(leaf: &Certificate, intermediates: &[Certificate], anchors: &[Anchor], 
         child = ca;
         i += 1;
     }
-    check_top(child, anchors, now, below)
+    check_top(child, anchors, now, below, leaf, intermediates, load)
 }
 
 /// Whether the certificate of a server is to be trusted now, for this server.
 ///
 /// `intermediates` come in the order of the chain: the first signed `leaf`, and each one the certificate before it. A
 /// trust anchor has to have signed one of them or `leaf`. What comes above that one isn't looked at, so the server may
-/// send the root too. An anchor that was a certificate has to be valid now, for servers, without nameConstraints, and its
-/// pathLenConstraint has to allow the path. `now` is in seconds since 1970. `policy` says what else is asked:
+/// send the root too. An anchor that was a certificate has to be valid now, for servers, and its pathLenConstraint has to allow
+/// the path. nameConstraints of an intermediate certificate and of the anchor have to allow each name of every certificate
+/// below it. `now` is in seconds since 1970. `policy` says what else is asked:
 /// `public_policy` is for servers of the public web. Of its `most` certificates each one counts, also if it isn't looked
 /// at.
 ///
@@ -262,9 +317,13 @@ pub fn validate_chain(
     if intermediates.len() >= policy.most {
         return Err(ChainError::TooLong);
     }
+    let load = load_of(leaf, intermediates, policy.work);
+    if !is_within(load, 0) {
+        return Err(ChainError::TooMuchWork);
+    }
     match check_leaf(leaf, now, server, policy) {
         Ok(_) => {}
         Err(e) => return Err(e),
     }
-    climb(leaf, intermediates, anchors, now)
+    climb(leaf, intermediates, anchors, now, load)
 }

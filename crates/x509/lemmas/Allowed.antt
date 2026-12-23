@@ -1,0 +1,362 @@
+-- `check_names` gives `Ok tt` exactly if the names of all the certificates below respect the constraints.
+
+from Rattle.x509.specs.Allowed use
+    all_admitted, all_pass, any_clashes, any_holds, any_other, any_same_form, any_touches, any_unread, any_unread_form, check_names,
+    clashes, has_form, has_form_by, holds_entry, is_admitted, is_other, is_same_form, is_self_issued, is_unread, is_unread_form,
+    is_unsupported, passes, passes_all, touches
+from Rattle.x509.specs.Extensions use is_empty_name
+from Rattle.x509.specs.Reading use Slice
+from Rattle.x509.specs.WrittenAllowed use Admits, HasForm, Holds, IsChecked, IsSelfIssued, Respects, SameForm, Touches
+from Rattle.x509.specs.WrittenNames use In
+from Rattle.x509.specs.Lemmas.Conditions use cond_past
+from Rattle.x509.specs.Lemmas.Extension use cond_no
+from Rattle.x509.specs.Lemmas.Inside use form-exact, holds-exact, touches-exact
+from Rattle.x509.specs.Lemmas.Steps use
+    and_true, both_true, cond_ok, cond_yes, equal_number, equal_yes, not_true, not_yes, or_left, or_right, or_true, same_bytes_is,
+    same_bytes_yes
+from Rattle.x509.specs.Lemmas.Suffixes use not_so
+from Rattle.x509.types use
+    Certificate, ChainError, Constraints, Dns, Domain, ForbiddenName, GeneralName, Ip, Network, Other, Subtree, Unread,
+    UnsupportedConstraints
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    drop_left, elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append,
+    length-take_of_le, lengths, replicate, set, take-append-drop, take-length, take_left
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Lists
+
+abbrev any_of : {A : Type 0} → (A → Bool) → List A → Bool
+any_of f [] = false
+any_of f (x ∷ rest) = f x || any_of f rest
+
+abbrev all_of : {A : Type 0} → (A → Bool) → List A → Bool
+all_of f [] = true
+all_of f (x ∷ rest) = f x && all_of f rest
+
+any-sound : {A : Type 0} (f : A → Bool) (list : List A) → any_of f list ≡ true → (x : A) × In x list × (f x ≡ true)
+any-sound f [] h = absurd (cc only h)
+any-sound {A} f (x ∷ rest) h = go (or_true (f x) (any_of f rest) h) (any-sound f rest)
+  where
+    go : (f x ≡ true) ⊎ (any_of f rest ≡ true) → (any_of f rest ≡ true → (x : A) × In x rest × (f x ≡ true))
+        → (y : A) × In y (x ∷ rest) × (f y ≡ true)
+    go (inl h) _ = (x, inl refl, h)
+    go (inr h) next = let it = next h in (it.0, inr it.1, it.2)
+
+any-written : {A : Type 0} (f : A → Bool) (list : List A) (x : A) → In x list → f x ≡ true → any_of f list ≡ true
+any-written f [] x there _ = absurd there
+any-written f (y ∷ rest) x (inl same) h = or_left (f y) (any_of f rest) (ap f same ∙ h)
+any-written f (y ∷ rest) x (inr there) h = or_right (f y) (any_of f rest) (any-written f rest x there h)
+
+all-sound : {A : Type 0} (f : A → Bool) (list : List A) → all_of f list ≡ true → (x : A) → In x list → f x ≡ true
+all-sound f [] _ x there = absurd there
+all-sound f (y ∷ rest) h x (inl same) = sym (ap f same) ∙ (and_true (f y) (all_of f rest) h).0
+all-sound f (y ∷ rest) h x (inr there) = all-sound f rest (and_true (f y) (all_of f rest) h).1 x there
+
+all-written : {A : Type 0} (f : A → Bool) (list : List A) → ((x : A) → In x list → f x ≡ true) → all_of f list ≡ true
+all-written f [] _ = refl
+all-written f (y ∷ rest) h =
+    both_true (f y) (all_of f rest) (h y (inl refl)) (all-written f rest (λ x there. h x (inr there)))
+
+form_any : (trees : List Subtree) (entry : GeneralName) → any_same_form trees entry ≡ any_of (λ t. is_same_form t entry) trees
+form_any [] entry = refl
+form_any (t ∷ rest) entry = ap (λ b. is_same_form t entry || b) (form_any rest entry)
+
+touches_any : (trees : List Subtree) (entry : GeneralName) → any_touches trees entry ≡ any_of (λ t. touches t entry) trees
+touches_any [] entry = refl
+touches_any (t ∷ rest) entry = ap (λ b. touches t entry || b) (touches_any rest entry)
+
+holds_any : (trees : List Subtree) (entry : GeneralName) → any_holds trees entry ≡ any_of (λ t. holds_entry t entry) trees
+holds_any [] entry = refl
+holds_any (t ∷ rest) entry = ap (λ b. holds_entry t entry || b) (holds_any rest entry)
+
+other_any : (entries : List GeneralName) (form : ℕ) → any_other entries form ≡ any_of (λ e. is_other e form) entries
+other_any [] form = refl
+other_any (e ∷ rest) form = ap (λ b. is_other e form || b) (other_any rest form)
+
+unread_any : (trees : List Subtree) → any_unread trees ≡ any_of is_unread trees
+unread_any [] = refl
+unread_any (t ∷ rest) = ap (λ b. is_unread t || b) (unread_any rest)
+
+unread_form_any : (trees : List Subtree) (c : Certificate) → any_unread_form trees c ≡ any_of (λ t. is_unread_form t c) trees
+unread_form_any [] c = refl
+unread_form_any (t ∷ rest) c = ap (λ b. is_unread_form t c || b) (unread_form_any rest c)
+
+clashes_any : (it : Constraints) (list : List Certificate)
+    → any_clashes it list ≡ any_of (λ c. not (is_self_issued c) && clashes it c) list
+clashes_any it [] = refl
+clashes_any it (c ∷ rest) = ap (λ b. (not (is_self_issued c) && clashes it c) || b) (clashes_any it rest)
+
+admitted_all : (it : Constraints) (entries : List GeneralName) → all_admitted it entries ≡ all_of (is_admitted it) entries
+admitted_all it [] = refl
+admitted_all it (e ∷ rest) = ap (λ b. is_admitted it e && b) (admitted_all it rest)
+
+pass_all : (it : Constraints) (list : List Certificate) → all_pass it list ≡ all_of (λ c. is_self_issued c || passes it c) list
+pass_all it [] = refl
+pass_all it (c ∷ rest) = ap (λ b. (is_self_issued c || passes it c) && b) (pass_all it rest)
+
+-- ---- One name
+
+pub admits-sound : (it : Constraints) (entry : GeneralName) → is_admitted it entry ≡ true → Admits it entry
+unfolding is_admitted
+admits-sound it entry h =
+    let both = and_true (not (any_touches it.excluded entry)) (not (any_same_form it.permitted entry) || any_holds it.permitted entry) h in
+    ((λ tree there touch.
+        let sure = touches_any it.excluded entry ∙ any-written (λ t. touches t entry) it.excluded tree there ((touches-exact tree entry).1 touch) in
+        cc only (sym (not_true _ both.0) ∙ sure)),
+      (λ tree there same. go tree there same (or_true (not (any_same_form it.permitted entry)) (any_holds it.permitted entry) both.1)))
+  where
+    go : (tree : Subtree) → In tree it.permitted → SameForm tree entry
+        → (not (any_same_form it.permitted entry) ≡ true) ⊎ (any_holds it.permitted entry ≡ true)
+        → (one : Subtree) × In one it.permitted × Holds one entry
+    go tree there same (inl none) =
+        let sure = form_any it.permitted entry ∙ any-written (λ t. is_same_form t entry) it.permitted tree there ((form-exact tree entry).1 same) in
+        absurd (cc only (sym (not_true _ none) ∙ sure))
+    go _ _ _ (inr h) =
+        let one = any-sound (λ t. holds_entry t entry) it.permitted (sym (holds_any it.permitted entry) ∙ h) in
+        (one.0, one.1, (holds-exact one.0 entry).0 one.2)
+
+pub admits-written : (it : Constraints) (entry : GeneralName) → Admits it entry → is_admitted it entry ≡ true
+unfolding is_admitted
+admits-written it entry (none, some) =
+    both_true (not (any_touches it.excluded entry)) _
+      (not_yes _ (not_so _ (λ h.
+        let one = any-sound (λ t. touches t entry) it.excluded (sym (touches_any it.excluded entry) ∙ h) in
+        none one.0 one.1 ((touches-exact one.0 entry).0 one.2))))
+      (go (any_same_form it.permitted entry) refl)
+  where
+    go : (t : Bool) → any_same_form it.permitted entry ≡ t
+        → (not (any_same_form it.permitted entry) || any_holds it.permitted entry) ≡ true
+    go false is = or_left _ _ (not_yes _ is)
+    go true is =
+        let form = any-sound (λ t. is_same_form t entry) it.permitted (sym (form_any it.permitted entry) ∙ is) in
+        let one = some form.0 form.1 ((form-exact form.0 entry).0 form.2) in
+        or_right _ _ (holds_any it.permitted entry
+          ∙ any-written (λ t. holds_entry t entry) it.permitted one.0 one.1 ((holds-exact one.0 entry).1 one.2))
+
+-- ---- One certificate
+
+abbrev Passes : Constraints → Certificate → Type 0
+Passes it c = (entries : List GeneralName) (entry : GeneralName) → c.extensions.names ≡ Some entries → In entry entries → Admits it entry
+
+passes-sound : (it : Constraints) (c : Certificate) → passes it c ≡ true → Passes it c
+unfolding passes
+passes-sound it c h entries entry has there =
+    let sure : all_admitted it entries ≡ true = sym (ap (passes_all it) has) ∙ h in
+    admits-sound it entry (all-sound (is_admitted it) entries (sym (admitted_all it entries) ∙ sure) entry there)
+
+passes-written : (it : Constraints) (c : Certificate) → Passes it c → passes it c ≡ true
+unfolding passes
+passes-written it c all_ = go c.extensions.names refl
+  where
+    go : (o : Option (List GeneralName)) → c.extensions.names ≡ o → passes_all it o ≡ true
+    go None _ = refl
+    go (Some entries) is =
+        admitted_all it entries
+          ∙ all-written (is_admitted it) entries (λ entry there. admits-written it entry (all_ entries entry is there))
+
+other_entry : (entry : GeneralName) (form : ℕ) → is_other entry form ≡ true → (value : Slice) × (entry ≡ Other form value)
+other_entry (Dns _) form h = absurd (cc only h)
+other_entry (Ip _) form h = absurd (cc only h)
+other_entry (Other tag value) form h = (value, ap (λ tag. Other tag value) (equal_number tag form h))
+
+form-sound : (c : Certificate) (form : ℕ) → has_form c form ≡ true → HasForm c form
+unfolding has_form
+form-sound c form h = go c.extensions.names refl h
+  where
+    subject : List ℕ
+    subject = c.body.subject.now
+    go : (o : Option (List GeneralName)) → c.extensions.names ≡ o → has_form_by o subject form ≡ true → HasForm c form
+    go None is h =
+        let both = and_true (eqb form 0xA4 || eqb form 0x81) (not (is_empty_name subject)) h in
+        one (or_true (eqb form 0xA4) (eqb form 0x81) both.0) (not_true _ both.1)
+      where
+        one : (eqb form 0xA4 ≡ true) ⊎ (eqb form 0x81 ≡ true) → is_empty_name subject ≡ false → HasForm c form
+        one (inl h) some = inr (inl (equal_number form 0xA4 h, some))
+        one (inr h) some = inr (inr (equal_number form 0x81 h, is, some))
+    go (Some entries) is h =
+        one (or_true (any_other entries form) (eqb form 0xA4 && not (is_empty_name subject)) h)
+      where
+        one : (any_other entries form ≡ true) ⊎ ((eqb form 0xA4 && not (is_empty_name subject)) ≡ true) → HasForm c form
+        one (inl h) =
+            let entry = any-sound (λ e. is_other e form) entries (sym (other_any entries form) ∙ h) in
+            let other = other_entry entry.0 form entry.2 in
+            inl (entries, other.0, is, subst (λ e. In e entries) other.1 entry.1)
+        one (inr h) =
+            let both = and_true (eqb form 0xA4) (not (is_empty_name subject)) h in
+            inr (inl (equal_number form 0xA4 both.0, not_true _ both.1))
+
+form-written : (c : Certificate) (form : ℕ) → HasForm c form → has_form c form ≡ true
+unfolding has_form
+form-written c form (inl (entries, value, is, there)) =
+    ap (λ o. has_form_by o c.body.subject.now form) is
+      ∙ or_left (any_other entries form) _
+          (other_any entries form ∙ any-written (λ e. is_other e form) entries (Other form value) there (equal_yes form form refl))
+form-written c form (inr (inl (same, some))) = go c.extensions.names
+  where
+    go : (o : Option (List GeneralName)) → has_form_by o c.body.subject.now form ≡ true
+    go None = both_true _ _ (or_left _ _ (equal_yes form 0xA4 same)) (not_yes _ some)
+    go (Some entries) = or_right (any_other entries form) _ (both_true _ _ (equal_yes form 0xA4 same) (not_yes _ some))
+form-written c form (inr (inr (same, none, some))) =
+    ap (λ o. has_form_by o c.body.subject.now form) none
+      ∙ both_true _ _ (or_right (eqb form 0xA4) (eqb form 0x81) (equal_yes form 0x81 same)) (not_yes _ some)
+
+abbrev IsThere : Constraints → (form : ℕ) (value : Slice) → Type 0
+IsThere it form value = In (Unread form value) it.permitted ⊎ In (Unread form value) it.excluded
+
+unread-sound : (trees : List Subtree) → any_unread trees ≡ true → (form : ℕ) × (value : Slice) × In (Unread form value) trees
+unread-sound trees h =
+    let it = any-sound is_unread trees (sym (unread_any trees) ∙ h) in go it.0 it.1 it.2
+  where
+    go : (t : Subtree) → In t trees → is_unread t ≡ true → (form : ℕ) × (value : Slice) × In (Unread form value) trees
+    go (Domain _) _ h = absurd (cc only h)
+    go (Network _ _) _ h = absurd (cc only h)
+    go (Unread form value) there _ = (form, value, there)
+
+unread-written : (trees : List Subtree) (form : ℕ) (value : Slice) → In (Unread form value) trees → any_unread trees ≡ true
+unread-written trees form value there = unread_any trees ∙ any-written is_unread trees (Unread form value) there refl
+
+unread_form-sound : (trees : List Subtree) (c : Certificate) → any_unread_form trees c ≡ true
+    → (form : ℕ) × (value : Slice) × In (Unread form value) trees × HasForm c form
+unread_form-sound trees c h =
+    let it = any-sound (λ t. is_unread_form t c) trees (sym (unread_form_any trees c) ∙ h) in go it.0 it.1 it.2
+  where
+    go : (t : Subtree) → In t trees → is_unread_form t c ≡ true
+        → (form : ℕ) × (value : Slice) × In (Unread form value) trees × HasForm c form
+    go (Domain _) _ h = absurd (cc only h)
+    go (Network _ _) _ h = absurd (cc only h)
+    go (Unread form value) there h = (form, value, there, form-sound c form h)
+
+unread_form-written : (trees : List Subtree) (c : Certificate) (form : ℕ) (value : Slice) → In (Unread form value) trees
+    → HasForm c form → any_unread_form trees c ≡ true
+unread_form-written trees c form value there has =
+    unread_form_any trees c
+      ∙ any-written (λ t. is_unread_form t c) trees (Unread form value) there (form-written c form has)
+
+abbrev Clashes : Constraints → Certificate → Type 0
+Clashes it c = (form : ℕ) × (value : Slice) × IsThere it form value × HasForm c form
+
+clashes-sound : (it : Constraints) (c : Certificate) → clashes it c ≡ true → Clashes it c
+unfolding clashes
+clashes-sound it c h = go (or_true (any_unread_form it.permitted c) (any_unread_form it.excluded c) h)
+  where
+    go : (any_unread_form it.permitted c ≡ true) ⊎ (any_unread_form it.excluded c ≡ true) → Clashes it c
+    go (inl h) = let one = unread_form-sound it.permitted c h in (one.0, one.1, inl one.2, one.3)
+    go (inr h) = let one = unread_form-sound it.excluded c h in (one.0, one.1, inr one.2, one.3)
+
+clashes-written : (it : Constraints) (c : Certificate) → Clashes it c → clashes it c ≡ true
+unfolding clashes
+clashes-written it c (form, value, inl there, has) = or_left _ _ (unread_form-written it.permitted c form value there has)
+clashes-written it c (form, value, inr there, has) = or_right _ _ (unread_form-written it.excluded c form value there has)
+
+-- ---- All of them
+
+pub self-sound : (c : Certificate) → is_self_issued c ≡ true → IsSelfIssued c
+self-sound c h = same_bytes_is c.body.issuer.now c.body.subject.now h
+
+pub self-written : (c : Certificate) → IsSelfIssued c → is_self_issued c ≡ true
+self-written c h = same_bytes_yes c.body.issuer.now c.body.subject.now h
+
+not_self : (c : Certificate) → (IsSelfIssued c → ⊥) → not (is_self_issued c) ≡ true
+not_self c refuse = not_yes _ (not_so _ (λ h. refuse (self-sound c h)))
+
+supported-sound : (it : Constraints) (critical : Bool) (leaf : Certificate) (between : List Certificate)
+    → is_unsupported it critical leaf between ≡ false → (form : ℕ) (value : Slice) → IsThere it form value
+    → (critical ≡ false) × ((c : Certificate) → IsChecked leaf between c → HasForm c form → ⊥)
+unfolding is_unsupported
+supported-sound it critical leaf between refuse form value there =
+    (not_so critical (λ sure. never (or_left _ _ (both_true _ _ sure (seen there)))), each)
+  where
+    never : is_unsupported it critical leaf between ≡ true → ⊥
+    never sure = cc only (sym refuse ∙ sure)
+    seen : IsThere it form value → (any_unread it.permitted || any_unread it.excluded) ≡ true
+    seen (inl there) = or_left _ _ (unread-written it.permitted form value there)
+    seen (inr there) = or_right _ _ (unread-written it.excluded form value there)
+    each : (c : Certificate) → IsChecked leaf between c → HasForm c form → ⊥
+    each c (inl same) has =
+        never (or_right _ _ (or_left _ _
+          (ap (clashes it) same ∙ clashes-written it c (form, value, there, has))))
+    each c (inr (one, other)) has =
+        never (or_right _ _ (or_right _ _
+          (clashes_any it between
+            ∙ any-written (λ c. not (is_self_issued c) && clashes it c) between c one
+                (both_true _ _ (not_self c other) (clashes-written it c (form, value, there, has))))))
+
+supported-written : (it : Constraints) (critical : Bool) (leaf : Certificate) (between : List Certificate)
+    → ((form : ℕ) (value : Slice) → IsThere it form value
+      → (critical ≡ false) × ((c : Certificate) → IsChecked leaf between c → HasForm c form → ⊥))
+    → is_unsupported it critical leaf between ≡ false
+unfolding is_unsupported
+supported-written it critical leaf between all_ = not_so _ (λ h. go (or_true _ _ h))
+  where
+    crit : critical ≡ true → (any_unread it.permitted ≡ true) ⊎ (any_unread it.excluded ≡ true) → ⊥
+    crit sure (inl h) =
+        let one = unread-sound it.permitted h in cc only (sym (all_ one.0 one.1 (inl one.2)).0 ∙ sure)
+    crit sure (inr h) =
+        let one = unread-sound it.excluded h in cc only (sym (all_ one.0 one.1 (inr one.2)).0 ∙ sure)
+    below : (clashes it leaf ≡ true) ⊎ (any_clashes it between ≡ true) → ⊥
+    below (inl h) =
+        let one = clashes-sound it leaf h in (all_ one.0 one.1 one.2).1 leaf (inl refl) one.3
+    below (inr h) =
+        let c = any-sound (λ c. not (is_self_issued c) && clashes it c) between (sym (clashes_any it between) ∙ h) in
+        let both = and_true (not (is_self_issued c.0)) (clashes it c.0) c.2 in
+        let one = clashes-sound it c.0 both.1 in
+        (all_ one.0 one.1 one.2).1 c.0
+          (inr (c.1, λ self. cc only (sym (not_true _ both.0) ∙ self-written c.0 self))) one.3
+    go : ((critical && (any_unread it.permitted || any_unread it.excluded)) ≡ true)
+          ⊎ ((clashes it leaf || any_clashes it between) ≡ true) → ⊥
+    go (inl h) = let both = and_true _ _ h in crit both.0 (or_true _ _ both.1)
+    go (inr h) = below (or_true _ _ h)
+
+pub names-sound : (it : Constraints) (critical : Bool) (leaf : Certificate) (between : List Certificate)
+    → check_names it critical leaf between ≡ Ok tt → Respects it critical leaf between
+unfolding check_names
+names-sound it critical leaf between h =
+    let a = cond_past (is_unsupported it critical leaf between) UnsupportedConstraints _ tt h in
+    let b = cond_ok (passes it leaf && all_pass it between) (Ok tt) ForbiddenName tt a.1 in
+    let both = and_true (passes it leaf) (all_pass it between) b.0 in
+    (supported-sound it critical leaf between a.0,
+      (λ c entries entry checked. passes-sound it c (each both.0 both.1 c checked) entries entry))
+  where
+    each : passes it leaf ≡ true → all_pass it between ≡ true → (c : Certificate) → IsChecked leaf between c → passes it c ≡ true
+    each h _ c (inl same) = sym (ap (passes it) same) ∙ h
+    each _ h c (inr (there, other)) =
+        go (or_true (is_self_issued c) (passes it c)
+          (all-sound (λ c. is_self_issued c || passes it c) between (sym (pass_all it between) ∙ h) c there))
+      where
+        go : (is_self_issued c ≡ true) ⊎ (passes it c ≡ true) → passes it c ≡ true
+        go (inl self) = absurd (other (self-sound c self))
+        go (inr h) = h
+
+pub names-written : (it : Constraints) (critical : Bool) (leaf : Certificate) (between : List Certificate)
+    → Respects it critical leaf between → check_names it critical leaf between ≡ Ok tt
+unfolding check_names
+names-written it critical leaf between (supported, all_) =
+    cond_no (is_unsupported it critical leaf between) (Err UnsupportedConstraints) _
+        (supported-written it critical leaf between supported)
+      ∙ cond_yes (passes it leaf && all_pass it between) (Ok tt) (Err ForbiddenName)
+          (both_true (passes it leaf) (all_pass it between)
+            (passes-written it leaf (λ entries entry. all_ leaf entries entry (inl refl)))
+            (pass_all it between ∙ all-written (λ c. is_self_issued c || passes it c) between each))
+  where
+    each : (c : Certificate) → In c between → (is_self_issued c || passes it c) ≡ true
+    each c there = go (is_self_issued c) refl
+      where
+        go : (t : Bool) → is_self_issued c ≡ t → (is_self_issued c || passes it c) ≡ true
+        go true self = or_left _ _ self
+        go false refuse =
+            or_right _ _ (passes-written it c (λ entries entry.
+              all_ c entries entry (inr (there, λ self. cc only (sym refuse ∙ self-written c self)))))
+
+-- What `check_names` accepts is what respects the constraints, and nothing else.
+pub names-exact : (it : Constraints) (critical : Bool) (leaf : Certificate) (between : List Certificate)
+    → (check_names it critical leaf between ≡ Ok tt) ↔ Respects it critical leaf between
+names-exact it critical leaf between = (names-sound it critical leaf between, names-written it critical leaf between)

@@ -1,0 +1,104 @@
+-- What name constraints mean for the server that a client asks for: the name itself, and not only the entry that stands for it, is
+-- in no excluded subtree, and in a permitted one if there are any. An entry with a star is for many names, and each is as good.
+
+from Rattle.x509.specs.Chain use validate_chain
+from Rattle.x509.specs.Constraints use constraints
+from Rattle.x509.specs.Names use is_host_name
+from Rattle.x509.specs.Reading use Slice
+from Rattle.x509.specs.WrittenAllowed use Admits, Holds, InDomain, StandsFor
+from Rattle.x509.specs.WrittenChain use Climbs, IsTrusted, IsUsable
+from Rattle.x509.specs.WrittenNames use Covers, CoversBy, HostName, In, lowered
+from Rattle.x509.specs.Lemmas.ChainExact use chain-exact
+from Rattle.x509.specs.Lemmas.Dots use lowered_append, within_text
+from Rattle.x509.specs.Lemmas.Host use host_name-exact
+from Rattle.x509.specs.Lemmas.Steps use and_true
+from Rattle.x509.specs.Lemmas.Wildcards use no_star
+from Rattle.x509.types use Anchor, Certificate, Constraints, Dns, Domain, Host, Limits, Network, Policy, Subtree, Unread
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    drop_left, elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append,
+    length-take_of_le, lengths, replicate, set, take-append-drop, take-length, take_left
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The name is in none of the excluded subtrees, and if there are permitted ones for dNSName it is in one of them.
+abbrev pub IsAllowed : Constraints → (name : List ℕ) → Type 0
+IsAllowed it name =
+  ((base : Slice) → In (Domain base) it.excluded → InDomain base.now name → ⊥)
+    × ((base : Slice) → In (Domain base) it.permitted
+      → (one : Slice) × In (Domain one) it.permitted × InDomain one.now name)
+
+in_text : (base xs ys : List ℕ) → lowered xs ≡ lowered ys → InDomain base xs → InDomain base ys
+in_text base xs ys same (inl empty) = inl empty
+in_text base xs ys same (inr within) = inr (within_text base xs ys same within)
+
+no_dot_first : (name rest : List ℕ) → HostName name → name ≡ 46 ∷ rest → ⊥
+unfolding is_host_name
+no_dot_first name rest host is =
+    let good = sym (ap is_host_name is) ∙ (host_name-exact name).1 host in
+    cc only (sym (and_true (leb (length (46 ∷ rest)) 253) _ good).1)
+
+-- An entry that covers a name stands for it, up to the case of letters.
+stands : (entry name : List ℕ) → HostName name → Covers entry name
+    → (twin : List ℕ) × StandsFor entry twin × (lowered twin ≡ lowered name)
+stands entry name host (inl same) =
+    (entry, inl ((λ tail is. no_star name (46 ∷ lowered tail) host (sym same ∙ ap lowered is)), refl), same)
+stands entry name host (inr (tail, label, parent, is, name_is, none, _, same)) =
+    (label ++ (46 ∷ tail), inr (tail, label, is, some, none, refl),
+      lowered_append label (46 ∷ tail) ∙ ap (λ l. lowered label ++ (46 ∷ l)) same
+        ∙ sym (lowered_append label (46 ∷ parent)) ∙ sym (ap lowered name_is))
+  where
+    some : label ≡ [] → ⊥
+    some empty = no_dot_first name parent host (name_is ∙ ap (λ l. l ++ (46 ∷ parent)) empty)
+
+-- If the constraints admit an entry, they allow each name that it covers.
+pub covered-allowed : (it : Constraints) (entry : Slice) (name : List ℕ) → Admits it (Dns entry) → HostName name
+    → Covers entry.now name → IsAllowed it name
+covered-allowed it entry name (never, some) host covers =
+    ((λ base there inside.
+        never (Domain base) there (twin.0, twin.1, in_text base.now name twin.0 (sym twin.2) inside)),
+      (λ base there.
+        let one = some (Domain base) there tt in
+        go one.0 one.1 one.2))
+  where
+    twin : (twin : List ℕ) × StandsFor entry.now twin × (lowered twin ≡ lowered name)
+    twin = stands entry.now name host covers
+    go : (one : Subtree) → In one it.permitted → Holds one (Dns entry)
+        → (one : Slice) × In (Domain one) it.permitted × InDomain one.now name
+    go (Domain base) there holds = (base, there, in_text base.now twin.0 name twin.2 (holds.1 twin.0 twin.1))
+    go (Network _ _) _ holds = absurd holds
+    go (Unread _ _) _ holds = absurd holds
+
+-- For every chain that `validate_chain` accepts for a host name there is a path from the leaf to a trust anchor that signed the
+-- last of it and may be used now. Each certificate of that path that has nameConstraints allows the name, and so does that anchor.
+pub accepted-allowed :
+    (leaf : Certificate) (chain : List Certificate) (anchors : List Anchor) (now : ℕ) (name : Slice) (policy : Policy)
+    → policy.work < 4294967296 → validate_chain leaf chain anchors now (Host name) policy ≡ Ok tt
+    → (path : List Certificate) × (others : List Certificate) × (anchor : Anchor) × (chain ≡ path ++ others)
+      × In anchor anchors × IsUsable anchor now × Climbs path leaf anchor now
+      × ((between : List Certificate) (ca : Certificate) (above : List Certificate) (it : Constraints)
+        → path ≡ between ++ (ca ∷ above) → ca.extensions.name_constraints ≡ Some it → IsAllowed it name.now)
+      × ((limits : Limits) (value : Slice) (it : Constraints) → anchor.limits ≡ Some limits → limits.constraints ≡ Some value
+        → constraints value.now ≡ Some it → IsAllowed it name.now)
+accepted-allowed leaf chain anchors now name policy small h =
+    let (_, _, good, (path, others, anchor, is, trusted, usable, climbs, asks, anchor_asks, _)) = (chain-exact leaf chain anchors now (Host name) policy small).0 h in
+    let (_, _, _, _, _, _, _, (host, (list, entry, has, there, covers)), _) = good in
+    (path, others, anchor, is, trusted, usable, climbs, λ between ca above it split constrained.
+      covered-allowed it entry name.now ((asks between ca above split it constrained).1 leaf list (Dns entry) (inl refl) has there)
+        host (any_covers covers),
+      λ limits value it same constrained is.
+        let (one, is_one, _, respects) = anchor_asks limits value same constrained in
+        let same : one ≡ it = cc only (sym is_one ∙ is) in
+        subst (λ it. IsAllowed it name.now) same
+          (covered-allowed one entry name.now (respects.1 leaf list (Dns entry) (inl refl) has there) host (any_covers covers)))
+  where
+    any_covers : {entry : List ℕ} → CoversBy policy entry name.now → Covers entry name.now
+    any_covers (inl same) = inl same
+    any_covers (inr (wild, _)) = inr wild

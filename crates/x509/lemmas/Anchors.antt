@@ -1,19 +1,22 @@
 -- Trust anchors: `check_limits` accepts just what `IsUsable` allows, and which anchor signed a certificate.
 
-from Rattle.x509.specs.Anchors use any_anchor, check_limits, is_from, is_ok
+from Rattle.x509.specs.Anchors use any_anchor, check_anchor_names, check_limits, check_read, check_value, is_from, is_ok
+from Rattle.x509.specs.Allowed use check_names
+from Rattle.x509.specs.Constraints use constraints
 from Rattle.x509.specs.Purposes use epoch, within
-from Rattle.x509.specs.Reading use same_bytes
+from Rattle.x509.specs.Reading use Slice, same_bytes
 from Rattle.x509.specs.Signatures use is_signed_by
-from Rattle.x509.specs.WrittenChain use HasLimit, IsUsable
+from Rattle.x509.specs.Work use count_trees, is_within
+from Rattle.x509.specs.WrittenAllowed use Respects
+from Rattle.x509.specs.WrittenChain use AnchorAsks, HasLimit, IsUsable
 from Rattle.x509.specs.WrittenNames use In
-from Rattle.x509.specs.Lemmas.Conditions use cond_past
-from Rattle.x509.specs.Lemmas.Extension use cond_no
+from Rattle.x509.specs.Lemmas.Allowed use names-sound, names-written
 from Rattle.x509.specs.Lemmas.Steps use
     and_true, at_most_is, at_most_yes, both_true, cond_ok, cond_yes, or_left, or_right, or_true, same_bytes_is,
     same_bytes_yes
 from Rattle.x509.types use
-    Anchor, AnchorExpired, AnchorNotYetValid, AnchorPathTooLong, AnchorPurpose, Certificate, ChainError, ConstrainedAnchor,
-    Limits
+    Anchor, AnchorExpired, AnchorNotYetValid, AnchorPathTooLong, AnchorPurpose, Certificate, ChainError, Constraints, Limits,
+    Load, TooMuchWork
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -42,14 +45,13 @@ limits-sound anchor now below h = go anchor.limits refl h
     go (Some l) is h =
         let a = cond_ok (leb l.not_before (now + epoch)) _ AnchorNotYetValid tt h in
         let b = cond_ok (leb (now + epoch) l.not_after) _ AnchorExpired tt a.1 in
-        let c = cond_past l.constrained ConstrainedAnchor _ tt b.1 in
-        let d = cond_ok l.for_servers _ AnchorPurpose tt c.1 in
+        let d = cond_ok l.for_servers _ AnchorPurpose tt b.1 in
         let e = cond_ok (within l.path_len below) (Ok tt) AnchorPathTooLong tt d.1 in
         let the : (limits : Limits) → anchor.limits ≡ Some limits → l ≡ limits = λ limits same. cc only (sym is ∙ same) in
         (λ limits same.
             subst (λ (limits : Limits). (limits.not_before ≤ now + epoch) × (now + epoch ≤ limits.not_after)
-                × (limits.for_servers ≡ true) × (limits.constrained ≡ false)) (the limits same)
-              (at_most_is _ _ a.0, at_most_is _ _ b.0, d.0, c.0),
+                × (limits.for_servers ≡ true)) (the limits same)
+              (at_most_is _ _ a.0, at_most_is _ _ b.0, d.0),
           λ n (limits, same, long).
             room l.path_len n e.0 (ap (λ (limits : Limits). limits.path_len) (the limits same) ∙ long))
       where
@@ -64,10 +66,9 @@ limits-written anchor now below usable room = go anchor.limits refl
     go : (o : Option Limits) → anchor.limits ≡ o → check_limits o now below ≡ Ok tt
     go None _ = refl
     go (Some l) is =
-        let (from, until, servers, free) = usable l is in
+        let (from, until, servers) = usable l is in
         cond_yes (leb l.not_before (now + epoch)) _ (Err AnchorNotYetValid) (at_most_yes _ _ from)
           ∙ cond_yes (leb (now + epoch) l.not_after) _ (Err AnchorExpired) (at_most_yes _ _ until)
-          ∙ cond_no l.constrained (Err ConstrainedAnchor) _ free
           ∙ cond_yes l.for_servers _ (Err AnchorPurpose) servers
           ∙ cond_yes (within l.path_len below) (Ok tt) (Err AnchorPathTooLong) (fits l.path_len refl)
       where
@@ -75,40 +76,89 @@ limits-written anchor now below usable room = go anchor.limits refl
         fits None _ = refl
         fits (Some n) long = at_most_yes below n (room n (l, is, long))
 
+-- ---- The names below it
+
+-- `is_within` says whether so many subtrees may be compared.
+abbrev pub Asks : Load → Anchor → (leaf : Certificate) → List Certificate → Type 0
+Asks load = AnchorAsks (λ more. is_within load more ≡ true)
+
+anchor_names-sound : (anchor : Anchor) (leaf : Certificate) (path : List Certificate) (load : Load)
+    → check_anchor_names anchor.limits leaf path load ≡ Ok tt → Asks load anchor leaf path
+anchor_names-sound anchor leaf path load h limits value same has =
+    read (constraints value.now) refl
+      (sym (ap (λ o. check_value o limits.critical leaf path load) has)
+        ∙ sym (ap (λ o. check_anchor_names o leaf path load) same) ∙ h)
+  where
+    read : (o : Option Constraints) → constraints value.now ≡ o → check_read o limits.critical leaf path load ≡ Ok tt
+        → (it : Constraints) × (constraints value.now ≡ Some it) × (is_within load (count_trees it) ≡ true)
+          × Respects it limits.critical leaf path
+    read None _ h = absurd (cc only h)
+    read (Some it) is h =
+        let a = cond_ok (is_within load (count_trees it)) (check_names it limits.critical leaf path) TooMuchWork tt h in
+        (it, is, a.0, names-sound it limits.critical leaf path a.1)
+
+anchor_names-written : (anchor : Anchor) (leaf : Certificate) (path : List Certificate) (load : Load)
+    → Asks load anchor leaf path → check_anchor_names anchor.limits leaf path load ≡ Ok tt
+anchor_names-written anchor leaf path load asks = go anchor.limits refl
+  where
+    go : (o : Option Limits) → anchor.limits ≡ o → check_anchor_names o leaf path load ≡ Ok tt
+    go None _ = refl
+    go (Some limits) same = value limits.constraints refl
+      where
+        value : (o : Option Slice) → limits.constraints ≡ o → check_value o limits.critical leaf path load ≡ Ok tt
+        value None _ = refl
+        value (Some bytes) has =
+            let (it, is, room, all_) = asks limits bytes same has in
+            ap (λ o. check_read o limits.critical leaf path load) is
+              ∙ cond_yes (is_within load (count_trees it)) _ (Err TooMuchWork) room
+              ∙ names-written it limits.critical leaf path all_
+
 -- ---- Which one
 
--- One of these anchors signed the certificate, and may be used with so many certificates below it.
-abbrev pub IsAnchored : Certificate → List Anchor → (now below : ℕ) → Type 0
-IsAnchored top anchors now below =
+-- One of these anchors signed the certificate, and may be used with these certificates below it.
+abbrev pub IsAnchored : Certificate → List Anchor → (now below : ℕ) (leaf : Certificate) → List Certificate → Load → Type 0
+IsAnchored top anchors now below leaf path load =
   (anchor : Anchor) × In anchor anchors × IsUsable anchor now × HasRoom anchor below
     × (anchor.name.now ≡ top.body.issuer.now) × (is_signed_by top anchor.key ≡ true)
+    × Asks load anchor leaf path
 
 ok_is : (r : Result ⊤ ChainError) → is_ok r ≡ true → r ≡ Ok tt
 ok_is (Ok _) _ = refl
 ok_is (Err _) h = absurd (cc only h)
 
-pub anchor-sound : (anchors : List Anchor) (top : Certificate) (now below : ℕ) → any_anchor anchors top now below ≡ true
-    → IsAnchored top anchors now below
+pub anchor-sound :
+    (anchors : List Anchor) (top : Certificate) (now below : ℕ) (leaf : Certificate) (path : List Certificate) (load : Load)
+    → any_anchor anchors top now below leaf path load ≡ true → IsAnchored top anchors now below leaf path load
 unfolding is_from
-anchor-sound [] top now below h = absurd (cc only h)
-anchor-sound (x ∷ rest) top now below h = go (or_true _ _ h) (anchor-sound rest top now below)
+anchor-sound [] top now below leaf path load h = absurd (cc only h)
+anchor-sound (x ∷ rest) top now below leaf path load h = go (or_true _ _ h) (anchor-sound rest top now below leaf path load)
   where
-    go : ((is_ok (check_limits x.limits now below) && is_from x top) ≡ true) ⊎ (any_anchor rest top now below ≡ true)
-        → (any_anchor rest top now below ≡ true → IsAnchored top rest now below) → IsAnchored top (x ∷ rest) now below
+    Names : Bool
+    Names = is_ok (check_anchor_names x.limits leaf path load)
+    go : ((is_ok (check_limits x.limits now below) && (is_from x top && Names)) ≡ true)
+          ⊎ (any_anchor rest top now below leaf path load ≡ true)
+        → (any_anchor rest top now below leaf path load ≡ true → IsAnchored top rest now below leaf path load)
+        → IsAnchored top (x ∷ rest) now below leaf path load
     go (inl h) _ =
-        let a = and_true (is_ok (check_limits x.limits now below)) (is_from x top) h in
-        let b = and_true (same_bytes x.name.now top.body.issuer.now) (is_signed_by top x.key) a.1 in
+        let a = and_true (is_ok (check_limits x.limits now below)) (is_from x top && Names) h in
+        let n = and_true (is_from x top) Names a.1 in
+        let b = and_true (same_bytes x.name.now top.body.issuer.now) (is_signed_by top x.key) n.0 in
         let c = limits-sound x now below (ok_is _ a.0) in
-        (x, inl refl, c.0, c.1, same_bytes_is x.name.now top.body.issuer.now b.0, b.1)
-    go (inr h) next = let it = next h in (it.0, inr it.1, it.2, it.3, it.4, it.5)
+        (x, inl refl, c.0, c.1, same_bytes_is x.name.now top.body.issuer.now b.0, b.1,
+          anchor_names-sound x leaf path load (ok_is _ n.1))
+    go (inr h) next = let it = next h in (it.0, inr it.1, it.2, it.3, it.4, it.5, it.6)
 
-pub anchor-written : (anchors : List Anchor) (top : Certificate) (now below : ℕ) → IsAnchored top anchors now below
-    → any_anchor anchors top now below ≡ true
+pub anchor-written :
+    (anchors : List Anchor) (top : Certificate) (now below : ℕ) (leaf : Certificate) (path : List Certificate) (load : Load)
+    → IsAnchored top anchors now below leaf path load → any_anchor anchors top now below leaf path load ≡ true
 unfolding is_from
-anchor-written [] top now below (anchor, there, _, _, _, _) = absurd there
-anchor-written (x ∷ rest) top now below (anchor, inl is, usable, room, name, signed) =
-    or_left _ _ (ap (λ (x : Anchor). is_ok (check_limits x.limits now below) && is_from x top) is
-      ∙ both_true _ _ (ap is_ok (limits-written anchor now below usable room))
-          (both_true _ _ (same_bytes_yes anchor.name.now top.body.issuer.now name) signed))
-anchor-written (x ∷ rest) top now below (anchor, inr there, usable, room, name, signed) =
-    or_right _ _ (anchor-written rest top now below (anchor, there, usable, room, name, signed))
+anchor-written [] top now below leaf path load (anchor, there, _, _, _, _, _) = absurd there
+anchor-written (x ∷ rest) top now below leaf path load (anchor, inl is, usable, room, name, signed, asks) =
+    or_left _ _
+      (ap (λ (x : Anchor). is_ok (check_limits x.limits now below)
+          && (is_from x top && is_ok (check_anchor_names x.limits leaf path load))) is
+        ∙ both_true _ _ (ap is_ok (limits-written anchor now below usable room))
+            (both_true _ _ (both_true _ _ (same_bytes_yes anchor.name.now top.body.issuer.now name) signed)
+              (ap is_ok (anchor_names-written anchor leaf path load asks))))
+anchor-written (x ∷ rest) top now below leaf path load (anchor, inr there, usable, room, name, signed, asks) =
+    or_right _ _ (anchor-written rest top now below leaf path load (anchor, there, usable, room, name, signed, asks))

@@ -9,13 +9,12 @@ field names; a certificate or a CRL is written as the hex of its DER, and `expec
 The private keys of the download (`peer_certificate_key`) are not copied.
 
 The cases of its `bettertls` part with nameConstraints in the leaf or an intermediate are left out, to keep the
-files small: the crate refuses every such certificate. Only their numbers are kept, by expected result.
+files small: they are 9,390 cases with 28,275 certificates. Only their numbers are kept, by expected result, and
+`run.py --limbo <limbo.json>` runs them from the download.
 """
 
 from __future__ import annotations
 
-import base64
-import hashlib
 import json
 import sys
 from pathlib import Path
@@ -24,10 +23,9 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT / "vectors"))
 
+from limbo_suite import COMMIT, EXPECT, SHA256, der, pack, read_suite  # noqa: E402
 from verifiers.x509_suite import anchor_report, field_report, suite_verdict  # noqa: E402
 
-COMMIT = "815c1fbd1e84768bfb7d4b830f358a3e234a0901"
-SHA256 = "5251fb2c621b3d3e46fb2ed618ee4a93097751479eb2d234306d487d99fac540"
 RETRIEVED = "2026-12-22"
 FIELDS_READ = "2026-12-23"
 # The suite's "now", for the cases without a validation_time.
@@ -37,14 +35,6 @@ FILES = {
     "limbo-other.json": ("webpki", "pathlen", "pathological", "cve", "online"),
     "limbo-bettertls.json": ("bettertls",),
 }
-KEPT = ("validation_kind", "validation_time", "expected_peer_name", "expected_peer_names", "max_chain_depth",
-        "key_usage", "extended_key_usage", "signature_algorithms", "features", "conflicts_with", "expected_result")
-EXPECT = {"SUCCESS": "accept", "FAILURE": "refuse"}
-
-
-def der(pem: str) -> bytes:
-    lines = [line for line in pem.strip().splitlines() if not line.startswith("-----")]
-    return base64.b64decode("".join(lines), validate=True)
 
 
 def constrained(case: dict) -> bool:
@@ -61,32 +51,18 @@ def constrained(case: dict) -> bool:
 
 
 def convert(name: str, cases: list[dict]) -> dict:
-    names: dict[bytes, str] = {}
-    pool: dict[str, bytes] = {}
-
-    def keep(pem: str) -> str:
-        data = der(pem)
-        if data not in names:
-            names[data] = f"c{len(names) + 1}"
-            pool[names[data]] = data
-        return names[data]
-
     # expected result -> part of bettertls -> the numbers of its cases
-    out, left = [], {"accept": {}, "refuse": {}}
+    kept, left = [], {"accept": {}, "refuse": {}}
     for case in cases:
         if name == "limbo-bettertls.json" and constrained(case):
             part, number = case["id"].removeprefix("bettertls::").split("::tc")
             left[EXPECT[case["expected_result"]]].setdefault(part, []).append(int(number))
-            continue
-        item = {"id": case["id"], "kind": "limbo", "why": case["description"]}
-        item.update({key: case[key] for key in KEPT})
-        item["peer_certificate"] = keep(case["peer_certificate"])
-        item["untrusted_intermediates"] = [keep(p) for p in case["untrusted_intermediates"]]
-        item["trusted_certs"] = [keep(p) for p in case["trusted_certs"]]
-        item["crls"] = [der(p).hex() for p in case["crls"]]
-        item["expect"] = EXPECT[case["expected_result"]]
+        else:
+            kept.append(case)
+    packed = pack(kept, NULL_TIME)
+    pool = {label: bytes.fromhex(text) for label, text in packed["certificates"].items()}
+    for item in packed["cases"]:
         item["cryptography"] = suite_verdict(item, pool, NULL_TIME)
-        out.append(item)
     doc = {
         "source": "C2SP/x509-limbo, limbo.json, the parts " + ", ".join(FILES[name]),
         "url": f"https://github.com/C2SP/x509-limbo/blob/{COMMIT}/limbo.json",
@@ -94,9 +70,7 @@ def convert(name: str, cases: list[dict]) -> dict:
         "license": "Apache-2.0",
         "note": f"Converted by tools/vectors/limbo_convert.py from limbo.json at commit {COMMIT} "
         f"(SHA-256 {SHA256}). `cryptography` is the verdict of its path verifier, not of the suite.",
-        "null_time": NULL_TIME,
-        "certificates": {label: data.hex() for label, data in pool.items()},
-        "cases": out,
+        **packed,
     }
     if name == "limbo-bettertls.json":
         doc["left_out"] = {"reason": "nameConstraints in the leaf or an intermediate",
@@ -104,9 +78,11 @@ def convert(name: str, cases: list[dict]) -> dict:
     return doc
 
 
-# Read by the crate, but not by `cryptography`: the point of the first is not on the curve, and the second has a
-# TeletexString with a byte that isn't ASCII.
-NO_FIELDS = {"m-p384-key", "f-teletex-text"}
+# Read by the crate, but not by `cryptography`: the point of the first is not on the curve, the second has a
+# TeletexString with a byte that isn't ASCII, the next two have a key identifier that isn't right but not critical
+# either, and the last two a subtree whose address has bits after its mask.
+NO_FIELDS = {"m-p384-key", "f-teletex-text", "r-subject-key-not-read", "r-authority-key-not-read", "r-base-bits-after-mask",
+             "n-network-more-bits"}
 
 
 def version(der: str) -> int:
@@ -143,7 +119,7 @@ def fields() -> dict:
         "url": "tools/vectors/limbo_convert.py",
         "retrieved": FIELDS_READ,
         "license": "The license of this repository",
-        "note": "Only certificates that an accepting case uses, without the two that `cryptography` cannot load. "
+        "note": "Only certificates that an accepting case uses, without the ones that `cryptography` cannot load. "
         "`as` says which function reads it: `parse_certificate` or `parse_anchor`.",
         "cases": cases,
     }
@@ -158,11 +134,7 @@ def main() -> None:
     if sys.argv[1] == "--fields":
         write(Path(sys.argv[2]) / "fields.json", fields())
         return
-    download, out = Path(sys.argv[1]).read_bytes(), Path(sys.argv[2])
-    found = hashlib.sha256(download).hexdigest()
-    if found != SHA256:
-        sys.exit(f"limbo.json has SHA-256 {found}, not {SHA256}")
-    cases = json.loads(download)["testcases"]
+    cases, out = read_suite(Path(sys.argv[1])), Path(sys.argv[2])
     total = 0
     for name, parts in FILES.items():
         doc = convert(name, [c for c in cases if c["id"].split("::")[0] in parts])

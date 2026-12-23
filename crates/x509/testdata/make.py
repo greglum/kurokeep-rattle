@@ -10,8 +10,8 @@ Usage: python3 testdata/make.py made|strict --add | --check | --tests | --anew
     --tests   Only write the tests again, from the stored file.
     --anew    Make every certificate of the set anew.
 
-The set `made` is from cases.py, policies.py and fields.py, and is stored in vectors/x509/certificates.json. The set `strict` is
-from strict.py, and is stored in crates/x509/testdata/strict.json. The keys are thrown away each time, so a stored certificate
+The set `made` is from cases.py, policies.py, fields.py, rules.py and constraints.py, and is stored in
+vectors/x509/certificates.json. The set `strict` is from strict.py, and is stored in crates/x509/testdata/strict.json. The keys are thrown away each time, so a stored certificate
 can't be signed again: to change one, add another in a new group.
 """
 
@@ -27,15 +27,17 @@ from pathlib import Path
 
 from build import openssl
 from cases import chains, malformed
+from constraints import constraints
 from fields import fields
 from issue import COMMANDS
 from policies import policies
+from rules import rules
 from strict import readings, strict_chains
 
 HERE = Path(__file__).resolve().parent
 STORES = {"made": HERE.parents[2] / "vectors" / "x509" / "certificates.json", "strict": HERE / "strict.json"}
 # The groups of cases. No two groups of a set share a certificate.
-SOURCES = {"made": (chains, malformed, policies, fields), "strict": (strict_chains, readings)}
+SOURCES = {"made": (chains, malformed, policies, fields, rules, constraints), "strict": (strict_chains, readings)}
 
 
 def ask(folder: Path, pool: dict[str, str], case: dict) -> str:
@@ -75,6 +77,8 @@ def policy_text(case: dict) -> str:
     suffixes = ", ".join(f"b\"{s}\"" for s in asked["suffixes"])
     fields = [f"purpose: LeafPurpose::{asked['purpose']}"] if asked["purpose"] != "Required" else []
     fields += ["wildcards: false"] if not asked["wildcards"] else []
+    fields += [f"max_lifetime: Some({asked['lifetime']})"] if asked["lifetime"] is not None else []
+    fields += [f"work: {asked['work']}"] if asked["work"] != 250000 else []
     fields += [f"most: {case['most']}"] if case["most"] != 8 else []
     usual = f"public_policy(&[{suffixes}])"
     return f"Policy {{ {', '.join(fields)}, ..{usual} }}" if fields else usual
@@ -87,7 +91,7 @@ def chain_test(case: dict) -> str:
     if "ip" in case:
         call = f"outcome_for_address({chain}, b\"{ipaddress.ip_address(case['ip']).packed.hex()}\", {policy_text(case)})"
     else:
-        call = f"outcome({chain}, host(b\"{case['host']}\"), {policy_text(case)})"
+        call = f"{'outcome_bare' if 'bare' in case else 'outcome'}({chain}, host(b\"{case['host']}\"), {policy_text(case)})"
     want = "None" if case["expect"] == "OK" else f"Some(ChainError::{case['expect']})"
     return (
         f"// {case['why']} openssl: {case['openssl']}.\n#[test]\nfn {case['id']}() {{\n"

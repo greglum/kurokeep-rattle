@@ -27,7 +27,7 @@ def x509_probes() -> Iterator[Case]:
     yield refuses("x509-parse refuses a byte after the certificate", "certificate:Malformed",
                   "x509-parse", leaf + "00")
 
-    limits = "from=1767225600 to=2713910399 servers=true pathlen=- constrained=false"
+    limits = "from=1767225600 to=2713910399 servers=true pathlen=- constraints=-"
     subject = report["rsa-root"].split(" subject=")[1].split(" ")[0]
     yield gives("x509-anchor reads a root", f"subject={subject} key=rsa {limits}", "x509-anchor", root)
     yield refuses("x509-anchor refuses a byte after the certificate", "anchor:Malformed", "x509-anchor", root + "00")
@@ -61,6 +61,12 @@ def x509_probes() -> Iterator[Case]:
     yield chain("x509-chain at time 0", "NotYetValid", 0, 8, "dns", name, whole, 1)
     yield chain("x509-chain far later", "Expired", 4000000000, 8, "dns", name, whole, 1)
     yield chain("x509-chain with a limit of one", "TooLong", NOW, 1, "dns", name, whole, 1)
+    yield chain("x509-chain with a short lifetime", "LifetimeTooLong", NOW, 8, "dns", name, whole, 1, lifetime=86400)
+    yield chain("x509-chain with no work allowed", "ok", NOW, 8, "dns", name, whole, 1, work=0)
+    limited = [pool["n-leaf"], pool["n-two-trees"], pool["n-root"]]
+    yield chain("x509-chain with name constraints", "ok", NOW, 8, "dns", name, limited, 1, work=2)
+    yield chain("x509-chain with too many of them", "TooMuchWork", NOW, 8, "dns", name, limited, 1, work=1)
+    yield chain("x509-chain with a list in capitals", "BadSuffixRules", NOW, 8, "dns", name, whole, 1, suffixes=["Com"])
     yield chain("x509-chain without an anchor", "UntrustedRoot", NOW, 8, "dns", name, [leaf, middle], 1)
     yield chain("x509-chain without the intermediate", "UntrustedRoot", NOW, 8, "dns", name,
                 [leaf, root], 0)
@@ -82,5 +88,9 @@ def x509_probes() -> Iterator[Case]:
     yield chain("x509-chain takes *.co.uk without a list", "ok", NOW, 8, "dns", host, pair, 0)
     yield chain("x509-chain refuses *.co.uk with co.uk in the list", "WrongName", NOW, 8, "dns", host, pair, 0,
                 suffixes=["com", "co.uk"])
+    yield chain("x509-chain refuses *.co.uk with *.uk in the list", "WrongName", NOW, 8, "dns", host, pair, 0,
+                suffixes=["*.uk"])
+    yield chain("x509-chain takes *.co.uk with an exception", "ok", NOW, 8, "dns", host, pair, 0,
+                suffixes=["*.uk", "!co.uk"])
     yield chain("x509-chain refuses *.co.uk without wildcards", "WrongName", NOW, 8, "dns", host, pair, 0,
                 wildcards=False)

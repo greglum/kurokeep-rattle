@@ -78,7 +78,7 @@ adds failed cases, crashes and uncovered requests, so one crashing request can c
 | `json/rfc8259.json#utf8`, `json/jsontestsuite.json#utf8` | `utf8-validate`: `ok` for every accepted text, `not-utf8` for the 12 cases listed in [cases_text.py](cases_text.py) |
 | `x509/certificates.json` | `x509-chain` with the policy of the case, `x509-parse` or `x509-anchor`, with the exact error name; for an accepted chain also `x509-verify` for each signature and `x509-match-*` for the leaf |
 | `x509/fields.json` | `x509-parse` and `x509-anchor`, compared with the fields that `cryptography` reads |
-| `x509/limbo-*.json` | `x509-chain` for the cases of x509-limbo: see below |
+| `x509/limbo-*.json`, and the download of `--limbo` | `x509-chain` for the cases of x509-limbo: see below |
 | `handwritten self-check` | not a file: see below |
 
 Files under `vectors/` that are not named above are not run: those under `http1/`.
@@ -87,11 +87,19 @@ Files under `vectors/` that are not named above are not run: those under `http1/
 
 [cases_x509.py](cases_x509.py) sorts each case before it is run, from the case and its
 certificates, into run or one of these skips: client authentication, no server name, CRL,
-unsupported key or signature algorithm, name constraints below the anchor, or path building (the
-given order is not a chain by names and another order is). Name constraints, dates or other fields
-that only a trust anchor carries do not skip a case. The crate checks the dates, the purposes and the
-path length of an anchor, and it refuses a chain to one that has name constraints, also where they
-allow the name.
+unsupported key or signature algorithm, or path building (the given order is not a chain by names and
+another order is). Name constraints do not skip a case. The crate checks the dates, the purposes, the
+path length and the name constraints of an anchor too.
+
+9,390 cases of the `bettertls` part are not under `vectors/`: their certificates are 16 MB. The stored
+file has their number, and the normal run counts them as skipped. To run them too, download
+`limbo.json` at the pinned commit and name it. Its SHA-256 is checked before it is read:
+
+```sh
+python3 tools/vectors/run.py --limbo /path/to/limbo.json
+```
+
+[limbo_suite.py](limbo_suite.py) holds the commit and the hash.
 
 The cases run as a client of the public web would ask: the leaf needs an extKeyUsage with serverAuth,
 and wildcards count. The suite names no public suffixes, so the list is empty. Two of its cases say
@@ -109,8 +117,8 @@ The suite's `extended_key_usage`, `key_usage` and `signature_algorithms` options
 Six cases that run set one of the first two, to `serverAuth` or `digitalSignature`, which the crate
 always requires when the extension is there. None sets the third.
 
-To move to another commit of the suite, change the constants of
-[limbo_convert.py](limbo_convert.py) and run it.
+To move to another commit of the suite, change the constants of [limbo_suite.py](limbo_suite.py) and
+run [limbo_convert.py](limbo_convert.py).
 
 ## Self-check
 

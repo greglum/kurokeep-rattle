@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 
 from cases import FILES, HANDWRITTEN, load_cases
+from cases_x509 import downloaded
 from core import PROTOCOL_ERROR, Case, Check, Mismatch
 from coverage import uncovered
 
@@ -149,9 +150,8 @@ def run_cases(container: str, cases: list[Case]) -> tuple[list[Result], list[str
     return results, crashes
 
 
-def run_file(container: str, name: str, verbose: bool, totals: Totals) -> None:
+def run_file(container: str, name: str, cases: list[Case], verbose: bool, totals: Totals) -> None:
     """Print the file's totals and failures, and add them to `totals`."""
-    cases = load_cases(ROOT / "vectors", name)
     if not cases:
         sys.exit(f"{name}: no case")
     results, crashes = run_cases(container, [case for case in cases if case.skip is None])
@@ -236,6 +236,7 @@ def main() -> int:
     parser.add_argument("files", nargs="*", help="vector files under vectors/ (default: all)")
     parser.add_argument("--container", default="rattle-dev", help="the toolchain container")
     parser.add_argument("--no-build", action="store_true", help="use the binary already built")
+    parser.add_argument("--limbo", type=Path, help="limbo.json of x509-limbo: also run its cases that are not stored here")
     parser.add_argument("--quiet", action="store_true", help="leave out the notes")
     options = parser.parse_args()
 
@@ -254,7 +255,9 @@ def main() -> int:
         names.append(HANDWRITTEN)
     totals = Totals()
     for name in names:
-        run_file(options.container, name, not options.quiet, totals)
+        run_file(options.container, name, load_cases(ROOT / "vectors", name), not options.quiet, totals)
+    if options.limbo:
+        run_file(options.container, options.limbo.name, list(downloaded(options.limbo)), not options.quiet, totals)
     report(totals)
     failed = totals.failed + totals.crashes + len(missing)
     print(f"total failures: {failed}")

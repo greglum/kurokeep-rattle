@@ -4,16 +4,20 @@
 from Rattle.ed25519.specs.Encoding use is_point
 from Rattle.ed25519.specs.Strict use is_small_order
 from Rattle.rsa.specs.Rfc8017 use key_accepted
+from Rattle.x509.specs.Constraints use constraints
+from Rattle.x509.specs.Extensions use has_critical
 from Rattle.x509.specs.Purposes use epoch, server_auth
 from Rattle.x509.specs.Reading use Slice
 from Rattle.x509.specs.Signatures use is_signed_by
-from Rattle.x509.specs.WrittenExtensions use IsAuthorityBy
+from Rattle.x509.specs.Work use all_names, all_trees, count_names, count_trees
+from Rattle.x509.specs.WrittenAllowed use IsSelfIssued, Respects
+from Rattle.x509.specs.WrittenExtensions use Allows, IsAuthorityBy
 from Rattle.x509.specs.WrittenNames use In, IsAddressed, IsNamedBy
 from Rattle.x509.types use
-    Address, Anchor, BasicConstraints, Certificate, Ed25519, Host, IfPresent, LeafPurpose, Limits, P256, P384, Policy,
+    Address, Anchor, BasicConstraints, Certificate, Constraints, Ed25519, Host, IfPresent, LeafPurpose, Limits, P256, P384, Policy,
     PublicKey, Required, Rsa, ServerName
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], false, length, true, ℕ, ◌%◌, ◌++◌, ◌+◌, ◌/◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+    Bool, List, None, Option, Some, [], false, length, true, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌/◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
 use Rattle.p256.specs.Schemes as p256
 use Rattle.p384.specs.Schemes as p384
 
@@ -23,9 +27,9 @@ use Rattle.p384.specs.Schemes as p384
 abbrev pub IsCurrent : Certificate → (now : ℕ) → Type 0
 IsCurrent c now = (c.body.not_before ≤ now + epoch) × (now + epoch ≤ c.body.not_after)
 
--- If there is a keyUsage, the bit with this value is set.
-abbrev pub Allows : Option ℕ → (value : ℕ) → Type 0
-Allows usage value = (bits : ℕ) → usage ≡ Some bits → bits / value % 2 ≡ 1
+-- If there is a limit, the validity, which has both of its ends, is no longer than so many seconds.
+abbrev pub LastsAtMost : Certificate → Option ℕ → Type 0
+LastsAtMost c limit = (most : ℕ) → limit ≡ Some most → c.body.not_after + 1 ≤ c.body.not_before + most
 
 -- If there is a keyUsage, the bit with this value isn't set.
 abbrev pub Omits : Option ℕ → (value : ℕ) → Type 0
@@ -54,10 +58,11 @@ IsGoodKey (Ed25519 key) = (length key.now ≡ 32) × (is_point key.now ≡ true)
 
 -- The certificate of the server. It isn't one of an authority, so keyCertSign (0x0400) isn't set either (4.2.1.9). If it
 -- has a keyUsage, digitalSignature (0x8000) is set. If it has an extKeyUsage, serverAuth is in it, and the policy may ask for
--- one. A certificate with nameConstraints is refused, critical or not.
+-- one. It has no nameConstraints: they are for certificates of authorities (4.2.1.10).
 abbrev pub IsLeaf : Certificate → (now : ℕ) → ServerName → Policy → Type 0
 IsLeaf leaf now server policy =
   IsCurrent leaf now
+    × LastsAtMost leaf policy.max_lifetime
     × (leaf.extensions.name_constraints ≡ None)
     × (IsAuthorityBy leaf.extensions.basic → ⊥)
     × Allows leaf.extensions.key_usage 0x8000
@@ -71,21 +76,20 @@ IsLeaf leaf now server policy =
 abbrev pub IsAuthority : Certificate → (now : ℕ) → Type 0
 IsAuthority ca now =
   IsCurrent ca now
-    × (ca.extensions.name_constraints ≡ None)
     × IsAuthorityBy ca.extensions.basic
     × Allows ca.extensions.key_usage 0x0400
     × IsMeantFor ca.extensions.purposes server_auth
 
 -- ---- The path
 
--- A trust anchor that was a certificate may be used at this time: its validity isn't over, its extKeyUsage allows servers, and it
--- has no nameConstraints. They aren't processed here, so it can't be known for which servers it is trusted. A bare name and key
--- has no limits. What its pathLenConstraint says is below, in `StartsAt`.
+-- A trust anchor that was a certificate may be used at this time: its validity isn't over, and its extKeyUsage allows servers. A
+-- bare name and key has no limits. What its pathLenConstraint says is below, in `StartsAt`, and its nameConstraints in
+-- `AnchorAsks`.
 abbrev pub IsUsable : Anchor → (now : ℕ) → Type 0
 IsUsable anchor now =
   (limits : Limits) → anchor.limits ≡ Some limits
     → (limits.not_before ≤ now + epoch) × (now + epoch ≤ limits.not_after)
-      × (limits.for_servers ≡ true) × (limits.constrained ≡ false)
+      × (limits.for_servers ≡ true)
 
 -- From `child` up: each certificate names the subject of the next as its issuer, and is signed with the key of the next.
 -- The trust anchor has the name of the issuer of the last, and signed it.
@@ -98,9 +102,6 @@ Climbs (ca ∷ above) child anchor now =
     × Climbs above ca anchor now
 
 -- ---- Its length
-
-abbrev pub IsSelfIssued : Certificate → Type 0
-IsSelfIssued c = c.body.issuer.now ≡ c.body.subject.now
 
 -- 6.1.4 (l): if the certificate was not self-issued, max_path_length is greater than zero, and goes down by one.
 abbrev pub Decreases : Certificate → (most after : ℕ) → Type 0
@@ -130,6 +131,31 @@ MaxPathLength [] first last = last ≡ first
 MaxPathLength (ca ∷ above) first last =
   (most : ℕ) × (after : ℕ) × MaxPathLength above first most × Decreases ca most after × Lowers ca after last
 
+-- ---- Its names
+
+-- If this certificate has nameConstraints, each name of the leaf and of the certificates between is allowed by them.
+abbrev pub AsksOf : (ca leaf : Certificate) (between : List Certificate) → Type 0
+AsksOf ca leaf between =
+  (it : Constraints) → ca.extensions.name_constraints ≡ Some it
+    → Respects it (has_critical ca.extensions.list 30) leaf between
+
+-- 6.1.4 (g), for the whole path: each certificate of it that constrains names does so for all the certificates below it. So the
+-- excluded subtrees add up, and a name has to be permitted by each certificate that permits only some.
+abbrev pub NamesAreAllowed : (path : List Certificate) (leaf : Certificate) → Type 0
+NamesAreAllowed path leaf =
+  (between : List Certificate) (ca : Certificate) (above : List Certificate) → path ≡ between ++ (ca ∷ above) → AsksOf ca leaf between
+
+-- The trust anchor is above all of them. `Room` says of a number that so many subtrees may be compared.
+abbrev pub AnchorAsks : (Room : ℕ → Type 0) → Anchor → (leaf : Certificate) (path : List Certificate) → Type 0
+AnchorAsks Room anchor leaf path =
+  (limits : Limits) (value : Slice) → anchor.limits ≡ Some limits → limits.constraints ≡ Some value
+    → (it : Constraints) × (constraints value.now ≡ Some it) × Room (count_trees it) × Respects it limits.critical leaf path
+
+-- Every name that was sent, with every subtree that was sent and so many more, are no more comparisons than the policy allows.
+abbrev pub IsWithin : (leaf : Certificate) → List Certificate → Policy → (more : ℕ) → Type 0
+IsWithin leaf intermediates policy more =
+  (count_names leaf + all_names intermediates) * (all_trees intermediates + more) ≤ policy.work
+
 -- ---- All of it
 
 -- Some of the certificates that were sent, from the first on, lead from `leaf` to one of the trust anchors, which may be used now.
@@ -141,10 +167,13 @@ abbrev pub IsTrusted :
   (leaf : Certificate) → List Certificate → List Anchor → (now : ℕ) → ServerName → Policy → Type 0
 IsTrusted leaf intermediates anchors now server policy =
   (length intermediates < policy.most)
+    × IsWithin leaf intermediates policy 0
     × IsLeaf leaf now server policy
     × ((path : List Certificate) × (others : List Certificate) × (anchor : Anchor)
       × (intermediates ≡ path ++ others)
       × In anchor anchors
       × IsUsable anchor now
       × Climbs path leaf anchor now
+      × NamesAreAllowed path leaf
+      × AnchorAsks (IsWithin leaf intermediates policy) anchor leaf path
       × ((first : ℕ) × (left : ℕ) × StartsAt anchor (length path + 1) first × MaxPathLength path first left))
