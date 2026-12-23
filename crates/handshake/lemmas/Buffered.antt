@@ -1,0 +1,228 @@
+-- Messages of the server that are here already when a request for new keys gets due: they are handled first.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.handshake.specs.Late use answer_of, later, on_key_update, reply, updated
+from Rattle.handshake.specs.Lemmas.Moves use updated_counts
+from Rattle.handshake.specs.Lemmas.Settling use settle-next
+from Rattle.handshake.specs.Lemmas.Sizes use Framed, message-taken, whole-size
+from Rattle.handshake.specs.Lemmas.Table use Calm, calm-next, certificate_request-out, in_order, out_of_order-refused, reads-looks
+from Rattle.handshake.specs.Look use arrival, arrived, effect_of, look, looked_at, on_input, on_message, on_next, on_record
+from Rattle.handshake.specs.Machine use act, advance, alert_record, go_on, is_reading, over, recorded, settle, turned
+from Rattle.handshake.specs.Usage use is_half_used, should_ask
+from Rattle.handshake.specs.Wire use Connection, has_keys, rotated, sealed, stepped
+from Rattle.handshake.types use Arrived, Effect, Ending, Half, Look, Stage, Step, Turn
+from Rattle.tls13.specs.Messages use key_update, next_message
+from Rattle.tls13.specs.Reading use Slice
+from Rattle.tls13.specs.Records use is_empty, usage_limit
+from Rattle.tls13.types use AlertDescription, Keys, Message, RecordType
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- A record with handshake data
+
+-- The state once the record is done: one record less in `inbox`, its content at the end of `pending`, and the next number for
+-- reading. The keys for writing are the same.
+abbrev pub with_content : Connection → (size : ℕ) (content : List ℕ) → Connection
+with_content now size content =
+  (recorded now size (Effect.Fragment (record now.counts { fragments = now.counts.fragments + 1 }) content)).0
+
+pub content-settles : (now : Connection) (kind : RecordType) (size : ℕ) (content : List ℕ) → is_reading now.stage ≡ true
+    → Calm now → next_message now.pending ≡ Ok None → arrival now.inbox ≡ Ok (Some (kind, size))
+    → arrived now.read kind (take size now.inbox) ≡ Ok (Arrived.Handshake content) → now.counts.fragments < now.limits.fragments
+    → settle now ≡ settle (with_content now size content)
+unfolding advance on_input on_record effect_of
+content-settles now kind size content reading calm none one opened few =
+    settle-next now ∙ ap (λ found. go_on settle (act now found)) looks
+  where
+    more : ltb now.counts.fragments now.limits.fragments ≡ true
+    more = grind only few
+    looks : look now ≡ Look.Record size (Effect.Fragment (record now.counts { fragments = now.counts.fragments + 1 }) content)
+    looks = reads-looks now reading ∙ (rw (none, calm-next now calm, one, opened, more))
+
+-- ---- A message out of order
+
+-- The record is opened, and the message in it isn't the next one in order. The same call refuses it, also if this record was the
+-- one that made a request for new keys due: all that is sent is one alert, under the keys that `now` had for writing.
+pub arriving-refused : (now : Connection) (kind : RecordType) (size : ℕ) (content : List ℕ) (message : Message)
+    (rest : Slice) → is_reading now.stage ≡ true → Calm now → next_message now.pending ≡ Ok None → arrival now.inbox ≡ Ok (Some (kind, size))
+    → arrived now.read kind (take size now.inbox) ≡ Ok (Arrived.Handshake content) → now.counts.fragments < now.limits.fragments
+    → next_message (now.pending ++ content) ≡ Ok (Some (message, rest))
+    → in_order now.stage message.kind (is_empty rest.now) ≡ false
+    → settle now ≡ (over (with_content now size content) (Ending.Ours AlertDescription.UnexpectedMessage),
+        Step.Fatal (Ending.Ours AlertDescription.UnexpectedMessage) (alert_record now.write AlertDescription.UnexpectedMessage))
+arriving-refused now kind size content message rest reading calm none one opened few next out =
+    content-settles now kind size content reading calm none one opened few
+      ∙ out_of_order-refused (with_content now size content) message rest reading next out
+
+-- The same for a CertificateRequest, at any stage that reads.
+pub arriving_request-refused : (now : Connection) (kind : RecordType) (size : ℕ) (content : List ℕ) (message : Message)
+    (rest : Slice) → is_reading now.stage ≡ true → Calm now → next_message now.pending ≡ Ok None
+    → arrival now.inbox ≡ Ok (Some (kind, size)) → arrived now.read kind (take size now.inbox) ≡ Ok (Arrived.Handshake content)
+    → now.counts.fragments < now.limits.fragments → next_message (now.pending ++ content) ≡ Ok (Some (message, rest))
+    → message.kind ≡ 13
+    → settle now ≡ (over (with_content now size content) (Ending.Ours AlertDescription.UnexpectedMessage),
+        Step.Fatal (Ending.Ours AlertDescription.UnexpectedMessage) (alert_record now.write AlertDescription.UnexpectedMessage))
+arriving_request-refused now kind size content message rest reading calm none one opened few next request =
+    arriving-refused now kind size content message rest reading calm none one opened few next
+      (certificate_request-out now.stage message.kind (is_empty rest.now) request)
+
+-- ---- The server's own KeyUpdate
+
+-- The state after a KeyUpdate of the server: `read` and maybe `write` are new.
+abbrev pub rekeyed : Connection → Message → (read : Half) (write : Option Half) (step : Option Step) → Connection
+rekeyed now message read write step =
+  (turned now (length message.whole.now) (later (updated_counts now) (Some read) write step)).0
+
+half-positive : (keys : Keys) → leb (usage_limit keys / 2) 0 ≡ false
+half-positive (Keys.Aes128Gcm _ _) = refl
+half-positive (Keys.Aes256Gcm _ _) = refl
+half-positive (Keys.ChaCha20Poly1305 _ _) = refl
+
+-- New keys were used for no record.
+rotated-unused : (old read : Half) → rotated old ≡ Some read → is_half_used read ≡ false
+rotated-unused Half.Plain read is = absurd (cc only is)
+rotated-unused Half.Shut read is = absurd (cc only is)
+rotated-unused (Half.Keyed secret _ _) (Half.Keyed _ keys sequence) is =
+    let none : 0 ≡ sequence = cc only is in
+    subst (λ n. leb (usage_limit keys / 2) n ≡ false) none (half-positive keys)
+rotated-unused (Half.Keyed secret _ _) Half.Plain is = refl
+rotated-unused (Half.Keyed secret _ _) Half.Shut is = refl
+
+unused-calm : (now : Connection) → is_half_used now.read ≡ false → should_ask now ≡ false
+unused-calm now unused = ap (λ half. not now.counts.asked && (half && has_keys now.write)) unused ∙ never now.counts.asked
+  where
+    never : (asked : Bool) → (not asked && false) ≡ false
+    never true = refl
+    never false = refl
+
+one-message : (now : Connection) (message : Message) (rest : Slice) (turn : Turn) → is_reading now.stage ≡ true
+    → next_message now.pending ≡ Ok (Some (message, rest)) → on_message now message (is_empty rest.now) ≡ Ok turn
+    → settle now ≡ go_on settle (turned now (length message.whole.now) turn)
+unfolding advance on_input
+one-message now message rest turn reading next taken =
+    settle-next now ∙ ap (λ found. go_on settle (act now found)) looks
+  where
+    looks : look now ≡ Look.Message (length message.whole.now) turn
+    looks = reads-looks now reading ∙ (rw (next, taken))
+
+-- A KeyUpdate of the server that asks for nothing, and a request for new keys may be due. The KeyUpdate is handled first: there are
+-- new keys for reading and the same ones for writing. Then no request is due any more, so none is sent for the old keys.
+pub key_update-first : (now : Connection) (message : Message) (rest : Slice) (read : Half) → now.stage ≡ Stage.Open
+    → next_message now.pending ≡ Ok (Some (message, rest)) → message.kind ≡ 24 → is_empty rest.now ≡ true
+    → key_update message.body.now ≡ Ok false → now.counts.key_updates < now.limits.key_updates → rotated now.read ≡ Some read
+    → (settle now ≡ settle (rekeyed now message read None None)) × ((rekeyed now message read None None).read ≡ read)
+        × ((rekeyed now message read None None).write ≡ now.write) × (should_ask (rekeyed now message read None None) ≡ false)
+unfolding on_message on_key_update reply
+key_update-first now message rest read stage next kind last asks few turns =
+    (one-message now message rest (later (updated_counts now) (Some read) None None) (ap is_reading stage) next
+        (rw (stage, kind, last, more, asks, turns)), refl, refl,
+      unused-calm (rekeyed now message read None None) (rotated-unused now.read read turns))
+  where
+    more : ltb now.counts.key_updates now.limits.key_updates ≡ true
+    more = grind only few
+
+reply-is : (old write : Half) (bytes : List ℕ) → updated old false ≡ Some (write, bytes)
+    → reply old true ≡ Some (Some write, Some (Step.Send bytes))
+unfolding reply sealed
+reply-is Half.Shut write bytes is = absurd (cc only is)
+reply-is Half.Plain write bytes is = ap answer_of is
+reply-is (Half.Keyed _ _ _) write bytes is = ap answer_of is
+
+-- One that asks for an answer. What is sent is the answer, and here too no request is due after it.
+pub asking_key_update-first : (now : Connection) (message : Message) (rest : Slice) (read write : Half) (bytes : List ℕ)
+    → now.stage ≡ Stage.Open → next_message now.pending ≡ Ok (Some (message, rest)) → message.kind ≡ 24
+    → is_empty rest.now ≡ true → key_update message.body.now ≡ Ok true → now.counts.key_updates < now.limits.key_updates
+    → rotated now.read ≡ Some read → updated now.write false ≡ Some (write, bytes)
+    → (settle now ≡ (rekeyed now message read (Some write) (Some (Step.Send bytes)), Step.Send bytes))
+        × (should_ask (rekeyed now message read (Some write) (Some (Step.Send bytes))) ≡ false)
+unfolding on_message on_key_update
+asking_key_update-first now message rest read write bytes stage next kind last asks few turns made =
+    (one-message now message rest (later (updated_counts now) (Some read) (Some write) (Some (Step.Send bytes)))
+        (ap is_reading stage) next (rw (stage, kind, last, more, asks, turns, reply-is now.write write bytes made)),
+      unused-calm (rekeyed now message read (Some write) (Some (Step.Send bytes))) (rotated-unused now.read read turns))
+  where
+    more : ltb now.counts.key_updates now.limits.key_updates ≡ true
+    more = grind only few
+
+nothing-waits : (now : Connection) → now.stage ≡ Stage.Open → next_message now.pending ≡ Ok None → should_ask now ≡ false
+    → arrival now.inbox ≡ Ok None → settle now ≡ (now, Step.NeedMore)
+unfolding advance on_input on_record
+nothing-waits now stage none calm empty =
+    settle-next now ∙ ap (λ found. go_on settle (act now found)) looks
+  where
+    still : Calm now
+    still = rw (stage, calm)
+    looks : look now ≡ Look.Rest Step.NeedMore
+    looks = reads-looks now (ap is_reading stage) ∙ (rw (none, calm-next now still, empty))
+
+is-empty : (bytes : List ℕ) → is_empty bytes ≡ true → bytes ≡ []
+is-empty [] is = refl
+is-empty (x ∷ xs) is = absurd (cc only is)
+
+-- And if nothing else came, the whole call sends nothing.
+pub key_update-quiet : (now : Connection) (message : Message) (rest : Slice) (read : Half) → now.stage ≡ Stage.Open
+    → next_message now.pending ≡ Ok (Some (message, rest)) → message.kind ≡ 24 → is_empty rest.now ≡ true
+    → key_update message.body.now ≡ Ok false → now.counts.key_updates < now.limits.key_updates → rotated now.read ≡ Some read
+    → arrival now.inbox ≡ Ok None → settle now ≡ (rekeyed now message read None None, Step.NeedMore)
+unfolding next_message
+key_update-quiet now message rest read stage next kind last asks few turns empty =
+    let (same, _, _, calm) = key_update-first now message rest read stage next kind last asks few turns in
+    same ∙ nothing-waits (rekeyed now message read None None) refl (ap next_message left) calm empty
+  where
+    left : drop (length message.whole.now) now.pending ≡ []
+    left = let taken = message-taken now.pending (message, rest) next in
+      ap (λ n. drop n now.pending) (whole-size now.pending (message, rest) taken) ∙ sym taken.1 ∙ is-empty rest.now last
+
+-- From the record on: if the record that is opened now carries a KeyUpdate that asks for nothing, and no whole record comes after it,
+-- the call takes the new keys and sends nothing, also if this record was the one that made a request due. The next keys for reading
+-- are those after the record's.
+pub arriving_key_update-quiet : (now : Connection) (kind : RecordType) (size : ℕ) (content : List ℕ) (message : Message)
+    (rest : Slice) (read : Half) → now.stage ≡ Stage.Open → should_ask now ≡ false → next_message now.pending ≡ Ok None
+    → arrival now.inbox ≡ Ok (Some (kind, size)) → arrived now.read kind (take size now.inbox) ≡ Ok (Arrived.Handshake content)
+    → now.counts.fragments < now.limits.fragments → next_message (now.pending ++ content) ≡ Ok (Some (message, rest))
+    → message.kind ≡ 24 → is_empty rest.now ≡ true → key_update message.body.now ≡ Ok false
+    → now.counts.key_updates < now.limits.key_updates → rotated (stepped now.read) ≡ Some read
+    → arrival (drop size now.inbox) ≡ Ok None
+    → (settle now ≡ (rekeyed (with_content now size content) message read None None, Step.NeedMore))
+        × ((rekeyed (with_content now size content) message read None None).write ≡ now.write)
+arriving_key_update-quiet now kind size content message rest read stage calm none one opened few next is_update last asks more
+    turns empty =
+    (content-settles now kind size content (ap is_reading stage) (rw (stage, calm)) none one opened few
+      ∙ key_update-quiet (with_content now size content) message rest read stage next is_update last asks more turns empty, refl)
+
+-- ---- While a request is due
+
+abbrev opens : Look → Bool
+opens (Look.Rest _) = false
+opens (Look.Refuse _) = false
+opens (Look.Message _ _) = false
+opens (Look.Record _ _) = true
+opens Look.Renew = false
+
+-- No other record is opened with the old keys before the request goes out.
+pub due-opens-nothing : (now : Connection) → now.stage ≡ Stage.Open → should_ask now ≡ true → (size : ℕ) (effect : Effect)
+    → look now ≢ Look.Record size effect
+unfolding on_input on_next
+due-opens-nothing now stage due size effect is =
+    let no : false ≡ true = sym closed ∙ ap opens is in absurd (cc only no)
+  where
+    renews : on_next now ≡ Look.Renew
+    renews = rw (stage, due)
+    turn : (at : ℕ) (found : Result Turn AlertDescription) → opens (looked_at at found) ≡ false
+    turn at (Err _) = refl
+    turn at (Ok _) = refl
+    go : (found : Framed)
+        → opens (elim found [
+              Err alert ↦ Look.Refuse alert
+            | Ok None ↦ on_next now
+            | Ok (Some (message, rest)) ↦
+              looked_at (length message.whole.now) (on_message now message (is_empty rest.now))
+          ]) ≡ false
+    go (Err _) = refl
+    go (Ok None) = ap opens renews
+    go (Ok (Some (message, rest))) = turn (length message.whole.now) (on_message now message (is_empty rest.now))
+    closed : opens (look now) ≡ false
+    closed = ap opens (reads-looks now (ap is_reading stage)) ∙ go (next_message now.pending)

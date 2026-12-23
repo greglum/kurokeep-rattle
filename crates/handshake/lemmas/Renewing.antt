@@ -1,0 +1,288 @@
+-- There is always a number left for the KeyUpdate that asks the server for new keys.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.handshake.specs.Late use key_update_message, updated
+from Rattle.handshake.specs.Lemmas.History use Event, call, settle-ends
+from Rattle.handshake.specs.Lemmas.Moves use Turned
+from Rattle.handshake.specs.Lemmas.Notes use is_judging, is-judging, judge-is, judge-out
+from Rattle.handshake.specs.Lemmas.Seen use Seen, look-seen
+from Rattle.handshake.specs.Lemmas.Sending use own-keys
+from Rattle.handshake.specs.Lemmas.Sent use start-is
+from Rattle.handshake.specs.Look use look
+from Rattle.handshake.specs.Machine use
+    act, advance, asked_for_keys, asked_with_keys, end_of_stream, given, judge, judged, misplaced, receive, settle, truncated
+from Rattle.handshake.specs.Outgoing use
+    canceled, changed, close, closing, content_with, is_done, is_worn, may_send, one_piece, pieces, send, sent, update_keys
+from Rattle.handshake.specs.Start use start
+from Rattle.handshake.specs.Usage use is_half_used, should_ask
+from Rattle.handshake.specs.Wire use Connection, has_keys, keyed, numbered_half, rotated, sealed, stepped
+from Rattle.handshake.types use Effect, Half, LeafKey, Limits, Look, Opening, Stage, Step, Turn, Verdict
+from Rattle.tls13.specs.Lemmas.Steps use then_some
+from Rattle.tls13.specs.Records use content_number, inner_plaintext, protect, protected_record, sequence_end, usage_limit
+from Rattle.tls13.specs.Reading use then
+from Rattle.tls13.specs.Schedule use expanded, keys_for, traffic_upd
+from Rattle.tls13.types use ContentType, Keys, Message, Secret
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Two more records can be made with these keys: a KeyUpdate, and an alert.
+abbrev pub Able : Half → Type 0
+Able Half.Plain = ⊤
+Able Half.Shut = ⊤
+Able (Half.Keyed _ keys sequence) = sequence + 2 ≤ usage_limit keys
+
+-- ---- New keys
+
+unused : (keys : Keys) → leb (usage_limit keys - 2) 0 ≡ false
+unused (Keys.Aes128Gcm _ _) = refl
+unused (Keys.Aes256Gcm _ _) = refl
+unused (Keys.ChaCha20Poly1305 _ _) = refl
+
+unworn-able : (write : Half) → is_worn write ≡ false → Able write
+unworn-able Half.Plain is = _
+unworn-able Half.Shut is = _
+unworn-able (Half.Keyed _ keys sequence) is = let less : sequence < usage_limit keys - 2 = grind only is in omega only less
+
+keyed-able : (secret : Secret) → Able (keyed secret)
+keyed-able secret = unworn-able (keyed secret) (unused (keys_for secret))
+
+rotated-unworn : (old new : Half) → rotated old ≡ Some new → is_worn new ≡ false
+rotated-unworn Half.Plain new is = absurd (cc only is)
+rotated-unworn Half.Shut new is = absurd (cc only is)
+rotated-unworn (Half.Keyed secret _ _) new is =
+    let next = expanded secret traffic_upd [] in
+    let same : keyed next ≡ new = cc only is in
+    subst (λ half. is_worn half ≡ false) same (unused (keys_for next))
+
+updated-unworn : (write : Half) (ask : Bool) (it : Half × List ℕ) → updated write ask ≡ Some it → is_worn it.0 ≡ false
+updated-unworn write ask it is =
+    let (bytes, _, more) = then_some (sealed write ContentType.Handshake (key_update_message ask)) _ it is in
+    let (next, got, last) = then_some (rotated write) _ it more in
+    let same : next ≡ it.0 = cc only last in
+    subst (λ half. is_worn half ≡ false) same (rotated-unworn write next got)
+
+updated-able : (write : Half) (ask : Bool) (it : Half × List ℕ) → updated write ask ≡ Some it → Able it.0
+updated-able write ask it is = unworn-able it.0 (updated-unworn write ask it is)
+
+-- ---- Application data
+
+stepped-able : (write : Half) → is_worn write ≡ false → Able (stepped write)
+stepped-able Half.Plain is = _
+stepped-able Half.Shut is = _
+stepped-able (Half.Keyed secret keys sequence) is = go (ltb (sequence + 1) sequence_end)
+  where
+    go : (more : Bool) → Able (numbered_half secret keys (cond more (Some (sequence + 1)) None))
+    go false = _
+    go true = let less : sequence < usage_limit keys - 2 = grind only is in omega only less
+
+content-able : (write : Half) (piece : List ℕ) (it : Half × List ℕ) → content_with write piece ≡ Some it → is_worn write ≡ false
+    → Able it.0
+content-able write piece it is fresh =
+    let (bytes, _, last) = then_some (sealed write ContentType.ApplicationData piece) _ it is in
+    let same : stepped write ≡ it.0 = cc only last in
+    subst Able same (stepped-able write fresh)
+
+piece-able : (write : Half) (piece : List ℕ) (it : Half × List ℕ) → one_piece write piece ≡ Some it → Able it.0
+unfolding one_piece
+piece-able write piece it is = go (is_worn write) refl is
+  where
+    go : (worn : Bool) → is_worn write ≡ worn
+        → cond worn
+            (then (updated write false) (λ it. then (content_with it.0 piece) (λ then_it. Some (then_it.0, it.1 ++ then_it.1))))
+            (content_with write piece) ≡ Some it → Able it.0
+    go false fresh e = content-able write piece it e fresh
+    go true _ e =
+      let (new, turned, more) = then_some (updated write false) _ it e in
+      let (made, content, last) = then_some (content_with new.0 piece) _ it more in
+      let same : made.0 ≡ it.0 = cc only last in
+      subst Able same (content-able new.0 piece made content (updated-unworn write false new turned))
+
+pieces-able : (fuel : ℕ) (write : Half) (content : List ℕ) (it : Half × List ℕ) → Able write
+    → pieces fuel write content ≡ Some it → Able it.0
+pieces-able zero write content it able is = let same : write ≡ it.0 = cc only is in subst Able same able
+pieces-able (suc fuel) write [] it able is = let same : write ≡ it.0 = cc only is in subst Able same able
+pieces-able (suc fuel) write (x ∷ xs) it able is =
+    let (one, first, more) = then_some (one_piece write (take 16384 (x ∷ xs))) _ it is in
+    let (rest, next, last) = then_some (pieces fuel one.0 (drop 16384 (x ∷ xs))) _ it more in
+    let same : rest.0 ≡ it.0 = cc only last in
+    subst Able same
+      (pieces-able fuel one.0 (drop 16384 (x ∷ xs)) rest (piece-able write (take 16384 (x ∷ xs)) one first) next)
+
+-- ---- One step and one call
+
+turn-able : (now : Connection) (message : Message) (size : ℕ) (turn : Turn) → Turned now message turn → Able now.write
+    → Able (act now (Look.Message size turn)).0.write
+turn-able now message size turn (Turned.asks_again _ _ _ _ _ _ _ _) able = able
+turn-able now message size turn (Turned.agrees _ _ _ _ _ _ ours _ _ _) able = keyed-able ours
+turn-able now message size turn (Turned.settles _ _ _ _) able = able
+turn-able now message size turn (Turned.shows _ _ _ _) able = able
+turn-able now message size turn (Turned.proves _ _ _ _ _ _ _) able = able
+turn-able now message size turn (Turned.finishes master _ _ _ keys _ _ _ _ new) able =
+    let (_, ours, both) = own-keys master (now.log ++ message.whole.now) keys new in
+    subst Able (sym (ap (λ (k : Half × Half). k.1) both)) (keyed-able ours)
+turn-able now message size turn (Turned.ticket _) able = able
+turn-able now message size turn (Turned.rekeys _ _ _) able = able
+turn-able now message size turn (Turned.answers _ write bytes _ _ made) able = updated-able now.write false (write, bytes) made
+
+look-able : (now : Connection) (found : Look) → Seen now found → Able now.write → Able (act now found).0.write
+look-able now found (Seen.waits _ _ _) able = able
+look-able now found (Seen.asks _ _ _) able = able
+look-able now found (Seen.drained _) able = able
+look-able now found (Seen.ended _ _) able = able
+look-able now found (Seen.refuses _) able = _
+look-able now found (Seen.hears message _ turn _ turned) able = turn-able now message (length message.whole.now) turn turned able
+look-able now found (Seen.takes _ size effect _ _ _) able = go effect
+  where
+    go : (effect : Effect) → Able (act now (Look.Record size effect)).0.write
+    go (Effect.Skip _) = able
+    go (Effect.Idle _) = able
+    go (Effect.Fragment _ _) = able
+    go (Effect.Deliver _) = able
+    go Effect.Drain = able
+    go (Effect.Stop _) = _
+look-able now found (Seen.renews _ _) able = go (updated now.write true) refl
+  where
+    go : (made : Option (Half × List ℕ)) → updated now.write true ≡ made → Able (asked_with_keys now made).0.write
+    go None is = _
+    go (Some it) is = updated-able now.write true it is
+
+step-able : (now next : Connection) (told : Option Step) → advance now ≡ (next, told) → Able now.write → Able next.write
+unfolding advance
+step-able now next told is able =
+    subst (λ (it : Connection × Option Step). Able it.0.write) is (look-able now (look now) (look-seen now) able)
+
+abbrev Good : Connection × Step → Type 0
+Good it = Able it.0.write
+
+settle-able : (now : Connection) → Able now.write → Good (settle now)
+settle-able =
+    settle-ends (λ now. Able now.write) Good (λ now next is able. step-able now next None is able)
+      (λ now next step is able. step-able now next (Some step) is able) (λ now able. able)
+
+either : (choice : Bool) (one other : Connection × Step) → Good one → Good other → Good (cond choice one other)
+either true one other first second = first
+either false one other first second = second
+
+judge-able : (now : Connection) (verdict : Verdict) → Able now.write → Good (judge now verdict)
+judge-able now verdict able = by (is_judging now.stage) refl
+  where
+    answered : (master : Secret) (protocol : Option (List ℕ)) (verdict : Verdict) → Good (judged now master protocol verdict)
+    answered master protocol (Verdict.Refused _) = _
+    answered master protocol (Verdict.Accepted key) =
+      settle-able (record now { stage = Stage.Signature master protocol key }) able
+    by : (judging : Bool) → is_judging now.stage ≡ judging → Good (judge now verdict)
+    by false outside = subst Good (sym (judge-out now verdict outside)) able
+    by true inside =
+      let (master, protocol, stage) = is-judging now.stage inside in
+      subst Good (sym (judge-is now master protocol verdict stage)) (answered master protocol verdict)
+
+call-able : (now : Connection) (event : Event) → Able now.write → Good (call now event)
+unfolding receive send update_keys close end_of_stream
+call-able now (Event.Received bytes) able = settle-able (given now bytes) able
+call-able now (Event.Judged verdict) able = judge-able now verdict able
+call-able now (Event.Sending content) able =
+    either (may_send now) (sent now (pieces (length content) now.write content)) (misplaced now)
+      (go (pieces (length content) now.write content) refl) able
+  where
+    go : (made : Option (Half × List ℕ)) → pieces (length content) now.write content ≡ made → Good (sent now made)
+    go None is = _
+    go (Some it) is = pieces-able (length content) now.write content it able is
+call-able now (Event.Updating ask) able =
+    either (may_send now) (changed now (updated now.write ask)) (misplaced now) (go (updated now.write ask) refl) able
+  where
+    go : (made : Option (Half × List ℕ)) → updated now.write ask ≡ made → Good (changed now made)
+    go None is = _
+    go (Some it) is = updated-able now.write ask it is
+call-able now Event.Closing able =
+    either (may_send now) (closing now) (cond (is_done now.stage) (misplaced now) (canceled now)) _
+      (either (is_done now.stage) (misplaced now) (canceled now) able _)
+call-able now Event.StreamEnded able = go now.stage
+  where
+    go : (stage : Stage)
+        → Good (elim stage [
+              Stage.Ended _ ↦ misplaced now
+            | Stage.Drained ↦ (now, Step.Closed)
+            | Stage.Judging _ _ ↦ truncated now
+            | Stage.FirstHello _ ↦ truncated now
+            | Stage.SecondHello _ _ _ ↦ truncated now
+            | Stage.Settings _ ↦ truncated now
+            | Stage.Certificates _ _ ↦ truncated now
+            | Stage.Signature _ _ _ ↦ truncated now
+            | Stage.Finish _ _ ↦ truncated now
+            | Stage.Open ↦ truncated now
+          ])
+    go (Stage.FirstHello _) = _
+    go (Stage.SecondHello _ _ _) = _
+    go (Stage.Settings _) = _
+    go (Stage.Certificates _ _) = _
+    go (Stage.Judging _ _) = _
+    go (Stage.Signature _ _ _) = _
+    go (Stage.Finish _ _) = _
+    go Stage.Open = _
+    go Stage.Drained = able
+    go (Stage.Ended _) = able
+
+-- ---- Every state
+
+-- The states that a connection goes through, also those within a call: `receive` puts the bytes into `inbox`, `judge` sets the stage,
+-- and then both go step by step.
+pub data Passed (first : Connection) : Connection → Type 0 where
+  starts : Passed first first
+  calls : (now : Connection) (event : Event) → Passed first now → Passed first (call now event).0
+  takes : (now : Connection) (bytes : List ℕ) → Passed first now → Passed first (given now bytes)
+  accepts : (now : Connection) (master : Secret) (protocol : Option (List ℕ)) (key : LeafKey)
+      → now.stage ≡ Stage.Judging master protocol → Passed first now
+      → Passed first (record now { stage = Stage.Signature master protocol key })
+  steps : (now next : Connection) (told : Option Step) → advance now ≡ (next, told) → Passed first now → Passed first next
+
+passed-able : (first now : Connection) → Able first.write → Passed first now → Able now.write
+passed-able first now able Passed.starts = able
+passed-able first now able (Passed.calls before event passed) = call-able before event (passed-able first before able passed)
+passed-able first now able (Passed.takes before bytes passed) = passed-able first before able passed
+passed-able first now able (Passed.accepts before _ _ _ _ passed) = passed-able first before able passed
+passed-able first now able (Passed.steps before next told is passed) =
+    step-able before next told is (passed-able first before able passed)
+
+-- In all of them, two more records can be made with the keys for writing.
+pub always-able : (opening : Opening) (limits : Limits) (first : Connection) (bytes : List ℕ)
+    → start opening limits ≡ Ok (first, bytes) → (now : Connection) → Passed first now → Able now.write
+always-able opening limits first bytes is now passed =
+    let (_, _, same, _) = start-is opening limits first bytes is in
+    passed-able first now (subst (λ (c : Connection). Able c.write) (sym same) _) passed
+
+below-end : (keys : Keys) → usage_limit keys ≤ sequence_end
+below-end (Keys.Aes128Gcm _ _) = omega
+below-end (Keys.Aes256Gcm _ _) = omega
+below-end (Keys.ChaCha20Poly1305 _ _) = omega
+
+able-updates : (write : Half) (ask : Bool) → has_keys write ≡ true → Able write
+    → (next : Half) × (bytes : List ℕ) × (updated write ask ≡ Some (next, bytes))
+unfolding sealed protect
+able-updates Half.Plain ask has able = absurd (cc only has)
+able-updates Half.Shut ask has able = absurd (cc only has)
+able-updates (Half.Keyed secret keys sequence) ask has able =
+    let content = key_update_message ask in
+    let less : leb (usage_limit keys) sequence ≡ false = grind only able in
+    let below : leb sequence_end sequence ≡ false = grind only (able, below-end keys) in
+    (keyed (expanded secret traffic_upd []),
+      protected_record keys sequence (inner_plaintext content (content_number ContentType.Handshake) 0), rw (less, below))
+
+-- So when the server is to be asked for new keys, the KeyUpdate is always made. `asked_for_keys` never comes to its first case,
+-- which would end the connection with "internal_error".
+pub request-made : (opening : Opening) (limits : Limits) (first : Connection) (bytes : List ℕ)
+    → start opening limits ≡ Ok (first, bytes) → (now : Connection) → Passed first now → should_ask now ≡ true
+    → (write : Half) × (sent : List ℕ) × (asked_for_keys now
+        ≡ (record now { write = write; counts = record now.counts { asked = true } }, Step.Send sent))
+request-made opening limits first bytes is now passed due =
+    let (write, made, same) = able-updates now.write true (writes now.counts.asked (is_half_used now.read) (has_keys now.write) due)
+          (always-able opening limits first bytes is now passed) in
+    (write, made, ap (asked_with_keys now) same)
+  where
+    writes : (asked half has : Bool) → (not asked && (half && has)) ≡ true → has ≡ true
+    writes asked half true due = refl
+    writes true half false due = absurd (cc only due)
+    writes false true false due = absurd (cc only due)
+    writes false false false due = absurd (cc only due)

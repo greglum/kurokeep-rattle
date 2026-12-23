@@ -1,0 +1,187 @@
+-- The keys of the handshake belong to this connection: to the ClientHellos that it sent, and to the server's answers to them.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.handshake.specs.Exchange use handshake_keys, log_after_retry, offered_with, request_of, second_hello_message, shared
+from Rattle.handshake.specs.Lemmas.Moves use Agrees
+from Rattle.handshake.specs.Lemmas.Sent use first_fields
+from Rattle.handshake.specs.Machine use kept
+from Rattle.handshake.specs.Start use asked_with, fields_of
+from Rattle.handshake.specs.Wire use Connection, keyed
+from Rattle.handshake.types use Asked, Opening, Retried, Scalars, Stage
+from Rattle.tls13.specs.ClientHello use client_offers, offers_after_retry
+from Rattle.tls13.specs.Groups use group_number, has_group, share_group
+from Rattle.tls13.specs.Hello use hello, server_hello, server_hello_after_retry, shares_after
+from Rattle.tls13.specs.Lemmas.Answers use group-asked, group-sent, hello-echoes, hello-echoes-after_retry
+from Rattle.tls13.specs.Lemmas.Frames use Passed
+from Rattle.tls13.types use Answer, Group, HelloFields, KeyShare, Message, Offered, Place, RetryRequest, Secret, Suite
+from std.Path use ap, sym, ◌∙◌
+
+-- The private keys of this client.
+abbrev pub own_keys : Opening → Scalars
+own_keys opening = (asked_with opening).scalars
+
+-- What the first ClientHello offered: the extensions that `start` wrote into it, its session id, and a key share for x25519.
+abbrev pub first_offer : Opening → Offered
+first_offer opening = offered_with (client_offers (first_fields opening)) opening.session_id.now
+
+-- What the second one offered, after this HelloRetryRequest.
+abbrev pub second_offer : Opening → RetryRequest → Offered
+second_offer opening request = offered_with (offers_after_retry (first_fields opening) request) opening.session_id.now
+
+-- `whole` is a HelloRetryRequest that is right as an answer to the first ClientHello, and it reads as `request`. `second` is the
+-- ClientHello that answers it.
+abbrev pub Again : Opening → RetryRequest → (whole second : List ℕ) → Type 0
+Again opening request whole second =
+  (server_hello (first_offer opening) (drop 4 whole) ≡ Ok (Answer.Retry request))
+    × (second_hello_message (asked_with opening) opening.protocols.now request ≡ Some second)
+
+abbrev pub noted_retry : RetryRequest → Retried
+noted_retry request = record { suite = request.suite; group = request.group }
+
+-- `body` is that of a ServerHello that chose the suite and has the key share. `before` is the transcript that it answers, and what
+-- it is checked against is what this connection sent: the first ClientHello alone, or, after a HelloRetryRequest, the second one
+-- and that request.
+abbrev pub Chose : Opening → (first : Connection) → Suite → KeyShare → (before body : List ℕ) → Type 0
+Chose opening first suite share before body =
+  ((before ≡ first.log) × (server_hello (first_offer opening) body ≡ Ok (Answer.Chosen suite share)))
+    ⊎ ((request : RetryRequest) × (whole second : List ℕ) × Again opening request whole second
+        × (before ≡ log_after_retry request.suite first.log whole second)
+        × (server_hello_after_retry (second_offer opening request) (request_of (noted_retry request)) body ≡ Ok (suite, share)))
+
+-- The keys of the handshake come from the client's own private keys and from the key share of the server's ServerHello: `secret` is
+-- what the two agree on. The transcript for them is the first part of `log`, and ends with that ServerHello.
+abbrev pub KeysFrom : Opening → (first : Connection) → (master theirs : Secret) (log : List ℕ) → Type 0
+KeysFrom opening first master theirs log =
+  (suite : Suite) × (share : KeyShare) × (secret before hello more : List ℕ) × (ours : Secret)
+    × Chose opening first suite share before (drop 4 hello) × (shared (own_keys opening) share ≡ Some secret)
+    × (handshake_keys suite secret (before ++ hello) ≡ Some (master, keyed theirs, keyed ours))
+    × (log ≡ (before ++ hello) ++ more)
+
+-- ---- What the connection has while it waits for a ServerHello
+
+abbrev pub Asks : Opening → (first : Connection) → Stage → (offers : List ℕ) (protocols : List (List ℕ)) (log : List ℕ) → Type 0
+Asks opening first (Stage.FirstHello asked) offers protocols log =
+  (asked ≡ asked_with opening) × (offers ≡ client_offers (first_fields opening)) × (protocols ≡ opening.protocols.now)
+    × (log ≡ first.log)
+Asks opening first (Stage.SecondHello session_id scalars before) offers protocols log =
+  (scalars ≡ own_keys opening) × (session_id ≡ opening.session_id.now)
+    × ((request : RetryRequest) × (whole second : List ℕ) × Again opening request whole second × (before ≡ noted_retry request)
+        × (offers ≡ offers_after_retry (first_fields opening) request)
+        × (log ≡ log_after_retry request.suite first.log whole second))
+Asks opening first (Stage.Settings _) offers protocols log = ⊤
+Asks opening first (Stage.Certificates _ _) offers protocols log = ⊤
+Asks opening first (Stage.Judging _ _) offers protocols log = ⊤
+Asks opening first (Stage.Signature _ _ _) offers protocols log = ⊤
+Asks opening first (Stage.Finish _ _) offers protocols log = ⊤
+Asks opening first Stage.Open offers protocols log = ⊤
+Asks opening first Stage.Drained offers protocols log = ⊤
+Asks opening first (Stage.Ended _) offers protocols log = ⊤
+
+abbrev pub asks_of_now : Opening → (first now : Connection) → Type 0
+asks_of_now opening first now = Asks opening first now.stage now.offers now.protocols now.log
+
+first-offer : (opening : Opening) (asked : Asked) (offers : List ℕ) → asked ≡ asked_with opening
+    → offers ≡ client_offers (first_fields opening) → offered_with offers asked.session_id ≡ first_offer opening
+first-offer opening asked offers same from =
+    ap (λ (o : List ℕ). offered_with o asked.session_id) from
+      ∙ ap (λ (a : Asked). offered_with (client_offers (first_fields opening)) a.session_id) same
+
+-- A HelloRetryRequest leads from the first wait to the second.
+pub again-asks : (opening : Opening) (first now : Connection) (asked : Asked) (message : Message) (request : RetryRequest)
+    (second : List ℕ) → drop 4 message.whole.now ≡ message.body.now
+    → Asks opening first (Stage.FirstHello asked) now.offers now.protocols now.log
+    → server_hello (offered_with now.offers asked.session_id) message.body.now ≡ Ok (Answer.Retry request)
+    → second_hello_message asked now.protocols request ≡ Some second
+    → Asks opening first (Stage.SecondHello asked.session_id asked.scalars (noted_retry request))
+        (offers_after_retry (fields_of asked now.protocols) request) now.protocols
+        (log_after_retry request.suite now.log message.whole.now second)
+again-asks opening first now asked message request second inner (same, from, protocols, log) answer made =
+    (ap (λ (a : Asked). a.scalars) same, ap (λ (a : Asked). a.session_id) same,
+      (request, message.whole.now, second,
+        (ap (server_hello (first_offer opening)) inner
+            ∙ sym (ap (λ offer. server_hello offer message.body.now) (first-offer opening asked now.offers same from)) ∙ answer,
+          sym (ap (λ (a : Asked). second_hello_message a now.protocols request) same
+              ∙ ap (λ (p : List (List ℕ)). second_hello_message (asked_with opening) p request) protocols) ∙ made),
+        refl,
+        ap (λ (a : Asked). offers_after_retry (fields_of a now.protocols) request) same
+          ∙ ap (λ (p : List (List ℕ)). offers_after_retry (fields_of (asked_with opening) p) request) protocols,
+        ap (λ l. log_after_retry request.suite l message.whole.now second) log))
+
+-- The ServerHello answers a ClientHello of this connection, with its private keys.
+pub hello-binds : (opening : Opening) (first now : Connection) (message : Message) (scalars : Scalars) (suite : Suite)
+    (share : KeyShare) (stage : Stage) → drop 4 message.whole.now ≡ message.body.now
+    → Agrees now message scalars suite share stage → Asks opening first stage now.offers now.protocols now.log
+    → (scalars ≡ own_keys opening) × Chose opening first suite share now.log (drop 4 message.whole.now)
+hello-binds opening first now message scalars suite share stage inner = go stage
+  where
+    go : (stage : Stage) → Agrees now message scalars suite share stage → Asks opening first stage now.offers now.protocols now.log
+        → (scalars ≡ own_keys opening) × Chose opening first suite share now.log (drop 4 message.whole.now)
+    go (Stage.FirstHello asked) (mine, chose) (same, from, _, log) =
+      (sym mine ∙ ap (λ (a : Asked). a.scalars) same,
+        inl (log, ap (server_hello (first_offer opening)) inner
+          ∙ sym (ap (λ offer. server_hello offer message.body.now) (first-offer opening asked now.offers same from)) ∙ chose))
+    go (Stage.SecondHello session_id _ before) (mine, chose) (same, id, (request, whole, second, again, noted, from, log)) =
+      let read = λ (offer : Offered) (retry : Retried). server_hello_after_retry offer (request_of retry) message.body.now in
+      let offer : offered_with now.offers session_id ≡ second_offer opening request =
+          ap (λ (o : List ℕ). offered_with o session_id) from
+            ∙ ap (offered_with (offers_after_retry (first_fields opening) request)) id in
+      (sym mine ∙ same,
+        inr (request, whole, second, again, log,
+          ap (server_hello_after_retry (second_offer opening request) (request_of (noted_retry request))) inner
+            ∙ sym (ap (λ o. read o before) offer ∙ ap (read (second_offer opening request)) noted) ∙ chose))
+    go (Stage.Settings _) none asks = absurd none
+    go (Stage.Certificates _ _) none asks = absurd none
+    go (Stage.Judging _ _) none asks = absurd none
+    go (Stage.Signature _ _ _) none asks = absurd none
+    go (Stage.Finish _ _) none asks = absurd none
+    go Stage.Open none asks = absurd none
+    go Stage.Drained none asks = absurd none
+    go (Stage.Ended _) none asks = absurd none
+
+-- ---- What follows for the ServerHello
+
+-- `h` are the fields of the ServerHello. It has the session id that was sent, and only extensions that `offers` lists.
+abbrev pub Echoed : Opening → (offers : List ℕ) → HelloFields → Type 0
+Echoed opening offers h = (h.session_id.now ≡ opening.session_id.now) × Passed Place.InServerHello offers h.extensions
+
+abbrev pub Bound : Opening → (first : Connection) → Suite → KeyShare → (before : List ℕ) → HelloFields → Type 0
+Bound opening first suite share before h =
+  ((before ≡ first.log) × Echoed opening (client_offers (first_fields opening)) h × (share_group share ≡ Group.X25519))
+    ⊎ ((request : RetryRequest) × (whole second : List ℕ) × Again opening request whole second
+        × (before ≡ log_after_retry request.suite first.log whole second)
+        × Echoed opening (offers_after_retry (first_fields opening) request) h × (suite ≡ request.suite)
+        × (share_group share ≡ kept request.group Group.X25519))
+
+-- The ServerHello that the keys come from has the session id of this client and no extension that its ClientHello didn't offer. If
+-- there was no HelloRetryRequest, its key share is for x25519, the only group that a share was sent for. If there was one, the
+-- suite is that of the request, and the group is the one that it asked for, or x25519 if it asked for none.
+pub chosen-bound : (opening : Opening) (first : Connection) (suite : Suite) (share : KeyShare) (before body : List ℕ)
+    → Chose opening first suite share before body
+    → (h : HelloFields) × (hello body ≡ Some h) × Bound opening first suite share before h
+chosen-bound opening first suite share before body (inl (log, chose)) =
+    let (h, read, (_, _, _, _, passed, id, _, _), known) = hello-echoes (first_offer opening) body suite share chose in
+    (h, read, inl (log, (id, passed), group-sent (share_group share) known))
+chosen-bound opening first suite share before body (inr (request, whole, second, again, log, chose)) =
+    let (h, read, (_, _, _, _, passed, id, _, _), same, known) =
+        hello-echoes-after_retry (second_offer opening request) (request_of (noted_retry request)) body suite share chose in
+    (h, read, inr (request, whole, second, again, log, (id, passed), same, group request.group known))
+  where
+    group : (asked : Option Group) → has_group (shares_after [ Group.X25519 ] asked) (group_number (share_group share)) ≡ true
+        → share_group share ≡ kept asked Group.X25519
+    group None known = group-sent (share_group share) known
+    group (Some one) known = group-asked [ Group.X25519 ] one (share_group share) known
+
+-- So it is for the keys of every connection that gave application data, completed its handshake or may send: `Proved` and `Shows` in
+-- Proving.antt have a `KeysFrom`.
+pub keys-bound : (opening : Opening) (first : Connection) (master theirs : Secret) (log : List ℕ)
+    → KeysFrom opening first master theirs log
+    → (suite : Suite) × (share : KeyShare) × (secret before whole more : List ℕ) × (h : HelloFields)
+        × (hello (drop 4 whole) ≡ Some h) × Bound opening first suite share before h
+        × (shared (own_keys opening) share ≡ Some secret) × (log ≡ (before ++ whole) ++ more)
+keys-bound opening first master theirs log (suite, share, secret, before, whole, more, _, chose, agreed, _, same) =
+    let (h, read, bound) = chosen-bound opening first suite share before (drop 4 whole) chose in
+    (suite, share, secret, before, whole, more, h, read, bound, agreed, same)

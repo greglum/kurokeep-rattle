@@ -8,14 +8,18 @@ from RattleGenerated.Prelude use
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 from Rattle.handshake.specs.Lemmas.Framing use inbox-small, pending-small
 from Rattle.handshake.specs.Lemmas.Moves use Turned
+from Rattle.handshake.specs.Lemmas.Notes use is_judging, is-judging, judge-is, judge-out
 from Rattle.handshake.specs.Lemmas.Seen use Seen, look-seen
+from Rattle.handshake.specs.Lemmas.Sent use first_state, start-is
 from Rattle.handshake.specs.Lemmas.Settling use quiet-less, settle-next
 from Rattle.handshake.specs.Look use look
 from Rattle.handshake.specs.Late use updated
-from Rattle.handshake.specs.Machine use act, advance, asked_with_keys, given, go_on, is_reading, receive, room, settle, work
+from Rattle.handshake.specs.Machine use
+    act, advance, asked_with_keys, given, go_on, is_reading, judge, judged, misplaced_step, receive, room, settle, work
+from Rattle.handshake.specs.Start use start
 from Rattle.handshake.specs.Wire use Connection
-from Rattle.handshake.types use Effect, Half, Look, Step, Turn
-from Rattle.tls13.types use Message
+from Rattle.handshake.types use Effect, Half, Limits, Look, Opening, Stage, Step, Turn, Verdict
+from Rattle.tls13.types use Message, Secret
 from native.List use take_of_length-le
 from std.Path use ap, subst, sym, ◌∙◌
 
@@ -28,7 +32,7 @@ SmallIf (now, Some step) = step ≡ Step.NeedMore → Small now
 
 turn-small : (now : Connection) (message : Message) (size : ℕ) (turn : Turn) → Turned now message turn
     → SmallIf (act now (Look.Message size turn))
-turn-small now message size turn (Turned.asks_again _ _ _ _ _ _ _) = λ is. absurd (cc only is)
+turn-small now message size turn (Turned.asks_again _ _ _ _ _ _ _ _) = λ is. absurd (cc only is)
 turn-small now message size turn (Turned.agrees _ _ _ _ _ _ _ _ _ _) = _
 turn-small now message size turn (Turned.settles _ _ _ _) = _
 turn-small now message size turn (Turned.shows _ _ _ _) = λ is. absurd (cc only is)
@@ -96,3 +100,54 @@ receive-takes-all now bytes more is few =
     let wide : length more ≤ room next =
         subst (λ r. length more ≤ cond r (82181 - length next.inbox) 0) (sym reading) (omega only (small, few)) in
     ap length (take_of_length-le more {i = room next} wide)
+
+-- ---- After `judge` and after `start`
+
+misplaced-asks-nothing : (stage : Stage) → misplaced_step stage ≢ Step.NeedMore
+misplaced-asks-nothing (Stage.FirstHello _) is = absurd (cc only is)
+misplaced-asks-nothing (Stage.SecondHello _ _ _) is = absurd (cc only is)
+misplaced-asks-nothing (Stage.Settings _) is = absurd (cc only is)
+misplaced-asks-nothing (Stage.Certificates _ _) is = absurd (cc only is)
+misplaced-asks-nothing (Stage.Judging _ _) is = absurd (cc only is)
+misplaced-asks-nothing (Stage.Signature _ _ _) is = absurd (cc only is)
+misplaced-asks-nothing (Stage.Finish _ _) is = absurd (cc only is)
+misplaced-asks-nothing Stage.Open is = absurd (cc only is)
+misplaced-asks-nothing Stage.Drained is = absurd (cc only is)
+misplaced-asks-nothing (Stage.Ended _) is = absurd (cc only is)
+
+judged-small : (now : Connection) (verdict : Verdict) → (judge now verdict).1 ≡ Step.NeedMore → Small (judge now verdict).0
+judged-small now verdict = by (is_judging now.stage) refl
+  where
+    Fine : Connection × Step → Type 0
+    Fine it = it.1 ≡ Step.NeedMore → Small it.0
+    answered : (master : Secret) (protocol : Option (List ℕ)) (verdict : Verdict) → Fine (judged now master protocol verdict)
+    answered master protocol (Verdict.Refused fault) is = absurd (cc only is)
+    answered master protocol (Verdict.Accepted key) is =
+      let from : Connection = record now { stage = Stage.Signature master protocol key } in
+      settle-small (suc (work from)) from omega is
+    by : (judging : Bool) → is_judging now.stage ≡ judging → Fine (judge now verdict)
+    by false outside =
+      subst Fine (sym (judge-out now verdict outside)) (λ is. absurd (misplaced-asks-nothing now.stage is))
+    by true inside =
+      let (master, protocol, stage) = is-judging now.stage inside in
+      subst Fine (sym (judge-is now master protocol verdict stage)) (answered master protocol verdict)
+
+-- What `receive-takes-all` says holds as well when it was `judge` that asked for more.
+pub judge-takes-all : (now : Connection) (verdict : Verdict) (more : List ℕ) → (judge now verdict).1 ≡ Step.NeedMore
+    → length more ≤ 65536 → (receive (judge now verdict).0 more).2 ≡ length more
+unfolding receive
+judge-takes-all now verdict more is few =
+    let next = (judge now verdict).0 in
+    let (reading, small, _) = judged-small now verdict is in
+    let wide : length more ≤ room next =
+        subst (λ r. length more ≤ cond r (82181 - length next.inbox) 0) (sym reading) (omega only (small, few)) in
+    ap length (take_of_length-le more {i = room next} wide)
+
+-- And after `start`, when nothing waits yet, there is room for more than that.
+pub start-takes-all : (opening : Opening) (limits : Limits) (first : Connection) (bytes more : List ℕ)
+    → start opening limits ≡ Ok (first, bytes) → length more ≤ 82181 → (receive first more).2 ≡ length more
+unfolding receive
+start-takes-all opening limits first bytes more is few =
+    let (hello, _, same, _) = start-is opening limits first bytes is in
+    ap (λ (c : Connection). length (take (room c) more)) same
+      ∙ ap length (take_of_length-le more {i = room (first_state opening limits hello)} few)

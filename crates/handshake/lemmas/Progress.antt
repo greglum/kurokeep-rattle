@@ -1,0 +1,166 @@
+-- A caller that goes on until the client wants more bytes comes to an end: each step that tells something uses something up.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.handshake.specs.Late use updated
+from Rattle.handshake.specs.Lemmas.Asking use unasked
+from Rattle.handshake.specs.Lemmas.Fitting use Fits, look-fits
+from Rattle.handshake.specs.Lemmas.History use settle-ends
+from Rattle.handshake.specs.Lemmas.Notes use is_judging, judge-is
+from Rattle.handshake.specs.Lemmas.Seen use Seen, look-seen
+from Rattle.handshake.specs.Look use look
+from Rattle.handshake.specs.Machine use act, advance, asked_with_keys, given, judge, judged, receive, room, settle, turned, work
+from Rattle.handshake.specs.Wire use Connection
+from Rattle.handshake.types use Effect, Half, Look, Stage, Step, Turn, Verdict
+from Rattle.tls13.types use Secret
+from native.List use length-append, length-drop, take_of_length-le
+from std.List use append-nil
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The steps after which there may be more to hear without more bytes. After the others a caller stops: `NeedMore` and
+-- `NeedVerdict` want something, and `Closed`, `Fatal` and `Misplaced` stay as they are.
+abbrev pub goes_on : Step → Bool
+goes_on Step.NeedMore = false
+goes_on (Step.Send _) = true
+goes_on (Step.Judge _) = true
+goes_on Step.NeedVerdict = false
+goes_on (Step.Complete _ _) = true
+goes_on (Step.Content _) = true
+goes_on Step.Closed = false
+goes_on Step.Misplaced = false
+goes_on (Step.Fatal _ _) = false
+
+-- What is left to do: the bytes that wait, one request for new keys, and one verdict.
+abbrev pub budget : Connection → ℕ
+budget now = 3 * work now + cond now.counts.asked 0 1 + cond (is_judging now.stage) 1 0
+
+no-more : (b : Bool) → cond b 0 1 ≤ 1
+no-more true = omega
+no-more false = omega
+
+at-most : (b : Bool) → cond b 1 0 ≤ 1
+at-most true = omega
+at-most false = omega
+
+-- If the bytes that wait get fewer, the budget does, whatever else changes.
+fewer : (now next : Connection) → work next < work now → budget next < budget now
+fewer now next less = omega only (less, no-more next.counts.asked, at-most (is_judging next.stage))
+
+abbrev Told : (most : ℕ) → Connection × Step → Type 0
+Told most (next, step) = (budget next ≤ most) × (goes_on step ≡ true → budget next < most)
+
+abbrev Down : Connection → Connection × Option Step → Type 0
+Down now (next, None) = budget next < budget now
+Down now (next, Some step) = Told (budget now) (next, step)
+
+all-down : (now : Connection) (it : Connection × Option Step) → budget it.0 < budget now → Down now it
+all-down now (next, None) less = less
+all-down now (next, Some step) less = (omega only less, λ _. less)
+
+still : (now : Connection) (step : Step) → goes_on step ≡ false → Told (budget now) (now, step)
+still now step stops = (omega, λ on. let none : false ≡ true = sym stops ∙ on in absurd (cc only none))
+
+effect-down : (now : Connection) (size : ℕ) (effect : Effect) → Fits now (Look.Record size effect)
+    → Down now (act now (Look.Record size effect))
+effect-down now size (Effect.Skip counts) (some, inside, _) =
+    fewer now (act now (Look.Record size (Effect.Skip counts))).0 (omega (length-drop size now.inbox, some, inside))
+effect-down now size (Effect.Idle counts) (some, inside, _) =
+    fewer now (act now (Look.Record size (Effect.Idle counts))).0 (omega (length-drop size now.inbox, some, inside))
+effect-down now size (Effect.Fragment counts content) (some, inside, small) =
+    fewer now (act now (Look.Record size (Effect.Fragment counts content))).0
+      (omega (length-drop size now.inbox, length-append now.pending content, some, inside, small))
+effect-down now size (Effect.Deliver content) (some, inside, _) =
+    all-down now (act now (Look.Record size (Effect.Deliver content)))
+      (fewer now (act now (Look.Record size (Effect.Deliver content))).0 (omega (length-drop size now.inbox, some, inside)))
+effect-down now size Effect.Drain (some, inside, _) =
+    all-down now (act now (Look.Record size Effect.Drain))
+      (fewer now (act now (Look.Record size Effect.Drain)).0 (omega only (some, inside)))
+effect-down now size (Effect.Stop number) (some, inside, _) = (omega, λ on. absurd (cc only on))
+
+look-down : (now : Connection) (found : Look) → Seen now found → Fits now found → Down now (act now found)
+look-down now found (Seen.waits _ _ _) fits = still now Step.NeedMore refl
+look-down now found (Seen.asks _ _ _) fits = still now Step.NeedVerdict refl
+look-down now found (Seen.drained _) fits = still now Step.Closed refl
+look-down now found (Seen.ended ending _) fits = still now (Step.Fatal ending []) refl
+look-down now found (Seen.refuses alert) fits = (omega, λ on. absurd (cc only on))
+look-down now found (Seen.hears message _ turn _ _) (some, inside) =
+    all-down now (turned now (length message.whole.now) turn)
+      (fewer now (turned now (length message.whole.now) turn).0
+        (omega (length-drop (length message.whole.now) now.pending, some, inside)))
+look-down now found (Seen.takes _ size effect _ _ _) fits = effect-down now size effect fits
+look-down now found (Seen.renews _ due) fits = go (updated now.write true)
+  where
+    one : ◌≡◌ {A = ℕ} (cond now.counts.asked 0 1) 1
+    one = ap (λ asked. cond asked 0 1) (unasked now due)
+    go : (made : Option (Half × List ℕ)) → Told (budget now) (asked_with_keys now made)
+    go None = (omega, λ on. absurd (cc only on))
+    go (Some _) = (omega only one, λ _. omega only one)
+
+step-down : (now next : Connection) (told : Option Step) → advance now ≡ (next, told) → Down now (next, told)
+unfolding advance
+step-down now next told is = subst (Down now) is (look-down now (look now) (look-seen now) (look-fits now))
+
+settle-down : (now : Connection) → Told (budget now) (settle now)
+settle-down now =
+    settle-ends (λ at. budget at ≤ budget now) (Told (budget now))
+      (λ at next is less. omega only (step-down at next None is, less))
+      (λ at next step is less. let (most, strict) = step-down at next (Some step) is in
+        (omega only (most, less), λ on. omega only (strict on, less)))
+      (λ at less. (less, λ on. absurd (cc only on))) now omega
+
+nothing-given : (now : Connection) → given now [] ≡ now
+nothing-given now =
+    ap (λ (more : List ℕ). record now { inbox = now.inbox ++ more }) (take_of_length-le [] {i = room now} omega)
+      ∙ ap (λ inbox. record now { inbox = inbox }) (append-nil now.inbox)
+
+-- `receive(state, &[])` that sends, asks for a verdict, completes the handshake or hands over data makes the budget smaller.
+pub drain-less : (now : Connection) → goes_on (receive now []).1 ≡ true → budget (receive now []).0 < budget now
+unfolding receive
+drain-less now = (subst (λ from. Told (budget from) (settle (given now []))) (nothing-given now) (settle-down (given now []))).1
+
+-- With bytes: each one that is taken adds 6 to what is left to do.
+pub receive-less : (now : Connection) (bytes : List ℕ) → goes_on (receive now bytes).1 ≡ true
+    → budget (receive now bytes).0 < budget now + 6 * (receive now bytes).2
+unfolding receive
+receive-less now bytes on =
+    omega ((settle-down (given now bytes)).1 on, length-append now.inbox (take (room now) bytes))
+
+-- And so does `judge` where a verdict is due, whatever it answers.
+pub judge-less : (now : Connection) (master : Secret) (protocol : Option (List ℕ)) (verdict : Verdict)
+    → now.stage ≡ Stage.Judging master protocol → budget (judge now verdict).0 < budget now
+judge-less now master protocol verdict stage =
+    subst (λ (it : Connection × Step). budget it.0 < budget now) (sym (judge-is now master protocol verdict stage)) (go verdict)
+  where
+    due : ◌≡◌ {A = ℕ} (cond (is_judging now.stage) 1 0) 1
+    due = ap (λ s. cond (is_judging s) 1 0) stage
+    go : (verdict : Verdict) → budget (judged now master protocol verdict).0 < budget now
+    go (Verdict.Refused fault) = omega only due
+    go (Verdict.Accepted key) =
+      omega only (due, (settle-down (record now { stage = Stage.Signature master protocol key })).0)
+
+-- ---- The loop of a caller that has nothing more to give
+
+-- `receive(state, &[])` again and again, at most `fuel` times more, until it tells something after which a caller stops.
+abbrev pub drained : (fuel : ℕ) → Connection → Connection × Step
+drained zero now = ((receive now []).0, (receive now []).1)
+drained (suc fuel) now =
+  cond (goes_on (receive now []).1) (drained fuel (receive now []).0) ((receive now []).0, (receive now []).1)
+
+-- `budget` more calls after the first are enough. So the loop ends, and what it ends with is `NeedMore`, `NeedVerdict`,
+-- `Closed`, `Fatal` or `Misplaced`.
+pub drain-ends : (fuel : ℕ) (now : Connection) → budget now ≤ fuel → goes_on (drained fuel now).1 ≡ false
+drain-ends zero now enough = go (goes_on (receive now []).1) (drain-less now)
+  where
+    go : (on : Bool) → (on ≡ true → budget (receive now []).0 < budget now) → on ≡ false
+    go false less = refl
+    go true less = absurd (omega only (less refl, enough))
+drain-ends (suc fuel) now enough = go (goes_on (receive now []).1) refl (λ less. drain-ends fuel (receive now []).0 less)
+  where
+    go : (on : Bool) → goes_on (receive now []).1 ≡ on
+        → (budget (receive now []).0 ≤ fuel → goes_on (drained fuel (receive now []).0).1 ≡ false)
+        → goes_on (cond on (drained fuel (receive now []).0) ((receive now []).0, (receive now []).1)).1 ≡ false
+    go false is more = is
+    go true is more = more (omega only (drain-less now is, enough))

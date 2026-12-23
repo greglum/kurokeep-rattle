@@ -9,10 +9,10 @@ from Rattle.handshake.specs.Lemmas.Settling use settle-next
 from Rattle.handshake.specs.Exchange use on_first_hello, on_second_hello
 from Rattle.handshake.specs.Flight use on_certificate, on_finished, on_settings, on_signature
 from Rattle.handshake.specs.Late use on_key_update, on_ticket
-from Rattle.handshake.specs.Look use arrival, arrived, effect_of, if_fits, is_open, look, on_input, on_message, on_record
+from Rattle.handshake.specs.Look use arrival, arrived, effect_of, if_fits, is_open, look, on_input, on_message, on_next, on_record
 from Rattle.handshake.specs.Machine use act, advance, fail, go_on, is_reading, settle
-from Rattle.handshake.specs.Usage use should_ask
-from Rattle.handshake.specs.Wire use Connection
+from Rattle.handshake.specs.Usage use is_half_used, should_ask
+from Rattle.handshake.specs.Wire use Connection, has_keys
 from Rattle.handshake.types use Arrived, Half, Look, Retried, Scalars, Stage, Step, Turn
 from Rattle.tls13.specs.Hello use hello, is_retry, server_hello_after_retry
 from Rattle.tls13.specs.Messages use next_message
@@ -38,15 +38,20 @@ in_order (Stage.Ended _) kind last = false
 abbrev pub unexpected : Result Turn AlertDescription
 unexpected = Err AlertDescription.UnexpectedMessage
 
--- `should_ask` is about the connection only once it is open: then a KeyUpdate goes out first, and the call after it reads.
+-- No request for new keys is due. If one is, and no whole message waits, it goes out before another record is opened. So only the
+-- theorems about a record that waits need this, and not those about a message.
 abbrev pub Calm : Connection → Type 0
 Calm now = (is_open now.stage && should_ask now) ≡ false
 
-reads-looks : (now : Connection) → is_reading now.stage ≡ true → Calm now → look now ≡ on_input now
+pub calm-next : (now : Connection) → Calm now → on_next now ≡ on_record now
+unfolding on_next
+calm-next now calm = ap (λ ask. cond ask Look.Renew (on_record now)) calm
+
+pub reads-looks : (now : Connection) → is_reading now.stage ≡ true → look now ≡ on_input now
 unfolding look
-reads-looks now is calm = go now.stage is calm
+reads-looks now is = go now.stage is
   where
-    go : (stage : Stage) → is_reading stage ≡ true → (is_open stage && should_ask now) ≡ false
+    go : (stage : Stage) → is_reading stage ≡ true
         → elim stage [
               Stage.FirstHello _ ↦ on_input now
             | Stage.SecondHello _ _ _ ↦ on_input now
@@ -55,20 +60,20 @@ reads-looks now is calm = go now.stage is calm
             | Stage.Judging _ _ ↦ Look.Rest Step.NeedVerdict
             | Stage.Signature _ _ _ ↦ on_input now
             | Stage.Finish _ _ ↦ on_input now
-            | Stage.Open ↦ cond (should_ask now) Look.Renew (on_input now)
+            | Stage.Open ↦ on_input now
             | Stage.Drained ↦ Look.Rest Step.Closed
             | Stage.Ended ending ↦ Look.Rest (Step.Fatal ending [])
           ] ≡ on_input now
-    go (Stage.FirstHello _) is calm = refl
-    go (Stage.SecondHello _ _ _) is calm = refl
-    go (Stage.Settings _) is calm = refl
-    go (Stage.Certificates _ _) is calm = refl
-    go (Stage.Judging _ _) is calm = absurd (cc only is)
-    go (Stage.Signature _ _ _) is calm = refl
-    go (Stage.Finish _ _) is calm = refl
-    go Stage.Open is calm = ap (λ ask. cond ask Look.Renew (on_input now)) calm
-    go Stage.Drained is calm = absurd (cc only is)
-    go (Stage.Ended _) is calm = absurd (cc only is)
+    go (Stage.FirstHello _) is = refl
+    go (Stage.SecondHello _ _ _) is = refl
+    go (Stage.Settings _) is = refl
+    go (Stage.Certificates _ _) is = refl
+    go (Stage.Judging _ _) is = absurd (cc only is)
+    go (Stage.Signature _ _ _) is = refl
+    go (Stage.Finish _ _) is = refl
+    go Stage.Open is = refl
+    go Stage.Drained is = absurd (cc only is)
+    go (Stage.Ended _) is = absurd (cc only is)
 
 refused-settles : (now : Connection) (alert : AlertDescription) → look now ≡ Look.Refuse alert → settle now ≡ fail now alert
 unfolding advance
@@ -116,30 +121,27 @@ table-refuses now message last out = go now.stage out
     go Stage.Drained is = refl
     go (Stage.Ended _) is = refl
 
-message-refused : (now : Connection) (message : Message) (rest : Slice) → is_reading now.stage ≡ true → Calm now
+message-refused : (now : Connection) (message : Message) (rest : Slice) → is_reading now.stage ≡ true
     → next_message now.pending ≡ Ok (Some (message, rest)) → on_message now message (is_empty rest.now) ≡ unexpected
     → settle now ≡ fail now AlertDescription.UnexpectedMessage
 unfolding on_input
-message-refused now message rest reading calm next refused =
-    refused-settles now AlertDescription.UnexpectedMessage (reads-looks now reading calm ∙ (rw (next, refused)))
+message-refused now message rest reading next refused =
+    refused-settles now AlertDescription.UnexpectedMessage (reads-looks now reading ∙ (rw (next, refused)))
 
--- A message that is not the next one in order, or with something after it where keys change.
-pub out_of_order-refused : (now : Connection) (message : Message) (rest : Slice) → is_reading now.stage ≡ true → Calm now
+-- A message that is not the next one in order, or with something after it where keys change. This is so also when a request for new
+-- keys is due: `fail` ends the connection with one alert, under the keys that `now` has for writing. So nothing was sent before.
+pub out_of_order-refused : (now : Connection) (message : Message) (rest : Slice) → is_reading now.stage ≡ true
     → next_message now.pending ≡ Ok (Some (message, rest))
     → in_order now.stage message.kind (is_empty rest.now) ≡ false
     → settle now ≡ fail now AlertDescription.UnexpectedMessage
-out_of_order-refused now message rest reading calm next out =
-    message-refused now message rest reading calm next (table-refuses now message (is_empty rest.now) out)
+out_of_order-refused now message rest reading next out =
+    message-refused now message rest reading next (table-refuses now message (is_empty rest.now) out)
 
 -- certificate_request(13) has no place at any stage.
-pub certificate_request-refused : (now : Connection) (message : Message) (rest : Slice) → is_reading now.stage ≡ true → Calm now
-    → next_message now.pending ≡ Ok (Some (message, rest)) → message.kind ≡ 13
-    → settle now ≡ fail now AlertDescription.UnexpectedMessage
-certificate_request-refused now message rest reading calm next kind =
-    out_of_order-refused now message rest reading calm next
-      (ap (λ k. in_order now.stage k (is_empty rest.now)) kind ∙ nowhere now.stage)
+pub certificate_request-out : (stage : Stage) (kind : ℕ) (last : Bool) → kind ≡ 13 → in_order stage kind last ≡ false
+certificate_request-out stage kind last is = ap (λ k. in_order stage k last) is ∙ nowhere stage
   where
-    nowhere : (stage : Stage) → in_order stage 13 (is_empty rest.now) ≡ false
+    nowhere : (stage : Stage) → in_order stage 13 last ≡ false
     nowhere (Stage.FirstHello _) = refl
     nowhere (Stage.SecondHello _ _ _) = refl
     nowhere (Stage.Settings _) = refl
@@ -150,6 +152,13 @@ certificate_request-refused now message rest reading calm next kind =
     nowhere Stage.Open = refl
     nowhere Stage.Drained = refl
     nowhere (Stage.Ended _) = refl
+
+pub certificate_request-refused : (now : Connection) (message : Message) (rest : Slice) → is_reading now.stage ≡ true
+    → next_message now.pending ≡ Ok (Some (message, rest)) → message.kind ≡ 13
+    → settle now ≡ fail now AlertDescription.UnexpectedMessage
+certificate_request-refused now message rest reading next kind =
+    out_of_order-refused now message rest reading next
+      (certificate_request-out now.stage message.kind (is_empty rest.now) kind)
 
 again : (now : Connection) (session_id : List ℕ) (scalars : Scalars) (before : Retried) (message : Message) (h : HelloFields)
     → hello message.body.now ≡ Some h → is_retry h ≡ true
@@ -164,7 +173,7 @@ pub second_retry-refused : (now : Connection) (session_id : List ℕ) (scalars :
     → settle now ≡ fail now AlertDescription.UnexpectedMessage
 unfolding on_message
 second_retry-refused now session_id scalars before message rest h stage next fields retry =
-    message-refused now message rest (ap is_reading stage) (ap (λ s. is_open s && should_ask now) stage) next refused
+    message-refused now message rest (ap is_reading stage) next refused
   where
     either : (fits : Bool) (turn : Result Turn AlertDescription) → turn ≡ unexpected → if_fits fits turn ≡ unexpected
     either true turn is = is
@@ -173,6 +182,25 @@ second_retry-refused now session_id scalars before message rest h stage next fie
     refused = rw stage ∙ either (eqb message.kind 2 && is_empty rest.now)
       (on_second_hello now session_id scalars before message) (again now session_id scalars before message h fields retry)
 
+-- A KeyUpdate of the server when as many as the limit came since the last application data. It doesn't matter whether it asks for an
+-- answer, or is itself the answer to a request of this client.
+pub key_updates-refused : (now : Connection) (message : Message) (rest : Slice) → now.stage ≡ Stage.Open
+    → next_message now.pending ≡ Ok (Some (message, rest)) → message.kind ≡ 24 → now.limits.key_updates ≤ now.counts.key_updates
+    → settle now ≡ fail now AlertDescription.UnexpectedMessage
+unfolding on_message on_key_update
+key_updates-refused now message rest stage next kind full =
+    message-refused now message rest (ap is_reading stage) next refused
+  where
+    none : ltb now.counts.key_updates now.limits.key_updates ≡ false
+    none = grind only full
+    late : on_key_update now message ≡ unexpected
+    late = rw none
+    either : (fits : Bool) (turn : Result Turn AlertDescription) → turn ≡ unexpected → if_fits fits turn ≡ unexpected
+    either true turn is = is
+    either false turn is = refl
+    refused : on_message now message (is_empty rest.now) ≡ unexpected
+    refused = rw (stage, kind) ∙ either (is_empty rest.now) (on_key_update now message) late
+
 -- Application data before the server's Finished: a record that is application data once it is opened.
 pub early_data-refused : (now : Connection) (kind : RecordType) (size : ℕ) (content : List ℕ) → is_reading now.stage ≡ true
     → is_open now.stage ≡ false → next_message now.pending ≡ Ok None → arrival now.inbox ≡ Ok (Some (kind, size))
@@ -180,25 +208,33 @@ pub early_data-refused : (now : Connection) (kind : RecordType) (size : ℕ) (co
     → settle now ≡ fail now AlertDescription.UnexpectedMessage
 unfolding on_input on_record effect_of
 early_data-refused now kind size content reading early next one opened =
-    let calm = ap (λ b. b && should_ask now) early in
-    refused-settles now AlertDescription.UnexpectedMessage (reads-looks now reading calm ∙ looks)
+    refused-settles now AlertDescription.UnexpectedMessage (reads-looks now reading ∙ looks)
   where
     cleaned : (clean : Bool) → effect_of now.limits now.counts false clean (Arrived.Content content)
         ≡ Err AlertDescription.UnexpectedMessage
     cleaned true = refl
     cleaned false = refl
     looks : on_input now ≡ Look.Refuse AlertDescription.UnexpectedMessage
-    looks = rw (next, one, opened, early, cleaned (is_empty now.pending))
+    looks = rw (next, calm-next now (ap (λ b. b && should_ask now) early), one, opened, early, cleaned (is_empty now.pending))
 
 -- And one that came as application data without protection, before there are keys.
-pub plain_data-refused : (now : Connection) (size : ℕ) → is_reading now.stage ≡ true → now.read ≡ Half.Plain → Calm now
+pub plain_data-refused : (now : Connection) (size : ℕ) → is_reading now.stage ≡ true → now.read ≡ Half.Plain
     → next_message now.pending ≡ Ok None → arrival now.inbox ≡ Ok (Some (RecordType.ApplicationData, size))
     → settle now ≡ fail now AlertDescription.UnexpectedMessage
 unfolding on_input on_record arrived
-plain_data-refused now size reading plain calm next one =
-    refused-settles now AlertDescription.UnexpectedMessage (reads-looks now reading calm ∙ (rw (next, one, plain)))
+plain_data-refused now size reading plain next one =
+    refused-settles now AlertDescription.UnexpectedMessage
+      (reads-looks now reading ∙ (rw (next, calm-next now calm, one, plain)))
+  where
+    never : (open_now asked : Bool) → (open_now && (not asked && false)) ≡ false
+    never false asked = refl
+    never true false = refl
+    never true true = refl
+    calm : Calm now
+    calm = ap (λ read. is_open now.stage && (not now.counts.asked && (is_half_used read && has_keys now.write))) plain
+      ∙ never (is_open now.stage) now.counts.asked
 
--- One record too many for one handshake message.
+-- One record too many for one handshake message. The record still waits, so a request for new keys that is due goes out before.
 pub fragments-refused : (now : Connection) (kind : RecordType) (size : ℕ) (content : List ℕ) → is_reading now.stage ≡ true
     → Calm now → next_message now.pending ≡ Ok None → arrival now.inbox ≡ Ok (Some (kind, size))
     → arrived now.read kind (take size now.inbox) ≡ Ok (Arrived.Handshake content) → now.limits.fragments ≤ now.counts.fragments
@@ -206,4 +242,4 @@ pub fragments-refused : (now : Connection) (kind : RecordType) (size : ℕ) (con
 unfolding on_input on_record effect_of
 fragments-refused now kind size content reading calm next one opened full =
     let none : ltb now.counts.fragments now.limits.fragments ≡ false = grind only full in
-    refused-settles now AlertDescription.UnexpectedMessage (reads-looks now reading calm ∙ (rw (next, one, opened, none)))
+    refused-settles now AlertDescription.UnexpectedMessage (reads-looks now reading ∙ (rw (next, calm-next now calm, one, opened, none)))

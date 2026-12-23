@@ -1,0 +1,157 @@
+//! Handshake messages that are here already when half of the records of a key are read, and the limit of KeyUpdate messages.
+//!
+//! COMPUTED values, not published ones. A server written in Python made them, which shares nothing with this crate. Its key
+//! schedule and records use the hash functions of Python and an AEAD of its own, and give the values of RFC 8448. Its keys and
+//! signatures are from the Python package cryptography 51.0.1. The keys were made for these tests only.
+
+use super::late::{after_reading, left};
+use super::{at, bytes, is_content, is_fatal, is_send, quiet, refuses, stays_over, told};
+use crate::*;
+
+// AES-GCM keys protect 23726566 records. The record that reaches the half of it, 11863283, has the number 11863282, and it carries a
+// message that has no place here. It is refused in the same call: the alert has the first number of the first keys of this client,
+// so no KeyUpdate went out before it.
+#[test]
+fn certificate_request_at_the_half() {
+    let now = after_reading(11863282);
+    assert!(refuses(now, b"1703030030c15a456950f0e8c1aa1cb373fe792bd41aed25dd45020d86b7f5ecf6b8357447a70751e60140481763e472a3579ad314", AlertDescription::UnexpectedMessage, b"1703030013a7af9404d83dc6d2064e4313dd0c65fcf0fc4f"));
+}
+
+// EncryptedExtensions, and a KeyUpdate that isn't the last message of its record.
+#[test]
+fn other_messages_at_the_half() {
+    let now = after_reading(11863282);
+    assert!(refuses(now, b"1703030026c45a456350fff0d1a717a77ae4155ca569ca13fb701c50e6836736086c09adea6a449e5d93a8", AlertDescription::UnexpectedMessage, b"1703030013a7af9404d83dc6d2064e4313dd0c65fcf0fc4f"));
+    let now = after_reading(11863282);
+    assert!(refuses(now, b"1703030028d45a457350f4f0c1a91ca773ed7d28d119e522d4390a0898a53125ca3811f07650be97af11f6f625", AlertDescription::UnexpectedMessage, b"1703030013a7af9404d83dc6d2064e4313dd0c65fcf0fc4f"));
+}
+
+// The record that reaches the half is the server's own KeyUpdate. Its new keys are fresh, so it is asked for nothing.
+#[test]
+fn key_update_at_the_half() {
+    let now = after_reading(11863282);
+    let (now, step) = told(now, &bytes(b"1703030016d45a457350e6d1ddde8d05e3a27b798f571c284367071703030019fcd8478c26763fa78d05402fdc65cc856bbc33404454b9b249"));
+    assert!(is_content(&step, b"new keys"));
+    assert!(left(&now) == (Some(23726565), Some(23726566)));
+    let now = quiet(now, &[]);
+    // The keys of this client are still the first ones.
+    let (_, step) = send(now, b"mine");
+    assert!(is_send(&step, b"1703030015c8ccef909ff3623840a37ae77288e99ce55530f9f9"));
+}
+
+// The same with one that asks: there is an answer, and no request.
+#[test]
+fn asking_key_update_at_the_half() {
+    let now = after_reading(11863282);
+    let (now, step) = told(now, &bytes(b"1703030016d45a457351e656134bda6df18c13508a399e919eaae3"));
+    assert!(is_send(&step, b"1703030016bda581f48836a39d0e0fcdfe4bc13f518715565335d2"));
+    let now = quiet(now, &[]);
+    let (now, step) = told(now, &bytes(b"1703030019fcd8478c26763fa78d05402fdc65cc856bbc33404454b9b249"));
+    assert!(is_content(&step, b"new keys"));
+    let (_, step) = send(now, b"mine");
+    assert!(is_send(&step, b"1703030015b1166ceee830f20f6d47727867a3f97e7eac590332"));
+}
+
+// A ticket changes no keys. It is taken, and the request follows in the same call.
+#[test]
+fn ticket_at_the_half() {
+    let (now, step) = told(after_reading(11863282), &bytes(b"1703030023c85a457c50f0f0c0a71ca773ec7d29a919e53464f14cc5593eb959a4049bc6ddf8730e"));
+    assert!(is_send(&step, b"1703030016bda581f489365e1237293f09028d179671d90d0e0fb7"));
+    quiet(now, &[]);
+}
+
+// Only the first half of the server's KeyUpdate is here. That is no message yet, so the request goes out.
+#[test]
+fn half_a_key_update_at_the_half() {
+    let (now, step) = told(after_reading(11863282), &bytes(b"1703030013d45a535adb0248887ae243e05a72b6d4f00d85"));
+    assert!(is_send(&step, b"1703030016bda581f489365e1237293f09028d179671d90d0e0fb7"));
+    let (now, step) = told(now, &bytes(b"1703030014f737851fda6fbab36ff074dc55b4662da4bf0fb81703030019fcd8478c26763fa78d05402fdc65cc856bbc33404454b9b249"));
+    assert!(is_content(&step, b"new keys"));
+    assert!(left(&now) == (Some(23726565), Some(23726566)));
+}
+
+// Nothing waits, and the next call asks, once.
+#[test]
+fn nothing_waits_at_the_half() {
+    let (now, step) = told(after_reading(11863283), &[]);
+    assert!(is_send(&step, b"1703030016bda581f489365e1237293f09028d179671d90d0e0fb7"));
+    let now = quiet(now, &[]);
+    let (now, step) = told(now, &bytes(b"17030300149858e01e6bb8edf61d283a7f3a31080bea492603"));
+    assert!(is_content(&step, b"one"));
+    quiet(now, &[]);
+}
+
+/// The same state, but for the number of the next record that is sent.
+fn before_sending(now: Client, count: u64) -> Client {
+    let mut now = now;
+    now.write = match now.write {
+        Half::Keyed(secret, keys, _) => Half::Keyed(secret, keys, count),
+        _ => panic!(),
+    };
+    now
+}
+
+// No connection comes into this state: `request-made` in lemmas/Renewing.antt. The keys for writing have no number left, so the
+// request can't be made, and the connection ends without a word.
+#[test]
+fn no_number_for_the_request() {
+    let (now, step) = told(before_sending(after_reading(11863283), 23726566), &[]);
+    assert!(is_fatal(&step, Ending::Ours(AlertDescription::InternalError), b""));
+    assert!(stays_over(now, Ending::Ours(AlertDescription::InternalError)));
+}
+
+// ---- The limit of KeyUpdate messages
+
+/// The caller asks for new keys eight times, and the server answers each time: what is sent, and what comes.
+fn eight_times(now: Client) -> Client {
+    let mut now = now;
+    for (sent, came) in [
+        (b"1703030016bda581f489365e1237293f09028d179671d90d0e0fb7", b"1703030016c91cb62552f5c05b4cd482752da7ebca0bd87990b225"),
+        (b"1703030016c47f028afe50406e6c159eed4e4ae4d7c2c86de8965c", b"17030300168abd30ad4d05bd33faf31ee163eabb6f886e4cf53fb2"),
+        (b"170303001652d7e60a7c2ab8977023bf74249cdbdc47729bd2f170", b"1703030016a741b841c792eebd471e86eea7073a1dc13a45d2720f"),
+        (b"1703030016ad2167c5695e02940adb6f936f0765f7f5cbab450a68", b"1703030016334735add64cd2314ca9e3ed07cd8f06bd0e8d2aa6d0"),
+        (b"17030300165c65856010b1517b7599a1d8f373bef08b5b89170744", b"1703030016d559103974f36f10c20582a2cc6352314015e815187e"),
+        (b"1703030016be908b2faa1078108568c74fff8b95528fd064adbec1", b"170303001646cc105a7747a2b31687722dbe665cfc23c91a215f06"),
+        (b"1703030016f68276750cf94801f906ffa92ea9c0b68677c0d794c3", b"17030300163a0d052787cd7dd1f94e3a39c7b5f94ca6123a2e6e02"),
+        (b"1703030016e9abaaf57c608bc8d277a0bb232c59c28fabf509a0b0", b"17030300163f36982dd616a04b99efb900c1f3f3f3f4c79c031d08"),
+    ] {
+        let (next, step) = update_keys(now, true);
+        assert!(is_send(&step, sent));
+        now = quiet(next, &bytes(came));
+    }
+    now
+}
+
+// The answers count as KeyUpdate messages of the server. Eight may come without data between them, and the ninth is refused.
+#[test]
+fn nine_answers_without_data() {
+    assert!(standard_limits().key_updates == 8);
+    let (now, step) = update_keys(eight_times(at(5)), true);
+    assert!(is_send(&step, b"1703030016877c034d9a192faf13279d0280865828d4f99f53db10"));
+    assert!(refuses(now, b"1703030016b60dfcb7bb26d79810c1fcc10d645a1ecda6e69eb0e0", AlertDescription::UnexpectedMessage, b"1703030013bc19f3845471a8dae731a12b6f41efac32bce1"));
+}
+
+// Data sets the count back.
+#[test]
+fn nine_answers_with_data() {
+    let (now, step) = told(eight_times(at(5)), &bytes(b"1703030015ca6c88d7ac52be4504a6aa54a6c25ee3a7b6878163"));
+    assert!(is_content(&step, b"data"));
+    let (now, step) = update_keys(now, true);
+    assert!(is_send(&step, b"1703030016877c034d9a192faf13279d0280865828d4f99f53db10"));
+    let (_, step) = told(quiet(now, &bytes(b"1703030016acdfaad5f2b6826ca614d6d1f7d787a947762d58dcbd")), &bytes(b"1703030015d086ba80e0aede43788027689a9fd423d931389373"));
+    assert!(is_content(&step, b"more"));
+}
+
+// 0 allows no KeyUpdate of the server at all, also not the answer to the request that the client sends by itself.
+#[test]
+fn no_key_updates() {
+    let mut now = after_reading(11863283);
+    now.limits = Limits { key_updates: 0, ..now.limits };
+    let (now, step) = told(now, &[]);
+    assert!(is_send(&step, b"1703030016bda581f489365e1237293f09028d179671d90d0e0fb7"));
+    let (now, step) = told(now, &bytes(b"17030300149858e01e6bb8edf61d283a7f3a31080bea492603"));
+    assert!(is_content(&step, b"one"));
+    let (now, step) = told(now, &bytes(b"1703030016a969103d589caf8db637c5f75896dfd0c9c85d88235c"));
+    assert!(is_fatal(&step, Ending::Ours(AlertDescription::UnexpectedMessage), b"1703030013de7517e9100a67a6faf39139e6ccdedc2342bb"));
+    assert!(stays_over(now, Ending::Ours(AlertDescription::UnexpectedMessage)));
+}

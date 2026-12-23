@@ -6,11 +6,11 @@ from RattleGenerated.Prelude use
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 from Rattle.tls13.specs.Extensions use extensions_of, extensions_problem, found, has_duplicate
-from Rattle.tls13.specs.Groups use group_number, server_share, share_group
+from Rattle.tls13.specs.Groups use group_number, has_group, server_share, share_group
 from Rattle.tls13.specs.Hello use
     answered, chosen_suite, hello, hello_of, hello_problem, is_absent, is_downgrade, is_retry, retried, retry_random,
     retry_request, selected_problem, server_hello, server_hello_after_retry, shares_after, suite_number, suite_numbered
-from Rattle.tls13.specs.Lemmas.Contents use CookieIs, GroupIs, ShareIs, cookie-sound, group-sound, share-sound, version-sound
+from Rattle.tls13.specs.Lemmas.Contents use CookieIs, GroupIs, ShareIs, cookie-sound, group-sound, share-known, share-sound, version-sound
 from Rattle.tls13.specs.Lemmas.Frames use Passed, extensions-passed
 from Rattle.tls13.specs.Lemmas.Hello use HelloFits, hello-bytes, hello-sound
 from Rattle.tls13.specs.Lemmas.Inside use found_bytes
@@ -178,3 +178,80 @@ group-kept shares group h share (_, _, (_, _, _, known)) = go (eqb (group_number
         → group_number (share_group share) ≡ group_number group
     go true is _ = sym (equal_number (group_number group) (group_number (share_group share)) is)
     go false _ e = absurd (cc only e)
+
+-- ---- For a body of any numbers
+
+-- The two theorems above say how the body is written, and need that it consists of bytes. What a ServerHello has to repeat doesn't
+-- depend on that.
+
+pub hello-echoes : (offered : Offered) (body : List ℕ) (suite : Suite) (share : KeyShare)
+    → server_hello offered body ≡ Ok (Answer.Chosen suite share)
+    → (h : HelloFields) × (hello body ≡ Some h) × Checked Place.InServerHello offered h suite
+        × (has_group offered.shares.now (group_number (share_group share)) ≡ true)
+unfolding server_hello
+hello-echoes offered body suite share is =
+    let answer = Answer.Chosen suite share in
+    let (h, got, next) = and_then_ok (or_decode_error (hello body)) _ answer is in
+    go h (decode_ok (hello body) h got) (is_retry h) next
+  where
+    go : (h : HelloFields) → hello body ≡ Some h → (retry : Bool)
+        → cond retry (retried offered h) (answered offered h) ≡ Ok (Answer.Chosen suite share)
+        → (h : HelloFields) × (hello body ≡ Some h) × Checked Place.InServerHello offered h suite
+            × (has_group offered.shares.now (group_number (share_group share)) ≡ true)
+    go h read true e =
+        let (chosen, _, e1) = and_then_ok (chosen_suite Place.InRetry offered h) _ (Answer.Chosen suite share) e in
+        let (request, _, e2) =
+            and_then_ok (retry_request offered.groups.now offered.shares.now chosen h.extensions) _ (Answer.Chosen suite share) e1 in
+        absurd (cc only e2)
+    go h read false e =
+        let (chosen, fine, e1) = and_then_ok (chosen_suite Place.InServerHello offered h) _ (Answer.Chosen suite share) e in
+        let (key, sent, e2) = and_then_ok (server_share offered.shares.now (found h.extensions 51)) _ (Answer.Chosen suite share) e1 in
+        let suite_same : chosen ≡ suite = cc only e2 in
+        let share_same : key ≡ share = cc only e2 in
+        (h, read, subst (Checked Place.InServerHello offered h) suite_same (checked Place.InServerHello offered h chosen fine),
+          subst (λ s. has_group offered.shares.now (group_number (share_group s)) ≡ true) share_same
+            (share-known offered.shares.now (found h.extensions 51) key sent))
+
+suite-same : (one two : Suite) → suite_number one ≡ suite_number two → one ≡ two
+suite-same Suite.Aes128GcmSha256 Suite.Aes128GcmSha256 is = refl
+suite-same Suite.Aes128GcmSha256 Suite.Aes256GcmSha384 is = absurd (omega only is)
+suite-same Suite.Aes128GcmSha256 Suite.ChaCha20Poly1305Sha256 is = absurd (omega only is)
+suite-same Suite.Aes256GcmSha384 Suite.Aes128GcmSha256 is = absurd (omega only is)
+suite-same Suite.Aes256GcmSha384 Suite.Aes256GcmSha384 is = refl
+suite-same Suite.Aes256GcmSha384 Suite.ChaCha20Poly1305Sha256 is = absurd (omega only is)
+suite-same Suite.ChaCha20Poly1305Sha256 Suite.Aes128GcmSha256 is = absurd (omega only is)
+suite-same Suite.ChaCha20Poly1305Sha256 Suite.Aes256GcmSha384 is = absurd (omega only is)
+suite-same Suite.ChaCha20Poly1305Sha256 Suite.ChaCha20Poly1305Sha256 is = refl
+
+-- After a HelloRetryRequest the suite is the one that it named.
+pub hello-echoes-after_retry : (offered : Offered) (retry : RetryRequest) (body : List ℕ) (suite : Suite) (share : KeyShare)
+    → server_hello_after_retry offered retry body ≡ Ok (suite, share)
+    → (h : HelloFields) × (hello body ≡ Some h) × Checked Place.InServerHello offered h suite × (suite ≡ retry.suite)
+        × (has_group (shares_after offered.shares.now retry.group) (group_number (share_group share)) ≡ true)
+unfolding server_hello_after_retry
+hello-echoes-after_retry offered retry body suite share is =
+    let sent = shares_after offered.shares.now retry.group in
+    let (h, got, e0) = and_then_ok (or_decode_error (hello body)) _ (suite, share) is in
+    let (_, e1) = cond_not_ok (is_retry h) _ _ (suite, share) e0 in
+    let (chosen, fine, e2) = and_then_ok (chosen_suite Place.InServerHello offered h) _ (suite, share) e1 in
+    let (same, e3) = cond_ok (eqb (suite_number chosen) (suite_number retry.suite)) _ _ (suite, share) e2 in
+    let (key, read, e4) = and_then_ok (server_share sent (found h.extensions 51)) _ (suite, share) e3 in
+    let suite_same : chosen ≡ suite = cc only e4 in
+    let share_same : key ≡ share = cc only e4 in
+    (h, decode_ok (hello body) h got,
+      subst (Checked Place.InServerHello offered h) suite_same (checked Place.InServerHello offered h chosen fine),
+      sym suite_same ∙ suite-same chosen retry.suite (equal_number (suite_number chosen) (suite_number retry.suite) same),
+      subst (λ s. has_group sent (group_number (share_group s)) ≡ true) share_same (share-known sent (found h.extensions 51) key read))
+
+-- If a key was sent for x25519 only, the answer is for x25519.
+pub group-sent : (group : Group) → has_group [ Group.X25519 ] (group_number group) ≡ true → group ≡ Group.X25519
+group-sent Group.X25519 is = refl
+group-sent Group.Secp256r1 is = absurd (cc only is)
+
+-- And if a group was asked for, it is for that one, as in `group-kept`.
+pub group-asked : (shares : List Group) (asked group : Group)
+    → has_group (shares_after shares (Some asked)) (group_number group) ≡ true → group ≡ asked
+group-asked shares Group.X25519 Group.X25519 is = refl
+group-asked shares Group.X25519 Group.Secp256r1 is = absurd (cc only is)
+group-asked shares Group.Secp256r1 Group.X25519 is = absurd (cc only is)
+group-asked shares Group.Secp256r1 Group.Secp256r1 is = refl
