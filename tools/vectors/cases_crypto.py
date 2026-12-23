@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Iterator
 
-from core import Case, Check, check, wycheproof_tests
+from core import Case, Check, check, refused, wycheproof_tests
 
 
 def digest(op: str) -> Callable[[dict[str, Any]], Iterator[Case]]:
@@ -59,7 +59,8 @@ def wycheproof_aead(doc: dict[str, Any]) -> Iterator[Case]:
         if c["result"] == "valid":
             yield Case(name, both_ways(c["key"], c["iv"], c["aad"], c["msg"], sealed))
         elif c["result"] == "invalid":
-            yield Case(name, [check("none", "aead-open", c["key"], c["iv"], c["aad"], sealed)])
+            fields = (c["key"], c["iv"], c["aad"], sealed)
+            yield Case(name, [refused("not-authentic", "aead-open", *fields)])
         else:
             raise ValueError(f"{name}: unexpected result {c['result']!r}")
 

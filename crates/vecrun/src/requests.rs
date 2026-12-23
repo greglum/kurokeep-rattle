@@ -1,58 +1,120 @@
-//! The line protocol: parsing of fields, and one dispatch line per request. The handlers are in
-//! `ciphers`, `keys` and `text`. The crate's README describes the protocol.
+//! The line protocol: parsing of fields, and the table of requests. The handlers are in
+//! `aes`, `ciphers`, `keys`, `signatures` and `text`. The crate's README describes the protocol.
 
-use crate::{ciphers, keys, text};
+use crate::{aes, ciphers, keys, signatures, text};
 
 const MAX_LINE: usize = 4 * 1024 * 1024;
 
-pub type Answer = Result<Vec<u8>, &'static str>;
+/// Why there is no value. The two must stay apart: a run expects some refusals, and no protocol
+/// error.
+pub enum Stop {
+    /// The line is not a request that this tool understands.
+    Protocol(&'static str),
+    /// The request was understood and refused.
+    Refused(&'static str),
+}
 
-pub const ARITY: &str = "wrong number of fields";
+pub type Answer = Result<Vec<u8>, Stop>;
+
+pub const ARITY: Stop = Stop::Protocol("wrong number of fields");
+
+type Handler = fn(&[&[u8]]) -> Answer;
+
+/// Every request: its name, whether a function behind it can refuse an input, and its handler.
+/// `list-ops` answers from this table, so the runner learns of each request that can be made.
+const OPS: &[(&str, bool, Handler)] = &[
+    ("sha256", false, ciphers::sha256_digest),
+    ("sha384", false, ciphers::sha384_digest),
+    ("sha512", false, ciphers::sha512_digest),
+    ("chacha20", false, ciphers::chacha20),
+    ("poly1305", false, ciphers::poly1305),
+    ("aead-seal", false, ciphers::aead_seal),
+    ("aead-open", true, ciphers::aead_open),
+    ("x25519", false, ciphers::x25519_shared),
+    ("aes128-block", false, aes::block128),
+    ("aes256-block", false, aes::block256),
+    ("aes-gcm-seal", false, aes::gcm_seal),
+    ("aes-gcm-open", true, aes::gcm_open),
+    ("hmac-sha256", false, keys::hmac_sha256),
+    ("hmac-sha384", false, keys::hmac_sha384),
+    ("hmac-sha512", false, keys::hmac_sha512),
+    ("hmac-verify", true, keys::hmac_verify),
+    ("hmac-sha384-verify", true, keys::hmac_sha384_verify),
+    ("hmac-sha512-verify", true, keys::hmac_sha512_verify),
+    ("hkdf-extract", false, keys::hkdf_extract),
+    ("hkdf-extract384", false, keys::hkdf_extract384),
+    ("hkdf-expand", true, keys::hkdf_expand),
+    ("hkdf-expand384", true, keys::hkdf_expand384),
+    ("hkdf-expand-label", true, keys::hkdf_expand_label),
+    ("hkdf-expand-label384", true, keys::hkdf_expand_label384),
+    ("pbkdf2", true, keys::pbkdf2),
+    ("ct-equal", true, keys::ct_equal),
+    ("ct-is-zero", true, keys::ct_is_zero),
+    ("ed25519-verify", true, signatures::ed25519_verify),
+    ("ed25519-verify-strict", true, signatures::ed25519_verify_strict),
+    ("p256-verify-message", true, signatures::p256_verify_message),
+    ("p256-verify-digest", true, signatures::p256_verify_digest),
+    ("p256-verify-der", true, signatures::p256_verify_der),
+    ("p256-ecdh", true, signatures::p256_ecdh),
+    ("p256-decode-point", true, signatures::p256_decode_point),
+    ("rsa-pkcs1v15-verify", true, signatures::rsa_pkcs1v15_verify),
+    ("rsa-pss-verify", true, signatures::rsa_pss_verify),
+    ("der-two-integers", true, signatures::der_two_integers),
+    ("base64-encode", false, text::base64_encode),
+    ("base64-decode", true, text::base64_decode),
+    ("base64url-encode", false, text::base64url_encode),
+    ("base64url-decode", true, text::base64url_decode),
+    ("hex-encode", false, text::hex_encode),
+    ("hex-decode", true, text::hex_decode),
+    ("utf8-validate", true, text::utf8_validate),
+    ("json-parse-print", true, text::json_parse_print),
+];
 
 pub fn answer(line: &[u8]) -> Vec<u8> {
     match dispatch(line) {
         Ok(answer) => answer,
-        Err(reason) => {
-            let mut answer = b"error ".to_vec();
-            answer.extend_from_slice(reason.as_bytes());
-            answer
-        }
+        Err(Stop::Protocol(reason)) => prefixed(b"protocol-error ", reason),
+        Err(Stop::Refused(reason)) => prefixed(b"refused ", reason),
     }
+}
+
+fn prefixed(word: &[u8], reason: &str) -> Vec<u8> {
+    let mut answer = word.to_vec();
+    answer.extend_from_slice(reason.as_bytes());
+    answer
 }
 
 fn dispatch(line: &[u8]) -> Answer {
     if line.len() > MAX_LINE {
-        return Err("line too long");
+        return Err(Stop::Protocol("line too long"));
     }
     let fields = split(line);
     let args = &fields[1..];
-    match fields[0] {
-        b"sha256" => ciphers::sha256_digest(args),
-        b"sha384" => ciphers::sha384_digest(args),
-        b"sha512" => ciphers::sha512_digest(args),
-        b"chacha20" => ciphers::chacha20(args),
-        b"poly1305" => ciphers::poly1305(args),
-        b"aead-seal" => ciphers::aead_seal(args),
-        b"aead-open" => ciphers::aead_open(args),
-        b"x25519" => ciphers::x25519_shared(args),
-        b"hmac-sha256" => keys::hmac_sha256(args),
-        b"hmac-verify" => keys::hmac_verify(args),
-        b"hkdf-extract" => keys::hkdf_extract(args),
-        b"hkdf-expand" => keys::hkdf_expand(args),
-        b"hkdf-expand-label" => keys::hkdf_expand_label(args),
-        b"pbkdf2" => keys::pbkdf2(args),
-        b"ct-equal" => keys::ct_equal(args),
-        b"ct-is-zero" => keys::ct_is_zero(args),
-        b"base64-encode" => text::base64_encode(args),
-        b"base64-decode" => text::base64_decode(args),
-        b"base64url-encode" => text::base64url_encode(args),
-        b"base64url-decode" => text::base64url_decode(args),
-        b"hex-encode" => text::hex_encode(args),
-        b"hex-decode" => text::hex_decode(args),
-        b"utf8-validate" => text::utf8_validate(args),
-        b"json-parse-print" => text::json_parse_print(args),
-        _ => Err("unknown request"),
+    if fields[0] == b"list-ops" {
+        return list_ops(args);
     }
+    for &(name, _, handler) in OPS {
+        if fields[0] == name.as_bytes() {
+            return handler(args);
+        }
+    }
+    Err(Stop::Protocol("unknown request"))
+}
+
+/// `name:r` for a request that can refuse and `name:-` for one that cannot, with spaces between.
+fn list_ops(args: &[&[u8]]) -> Answer {
+    if !args.is_empty() {
+        return Err(ARITY);
+    }
+    let mut out = Vec::new();
+    for &(name, refuses, _) in OPS {
+        if !out.is_empty() {
+            out.push(b' ');
+        }
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(if refuses { b":r" } else { b":-" });
+    }
+    Ok(out)
 }
 
 /// The fields between single spaces. There is always at least one.
@@ -70,21 +132,25 @@ fn split(line: &[u8]) -> Vec<&[u8]> {
 }
 
 /// A byte string field: lowercase hex, or `-` when empty.
-pub fn bytes(field: &[u8]) -> Result<Vec<u8>, &'static str> {
+pub fn bytes(field: &[u8]) -> Result<Vec<u8>, Stop> {
     if field == b"-" {
         return Ok(Vec::new());
     }
     if field.is_empty() {
-        return Err("empty field");
+        return Err(Stop::Protocol("empty field"));
     }
-    hex::decode(field).ok_or("bad hex")
+    match hex::decode(field) {
+        Some(bytes) => Ok(bytes),
+        None => Err(Stop::Protocol("bad hex")),
+    }
 }
 
-/// A byte string field of exactly `N` bytes.
-pub fn block<const N: usize>(field: &[u8]) -> Result<[u8; N], &'static str> {
+/// A byte string field of exactly `N` bytes. The functions that take one have no room for another
+/// length, so another length is refused here, with the reason given.
+pub fn block<const N: usize>(field: &[u8], reason: &'static str) -> Result<[u8; N], Stop> {
     let bytes = bytes(field)?;
     if bytes.len() != N {
-        return Err("wrong length");
+        return Err(Stop::Refused(reason));
     }
     let mut block = [0; N];
     for i in 0..N {
@@ -94,18 +160,18 @@ pub fn block<const N: usize>(field: &[u8]) -> Result<[u8; N], &'static str> {
 }
 
 /// A decimal number that fits in 32 bits.
-pub fn number(field: &[u8]) -> Result<u32, &'static str> {
+pub fn number(field: &[u8]) -> Result<u32, Stop> {
     if field.is_empty() {
-        return Err("bad number");
+        return Err(Stop::Protocol("bad number"));
     }
     let mut value: u64 = 0;
     for &digit in field {
         if !digit.is_ascii_digit() {
-            return Err("bad number");
+            return Err(Stop::Protocol("bad number"));
         }
         value = 10 * value + (digit - b'0') as u64;
         if value > 0xffff_ffff {
-            return Err("number too large");
+            return Err(Stop::Protocol("number too large"));
         }
     }
     Ok(value as u32)
@@ -115,9 +181,15 @@ pub fn hexed(bytes: &[u8]) -> Vec<u8> {
     if bytes.is_empty() { b"-".to_vec() } else { hex::encode(bytes) }
 }
 
-pub fn hexed_or_none(bytes: Option<Vec<u8>>) -> Vec<u8> {
+/// The bytes as hex, or a refusal with this reason.
+pub fn hexed_or(bytes: Option<Vec<u8>>, reason: &'static str) -> Answer {
     match bytes {
-        Some(bytes) => hexed(&bytes),
-        None => b"none".to_vec(),
+        Some(bytes) => Ok(hexed(&bytes)),
+        None => Err(Stop::Refused(reason)),
     }
+}
+
+/// `yes`, or a refusal with this reason.
+pub fn accept_if(holds: bool, yes: &[u8], reason: &'static str) -> Answer {
+    if holds { Ok(yes.to_vec()) } else { Err(Stop::Refused(reason)) }
 }

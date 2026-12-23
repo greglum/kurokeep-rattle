@@ -3,10 +3,12 @@
 
 #![targets("x86_64-linux")]
 
+mod aes;
 mod ciphers;
 mod guard;
 mod keys;
 mod requests;
+mod signatures;
 mod text;
 
 use std::io::{self, BufRead, Write};

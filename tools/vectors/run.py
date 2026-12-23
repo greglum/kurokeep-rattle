@@ -5,18 +5,39 @@ from __future__ import annotations
 
 import argparse
 import collections
+import dataclasses
 import os
 import subprocess
 import sys
 from pathlib import Path
 
-from cases import FILES, load_cases
-from core import Case, Check
+from cases import FILES, HANDWRITTEN, load_cases
+from core import PROTOCOL_ERROR, Case, Check, Mismatch
+from coverage import uncovered
 
 ROOT = Path(__file__).resolve().parents[2]
 IN_CONTAINER_ROOT = f"/work/{ROOT.name}"
 BINARY = "bazel-bin/crates/vecrun/vecrun"
 TIMEOUT = 1800
+
+
+@dataclasses.dataclass
+class Result:
+    case: Case
+    checks: list[Check] = dataclasses.field(default_factory=list)
+    answers: list[str | None] = dataclasses.field(default_factory=list)
+    bad: list[tuple[Check, str | None]] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass
+class Totals:
+    cases: int = 0
+    passed: int = 0
+    failed: int = 0
+    crashes: int = 0
+    informational: int = 0
+    skipped: collections.Counter = dataclasses.field(default_factory=collections.Counter)
+    refusals: collections.Counter = dataclasses.field(default_factory=collections.Counter)
 
 
 def docker_env() -> dict[str, str]:
@@ -80,50 +101,70 @@ def shorten(text: str | None, limit: int = 400) -> str:
     return f"{text[:limit]}... ({len(text)} characters)"
 
 
-def run_cases(
-    container: str, cases: list[Case]
-) -> tuple[list[tuple[Case, list[str | None], list[tuple[Check, str | None]]]], list[str]]:
+def judge(result: Result, check: Check, answer: str | None) -> None:
+    result.checks.append(check)
+    result.answers.append(answer)
+    if result.case.informational:
+        # A parser may accept or refuse these, but it has to understand the request and answer.
+        failed = answer is None or answer.startswith(PROTOCOL_ERROR)
+    else:
+        failed = not check.holds(answer)
+    if failed:
+        result.bad.append((check, answer))
+
+
+def run_cases(container: str, cases: list[Case]) -> tuple[list[Result], list[str]]:
     """Run the cases side by side, one batch of requests per step. A case goes on to its next step
-    only if every check of this one held. Returns each case with its answers and failed checks."""
-    results = [(case, [], []) for case in cases]
+    only if every check of this one held."""
+    results = [Result(case) for case in cases]
     live = {}
     for index, case in enumerate(cases):
         steps = case.steps()
         live[index] = (steps, next(steps))
     crashes: list[str] = []
     while live:
+        for index, (_, checks) in live.items():
+            if not checks:
+                sys.exit(f"{cases[index].id}: a step with no check, which would pass untested")
         batch = [check.request for _, checks in live.values() for check in checks]
         answers, crashed = ask(container, batch)
         crashes.extend(crashed)
         remaining = iter(answers)
         for index, (steps, checks) in list(live.items()):
             got = [next(remaining) for _ in checks]
-            _, seen, bad = results[index]
-            seen.extend(got)
-            bad.extend((check, a) for check, a in zip(checks, got) if not check.holds(a))
-            if not bad:
+            result = results[index]
+            for check, answer in zip(checks, got, strict=True):
+                judge(result, check, answer)
+            if not result.bad:
                 try:
                     live[index] = (steps, steps.send(got))
                     continue
                 except StopIteration:
                     pass
+                except Mismatch as m:
+                    check = Check(f"(compared by the driver: {m.what})", m.expected)
+                    result.bad.append((check, m.actual))
             del live[index]
     return results, crashes
 
 
-def run_file(container: str, name: str, verbose: bool) -> int:
-    """Print the file's totals and failures. Returns the number of failures."""
+def run_file(container: str, name: str, verbose: bool, totals: Totals) -> None:
+    """Print the file's totals and failures, and add them to `totals`."""
     cases = load_cases(ROOT / "vectors", name)
+    if not cases:
+        sys.exit(f"{name}: no case")
     results, crashes = run_cases(container, [case for case in cases if case.skip is None])
 
     passed, failures, informational = 0, [], []
-    for case, answers, bad in results:
-        if case.informational:
-            informational.append((case.id, answers))
-        elif bad:
-            failures.append((case.id, bad))
+    refusals: collections.Counter = collections.Counter()
+    for result in results:
+        if result.bad:
+            failures.append(result)
+        elif result.case.informational:
+            informational.append(result)
         else:
             passed += 1
+            refusals.update({c.refusal for c in result.checks if c.refusal is not None})
 
     skipped = collections.Counter(case.skip for case in cases if case.skip is not None)
     total = passed + len(failures) + len(informational) + sum(skipped.values())
@@ -137,21 +178,45 @@ def run_file(container: str, name: str, verbose: bool) -> int:
     )
     for reason, count in sorted(skipped.items()):
         print(f"  skipped {count}: {reason}")
-    for case_id, answers_of_case in informational:
-        print(f"  informational {case_id}: {[shorten(a, 80) for a in answers_of_case]}")
-    for case_id, bad in failures:
-        for check, answer in bad:
-            print(f"  FAIL {case_id}")
+    for label, count in sorted(refusals.items()):
+        print(f"  expected refusal {count}: {label}")
+    for result in informational:
+        answers = [shorten(a, 80) for a in result.answers]
+        print(f"  informational {result.case.id}: {answers}")
+    for result in failures[:20]:
+        for check, answer in result.bad:
+            print(f"  FAIL {result.case.id}")
             print(f"    request:  {shorten(check.request)}")
             print(f"    expected: {shorten(check.describe())}")
             print(f"    actual:   {shorten(answer)}")
-    for crash in crashes:
+    if len(failures) > 20:
+        print(f"  ... and {len(failures) - 20} more failed cases")
+    for crash in crashes[:20]:
         print(f"  CRASH {crash}")
     if verbose:
         notes = collections.Counter(case.note for case in cases if case.note)
         for note, count in sorted(notes.items()):
             print(f"  note, {count} cases: {note}")
-    return len(failures) + len(crashes)
+
+    totals.cases += len(cases)
+    totals.passed += passed
+    totals.failed += len(failures)
+    totals.crashes += len(crashes)
+    totals.informational += len(informational)
+    totals.skipped.update(skipped)
+    totals.refusals.update(refusals)
+
+
+def report(totals: Totals) -> None:
+    print(
+        f"all files: {totals.cases} cases, passed {totals.passed}, failed {totals.failed}, "
+        f"skipped {sum(totals.skipped.values())}, informational {totals.informational}"
+    )
+    for reason, count in sorted(totals.skipped.items()):
+        print(f"  skipped {count}: {reason}")
+    print(f"  cases with an expected refusal, by reason (a case can have more than one):")
+    for label, count in sorted(totals.refusals.items()):
+        print(f"  expected refusal {count}: {label}")
 
 
 def main() -> int:
@@ -167,10 +232,19 @@ def main() -> int:
         parser.error(f"no mapping for {', '.join(unknown)}")
     if not options.no_build:
         build(options.container)
-    failed = sum(
-        run_file(options.container, name, not options.quiet)
-        for name in options.files or FILES
-    )
+
+    missing = uncovered(lambda requests: ask(options.container, requests)[0])
+    for problem in missing:
+        print(f"UNCOVERED {problem}")
+
+    names = list(options.files or FILES)
+    if HANDWRITTEN not in names:
+        names.append(HANDWRITTEN)
+    totals = Totals()
+    for name in names:
+        run_file(options.container, name, not options.quiet, totals)
+    report(totals)
+    failed = totals.failed + totals.crashes + len(missing)
     print(f"total failures: {failed}")
     return 1 if failed else 0
 

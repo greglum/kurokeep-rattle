@@ -1,103 +1,128 @@
-"""Mappings for the `kdf` crate: HMAC-SHA-256, HKDF-SHA-256, PBKDF2 and SCRAM-SHA-256."""
+"""Mappings for the `kdf` crate: HMAC, HKDF, PBKDF2 and SCRAM-SHA-256."""
 
 from __future__ import annotations
 
-import hashlib
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
-from core import Case, Check, Steps, accepted, check, unhex, wycheproof_tests
+from core import Case, Check, Steps, accepted, check, must_equal, refused, unhex, wycheproof_tests
 
-# Transcript-Hash of no messages, the context of the "derived" and binder secrets (RFC 8446, 7.1).
-EMPTY_HASH = hashlib.sha256(b"").hexdigest()
-ZEROS = "00" * 32
+# For each size of digest, the requests that use it.
+HMAC = {
+    256: ("hmac-sha256", "hmac-verify"),
+    384: ("hmac-sha384", "hmac-sha384-verify"),
+    512: ("hmac-sha512", "hmac-sha512-verify"),
+}
+HKDF = {
+    256: ("hkdf-extract", "hkdf-expand"),
+    384: ("hkdf-extract384", "hkdf-expand384"),
+}
+NO_HKDF_512 = "kdf has no HKDF over SHA-512"
+
+TRUNCATED_NOTE = "truncated tag: compared as a prefix of the HMAC, and verify must refuse it"
+TRUNCATED_WHY = "truncated tag: the verify functions take whole tags only"
 
 
-def tag_checks(key: str, message: str, tag: str, valid: bool, truncated: bool) -> list[Check]:
-    """`hmac-verify` takes only whole tags, so a truncated tag is compared here as a prefix of the
-    HMAC, and `hmac-verify` must refuse it whether it is valid or not."""
+def tag_checks(
+    bits: int, key: str, message: str, tag: str, valid: bool, truncated: bool
+) -> list[Check]:
+    """The verify functions take only whole tags, so a truncated tag is compared here as a prefix of
+    the HMAC, and verify must refuse it whether it is valid or not."""
+    hmac, verify = HMAC[bits]
     if truncated:
         how = "prefix" if valid else "not-prefix"
+        verdict = refused("tag-mismatch", verify, key, message, tag, why=TRUNCATED_WHY)
     else:
         how = "equal" if valid else "not-equal"
-    verdict = "ok" if valid and not truncated else "bad"
-    return [
-        check(tag, "hmac-sha256", key, message, how=how),
-        check(verdict, "hmac-verify", key, message, tag),
-    ]
-
-
-TRUNCATED_NOTE = (
-    "truncated tag: compared as a prefix of hmac-sha256, and hmac-verify must answer bad"
-)
-
-
-def hmac_rfc(doc: dict[str, Any]) -> Iterator[Case]:
-    for c in doc["cases"]:
-        truncated = "truncate_bytes" in c
-        if truncated and len(c["expect"]) != 2 * c["truncate_bytes"]:
-            raise ValueError(f"{c['id']}: expect is not truncate_bytes long")
-        yield Case(
-            c["id"],
-            tag_checks(c["key"], c["data"], c["expect"], True, truncated),
-            note=TRUNCATED_NOTE if truncated else None,
+        verdict = (
+            check("ok", verify, key, message, tag)
+            if valid
+            else refused("tag-mismatch", verify, key, message, tag)
         )
+    return [check(tag, hmac, key, message, how=how), verdict]
 
 
-def wycheproof_hmac(doc: dict[str, Any]) -> Iterator[Case]:
-    for group, c in wycheproof_tests(doc):
-        name = f"tcId {c['tcId']}"
-        if c["result"] not in ("valid", "invalid"):
-            raise ValueError(f"{name}: unexpected result {c['result']!r}")
-        if len(c["tag"]) * 4 != group["tagSize"]:
-            raise ValueError(f"{name}: the tag is not tagSize bits")
-        truncated = group["tagSize"] != 256
-        yield Case(
-            name,
-            tag_checks(c["key"], c["msg"], c["tag"], c["result"] == "valid", truncated),
-            note=TRUNCATED_NOTE if truncated else None,
-        )
+def hmac_rfc(bits: int) -> Callable[[dict[str, Any]], Iterator[Case]]:
+    def cases(doc: dict[str, Any]) -> Iterator[Case]:
+        for c in doc["cases"]:
+            truncated = "truncate_bytes" in c
+            if truncated and len(c["expect"]) != 2 * c["truncate_bytes"]:
+                raise ValueError(f"{c['id']}: expect is not truncate_bytes long")
+            yield Case(
+                c["id"],
+                tag_checks(bits, c["key"], c["data"], c["expect"], True, truncated),
+                note=TRUNCATED_NOTE if truncated else None,
+            )
+
+    return cases
+
+
+def wycheproof_hmac(bits: int) -> Callable[[dict[str, Any]], Iterator[Case]]:
+    def cases(doc: dict[str, Any]) -> Iterator[Case]:
+        for group, c in wycheproof_tests(doc):
+            name = f"tcId {c['tcId']}"
+            if c["result"] not in ("valid", "invalid"):
+                raise ValueError(f"{name}: unexpected result {c['result']!r}")
+            if len(c["tag"]) * 4 != group["tagSize"]:
+                raise ValueError(f"{name}: the tag is not tagSize bits")
+            truncated = group["tagSize"] != bits
+            valid = c["result"] == "valid"
+            yield Case(
+                name,
+                tag_checks(bits, c["key"], c["msg"], c["tag"], valid, truncated),
+                note=TRUNCATED_NOTE if truncated else None,
+            )
+
+    return cases
 
 
 def hkdf_rfc(doc: dict[str, Any]) -> Iterator[Case]:
     for c in doc["cases"]:
         if c["hash"] != "sha256":
-            yield Case(c["id"], skip=f"the hash is {c['hash']}; the crate is SHA-256 only")
+            yield Case(c["id"], skip=f"the hash is {c['hash']}; kdf has HKDF over SHA-256 and SHA-384")
             continue
+        extract, expand = HKDF[256]
         prk, okm = c["expect"]["prk"], c["expect"]["okm"]
         yield Case(
             c["id"],
             [
-                check(prk, "hkdf-extract", c["salt"], c["ikm"]),
-                check(okm, "hkdf-expand", prk, c["info"], c["length"]),
+                check(prk, extract, c["salt"], c["ikm"]),
+                check(okm, expand, prk, c["info"], c["length"]),
             ],
         )
 
 
-def expand_after_extract(c: dict[str, Any]) -> Any:
-    """The file publishes no pseudorandom key, so `hkdf-expand` is fed the one just extracted."""
+def expand_after_extract(expand: str, c: dict[str, Any]) -> Any:
+    """The file publishes no pseudorandom key, so expand is fed the one just extracted."""
 
     def follow(answers: list[str]) -> Steps:
         prk = answers[0]
         if c["result"] == "valid":
-            yield [check(c["okm"], "hkdf-expand", prk, c["info"], c["size"])]
+            yield [check(c["okm"], expand, prk, c["info"], c["size"])]
         else:
-            yield [check("", "hkdf-expand", prk, c["info"], c["size"], how="error")]
+            yield [refused("size", expand, prk, c["info"], c["size"])]
 
     return follow
 
 
-def wycheproof_hkdf(doc: dict[str, Any]) -> Iterator[Case]:
-    for _, c in wycheproof_tests(doc):
-        name = f"tcId {c['tcId']}"
-        if c["result"] not in ("valid", "invalid"):
-            raise ValueError(f"{name}: unexpected result {c['result']!r}")
-        if c["result"] == "invalid" and "SizeTooLarge" not in c["flags"]:
-            raise ValueError(f"{name}: invalid for a reason this mapping does not know")
-        yield Case(
-            name,
-            [accepted("hkdf-extract", c["salt"], c["ikm"])],
-            follow=expand_after_extract(c),
-        )
+def wycheproof_hkdf(bits: int) -> Callable[[dict[str, Any]], Iterator[Case]]:
+    def cases(doc: dict[str, Any]) -> Iterator[Case]:
+        for _, c in wycheproof_tests(doc):
+            name = f"tcId {c['tcId']}"
+            if c["result"] not in ("valid", "invalid"):
+                raise ValueError(f"{name}: unexpected result {c['result']!r}")
+            if c["result"] == "invalid" and "SizeTooLarge" not in c["flags"]:
+                raise ValueError(f"{name}: invalid for a reason this mapping does not know")
+            if bits not in HKDF:
+                yield Case(name, skip=NO_HKDF_512)
+                continue
+            extract, expand = HKDF[bits]
+            yield Case(
+                name,
+                [accepted(extract, c["salt"], c["ikm"])],
+                follow=expand_after_extract(expand, c),
+            )
+
+    return cases
 
 
 def pbkdf2_rfc(doc: dict[str, Any]) -> Iterator[Case]:
@@ -116,7 +141,8 @@ def wycheproof_pbkdf2(doc: dict[str, Any]) -> Iterator[Case]:
 
 def scram_exchange(c: dict[str, Any]) -> Any:
     """RFC 5802 section 3. The crates compute every HMAC, hash, key and base64 text; this file
-    joins the messages and xors the client key with the client signature."""
+    joins the messages and xors the client key with the client signature. It compares the published
+    proof and messages itself too, so that they are checked whatever `ct-equal` answers."""
 
     def follow(first: list[str]) -> Steps:
         salted, gs2_header = first
@@ -141,7 +167,9 @@ def scram_exchange(c: dict[str, Any]) -> Any:
             check("ok", "hmac-verify", server_key, auth, server_signature),
         ]
 
-        proof = bytes(a ^ b for a, b in zip(unhex(client_key), unhex(client_signature))).hex()
+        pairs = zip(unhex(client_key), unhex(client_signature), strict=True)
+        proof = bytes(a ^ b for a, b in pairs).hex()
+        must_equal(f"{c['id']} client_proof", c["expect"]["client_proof"], proof)
         proof_text, signature_text, _ = yield [
             accepted("base64-encode", proof),
             accepted("base64-encode", server_signature),
@@ -150,6 +178,12 @@ def scram_exchange(c: dict[str, Any]) -> Any:
 
         client_final = (without_proof + b",p=" + unhex(proof_text)).hex()
         server_final = (b"v=" + unhex(signature_text)).hex()
+        must_equal(
+            f"{c['id']} client_final_message", c["expect"]["client_final_message"], client_final
+        )
+        must_equal(
+            f"{c['id']} server_final_message", c["expect"]["server_final_message"], server_final
+        )
         yield [
             check("true", "ct-equal", client_final, c["expect"]["client_final_message"]),
             check("true", "ct-equal", server_final, c["expect"]["server_final_message"]),
@@ -168,57 +202,3 @@ def scram(doc: dict[str, Any]) -> Iterator[Case]:
             ],
             follow=scram_exchange(c),
         )
-
-
-def rfc8448(doc: dict[str, Any]) -> Iterator[Case]:
-    """RFC 8448: every published value of the key schedule that follows from other published
-    values. Those that need a transcript hash are left out. One case per value."""
-    for trace in doc["cases"]:
-        if trace["hash"] != "sha256":
-            yield Case(trace["id"], skip=f"the hash is {trace['hash']}; the crate is SHA-256 only")
-            continue
-        yield from trace_values(trace)
-
-
-def trace_values(trace: dict[str, Any]) -> Iterator[Case]:
-    values = trace["expect"]
-
-    def case(name: str, expected_of: str, op: str, *fields: object) -> Case:
-        return Case(f"{trace['id']} {name}", [check(values[expected_of], op, *fields)])
-
-    def label(name: str, secret: str, text: str, context: str = "") -> Iterator[Case]:
-        if name in values:
-            size = len(values[name]) // 2
-            fields = (values[secret], text.encode().hex(), context, size)
-            yield case(name, name, "hkdf-expand-label", *fields)
-
-    yield case("early_secret", "early_secret", "hkdf-extract", ZEROS, trace.get("psk", ZEROS))
-    yield from label("binder_key", "early_secret", "res binder", EMPTY_HASH)
-    if "binder_finished_key" in values:
-        yield from label("binder_finished_key", "binder_key", "finished")
-    if "early_write_key" in values:
-        yield from label("early_write_key", "client_early_traffic_secret", "key")
-        yield from label("early_write_iv", "client_early_traffic_secret", "iv")
-    yield from label("derived_handshake_secret", "early_secret", "derived", EMPTY_HASH)
-    yield case(
-        "handshake_secret",
-        "handshake_secret",
-        "hkdf-extract",
-        values["derived_handshake_secret"],
-        values["shared_secret"],
-    )
-    yield from label("derived_master_secret", "handshake_secret", "derived", EMPTY_HASH)
-    yield case(
-        "master_secret", "master_secret", "hkdf-extract", values["derived_master_secret"], ZEROS
-    )
-    for side in ("client", "server"):
-        handshake = f"{side}_handshake_traffic_secret"
-        application = f"{side}_application_traffic_secret_0"
-        yield from label(f"{side}_handshake_key", handshake, "key")
-        yield from label(f"{side}_handshake_iv", handshake, "iv")
-        yield from label(f"{side}_finished_key", handshake, "finished")
-        yield from label(f"{side}_application_key", application, "key")
-        yield from label(f"{side}_application_iv", application, "iv")
-    if "resumption_psk" in values:
-        nonce = trace["resumption_ticket_nonce"]
-        yield from label("resumption_psk", "resumption_master_secret", "resumption", nonce)

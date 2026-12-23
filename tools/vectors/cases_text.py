@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from typing import Any, Iterator
 
-from core import Case, Steps, check
+from core import Case, check, refused
+from json_canon import canonical
 
 # The cases of the JSON test suite whose input is not well-formed UTF-8 (RFC 3629).
 ILL_FORMED_UTF8 = (
@@ -21,6 +22,12 @@ ILL_FORMED_UTF8 = (
     "n_structure_lone-invalid-utf-8",
     "n_structure_single_eacute",
 )
+
+# The two refused texts that nest 100,000 deep: the depth limit of 128 is what stops them. Every
+# other refused text must be refused by the grammar.
+TOO_DEEP = ("n_structure_100000_opening_arrays", "n_structure_open_array_object")
+
+SELF_CONSISTENCY = "no canonical print worked out here: only checked to be a fixed point"
 
 
 def base64_text(doc: dict[str, Any]) -> Iterator[Case]:
@@ -46,26 +53,50 @@ def base16_text(doc: dict[str, Any]) -> Iterator[Case]:
         )
 
 
-def reprint(answers: list[str]) -> Steps:
-    """A canonical print is a fixed point: parsing and printing it gives the same bytes."""
-    printed = answers[0]
-    yield [check(printed, "json-parse-print", printed)]
+def accepted_text(case_id: str, text: str) -> Case:
+    """An accepted text must give the canonical print that this tool works out, and that print must
+    give itself. Without one, the print must at least give itself."""
+    expected = canonical(bytes.fromhex(text))
+    if expected is None:
+
+        def reprint(answers: list[str]) -> Any:
+            yield [check(answers[0], "json-parse-print", answers[0])]
+
+        first = check("", "json-parse-print", text, how="accepted")
+        return Case(case_id, [first], follow=reprint, note=SELF_CONSISTENCY)
+    printed = expected.hex()
+    return Case(
+        case_id,
+        [
+            check(printed, "json-parse-print", text),
+            check(printed, "json-parse-print", printed),
+        ],
+    )
 
 
 def json_texts(doc: dict[str, Any]) -> Iterator[Case]:
     for c in doc["cases"]:
-        parse = check("", "json-parse-print", c["input"], how="accepted")
         if c["id"].startswith("i_"):
+            parse = check("", "json-parse-print", c["input"], how="accepted")
             yield Case(c["id"], [parse], informational=True)
         elif c["expect"] == "accept":
-            yield Case(c["id"], [parse], follow=reprint)
+            yield accepted_text(c["id"], c["input"])
         elif c["expect"] == "reject":
-            yield Case(c["id"], [check("none", "json-parse-print", c["input"])])
+            reason = "depth-limit" if c["id"] in TOO_DEEP else "invalid-syntax"
+            yield Case(c["id"], [refused(reason, "json-parse-print", c["input"])])
         else:
             raise ValueError(f"{c['id']}: unexpected expect {c['expect']!r}")
 
 
-def utf8_of_json_suite(doc: dict[str, Any]) -> Iterator[Case]:
-    inputs = {c["id"]: c["input"] for c in doc["cases"]}
-    for name in ILL_FORMED_UTF8:
-        yield Case(name, [check("bad", "utf8-validate", inputs[name])])
+def utf8_of_json_suite(ill_formed: tuple[str, ...]) -> Any:
+    """An accepted JSON text is UTF-8 (RFC 8259, section 8.1), and the named refused ones are not."""
+
+    def cases(doc: dict[str, Any]) -> Iterator[Case]:
+        inputs = {c["id"]: c["input"] for c in doc["cases"]}
+        for name in ill_formed:
+            yield Case(name, [refused("not-utf8", "utf8-validate", inputs[name])])
+        for c in doc["cases"]:
+            if c["expect"] == "accept" and not c["id"].startswith("i_"):
+                yield Case(c["id"], [check("ok", "utf8-validate", c["input"])])
+
+    return cases

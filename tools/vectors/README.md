@@ -22,92 +22,90 @@ the container at `/work/<name of the repository folder>`.
 ## What the numbers mean
 
 One line per file: `N cases, passed, failed, skipped`, and `informational` when the file has such
-cases. The four add up to `N`, or the run stops.
+cases. The four add up to `N`, or the run stops. A last block adds up all files.
 
 - **passed:** every check of the case held. One case can need several requests (seal and open, or a
   whole SCRAM exchange), and it still counts once.
 - **failed:** a check did not hold. The request, the expected answer and the actual answer are
-  printed, and the later steps of that case are not run. An `error` answer is a failure, except
-  where the case expects one. A request that stops the binary is also listed as a `CRASH`, and the
-  run goes on with the next request.
+  printed, and the later steps of that case are not run. A request that stops the binary is also
+  listed as a `CRASH`, and the run goes on with the next request.
 - **skipped:** the case does not apply to the API. The reason is printed.
+- **expected refusal:** how many passed cases expected a `refused` answer, by exact reason. A case
+  can expect more than one. A reason in brackets says why the case expects it, where that is this
+  crate's policy or a limit of `vecrun` rather than the vector's own verdict.
 - **informational:** `i_` cases of the JSON test suite, where a parser may accept or refuse. The
-  answer is printed and never fails the run. The file under `vectors/` has none today.
+  answer is printed. Only a `protocol-error` or a missing answer fails them. The file under
+  `vectors/` has none today.
 
-The exit status is 1 if anything failed or crashed. The last line, `total failures`, adds failed
-cases and crashes, so one crashing request can count twice there.
+A `protocol-error` answer (an unknown request, a wrong field count, bad hex) fails every check,
+also one that expects a refusal. A refusal passes only where the case names that exact reason.
+
+The exit status is 1 if anything failed, crashed or is uncovered. The last line, `total failures`,
+adds failed cases, crashes and uncovered requests, so one crashing request can count twice there.
 
 ## What is covered
 
-| File | Requests |
+| File | Requests and checks |
 | --- | --- |
-| `hash/sha256.json`, `hash/sha256-extra.json` | `sha256`, with `repeat` expanded |
-| `hash/sha384.json`, `hash/sha512.json` | `sha384`, `sha512` |
-| `hmac/hmac-sha256.json`, `wycheproof/hmac_sha256_test.json` | `hmac-sha256` and `hmac-verify`: a valid tag must match and verify, an invalid one must not. For truncated tags, see below |
-| `kdf/hkdf.json` | `hkdf-extract` and `hkdf-expand`, for the SHA-256 cases |
-| `wycheproof/hkdf_sha256_test.json` | `hkdf-extract`, then `hkdf-expand` of its answer. Sizes over 255 * 32 must answer `error` |
-| `tls13/rfc8448.json` | `hkdf-extract` and `hkdf-expand-label`: the values of the key schedule that follow from other published values. One case per value |
+| `hash/sha256.json`, `hash/sha256-extra.json`, `hash/sha384.json`, `hash/sha512.json` | `sha256`, `sha384`, `sha512`, with `repeat` expanded |
+| `hmac/hmac-sha256.json`, `-sha384`, `-sha512`, and the three `wycheproof/hmac_*_test.json` | the HMAC and its verify request: a valid tag must match and verify, an invalid one must not. For truncated tags, see below |
+| `kdf/hkdf.json`, `wycheproof/hkdf_sha256_test.json`, `-sha384` | HKDF-Extract and Expand. Sizes over 255 digests must be refused. `-sha512` is all skipped: `kdf` has no HKDF over SHA-512 |
+| `tls13/rfc8448.json` | every value of each trace's `expect`, one case per value: key shares and shared secrets (`x25519`, `p256-ecdh`), the key schedule (`hkdf-extract`, `hkdf-expand-label`), binder and Finished values (`hmac-sha256`). Transcript hashes are computed by this tool |
 | `kdf/pbkdf2-hmac-sha256.json`, `wycheproof/pbkdf2_hmacsha256_test.json` | `pbkdf2` |
-| `pgwire/scram-sha256.json` | the whole exchange of RFC 7677: `pbkdf2`, `hmac-sha256`, `hmac-verify`, `sha256`, `base64-encode` and `ct-equal`. This tool joins the messages and xors the client key with the client signature |
-| `aead/chacha20.json` | `chacha20` |
-| `aead/poly1305.json` | `poly1305` |
-| `aead/poly1305-keygen.json` | `chacha20` of 32 zero bytes at counter 0 |
-| `aead/chacha20-poly1305.json` | `aead-seal` and `aead-open` |
-| `wycheproof/chacha20_poly1305_test.json` | valid: seal and open; invalid: `aead-open` answers `none`. Nonces that are not 12 bytes are skipped |
-| `dh/x25519.json` | `x25519`. The 1,000-round iterated case is skipped |
-| `wycheproof/x25519_test.json` | `x25519`, comparing the shared secret, for `valid` and `acceptable` cases |
-| `encoding/base64.json` | `base64-encode` and `base64-decode` |
-| `encoding/base16.json` | `hex-encode` and `hex-decode`. The RFC's text is uppercase and the crate is lowercase, so the text is lowercased first |
-| `json/rfc8259.json`, `json/jsontestsuite.json` | `json-parse-print`: accepted texts must give a print that parses and prints to itself, refused texts `none` |
-| `json/jsontestsuite.json#utf8` | `utf8-validate` answers `bad` for the cases listed below |
+| `pgwire/scram-sha256.json` | the whole exchange of RFC 7677. This tool joins the messages and xors the client key with the client signature, and compares the published proof and messages itself as well as with `ct-equal` |
+| `aead/*.json`, `wycheproof/chacha20_poly1305_test.json` | `chacha20`, `poly1305`, `aead-seal`, `aead-open` |
+| `aes/aes128-block.json`, `aes/aes256-block.json` | `aes128-block`, `aes256-block` |
+| `aes/aes-gcm.json`, `wycheproof/aes_gcm_test.json` | `aes-gcm-seal` and `aes-gcm-open`, both key sizes |
+| `dh/x25519.json`, `wycheproof/x25519_test.json` | `x25519`, comparing the shared secret |
+| `sig/ed25519.json`, `wycheproof/ed25519_test.json` | `ed25519-verify` and `ed25519-verify-strict` |
+| `ec/p256-ecdsa-verify.json` | `p256-verify-message` for SHA-256; for SHA-384 and SHA-512, the first 32 bytes of the hash to `p256-verify-digest` |
+| `wycheproof/ecdsa_secp256r1_sha256_test.json` | `p256-verify-der` |
+| `wycheproof/ecdsa_secp256r1_sha256_p1363_test.json` | `p256-verify-message` |
+| `ec/p256-ecdh.json` | `p256-ecdh` for the shared secret and for x of the own public key (d times G), `p256-decode-point` for both points |
+| `wycheproof/ecdh_secp256r1_ecpoint_test.json`, `wycheproof/ecdh_secp256r1_test.json` | `p256-ecdh` and `p256-decode-point` |
+| `rsa/*.json`, `wycheproof/rsa_*_test.json` | `rsa-pkcs1v15-verify`, `rsa-pss-verify` |
+| `wycheproof/rsa_signature_*_test.json#key` | `der-two-integers` on each group's DER public key |
+| `encoding/base64.json`, `encoding/base16.json` | encode and decode. The RFC's hex is uppercase and the crate is lowercase, so the text is lowercased first |
+| `json/rfc8259.json`, `json/jsontestsuite.json` | `json-parse-print`: an accepted text must give the canonical print that [json_canon.py](json_canon.py) works out, and that print must give itself; a refused one `invalid-syntax`, and the two that nest 100,000 deep `depth-limit` |
+| `json/rfc8259.json#utf8`, `json/jsontestsuite.json#utf8` | `utf8-validate`: `ok` for every accepted text, `not-utf8` for the 12 cases listed in [cases_text.py](cases_text.py) |
 | `handwritten self-check` | not a file: see below |
 
-`json/jsontestsuite.json#utf8` is these 12 cases, the ones of the suite whose input is not
-well-formed UTF-8. All are `n_`:
-
-`array_a_invalid_utf8`, `array_invalid_utf8`, `number_invalid-utf-8-in-bigger-int`,
-`number_invalid-utf-8-in-exponent`, `number_invalid-utf-8-in-int`,
-`number_real_with_invalid_utf8_after_e`, `object_lone_continuation_byte_in_key_and_trailing_comma`,
-`string_invalid-utf-8-in-escape`, `string_invalid_utf8_after_escape`,
-`structure_incomplete_UTF8_BOM`, `structure_lone-invalid-utf-8`, `structure_single_eacute`.
-
-Vector files that are not named above are not run: there is no request for HMAC or HKDF over
-SHA-384 or SHA-512, AES, P-256, Ed25519, RSA or HTTP/1.1.
+Files under `vectors/` that are not named above are not run: those under `http1/`.
 
 ## Self-check
 
-[probes.py](probes.py) holds handwritten requests. None is a published vector, and a pass says less
-than the files above. It covers:
+The `probes*.py` files hold handwritten requests with exact answers. None is a published vector,
+and a pass says less than the files above. They reach what no file does: refusals, limits,
+base64url, HKDF-Expand-Label over SHA-384, and the canonical print of JSON written out by hand.
+Expected values come from `hashlib`, from OpenSSL (see [probes_data.py](probes_data.py)) or are
+written by hand. They always run.
 
-- `ct-equal` and `ct-is-zero`: equal and unequal strings, unequal lengths, empty strings.
-- `base64url-encode` and `base64url-decode`: a few texts, and refusals of padding, of the standard
-  alphabet, of one leftover letter and of nonzero unused bits. No file under `vectors/` is for the
-  URL-safe alphabet.
-- The `error` answers of `pbkdf2` and `hkdf-expand-label` for input out of range.
+Before anything else, [coverage.py](coverage.py) asks the binary for `list-ops` and fails the run if
+a request has no probe that expects a value, or can refuse and has no probe that expects a refusal.
 
 ## Limits on what a pass says
 
-- **Truncated tags.** `hmac-verify` takes only whole 32-byte tags. For a tag of 16 bytes this tool
-  compares the start of the `hmac-sha256` answer itself, and requires `hmac-verify` to answer `bad`,
-  also for a valid tag.
-- **RFC 8448.** Traffic secrets, exporter and resumption secrets, binders and Finished values need
-  the hash of a transcript, and are left out. The hash of the empty transcript, which some labels
-  take, comes from Python's `hashlib`.
-- **Errors.** A case that expects an `error` answer accepts any reason.
-- **X25519.** 31 Wycheproof cases expect an all-zero shared secret. They are the ones flagged
-  `LowOrderPublic` and `ZeroSharedSecret`. The function is right to return it. A protocol must refuse
-  it, which this tool does not test.
-- **JSON.** The files publish no expected print, so the print is checked only to be a fixed point.
-  The parser runs with a depth limit of 128 and a size limit of 1 MiB, so a refused text may have
-  been refused by a limit rather than by the grammar. Two cases nest 100,000 deep
-  (`n_structure_100000_opening_arrays` and `n_structure_open_array_object`), so the depth limit is
-  what refuses them.
+- **Truncated tags.** The verify requests take only whole tags. For a shorter tag this tool compares
+  the start of the HMAC itself, and requires the verify request to refuse it, also for a valid tag.
+- **Skips that hide a case the file has an opinion on.** AES-192, nonces that are not 96 bits and
+  GCM tags that are not 128 bits are not offered by the crates. In the ECDH file with
+  SubjectPublicKeyInfo keys, only the plain named-curve P-256 form is read, by its fixed start; the
+  rest, mostly unusual DER encodings, is skipped.
+- **A defect in a file.** Two cases of `rsa/rsa-pkcs1v15-verify.json` have a message with an odd
+  number of hex digits. They are skipped.
+- **X25519.** 31 Wycheproof cases expect an all-zero shared secret. The function is right to return
+  it. A protocol must refuse it, which this tool does not test.
+- **JSON.** The files publish no expected print; this tool's own printing rule stands in. The parser
+  runs with a depth limit of 128 and a size limit of 1 MiB.
+- **P-256 public keys** are not made by any request, so a public key that a file publishes is
+  checked by its x coordinate only.
 - **Streaming.** The `Hmac`, `Sha256`, `Sha512` and `Sha384` types that take a message in pieces are
   not run here. Every request is one call on the whole input.
 
 ## Add an algorithm
 
-1. In [crates/vecrun](../../crates/vecrun), add a request handler and its line in `dispatch`, and
+1. In [crates/vecrun](../../crates/vecrun), add a handler, its line in `OPS` of `requests.rs`, and
    the crate to `BUILD.bazel`.
 2. Add one mapping function to a `cases_*.py` file and list its files in `FILES` in
    [cases.py](cases.py). [core.py](core.py) says what a case can check.
+3. Add the probes. The run fails until the new request has them.
