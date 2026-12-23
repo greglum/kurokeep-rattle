@@ -1,0 +1,143 @@
+-- The compact form, both ways: which tokens have three segments, and what the signed bytes are.
+
+from Rattle.jwt.specs.Compact use compact, cut, from_first, in_front, signing_input, with_last, with_rest
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append, length-take_of_le,
+    lengths, replicate, set, take-length
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub some_same : {A : Type 0} (a b : A) → Some a ≡ Some b → a ≡ b
+some_same a b h = cc only h
+
+-- The text around the first '.'.
+abbrev pub Around : List ℕ → List ℕ × List ℕ → Type 0
+Around text halves = (text ≡ halves.0 ++ (0x2e ∷ halves.1)) × (cut halves.0 ≡ None)
+
+found_here : (byte : ℕ) (rest : List ℕ) (halves : List ℕ × List ℕ) → byte ≡ 0x2e → ([], rest) ≡ halves
+    → Around (byte ∷ rest) halves
+found_here byte rest halves dot is =
+    subst (Around (byte ∷ rest)) is (ap (λ (b : ℕ). b ∷ rest) dot, refl)
+
+found_later : (byte : ℕ) (rest : List ℕ) (below halves : List ℕ × List ℕ) → eqb byte 0x2e ≡ false
+    → Around rest below → (byte ∷ below.0, below.1) ≡ halves → Around (byte ∷ rest) halves
+found_later byte rest below halves other around is =
+    subst (Around (byte ∷ rest)) is
+      ( ap (λ (l : List ℕ). byte ∷ l) around.0
+      , ap (λ (t : Bool). cond t (Some ([], below.0)) (in_front byte (cut below.0))) other
+          ∙ ap (in_front byte) around.1 )
+
+dot_is : (byte : ℕ) → eqb byte 0x2e ≡ true → byte ≡ 0x2e
+dot_is byte h = grind only h
+
+-- What `cut` finds is the text around the first '.'.
+pub cut_is : (text : List ℕ) (halves : List ℕ × List ℕ) → cut text ≡ Some halves → Around text halves
+cut_is [] halves h = absurd (cc only h)
+cut_is (byte ∷ rest) halves h = go (eqb byte 0x2e) refl (cut rest) (cut_is rest) h
+  where
+    go : (t : Bool) → eqb byte 0x2e ≡ t → (o : Option (List ℕ × List ℕ))
+        → ((below : List ℕ × List ℕ) → o ≡ Some below → Around rest below)
+        → cond t (Some ([], rest)) (in_front byte o) ≡ Some halves → Around (byte ∷ rest) halves
+    go true dot o later found = found_here byte rest halves (dot_is byte dot) (some_same ([], rest) halves found)
+    go false other None later found = absurd (cc only found)
+    go false other (Some below) later found =
+        found_later byte rest below halves other (later below refl)
+          (some_same (byte ∷ below.0, below.1) halves found)
+
+-- A text without '.', then '.', then anything.
+pub cut_joined : (before after : List ℕ) → cut before ≡ None → cut (before ++ (0x2e ∷ after)) ≡ Some (before, after)
+cut_joined [] after _ = refl
+cut_joined (byte ∷ before) after none =
+    go (eqb byte 0x2e) (cut before) (cut (before ++ (0x2e ∷ after))) (cut_joined before after) none
+  where
+    go : (t : Bool) (o whole : Option (List ℕ × List ℕ)) → (o ≡ None → whole ≡ Some (before, after))
+        → cond t (Some ([], before)) (in_front byte o) ≡ None
+        → cond t (Some ([], before ++ (0x2e ∷ after))) (in_front byte whole) ≡ Some (byte ∷ before, after)
+    go true o whole later h = absurd (cc only h)
+    go false None whole later h = ap (in_front byte) (later refl)
+    go false (Some halves) whole later h = absurd (cc only h)
+
+-- What three segments without '.' and the token have to do with each other.
+abbrev pub Joined : List ℕ → List ℕ × List ℕ × List ℕ → Type 0
+Joined token parts =
+  (token ≡ signing_input parts.0 parts.1 ++ (0x2e ∷ parts.2))
+    × (cut parts.0 ≡ None) × (cut parts.1 ≡ None) × (cut parts.2 ≡ None)
+
+joined : (token header rest payload signature : List ℕ) → Around token (header, rest) → Around rest (payload, signature)
+    → cut signature ≡ None → Joined token (header, payload, signature)
+joined token header rest payload signature one two last =
+    ( one.0
+        ∙ ap (λ (l : List ℕ). header ++ (0x2e ∷ l)) two.0
+        ∙ sym (append_assoc header (0x2e ∷ payload) (0x2e ∷ signature))
+    , one.1, two.1, last )
+
+-- A token with three segments is these segments with '.' between them, and none of them has a '.'.
+pub compact_is : (token : List ℕ) (parts : List ℕ × List ℕ × List ℕ) → compact token ≡ Some parts → Joined token parts
+compact_is token parts h = first (cut token) (cut_is token) h
+  where
+    third : (a b c : List ℕ) (o : Option (List ℕ × List ℕ)) → cut c ≡ o
+        → Around token (a, b ++ (0x2e ∷ c)) → cut b ≡ None
+        → with_last a b c o ≡ Some parts → Joined token parts
+    third a b c (Some _) _ _ _ found = absurd (cc only found)
+    third a b c None last one two found =
+        subst (Joined token) (some_same (a, b, c) parts found)
+          (joined token a (b ++ (0x2e ∷ c)) b c one (refl, two) last)
+    second : (a rest : List ℕ) (o : Option (List ℕ × List ℕ))
+        → ((halves : List ℕ × List ℕ) → o ≡ Some halves → Around rest halves) → Around token (a, rest)
+        → with_rest a o ≡ Some parts → Joined token parts
+    second a rest None _ _ found = absurd (cc only found)
+    second a rest (Some halves) is one found =
+        let two = is halves refl in
+        third a halves.0 halves.1 (cut halves.1) refl (subst (λ (l : List ℕ). Around token (a, l)) two.0 one) two.1 found
+    first : (o : Option (List ℕ × List ℕ)) → ((halves : List ℕ × List ℕ) → o ≡ Some halves → Around token halves)
+        → from_first o ≡ Some parts → Joined token parts
+    first None _ found = absurd (cc only found)
+    first (Some halves) is found =
+        second halves.0 halves.1 (cut halves.1) (cut_is halves.1) (is halves refl) found
+
+-- And three segments without '.' make such a token.
+pub compact_joined : (header payload signature : List ℕ)
+    → cut header ≡ None → cut payload ≡ None → cut signature ≡ None
+    → compact (signing_input header payload ++ (0x2e ∷ signature)) ≡ Some (header, payload, signature)
+compact_joined header payload signature h p s =
+    ap compact (append_assoc header (0x2e ∷ payload) (0x2e ∷ signature))
+      ∙ ap from_first (cut_joined header (payload ++ (0x2e ∷ signature)) h)
+      ∙ ap (with_rest header) (cut_joined payload signature p)
+      ∙ ap (with_last header payload signature) s
+
+take_front : (xs ys : List ℕ) → take (length xs) (xs ++ ys) ≡ xs
+take_front [] ys = refl
+take_front (x ∷ xs) ys = ap (λ (l : List ℕ). x ∷ l) (take_front xs ys)
+
+signed_length : (header payload : List ℕ) → length (signing_input header payload) ≡ length header + 1 + length payload
+signed_length header payload =
+    let both = length-append header (0x2e ∷ payload) in
+    grind (both, lengths)
+
+-- The signed bytes are the first bytes of the token as it was received.
+pub signing_input_is_received : (token : List ℕ) (parts : List ℕ × List ℕ × List ℕ) → compact token ≡ Some parts
+    → take (length parts.0 + 1 + length parts.1) token ≡ signing_input parts.0 parts.1
+signing_input_is_received token parts h =
+    let whole = (compact_is token parts h).0 in
+    let signed = signing_input parts.0 parts.1 in
+    ap (λ (n : ℕ). take n token) (sym (signed_length parts.0 parts.1))
+      ∙ ap (take (length signed)) whole
+      ∙ take_front signed (0x2e ∷ parts.2)
+
+-- They are no more than the token.
+pub signed_part_fits : (token : List ℕ) (parts : List ℕ × List ℕ × List ℕ) → compact token ≡ Some parts
+    → length parts.0 + 1 + length parts.1 ≤ length token
+signed_part_fits token parts h =
+    let whole = (compact_is token parts h).0 in
+    let signed = signing_input parts.0 parts.1 in
+    let both : length token ≡ length signed + length (0x2e ∷ parts.2) =
+        ap length whole ∙ length-append signed (0x2e ∷ parts.2) in
+    omega only (both, signed_length parts.0 parts.1)

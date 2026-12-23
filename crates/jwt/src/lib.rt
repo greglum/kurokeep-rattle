@@ -1,0 +1,199 @@
+//! JSON Web Signatures in the compact form (RFC 7515), the claims of JSON Web Tokens (RFC 7519) and public JSON
+//! Web Keys (RFC 7517), proved equal to the definitions in `specs/`. This only verifies: it signs nothing,
+//! and it reads neither encrypted tokens nor the JSON forms of a signature.
+//!
+//! The steps: `unverified_header` to pick a key by its "kid", `verify` with that key, and `validate_claims` on the
+//! payload that `verify` returns.
+
+#![targets("x86_64-linux")]
+
+mod algorithms;
+mod bytes;
+mod claims;
+mod compact;
+mod header;
+mod jwk;
+mod key_set;
+mod members;
+mod signatures;
+mod verify;
+
+pub use claims::validate_claims;
+pub use header::unverified_header;
+pub use jwk::parse_jwk;
+pub use key_set::parse_jwk_set;
+pub use verify::verify;
+
+/// Bounds on what is read. More than that is refused, with an error of its own.
+#[derive(Copy, Clone)]
+pub struct Limits {
+    /// The most bytes in a token.
+    pub max_token: usize,
+    /// The most bytes in one JSON text: a decoded header, a payload or a key set.
+    pub max_json: usize,
+    /// The most arrays and objects that may be open at once in a JSON text. See the json crate for what a
+    /// large limit risks.
+    pub max_depth: usize,
+}
+
+/// 16 KiB for a token and for a JSON text, and 64 levels.
+pub const DEFAULT_LIMITS: Limits = Limits { max_token: 16384, max_json: 16384, max_depth: 64 };
+
+/// The signature algorithms that are recognized (RFC 7518, section 3.1, and RFC 8037, section 3.1).
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Alg {
+    Rs256,
+    Rs384,
+    Rs512,
+    Ps256,
+    Ps384,
+    Ps512,
+    Es256,
+    EdDsa,
+    Hs256,
+    Hs384,
+    Hs512,
+}
+
+/// What a signature is checked with. The type decides which algorithms are possible, and not the token.
+#[derive(Drop)]
+pub enum Material {
+    /// The modulus and the exponent, as big-endian bytes without leading zeros.
+    Rsa { n: Vec<u8>, e: Vec<u8> },
+    /// A point of P-256 in uncompressed form: 0x04, X and Y, 65 bytes.
+    P256 { point: Vec<u8> },
+    Ed25519 { key: [u8; 32] },
+    /// A shared secret for HMAC, of at least 32, 48 or 64 bytes: as many as the hash has. Never one from a
+    /// key set.
+    Hmac { secret: Vec<u8> },
+}
+
+/// A key, and the one algorithm that it is for, if it is for one only.
+#[derive(Drop)]
+pub struct Key {
+    pub material: Material,
+    pub alg: Option<Alg>,
+}
+
+/// A key of a key set, with its "kid" if it has one.
+#[derive(Drop)]
+pub struct NamedKey {
+    pub kid: Option<Vec<u8>>,
+    pub key: Key,
+}
+
+/// What a token's header says. Whoever made the token wrote it.
+#[derive(Drop)]
+pub struct Header {
+    pub alg: Alg,
+    /// Which key the signer says to use. Only for finding a key among those that are already trusted.
+    pub kid: Option<Vec<u8>>,
+    pub typ: Option<Vec<u8>>,
+}
+
+/// A token whose signature fits.
+#[derive(Drop)]
+pub struct Verified {
+    pub header: Header,
+    /// The decoded payload. It can be any bytes: `validate_claims` reads it as JSON.
+    pub payload: Vec<u8>,
+}
+
+/// What a token has to say to be accepted.
+#[derive(Drop)]
+pub struct Expectations {
+    /// "iss" has to be this, byte for byte.
+    pub issuer: Vec<u8>,
+    /// "aud" has to name this, byte for byte.
+    pub audience: Vec<u8>,
+    /// How far the clocks may be apart.
+    pub leeway_seconds: u64,
+    /// The longest time from "iat" to "exp". Without "iat" it is counted from now plus the leeway.
+    pub max_lifetime_seconds: Option<u64>,
+}
+
+/// The claims of a token. Times are in seconds since 1970, and strings are their bytes after unescaping.
+#[derive(Drop)]
+pub struct Claims {
+    pub iss: Option<Vec<u8>>,
+    pub sub: Option<Vec<u8>>,
+    /// Empty if there is no "aud".
+    pub aud: Vec<Vec<u8>>,
+    pub exp: Option<u64>,
+    pub nbf: Option<u64>,
+    pub iat: Option<u64>,
+    pub jti: Option<Vec<u8>>,
+    pub nonce: Option<Vec<u8>>,
+    pub azp: Option<Vec<u8>>,
+    /// The whole object, for any other claim: `json::get(&claims.body, b"email")`.
+    pub body: json::Value,
+}
+
+/// A claim, for `Error::MalformedClaim`.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Claim {
+    Issuer,
+    Subject,
+    Audience,
+    Expiry,
+    NotBefore,
+    IssuedAt,
+    TokenId,
+    Nonce,
+    AuthorizedParty,
+}
+
+/// Why something was refused.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// The token has more than `max_token` bytes.
+    TokenTooLarge,
+    /// The token isn't three segments with two '.' between them.
+    NotCompact,
+    /// A segment isn't base64url in its one right form, without padding.
+    BadEncoding,
+    /// A JSON text has more than `max_json` bytes.
+    JsonTooLarge,
+    /// A JSON text has more than `max_depth` arrays and objects open at once.
+    JsonTooDeep,
+    NotJson,
+    /// Some object of the JSON text has two members with the same name.
+    DuplicateMember,
+    /// The JSON text is no object.
+    NotObject,
+    /// The header has "crit".
+    CriticalExtension,
+    /// "alg" is missing, is no string, or is not one of `Alg`. So is "none".
+    UnsupportedAlgorithm,
+    /// "kid" or "typ" is no string.
+    BadHeaderField,
+    /// The key is of another type than "alg" needs, is for another algorithm, or is too short a secret.
+    KeyNotAllowed,
+    BadSignature,
+    /// A claim is there and has a wrong type.
+    MalformedClaim(Claim),
+    /// "iss" is missing or is not the expected one.
+    WrongIssuer,
+    /// "aud" is missing or does not name the expected audience.
+    WrongAudience,
+    MissingExpiry,
+    Expired,
+    /// "nbf" is in the future.
+    NotYetValid,
+    /// "iat" is in the future.
+    IssuedInFuture,
+    LifetimeTooLong,
+    /// A key has a member of a private or a symmetric key.
+    SecretKey,
+    /// "kty" or "crv" is missing or not one that is known here.
+    UnsupportedKey,
+    /// "use" is not "sig".
+    NotForSignatures,
+    /// A member of a key is missing or malformed, or the numbers are no key that is accepted.
+    BadKey,
+    /// The key set has no array "keys".
+    NotKeySet,
+}
+
+#[cfg(test)]
+mod tests;

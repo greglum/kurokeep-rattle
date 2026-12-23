@@ -1,0 +1,134 @@
+//! JSON objects and their members.
+
+use json::Value;
+
+use crate::bytes::owned;
+use crate::{Error, Limits};
+
+#[total]
+fn is_object(value: &Value) -> bool
+    ensures { result ≡ specs.is_object value.now }
+{
+    match value {
+        Value::Object(_) => return true,
+        _ => return false,
+    }
+}
+
+/// A JSON object in which no object repeats a member, at any depth.
+#[total]
+pub fn read_object(text: &[u8], limits: Limits) -> Result<Value, Error>
+    ensures { specs.merged result ≡ specs.read_object limits text.now }
+    ensures deep { result ≡ Err types.JsonTooDeep → specs.TooDeep limits.max_depth text.now }
+    ensures shallow { result ≡ Err types.NotJson → ¬ specs.TooDeep limits.max_depth text.now }
+{
+    let bounds = json::Limits { max_depth: limits.max_depth, max_size: limits.max_json };
+    match json::parse_strict(text, bounds) {
+        Ok(value) => {
+            if is_object(&value) {
+                return Ok(value);
+            }
+            return Err(Error::NotObject);
+        }
+        Err(e) => match e {
+            json::Error::SizeLimit => return Err(Error::JsonTooLarge),
+            json::Error::DepthLimit => return Err(Error::JsonTooDeep),
+            json::Error::InvalidSyntax => return Err(Error::NotJson),
+            json::Error::DuplicateKey => return Err(Error::DuplicateMember),
+        },
+    }
+}
+
+/// The same for a segment.
+#[total]
+pub fn read_segment(segment: &[u8], limits: Limits) -> Result<Value, Error>
+    ensures { specs.merged result ≡ specs.read_segment limits segment.now }
+    ensures deep { result ≡ Err types.JsonTooDeep → specs.DeepSegment limits segment.now }
+    ensures shallow { result ≡ Err types.NotJson → ¬ specs.DeepSegment limits segment.now }
+{
+    let Some(text) = base64::decode_url_nopad(segment) else { return Err(Error::BadEncoding) };
+    read_object(&text, limits)
+}
+
+#[total]
+pub fn has_member(object: &Value, name: &[u8]) -> bool
+    ensures { result ≡ specs.has_member object.now name.now }
+{
+    match json::get(object, name) {
+        Some(_) => return true,
+        None => return false,
+    }
+}
+
+/// A member that has to be a string if it is there. `None` if it is there and is none, and `Some(None)` if it is
+/// absent.
+#[total]
+pub fn text_member(object: &Value, name: &[u8]) -> Option<Option<Vec<u8>>>
+    ensures { result ≡ specs.text_member object.now name.now }
+{
+    let Some(value) = json::get(object, name) else { return Some(None) };
+    match value {
+        Value::String(text) => return Some(Some(owned(text))),
+        _ => return None,
+    }
+}
+
+/// A member that has to be there and has to be a string.
+#[total]
+pub fn needed_text(object: &Value, name: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.needed_text object.now name.now }
+{
+    match text_member(object, name) {
+        Some(found) => return found,
+        None => return None,
+    }
+}
+
+/// A member that has to be a whole number below 2^64 if it is there.
+#[total]
+pub fn time_member(object: &Value, name: &[u8]) -> Option<Option<u64>>
+    ensures { result ≡ specs.time_member object.now name.now }
+{
+    let Some(value) = json::get(object, name) else { return Some(None) };
+    match value {
+        Value::Number(text) => {
+            let Some(time) = json::as_u64(text) else { return None };
+            return Some(Some(time));
+        }
+        _ => return None,
+    }
+}
+
+/// The strings of an array that holds only strings.
+#[total]
+fn all_texts(items: &[Value]) -> Option<Vec<Vec<u8>>>
+    ensures { result ≡ specs.all_texts (specs.to_jarr items.now) }
+{
+    let mut texts = Vec::new();
+    let mut i: usize = 0;
+    while i < items.len() {
+        match &items[i] {
+            Value::String(text) => texts.push(owned(text)),
+            _ => return None,
+        }
+        i = i + 1;
+    }
+    Some(texts)
+}
+
+/// A member that has to be a string or an array of strings if it is there.
+#[total]
+pub fn texts_member(object: &Value, name: &[u8]) -> Option<Vec<Vec<u8>>>
+    ensures { result ≡ specs.texts_member object.now name.now }
+{
+    let Some(value) = json::get(object, name) else { return Some(Vec::new()) };
+    match value {
+        Value::String(text) => {
+            let mut one = Vec::new();
+            one.push(owned(text));
+            return Some(one);
+        }
+        Value::Array(items) => return all_texts(items),
+        _ => return None,
+    }
+}

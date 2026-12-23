@@ -1,0 +1,46 @@
+//! Checking the signature of a token (RFC 7515, section 5.2).
+
+use crate::algorithms::key_allows;
+use crate::compact::{segments, signed_part};
+use crate::header::segment_header;
+use crate::signatures::signature_fits;
+use crate::{Error, Header, Key, Limits, Verified};
+
+/// The header and the payload of a token whose signature fits the key.
+///
+/// The key's type says which algorithms are possible, and the token's "alg" has to be one of them. An RSA key
+/// is never taken for an HMAC secret. The claims are not looked at: `validate_claims` does that.
+#[total]
+pub fn verify(token: &[u8], key: &Key, limits: Limits) -> Result<Verified, Error>
+    ensures { specs.merged result ≡ specs.verify limits token.now key.now }
+    ensures deep { result ≡ Err types.JsonTooDeep → specs.DeepHeader limits token.now }
+    ensures shallow { result ≡ Err types.NotJson → ¬ specs.DeepHeader limits token.now }
+{
+    let (first, second, third) = match segments(token, limits) {
+        Ok(parts) => parts,
+        Err(e) => return Err(e),
+    };
+    let header = match segment_header(first, limits) {
+        Ok(header) => header,
+        Err(e) => return Err(e),
+    };
+    verify_segments(token, first, second, third, key, header)
+}
+
+/// The rest of `verify`, once the header is read.
+#[total]
+fn verify_segments(token: &[u8], first: &[u8], second: &[u8], third: &[u8], key: &Key, header: Header) -> Result<Verified, Error>
+    requires { specs.compact token.now ≡ Some (first.now, second.now, third.now) }
+    ensures { result ≡ specs.verify_segments key.now header (first.now, second.now, third.now) }
+{
+    if !key_allows(key, header.alg) {
+        return Err(Error::KeyNotAllowed);
+    }
+    let Some(payload) = base64::decode_url_nopad(second) else { return Err(Error::BadEncoding) };
+    let Some(signature) = base64::decode_url_nopad(third) else { return Err(Error::BadEncoding) };
+    let message = signed_part(token, first, second);
+    if !signature_fits(&key.material, header.alg, message, &signature) {
+        return Err(Error::BadSignature);
+    }
+    Ok(Verified { header, payload })
+}

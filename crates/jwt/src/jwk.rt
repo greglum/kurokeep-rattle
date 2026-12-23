@@ -1,0 +1,236 @@
+//! One public key (RFC 7517, section 4, RFC 7518, section 6, and RFC 8037, section 2).
+
+use json::Value;
+
+use crate::algorithms::{algorithm_of, type_allows};
+use crate::bytes::same;
+use crate::members::{has_member, needed_text, text_member};
+use crate::{Error, Key, Material};
+
+#[total]
+fn bytes_member(object: &Value, name: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.bytes_member object.now name.now }
+{
+    let Some(text) = needed_text(object, name) else { return None };
+    base64::decode_url_nopad(&text)
+}
+
+/// The number of at most 5 bytes, the highest first.
+#[total]
+fn exponent_of(e: &[u8]) -> u64
+    requires { length e.now ≤ 5 }
+    ensures { result ≡ specs.of_big_endian e.now }
+{
+    let mut value: u64 = 0;
+    for &byte in e {
+        value = value * 256 + byte as u64;
+    }
+    value
+}
+
+/// The key policy of the rsa crate, which has no function for it: 2048 to 4096 bits, an odd modulus, an
+/// odd exponent from 3 to 2^32 + 1, and no leading zero byte.
+#[total]
+fn rsa_accepted(n: &[u8], e: &[u8]) -> bool
+    ensures { result ≡ specs.key_accepted n.now e.now }
+{
+    if n.len() < 256 {
+        return false;
+    }
+    if n.len() > 512 {
+        return false;
+    }
+    if e.len() < 1 {
+        return false;
+    }
+    if e.len() > 5 {
+        return false;
+    }
+    let exponent = exponent_of(e);
+    let starts = (n[0] >= 128) & (e[0] >= 1);
+    let odd = n[n.len() - 1] % 2 == 1;
+    starts & (odd & ((exponent % 2 == 1) & ((3 <= exponent) & (exponent <= 0x1_0000_0001))))
+}
+
+#[total]
+fn rsa_key(object: &Value) -> Result<Material, Error>
+    ensures { result ≡ specs.rsa_key object.now }
+{
+    let Some(n) = bytes_member(object, b"n") else { return Err(Error::BadKey) };
+    let Some(e) = bytes_member(object, b"e") else { return Err(Error::BadKey) };
+    if !rsa_accepted(&n, &e) {
+        return Err(Error::BadKey);
+    }
+    Ok(Material::Rsa { n, e })
+}
+
+#[total]
+fn is_curve(object: &Value, curve: &[u8]) -> bool
+    ensures { result ≡ specs.is_curve (specs.needed_text object.now specs.crv-text) curve.now }
+{
+    let Some(name) = needed_text(object, b"crv") else { return false };
+    same(&name, curve)
+}
+
+/// A point in uncompressed form.
+#[total]
+fn uncompressed(x: &[u8], y: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.uncompressed x.now y.now }
+{
+    let mut point = Vec::new();
+    point.push(4);
+    for &byte in x {
+        point.push(byte);
+    }
+    for &byte in y {
+        point.push(byte);
+    }
+    point
+}
+
+#[total]
+fn is_point(point: &[u8]) -> bool
+    ensures { result ≡ specs.is_point point.now }
+{
+    match p256::decode_point(point) {
+        Some(_) => return true,
+        None => return false,
+    }
+}
+
+#[total]
+fn ec_key(object: &Value) -> Result<Material, Error>
+    ensures { result ≡ specs.ec_key object.now }
+{
+    if !is_curve(object, b"P-256") {
+        return Err(Error::UnsupportedKey);
+    }
+    let Some(x) = bytes_member(object, b"x") else { return Err(Error::BadKey) };
+    let Some(y) = bytes_member(object, b"y") else { return Err(Error::BadKey) };
+    if x.len() != 32 {
+        return Err(Error::BadKey);
+    }
+    if y.len() != 32 {
+        return Err(Error::BadKey);
+    }
+    let point = uncompressed(&x, &y);
+    if !is_point(&point) {
+        return Err(Error::BadKey);
+    }
+    Ok(Material::P256 { point })
+}
+
+#[total]
+fn okp_key(object: &Value) -> Result<Material, Error>
+    ensures { result ≡ specs.okp_key object.now }
+{
+    if !is_curve(object, b"Ed25519") {
+        return Err(Error::UnsupportedKey);
+    }
+    let Some(x) = bytes_member(object, b"x") else { return Err(Error::BadKey) };
+    if x.len() != 32 {
+        return Err(Error::BadKey);
+    }
+    let key = *x.as_array().unwrap();
+    if ed25519::is_small_order(&key) {
+        return Err(Error::BadKey);
+    }
+    Ok(Material::Ed25519 { key })
+}
+
+/// Whether the key has a member of a private or a symmetric key.
+#[total]
+fn has_secret(object: &Value) -> bool
+    ensures { result ≡ specs.has_secret object.now }
+{
+    has_member(object, b"d")
+        || has_member(object, b"p")
+        || has_member(object, b"q")
+        || has_member(object, b"dp")
+        || has_member(object, b"dq")
+        || has_member(object, b"qi")
+        || has_member(object, b"oth")
+        || has_member(object, b"k")
+}
+
+#[total]
+fn is_for_signatures(object: &Value) -> bool
+    ensures { result ≡ specs.is_for_signatures (specs.text_member object.now specs.use-text) }
+{
+    let Some(found) = text_member(object, b"use") else { return false };
+    match found {
+        Some(purpose) => return same(&purpose, b"sig"),
+        None => return true,
+    }
+}
+
+/// Why no member of the key should be read, if there is a reason.
+#[total]
+fn unusable(object: &Value) -> Option<Error>
+    ensures { result ≡ specs.unusable object.now }
+{
+    if has_secret(object) {
+        return Some(Error::SecretKey);
+    }
+    if !is_for_signatures(object) {
+        return Some(Error::NotForSignatures);
+    }
+    None
+}
+
+#[total]
+fn material_of(object: &Value, kty: &[u8]) -> Result<Material, Error>
+    ensures { result ≡ specs.material_of object.now kty.now }
+{
+    if same(kty, b"RSA") {
+        if let Some(e) = unusable(object) {
+            return Err(e);
+        }
+        return rsa_key(object);
+    }
+    if same(kty, b"EC") {
+        if let Some(e) = unusable(object) {
+            return Err(e);
+        }
+        return ec_key(object);
+    }
+    if same(kty, b"OKP") {
+        if let Some(e) = unusable(object) {
+            return Err(e);
+        }
+        return okp_key(object);
+    }
+    if same(kty, b"oct") {
+        return Err(Error::SecretKey);
+    }
+    Err(Error::UnsupportedKey)
+}
+
+#[total]
+fn restricted(material: Material, name: Option<Vec<u8>>) -> Result<Key, Error>
+    ensures { result ≡ specs.restricted material name }
+{
+    let Some(name) = name else { return Ok(Key { material, alg: None }) };
+    let Some(alg) = algorithm_of(&name) else { return Err(Error::BadKey) };
+    if !type_allows(&material, alg) {
+        return Err(Error::BadKey);
+    }
+    Ok(Key { material, alg: Some(alg) })
+}
+
+/// The public key that a JSON Web Key holds. A private or symmetric key is refused, and so is one that isn't for
+/// signatures.
+///
+/// Read the JSON text with `json::parse_strict`: this looks at the first member of each name.
+#[total]
+pub fn parse_jwk(object: &Value) -> Result<Key, Error>
+    ensures { result ≡ specs.key_of object.now }
+{
+    let Some(kty) = needed_text(object, b"kty") else { return Err(Error::UnsupportedKey) };
+    let material = match material_of(object, &kty) {
+        Ok(material) => material,
+        Err(e) => return Err(e),
+    };
+    let Some(name) = text_member(object, b"alg") else { return Err(Error::BadKey) };
+    restricted(material, name)
+}

@@ -1,0 +1,138 @@
+-- Checking a token's signature (RFC 7515, section 5.2). The order of the steps is the order of the errors.
+
+from Rattle.ed25519.specs.Strict use verify_strict
+from Rattle.kdf.specs use hmac, hmac384, hmac512
+from Rattle.p256.specs.Schemes use verify_message
+from Rattle.rsa.specs.Rfc8017 use verify_pkcs1_v15, verify_pss
+from Rattle.rsa.types use HashAlg, Sha256, Sha384, Sha512
+from Rattle.base64.specs.Base64 use decode_url_nopad
+from Rattle.json.specs.Rfc8259 use JsonValue
+from Rattle.json.specs.Keys use same_bytes
+from Rattle.jwt.specs.Compact use compact, signing_input
+from Rattle.jwt.specs.Members use DeepSegment, and_then, has_member, or_error, read_segment, text_member
+from Rattle.jwt.specs.Algorithms use algorithm_of, key_allows
+from Rattle.jwt.types use
+    Alg, BadEncoding, BadHeaderField, BadSignature, CriticalExtension, Ed25519, EdDsa, Error, Es256, Header, Hmac,
+    Hs256, Hs384, Hs512, Key, KeyNotAllowed, Limits, Material, NotCompact, P256, Ps256, Ps384, Ps512, Rs256,
+    Rs384, Rs512, Rsa, TokenTooLarge, UnsupportedAlgorithm, Verified
+from Rattle.jwt.specs.Names use alg-text, crit-text, kid-text, typ-text
+from RattleOwnership.References use RefValue
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, cond, drop, eqb, false, length, ltb, take, true, ℕ, ◌&&◌,
+    ◌∷◌, ◌≡◌, []
+
+-- ---- The header (RFC 7515, section 4)
+
+abbrev pub algorithm_in : Option (Option (List ℕ)) → Option Alg
+algorithm_in None = None
+algorithm_in (Some None) = None
+algorithm_in (Some (Some name)) = algorithm_of name
+
+-- No extension is understood, so "crit" is refused whatever it holds (4.1.11). "alg" has to be there and
+-- be one of the names above (4.1.1). "kid" and "typ" have to be strings if they are there (4.1.4, 4.1.9).
+-- Nothing else is read. In particular "jku", "jwk", "x5u" and "x5c" (4.1.2, 4.1.3, 4.1.5, 4.1.6) never give
+-- a key: whoever made the token wrote them.
+abbrev pub header_of : JsonValue → Result Header Error
+header_of object =
+  cond (has_member object crit-text) (Err CriticalExtension)
+    (and_then (or_error UnsupportedAlgorithm (algorithm_in (text_member object alg-text))) (λ alg.
+      and_then (or_error BadHeaderField (text_member object kid-text)) (λ kid.
+        and_then (or_error BadHeaderField (text_member object typ-text)) (λ typ.
+          Ok (record { alg = alg; kid = kid; typ = typ })))))
+
+-- The three segments, if the token is no longer than the limit.
+abbrev pub segments : Limits → List ℕ → Result (List ℕ × List ℕ × List ℕ) Error
+segments limits token =
+  cond (ltb limits.max_token (length token)) (Err TokenTooLarge) (or_error NotCompact (compact token))
+
+-- The three lists that three references point to.
+abbrev pub segments_or_error :
+    Result (RefValue (List ℕ) × RefValue (List ℕ) × RefValue (List ℕ)) Error → Result (List ℕ × List ℕ × List ℕ) Error
+segments_or_error (Err e) = Err e
+segments_or_error (Ok it) = Ok (it.0.now, it.1.now, it.2.now)
+
+abbrev pub segment_header : Limits → List ℕ → Result Header Error
+segment_header limits segment = and_then (read_segment limits segment) header_of
+
+abbrev pub unverified_header : Limits → List ℕ → Result Header Error
+unverified_header limits token = and_then (segments limits token) (λ parts. segment_header limits parts.0)
+
+-- The header's text is nested too deeply.
+abbrev pub DeepHeader : Limits → List ℕ → Type 0
+DeepHeader limits token =
+  (parts : List ℕ × List ℕ × List ℕ) × (compact token ≡ Some parts) × DeepSegment limits parts.0
+
+-- ---- The signature, for each type of key
+
+-- RFC 7518, sections 3.3 and 3.5.
+abbrev pub rsa_fits : (n e : List ℕ) → Alg → (message signature : List ℕ) → Bool
+rsa_fits n e Rs256 message signature = verify_pkcs1_v15 n e Sha256 message signature
+rsa_fits n e Rs384 message signature = verify_pkcs1_v15 n e Sha384 message signature
+rsa_fits n e Rs512 message signature = verify_pkcs1_v15 n e Sha512 message signature
+rsa_fits n e Ps256 message signature = verify_pss n e Sha256 message signature
+rsa_fits n e Ps384 message signature = verify_pss n e Sha384 message signature
+rsa_fits n e Ps512 message signature = verify_pss n e Sha512 message signature
+rsa_fits _ _ Es256 _ _ = false
+rsa_fits _ _ EdDsa _ _ = false
+rsa_fits _ _ Hs256 _ _ = false
+rsa_fits _ _ Hs384 _ _ = false
+rsa_fits _ _ Hs512 _ _ = false
+
+-- RFC 7518, section 3.4: the signature is R || S, 32 bytes each, and never DER.
+abbrev pub es256_fits : (point message signature : List ℕ) → Bool
+es256_fits point message signature =
+  eqb (length signature) 64 && verify_message point message (take 32 signature) (drop 32 signature)
+
+-- RFC 8037, section 3.1, with ed25519's refusal of keys and points R of small order.
+abbrev pub eddsa_fits : (key message signature : List ℕ) → Bool
+eddsa_fits key message signature = eqb (length signature) 64 && verify_strict key message signature
+
+-- RFC 7518, section 3.2: all bytes of the MAC.
+abbrev pub hs256_fits : (secret message signature : List ℕ) → Bool
+hs256_fits secret message signature = same_bytes signature (hmac secret message)
+
+abbrev pub hs384_fits : (secret message signature : List ℕ) → Bool
+hs384_fits secret message signature = same_bytes signature (hmac384 secret message)
+
+abbrev pub hs512_fits : (secret message signature : List ℕ) → Bool
+hs512_fits secret message signature = same_bytes signature (hmac512 secret message)
+
+abbrev pub hmac_fits : (secret : List ℕ) → Alg → (message signature : List ℕ) → Bool
+hmac_fits secret Hs256 message signature = hs256_fits secret message signature
+hmac_fits secret Hs384 message signature = hs384_fits secret message signature
+hmac_fits secret Hs512 message signature = hs512_fits secret message signature
+hmac_fits _ Rs256 _ _ = false
+hmac_fits _ Rs384 _ _ = false
+hmac_fits _ Rs512 _ _ = false
+hmac_fits _ Ps256 _ _ = false
+hmac_fits _ Ps384 _ _ = false
+hmac_fits _ Ps512 _ _ = false
+hmac_fits _ Es256 _ _ = false
+hmac_fits _ EdDsa _ _ = false
+
+abbrev pub signature_fits : Material → Alg → (message signature : List ℕ) → Bool
+signature_fits (Rsa n e) alg message signature = rsa_fits n e alg message signature
+signature_fits (P256 point) _ message signature = es256_fits point message signature
+signature_fits (Ed25519 key) _ message signature = eddsa_fits key message signature
+signature_fits (Hmac secret) alg message signature = hmac_fits secret alg message signature
+
+-- ---- The token
+
+abbrev pub checked : Key → Header → (message payload signature : List ℕ) → Result Verified Error
+checked key header message payload signature =
+  cond (signature_fits key.material header.alg message signature)
+    (Ok (record { header = header; payload = payload })) (Err BadSignature)
+
+-- After the header: the key has to allow the algorithm, and then nothing else depends on what the header says.
+abbrev pub verify_segments : Key → Header → (List ℕ × List ℕ × List ℕ) → Result Verified Error
+verify_segments key header parts =
+  cond (key_allows key header.alg)
+    (and_then (or_error BadEncoding (decode_url_nopad parts.1)) (λ payload.
+      and_then (or_error BadEncoding (decode_url_nopad parts.2)) (λ signature.
+        checked key header (signing_input parts.0 parts.1) payload signature)))
+    (Err KeyNotAllowed)
+
+abbrev pub verify : Limits → (token : List ℕ) → Key → Result Verified Error
+verify limits token key =
+  and_then (segments limits token) (λ parts.
+    and_then (segment_header limits parts.0) (λ header. verify_segments key header parts))

@@ -1,0 +1,135 @@
+-- Algorithm confusion: what an accepted token and its key have in common.
+
+from Rattle.jwt.specs.Algorithms use algorithm_of, key_allows, number, restriction_allows, same_algorithm, type_allows
+from Rattle.jwt.specs.Compact use compact, signing_input
+from Rattle.jwt.specs.Members use and_then, or_error
+from Rattle.jwt.specs.Verify use checked, segment_header, segments, signature_fits, verify, verify_segments
+from Rattle.base64.specs.Base64 use decode_url_nopad
+from Rattle.jwt.types use
+    Alg, BadEncoding, BadSignature, EdDsa, Error, Es256, Header, Hs256, Hs384, Hs512, Key, KeyNotAllowed, Limits,
+    NotCompact, Ps256, Ps384, Ps512, Rs256, Rs384, Rs512, TokenTooLarge, Verified
+from Rattle.jwt.specs.Names use none-text
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append, length-take_of_le,
+    lengths, replicate, set, take-length
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub ok_same : {A : Type 0} (a b : A) → ◌≡◌ {A = Result A Error} (Ok a) (Ok b) → a ≡ b
+ok_same a b h = cc only h
+
+pub and_then_ok : {A B : Type 0} (r : Result A Error) (next : A → Result B Error) (b : B)
+    → and_then r next ≡ Ok b → (a : A) × (r ≡ Ok a) × (next a ≡ Ok b)
+and_then_ok (Err e) next b h = absurd (cc only h)
+and_then_ok (Ok a) next b h = (a, refl, h)
+
+pub cond_ok : {A : Type 0} (t : Bool) (r : Result A Error) (e : Error) (a : A)
+    → cond t r (Err e) ≡ Ok a → (t ≡ true) × (r ≡ Ok a)
+cond_ok true r e a h = (refl, h)
+cond_ok false r e a h = absurd (cc only h)
+
+-- ---- Names and restrictions
+
+pub none_is_no_algorithm : algorithm_of none-text ≡ None
+none_is_no_algorithm = refl
+
+with_number : ℕ → Alg
+with_number zero = Rs256
+with_number (suc zero) = Rs384
+with_number (suc (suc zero)) = Rs512
+with_number (suc (suc (suc zero))) = Ps256
+with_number (suc (suc (suc (suc zero)))) = Ps384
+with_number (suc (suc (suc (suc (suc zero))))) = Ps512
+with_number (suc (suc (suc (suc (suc (suc zero)))))) = Es256
+with_number (suc (suc (suc (suc (suc (suc (suc zero))))))) = EdDsa
+with_number (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) = Hs256
+with_number (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) = Hs384
+with_number (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc _)))))))))) = Hs512
+
+numbered : (a : Alg) → with_number (number a) ≡ a
+unfolding with_number
+numbered Rs256 = refl
+numbered Rs384 = refl
+numbered Rs512 = refl
+numbered Ps256 = refl
+numbered Ps384 = refl
+numbered Ps512 = refl
+numbered Es256 = refl
+numbered EdDsa = refl
+numbered Hs256 = refl
+numbered Hs384 = refl
+numbered Hs512 = refl
+
+pub same_algorithm_is : (a b : Alg) → same_algorithm a b ≡ true → a ≡ b
+same_algorithm_is a b h =
+    let same : number a ≡ number b = grind only h in
+    sym (numbered a) ∙ ap with_number same ∙ numbered b
+
+-- A key that names an algorithm allows no other.
+pub restricted_key : (key : Key) (named alg : Alg) → key.alg ≡ Some named → key_allows key alg ≡ true → named ≡ alg
+restricted_key key named alg is h =
+    same_algorithm_is named alg
+      (subst (λ (o : Option Alg). restriction_allows o alg ≡ true) is (second (type_allows key.material alg) (restriction_allows key.alg alg) h))
+  where
+    second : (a b : Bool) → (a && b) ≡ true → b ≡ true
+    second true b h = h
+    second false b h = absurd (cc only h)
+
+-- ---- Tokens
+
+-- The signature decodes, and fits the bytes that were received.
+abbrev pub Signed : Key → Header → (parts : List ℕ × List ℕ × List ℕ) → Type 0
+Signed key header parts =
+  (signature : List ℕ) × (decode_url_nopad parts.2 ≡ Some signature)
+    × (signature_fits key.material header.alg (signing_input parts.0 parts.1) signature ≡ true)
+
+allowed : (key : Key) (header : Header) (parts : List ℕ × List ℕ × List ℕ) (v : Verified)
+    → verify_segments key header parts ≡ Ok v
+    → (header ≡ v.header) × (key_allows key header.alg ≡ true) × Signed key header parts
+allowed key header parts v h =
+    go (key_allows key header.alg) refl (decode_url_nopad parts.1) (decode_url_nopad parts.2) refl h
+  where
+    go : (t : Bool) → key_allows key header.alg ≡ t → (p s : Option (List ℕ)) → decode_url_nopad parts.2 ≡ s
+        → cond t
+            (and_then (or_error BadEncoding p) (λ payload.
+              and_then (or_error BadEncoding s) (λ signature.
+                checked key header (signing_input parts.0 parts.1) payload signature)))
+            (Err KeyNotAllowed) ≡ Ok v
+        → (header ≡ v.header) × (key_allows key header.alg ≡ true) × Signed key header parts
+    go false _ p s _ h = absurd (cc only h)
+    go true _ None s _ h = absurd (cc only h)
+    go true _ (Some payload) None _ h = absurd (cc only h)
+    go true allows (Some payload) (Some signature) is h =
+        let last = cond_ok (signature_fits key.material header.alg (signing_input parts.0 parts.1) signature)
+              (Ok (record { header = header; payload = payload })) BadSignature v h in
+        ( ap (λ (x : Verified). x.header) (ok_same (record { header = header; payload = payload }) v last.1)
+        , allows, (signature, is, last.0) )
+
+-- Whatever the token says: if it is accepted, its algorithm is one that the key's type allows, and it is
+-- the key's own algorithm if the key names one. And the signature fits under that algorithm.
+pub no_confusion : (limits : Limits) (token : List ℕ) (key : Key) (v : Verified)
+    → verify limits token key ≡ Ok v
+    → (key_allows key v.header.alg ≡ true)
+      × ((parts : List ℕ × List ℕ × List ℕ) × (compact token ≡ Some parts) × Signed key v.header parts)
+no_confusion limits token key v h =
+    let one = and_then_ok (segments limits token)
+          (λ parts. and_then (segment_header limits parts.0) (λ header. verify_segments key header parts)) v h in
+    let two = and_then_ok (segment_header limits one.0.0) (λ header. verify_segments key header one.0) v one.2 in
+    let three = allowed key two.0 one.0 v two.2 in
+    ( subst (λ (header : Header). key_allows key header.alg ≡ true) three.0 three.1
+    , (one.0, three_segments (ltb limits.max_token (length token)) (compact token) one.0 one.1
+      , subst (λ (header : Header). Signed key header one.0) three.0 three.2) )
+  where
+    three_segments : (t : Bool) (o : Option (List ℕ × List ℕ × List ℕ)) (parts : List ℕ × List ℕ × List ℕ)
+        → cond t (Err TokenTooLarge) (or_error NotCompact o) ≡ Ok parts → o ≡ Some parts
+    three_segments true o parts h = absurd (cc only h)
+    three_segments false None parts h = absurd (cc only h)
+    three_segments false (Some found) parts h = ap Some (ok_same found parts h)

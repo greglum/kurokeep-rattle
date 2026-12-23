@@ -1,0 +1,160 @@
+-- `first_failure` is None exactly when every check holds.
+
+from Rattle.json.specs.Keys use same_bytes
+from Rattle.json.specs.Lemmas.Keys use same_bytes_iff
+from Rattle.json.specs.Rfc8259 use JsonValue
+from Rattle.jwt.specs.Claims use
+    Accepted, claims_of, contains, expiry_failure, first_failure, is_text, lifetime_fits, not_after, or_time,
+    unless, validate_claims
+from Rattle.jwt.specs.Lemmas.Theorems use and_then_ok, ok_same
+from Rattle.jwt.specs.Members use and_then, read_object
+from Rattle.jwt.types use
+    Claims, Error, Expectations, Expired, IssuedInFuture, LifetimeTooLong, Limits, MissingExpiry, NotYetValid,
+    WrongAudience, WrongIssuer
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append, length-take_of_le,
+    lengths, replicate, set, take-length
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Each check, as a truth value and as a statement
+
+text_iff : (text : Option (List ℕ)) (expected : List ℕ) → (is_text text expected ≡ true) ↔ (text ≡ Some expected)
+text_iff None expected = (λ h. absurd (cc only h), λ h. absurd (cc only h))
+text_iff (Some text) expected =
+    ( λ h. ap Some ((same_bytes_iff text expected).0 h)
+    , λ h. (same_bytes_iff text expected).1 (grind only h) )
+
+contains_forth : (texts : List (List ℕ)) (expected : List ℕ) → contains texts expected ≡ true
+    → (k : ℕ) × (get_elem? texts k ≡ Some expected)
+contains_forth [] expected h = absurd (cc only h)
+contains_forth (text ∷ texts) expected h = go (same_bytes text expected) refl (contains_forth texts expected) h
+  where
+    go : (t : Bool) → same_bytes text expected ≡ t
+        → (contains texts expected ≡ true → (k : ℕ) × (get_elem? texts k ≡ Some expected))
+        → (t || contains texts expected) ≡ true
+        → (k : ℕ) × (get_elem? (text ∷ texts) k ≡ Some expected)
+    go true is _ _ = (zero, ap Some ((same_bytes_iff text expected).0 is))
+    go false _ later h = let at = later h in (suc at.0, at.1)
+
+contains_back : (texts : List (List ℕ)) (expected : List ℕ) (k : ℕ) → get_elem? texts k ≡ Some expected
+    → contains texts expected ≡ true
+contains_back [] expected k h = absurd (cc only h)
+contains_back (text ∷ texts) expected zero h =
+    ap (λ (t : Bool). t || contains texts expected) ((same_bytes_iff text expected).1 (grind only h))
+contains_back (text ∷ texts) expected (suc k) h =
+    either (same_bytes text expected) (contains texts expected) (contains_back texts expected k h)
+  where
+    either : (a b : Bool) → b ≡ true → (a || b) ≡ true
+    either true b _ = refl
+    either false b h = h
+
+time_iff : (time : Option ℕ) (latest : ℕ)
+    → (not_after time latest ≡ true) ↔ ((t : ℕ) → time ≡ Some t → t ≤ latest)
+time_iff None latest = (λ _ t h. absurd (cc only h), λ _. refl)
+time_iff (Some time) latest =
+    ( λ h t is. let same : time ≡ t = grind only is in subst (λ (x : ℕ). x ≤ latest) same (grind only h)
+    , λ h. let below : time ≤ latest = h time refl in grind only below )
+
+lifetime_iff : (limit : Option ℕ) (start exp : ℕ)
+    → (lifetime_fits limit start exp ≡ true) ↔ ((longest : ℕ) → limit ≡ Some longest → exp ≤ start + longest)
+lifetime_iff None start exp = (λ _ t h. absurd (cc only h), λ _. refl)
+lifetime_iff (Some limit) start exp =
+    ( λ h t is. let same : limit ≡ t = grind only is in subst (λ (x : ℕ). exp ≤ start + x) same (grind only h)
+    , λ h. let below : exp ≤ start + limit = h limit refl in grind only below )
+
+all_four : (a b c d : Bool) (w x y z : Error)
+    → cond a (cond b (cond c (cond d None (Some z)) (Some y)) (Some x)) (Some w) ≡ None
+    → (a ≡ true) × (b ≡ true) × (c ≡ true) × (d ≡ true)
+all_four true true true true w x y z h = (refl, refl, refl, refl)
+all_four true true true false w x y z h = absurd (cc only h)
+all_four true true false d w x y z h = absurd (cc only h)
+all_four true false c d w x y z h = absurd (cc only h)
+all_four false b c d w x y z h = absurd (cc only h)
+
+both_first : (a b : Bool) (rest : Option Error) (x y : Error) → cond a (cond b rest (Some y)) (Some x) ≡ None
+    → (a ≡ true) × (b ≡ true) × (rest ≡ None)
+both_first true true rest x y h = (refl, refl, h)
+both_first true false rest x y h = absurd (cc only h)
+both_first false b rest x y h = absurd (cc only h)
+
+-- ---- All of them
+
+pub accepted_iff : (claims : Claims) (expected : Expectations) (now : ℕ)
+    → (first_failure claims expected now ≡ None) ↔ Accepted claims expected now
+accepted_iff claims expected now = (forth, back)
+  where
+    dated : (o : Option ℕ) → claims.exp ≡ o → expiry_failure claims expected now o ≡ None
+        → ((exp : ℕ) × (claims.exp ≡ Some exp) × (now < exp + expected.leeway_seconds)
+            × ((longest : ℕ) → expected.max_lifetime_seconds ≡ Some longest
+              → exp ≤ or_time claims.iat (now + expected.leeway_seconds) + longest))
+          × ((nbf : ℕ) → claims.nbf ≡ Some nbf → nbf ≤ now + expected.leeway_seconds)
+          × ((iat : ℕ) → claims.iat ≡ Some iat → iat ≤ now + expected.leeway_seconds)
+    dated None _ h = absurd (cc only h)
+    dated (Some exp) is h =
+        let latest = now + expected.leeway_seconds in
+        let start = or_time claims.iat latest in
+        let yes = all_four (ltb now (exp + expected.leeway_seconds)) (not_after claims.nbf latest)
+              (not_after claims.iat latest) (lifetime_fits expected.max_lifetime_seconds start exp)
+              Expired NotYetValid IssuedInFuture LifetimeTooLong h in
+        let early : now < exp + expected.leeway_seconds = grind only yes.0 in
+        ( (exp, is, early, (lifetime_iff expected.max_lifetime_seconds start exp).0 yes.3)
+        , (time_iff claims.nbf latest).0 yes.1
+        , (time_iff claims.iat latest).0 yes.2 )
+    forth : first_failure claims expected now ≡ None → Accepted claims expected now
+    forth h =
+        let yes = both_first (is_text claims.iss expected.issuer) (contains claims.aud expected.audience)
+              (expiry_failure claims expected now claims.exp) WrongIssuer WrongAudience h in
+        let rest = dated claims.exp refl yes.2 in
+        ( (text_iff claims.iss expected.issuer).0 yes.0
+        , contains_forth claims.aud expected.audience yes.1
+        , rest.0, rest.1, rest.2 )
+    back : Accepted claims expected now → first_failure claims expected now ≡ None
+    back all =
+        let exp = all.2.0 in
+        let latest = now + expected.leeway_seconds in
+        let early : ltb now (exp + expected.leeway_seconds) ≡ true = grind only all.2.2 in
+        (λ i. cond ((text_iff claims.iss expected.issuer).1 all.0 i)
+            (cond (contains_back claims.aud expected.audience all.1.0 all.1.1 i)
+              (expiry_failure claims expected now (all.2.1 i)) (Some WrongAudience)) (Some WrongIssuer))
+          ∙ (λ i. cond (early i)
+              (cond ((time_iff claims.nbf latest).1 all.3 i)
+                (cond ((time_iff claims.iat latest).1 all.4 i)
+                  (cond ((lifetime_iff expected.max_lifetime_seconds (or_time claims.iat latest) exp).1 all.2.3 i)
+                    None (Some LifetimeTooLong)) (Some IssuedInFuture)) (Some NotYetValid)) (Some Expired))
+
+-- A payload is accepted exactly when it is an object, its claims have their types, and every check holds.
+pub claims_iff : (limits : Limits) (payload : List ℕ) (expected : Expectations) (now : ℕ) (claims : Claims)
+    → (validate_claims limits payload expected now ≡ Ok claims)
+      ↔ ((body : JsonValue) × (read_object limits payload ≡ Ok body) × (claims_of body ≡ Ok claims)
+        × Accepted claims expected now)
+claims_iff limits payload expected now claims = (forth, back)
+  where
+    passed : (c : Claims) (o : Option Error) → unless c o ≡ Ok claims → (o ≡ None) × (c ≡ claims)
+    passed c None h = (refl, ok_same c claims h)
+    passed c (Some e) h = absurd (cc only h)
+    forth : validate_claims limits payload expected now ≡ Ok claims
+        → (body : JsonValue) × (read_object limits payload ≡ Ok body) × (claims_of body ≡ Ok claims)
+          × Accepted claims expected now
+    forth h =
+        let one = and_then_ok (read_object limits payload)
+              (λ b. and_then (claims_of b) (λ c. unless c (first_failure c expected now))) claims h in
+        let two = and_then_ok (claims_of one.0) (λ c. unless c (first_failure c expected now)) claims one.2 in
+        let three = passed two.0 (first_failure two.0 expected now) two.2 in
+        ( one.0, one.1, subst (λ (c : Claims). claims_of one.0 ≡ Ok c) three.1 two.1
+        , (accepted_iff claims expected now).0 (subst (λ (c : Claims). first_failure c expected now ≡ None) three.1 three.0) )
+    back : ((body : JsonValue) × (read_object limits payload ≡ Ok body) × (claims_of body ≡ Ok claims)
+          × Accepted claims expected now)
+        → validate_claims limits payload expected now ≡ Ok claims
+    back all =
+        ap (λ (r : Result JsonValue Error). and_then r (λ b. and_then (claims_of b) (λ c. unless c (first_failure c expected now)))) all.1
+          ∙ ap (λ (r : Result Claims Error). and_then r (λ c. unless c (first_failure c expected now))) all.2
+          ∙ ap (unless claims) ((accepted_iff claims expected now).1 all.3)

@@ -1,0 +1,137 @@
+-- JSON objects and their members, as the header, the claims and the keys use them.
+
+from Rattle.json.specs.Rfc8259 use
+    JsonArray, JsonValue, TooDeep, get, has_duplicate_keys, jarr, jbool, jcons, jnil, jnull, jnum, jobj, jstr,
+    parse_limited, parse_u64
+from Rattle.base64.specs.Base64 use decode_url_nopad
+from Rattle.jwt.types use
+    BadEncoding, Claim, DuplicateMember, Error, JsonTooDeep, JsonTooLarge, Limits, MalformedClaim, NotJson, NotObject
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, false, length, ltb, true, ℕ, ◌∷◌, ◌≡◌
+
+-- One step after another: the first error is the answer.
+abbrev pub and_then : {A B : Type 0} → Result A Error → (A → Result B Error) → Result B Error
+and_then (Err e) _ = Err e
+and_then (Ok a) next = next a
+
+abbrev pub or_error : {A : Type 0} → Error → Option A → Result A Error
+or_error e None = Err e
+or_error _ (Some a) = Ok a
+
+abbrev pub is_object : JsonValue → Bool
+is_object (jobj _) = true
+is_object jnull = false
+is_object (jbool _) = false
+is_object (jnum _) = false
+is_object (jstr _) = false
+is_object (jarr _) = false
+
+-- An object in which no object, at any depth, repeats a member.
+abbrev pub strict_object : Option JsonValue → Result JsonValue Error
+strict_object None = Err NotJson
+strict_object (Some value) =
+  cond (has_duplicate_keys value) (Err DuplicateMember) (cond (is_object value) (Ok value) (Err NotObject))
+
+abbrev pub read_object : Limits → List ℕ → Result JsonValue Error
+read_object limits text =
+  cond (ltb limits.max_json (length text)) (Err JsonTooLarge)
+    (strict_object (parse_limited limits.max_depth limits.max_json text))
+
+-- The same for a base64url segment.
+abbrev pub read_segment : Limits → List ℕ → Result JsonValue Error
+read_segment limits segment = and_then (or_error BadEncoding (decode_url_nopad segment)) (read_object limits)
+
+-- "Nested too deeply" is not a function that can be computed from a text: json's `TooDeep` says what it means.
+-- So the definitions here say NotJson for both, and a contract compares `merged result` with them. Two more
+-- clauses then say when the code answers JsonTooDeep, and when NotJson.
+abbrev pub plain : Error → Error
+plain JsonTooDeep = NotJson
+plain e = e
+
+abbrev pub merged : {A : Type 0} → Result A Error → Result A Error
+merged (Err e) = Err (plain e)
+merged (Ok a) = Ok a
+
+-- The segment's text has a container that is nested deeper than the limit.
+abbrev pub DeepSegment : Limits → List ℕ → Type 0
+DeepSegment limits segment =
+  (text : List ℕ) × (decode_url_nopad segment ≡ Some text) × TooDeep limits.max_depth text
+
+-- ---- Members
+
+abbrev pub is_there : Option JsonValue → Bool
+is_there None = false
+is_there (Some _) = true
+
+abbrev pub has_member : JsonValue → List ℕ → Bool
+has_member object name = is_there (get object name)
+
+-- A member that may be absent, and has to be a string if it is there. None: it is there, and is no string.
+-- `Some None`: it is absent. A string is its bytes, after unescaping.
+abbrev pub as_text : Option JsonValue → Option (Option (List ℕ))
+as_text None = Some None
+as_text (Some (jstr text)) = Some (Some text)
+as_text (Some jnull) = None
+as_text (Some (jbool _)) = None
+as_text (Some (jnum _)) = None
+as_text (Some (jarr _)) = None
+as_text (Some (jobj _)) = None
+
+abbrev pub text_member : JsonValue → List ℕ → Option (Option (List ℕ))
+text_member object name = as_text (get object name)
+
+-- A member that has to be there, and has to be a string.
+abbrev pub if_there : {A : Type 0} → Option (Option A) → Option A
+if_there None = None
+if_there (Some None) = None
+if_there (Some (Some a)) = Some a
+
+abbrev pub needed_text : JsonValue → List ℕ → Option (List ℕ)
+needed_text object name = if_there (text_member object name)
+
+-- A time: a JSON number that is written as digits only, without a leading zero, and is below 2^64.
+abbrev pub some_time : Option ℕ → Option (Option ℕ)
+some_time None = None
+some_time (Some n) = Some (Some n)
+
+abbrev pub as_time : Option JsonValue → Option (Option ℕ)
+as_time None = Some None
+as_time (Some (jnum text)) = some_time (parse_u64 text)
+as_time (Some jnull) = None
+as_time (Some (jbool _)) = None
+as_time (Some (jstr _)) = None
+as_time (Some (jarr _)) = None
+as_time (Some (jobj _)) = None
+
+abbrev pub time_member : JsonValue → List ℕ → Option (Option ℕ)
+time_member object name = as_time (get object name)
+
+-- An array of strings only.
+abbrev pub with_text : JsonValue → Option (List (List ℕ)) → Option (List (List ℕ))
+with_text (jstr text) (Some texts) = Some (text ∷ texts)
+with_text (jstr _) None = None
+with_text jnull _ = None
+with_text (jbool _) _ = None
+with_text (jnum _) _ = None
+with_text (jarr _) _ = None
+with_text (jobj _) _ = None
+
+abbrev pub all_texts : JsonArray → Option (List (List ℕ))
+all_texts jnil = Some []
+all_texts (jcons value rest) = with_text value (all_texts rest)
+
+-- One string, or an array of strings. Absent is the same as none.
+abbrev pub as_texts : Option JsonValue → Option (List (List ℕ))
+as_texts None = Some []
+as_texts (Some (jstr text)) = Some [ text ]
+as_texts (Some (jarr items)) = all_texts items
+as_texts (Some jnull) = None
+as_texts (Some (jbool _)) = None
+as_texts (Some (jnum _)) = None
+as_texts (Some (jobj _)) = None
+
+abbrev pub texts_member : JsonValue → List ℕ → Option (List (List ℕ))
+texts_member object name = as_texts (get object name)
+
+abbrev pub claim : {A : Type 0} → Claim → Option A → Result A Error
+claim which = or_error (MalformedClaim which)

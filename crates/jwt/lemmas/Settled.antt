@@ -1,0 +1,152 @@
+-- Errors that `merged` leaves alone: after the JSON text is read, no step says JsonTooDeep.
+
+from Rattle.json.specs.Rfc8259 use JsonArray, JsonValue, TooDeep, get, jarr, jcons, jnil, parse_limited, has_duplicate_keys
+from Rattle.base64.specs.Base64 use decode_url_nopad
+from Rattle.jwt.specs.Algorithms use key_allows
+from Rattle.jwt.specs.Claims use
+    claims_of, contains, expiry_failure, first_failure, is_text, lifetime_fits, not_after, or_time,
+    unless, validate_claims
+from Rattle.jwt.specs.Compact use signing_input
+from Rattle.jwt.specs.Jwk use before, entries, is_secret_key, key_set, keys_member, named_key, with_entry
+from Rattle.jwt.specs.Members use and_then, is_object, merged, or_error, plain, read_object, strict_object
+from Rattle.jwt.specs.Names use keys-text
+from Rattle.jwt.specs.Verify use checked, signature_fits, verify_segments
+from Rattle.jwt.types use
+    BadEncoding, BadSignature, Claims, DuplicateMember, Error, Expectations, Expired, Header, IssuedInFuture,
+    JsonTooDeep, JsonTooLarge, Key, KeyNotAllowed, LifetimeTooLong, Limits, MissingExpiry, NamedKey, NotJson,
+    NotObject, NotYetValid, SecretKey, Verified, WrongAudience, WrongIssuer
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append, length-take_of_le,
+    lengths, replicate, set, take-length
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub Settled : {A : Type 0} → Result A Error → Type 0
+Settled r = (e : Error) → r ≡ Err e → plain e ≡ e
+
+pub settled_same : {A : Type 0} (r : Result A Error) → Settled r → merged r ≡ r
+settled_same (Err e) settled = ap Err (settled e refl)
+settled_same (Ok a) settled = refl
+
+pub settled_not_deep : {A B : Type 0} (r : Result A Error) → Settled r → r ≡ Err JsonTooDeep → B
+settled_not_deep r settled h = absurd (not_same (settled JsonTooDeep h))
+  where
+    not_same : ◌≡◌ {A = Error} NotJson JsonTooDeep → ⊥
+    not_same same = cc only same
+
+settled_err : {A : Type 0} (x : Error) → plain x ≡ x → Settled {A = A} (Err x)
+settled_err x same e h =
+    let is : x ≡ e = cc only h in
+    subst (λ (y : Error). plain y ≡ y) is same
+
+settled_ok : {A : Type 0} (a : A) → Settled {A = A} (Ok a)
+settled_ok a e h = absurd (cc only h)
+
+pub verify_segments_settled : (key : Key) (header : Header) (parts : List ℕ × List ℕ × List ℕ)
+    → Settled (verify_segments key header parts)
+verify_segments_settled key header parts =
+    go (key_allows key header.alg) (decode_url_nopad parts.1) (decode_url_nopad parts.2)
+  where
+    last : (t : Bool) (v : Verified) → Settled {A = Verified} (cond t (Ok v) (Err BadSignature))
+    last true v = settled_ok v
+    last false v = settled_err BadSignature refl
+    go : (t : Bool) (p s : Option (List ℕ)) → Settled {A = Verified}
+        (cond t
+          (and_then (or_error BadEncoding p) (λ payload.
+            and_then (or_error BadEncoding s) (λ signature.
+              checked key header (signing_input parts.0 parts.1) payload signature)))
+          (Err KeyNotAllowed))
+    go false p s = settled_err KeyNotAllowed refl
+    go true None s = settled_err BadEncoding refl
+    go true (Some payload) None = settled_err BadEncoding refl
+    go true (Some payload) (Some signature) =
+        last (signature_fits key.material header.alg (signing_input parts.0 parts.1) signature)
+          (record { header = header; payload = payload })
+
+-- ---- A set of keys
+
+pub entries_settled : (items : JsonArray) → Settled (entries items)
+entries_settled jnil = settled_ok []
+entries_settled (jcons value rest) = go (named_key value) (entries rest) (entries_settled rest)
+  where
+    go : (one : Result NamedKey Error) (r : Result (List NamedKey) Error) → Settled r → Settled (with_entry one r)
+    go (Ok key) (Err x) s = s
+    go (Ok key) (Ok keys) s = settled_ok (key ∷ keys)
+    go (Err x) r s = pick (is_secret_key x)
+      where
+        pick : (t : Bool) → Settled (cond t (Err SecretKey) r)
+        pick true = settled_err SecretKey refl
+        pick false = s
+
+pub set_is : (limits : Limits) (text : List ℕ) (set : JsonValue) (items : JsonArray)
+    → read_object limits text ≡ Ok set → get set keys-text ≡ Some (jarr items)
+    → merged (entries items) ≡ key_set limits text
+set_is limits text set items read found =
+    settled_same (entries items) (entries_settled items)
+      ∙ sym (ap (λ (r : Result JsonValue Error). and_then r (λ s. keys_member (get s keys-text))) read ∙ ap keys_member found)
+
+-- ---- Claims
+
+abbrev NotDeep : Option Error → Type 0
+NotDeep o = (e : Error) → o ≡ Some e → plain e ≡ e
+
+fails : (x : Error) → plain x ≡ x → NotDeep (Some x)
+fails x same e h =
+    let is : x ≡ e = cc only h in
+    subst (λ (y : Error). plain y ≡ y) is same
+
+passes : NotDeep None
+passes e h = absurd (cc only h)
+
+times_not_deep : (a b c d : Bool)
+    → NotDeep (cond a (cond b (cond c (cond d None (Some LifetimeTooLong)) (Some IssuedInFuture)) (Some NotYetValid)) (Some Expired))
+times_not_deep true true true true = passes
+times_not_deep true true true false = fails LifetimeTooLong refl
+times_not_deep true true false d = fails IssuedInFuture refl
+times_not_deep true false c d = fails NotYetValid refl
+times_not_deep false b c d = fails Expired refl
+
+first_not_deep : (claims : Claims) (expected : Expectations) (now : ℕ) → NotDeep (first_failure claims expected now)
+first_not_deep claims expected now =
+    pick (is_text claims.iss expected.issuer) (contains claims.aud expected.audience) (expiry claims.exp)
+  where
+    expiry : (o : Option ℕ) → NotDeep (expiry_failure claims expected now o)
+    expiry None = fails MissingExpiry refl
+    expiry (Some exp) =
+        times_not_deep (ltb now (exp + expected.leeway_seconds))
+          (not_after claims.nbf (now + expected.leeway_seconds)) (not_after claims.iat (now + expected.leeway_seconds))
+          (lifetime_fits expected.max_lifetime_seconds (or_time claims.iat (now + expected.leeway_seconds)) exp)
+    pick : (a b : Bool) → NotDeep (expiry_failure claims expected now claims.exp)
+        → NotDeep (cond a (cond b (expiry_failure claims expected now claims.exp) (Some WrongAudience)) (Some WrongIssuer))
+    pick true true rest = rest
+    pick true false rest = fails WrongAudience refl
+    pick false b rest = fails WrongIssuer refl
+
+pub claims_refused : (limits : Limits) (payload : List ℕ) (expected : Expectations) (now : ℕ)
+    (body : JsonValue) (claims : Claims) (e : Error)
+    → read_object limits payload ≡ Ok body → claims_of body ≡ Ok claims → first_failure claims expected now ≡ Some e
+    → Err (plain e) ≡ validate_claims limits payload expected now
+claims_refused limits payload expected now body claims e read typed fails_with =
+    ap Err (first_not_deep claims expected now e fails_with)
+      ∙ sym (ap (λ (r : Result JsonValue Error). and_then r (λ b. and_then (claims_of b) (λ c. unless c (first_failure c expected now)))) read
+        ∙ ap (λ (r : Result Claims Error). and_then r (λ c. unless c (first_failure c expected now))) typed
+        ∙ ap (unless claims) fails_with)
+
+-- ---- Reading an object
+
+pub read_is : (limits : Limits) (text : List ℕ) (value : JsonValue)
+    → parse_limited limits.max_depth limits.max_json text ≡ Some value → has_duplicate_keys value ≡ false
+    → ltb limits.max_json (length text) ≡ false
+    → read_object limits text ≡ cond (is_object value) (Ok value) (Err NotObject)
+read_is limits text value parsed unique fits =
+    ap (λ (t : Bool). cond t (Err JsonTooLarge) (strict_object (parse_limited limits.max_depth limits.max_json text))) fits
+      ∙ ap strict_object parsed
+      ∙ ap (λ (t : Bool). cond t (Err DuplicateMember) (cond (is_object value) (Ok value) (Err NotObject))) unique

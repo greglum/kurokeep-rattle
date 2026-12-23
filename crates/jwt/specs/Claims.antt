@@ -1,0 +1,107 @@
+-- The claims of a token (RFC 7519, section 4.1, and OpenID Connect Core 1.0, section 3.1.3.7).
+
+from Rattle.json.specs.Rfc8259 use JsonValue
+from Rattle.json.specs.Keys use same_bytes
+from Rattle.jwt.specs.Members use and_then, claim, read_object, text_member, texts_member, time_member
+from Rattle.jwt.types use
+    Audience, AuthorizedParty, Claims, Error, Expectations, Expired, Expiry, IssuedAt, IssuedInFuture, Issuer,
+    LifetimeTooLong, Limits, MissingExpiry, Nonce, NotBefore, NotYetValid, Subject, TokenId, WrongAudience,
+    WrongIssuer
+from Rattle.jwt.specs.Names use
+    aud-text, azp-text, exp-text, iat-text, iss-text, jti-text, nbf-text, nonce-text, sub-text
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, false, leb, ltb, true, ℕ, ◌+◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+from native.List use get_elem?
+
+-- ---- Reading: each claim may be absent, and has to have its type if it is there. The first that has another
+-- type is named, in this order.
+
+abbrev pub claims_of : JsonValue → Result Claims Error
+claims_of body =
+  and_then (claim Issuer (text_member body iss-text)) (λ iss.
+  and_then (claim Subject (text_member body sub-text)) (λ sub.
+  and_then (claim Audience (texts_member body aud-text)) (λ aud.
+  and_then (claim Expiry (time_member body exp-text)) (λ exp.
+  and_then (claim NotBefore (time_member body nbf-text)) (λ nbf.
+  and_then (claim IssuedAt (time_member body iat-text)) (λ iat.
+  and_then (claim TokenId (text_member body jti-text)) (λ jti.
+  and_then (claim Nonce (text_member body nonce-text)) (λ nonce.
+  and_then (claim AuthorizedParty (text_member body azp-text)) (λ azp.
+    Ok (record {
+      iss = iss; sub = sub; aud = aud; exp = exp; nbf = nbf; iat = iat; jti = jti; nonce = nonce; azp = azp;
+      body = body
+    }))))))))))
+
+-- ---- Checking
+
+-- "iss" is there and is the expected issuer, byte for byte.
+abbrev pub is_text : Option (List ℕ) → List ℕ → Bool
+is_text None _ = false
+is_text (Some text) expected = same_bytes text expected
+
+-- "aud" names the expected audience.
+abbrev pub contains : List (List ℕ) → List ℕ → Bool
+contains [] _ = false
+contains (text ∷ texts) expected = same_bytes text expected || contains texts expected
+
+-- A time that is not after `latest`, if it is there.
+abbrev pub not_after : Option ℕ → ℕ → Bool
+not_after None _ = true
+not_after (Some time) latest = leb time latest
+
+abbrev pub or_time : Option ℕ → ℕ → ℕ
+or_time None otherwise = otherwise
+or_time (Some time) _ = time
+
+-- With a limit on the lifetime, "exp" is at most that much after "iat". Without "iat" it is counted from
+-- now plus the leeway, so that leaving "iat" out gains nothing.
+abbrev pub lifetime_fits : Option ℕ → (start exp : ℕ) → Bool
+lifetime_fits None _ _ = true
+lifetime_fits (Some longest) start exp = leb exp (start + longest)
+
+-- The checks on time. Sums are of natural numbers, so nothing overflows.
+abbrev pub time_failure : Claims → Expectations → (now exp : ℕ) → Option Error
+time_failure claims expected now exp =
+  let latest = now + expected.leeway_seconds in
+  cond (ltb now (exp + expected.leeway_seconds))
+    (cond (not_after claims.nbf latest)
+      (cond (not_after claims.iat latest)
+        (cond (lifetime_fits expected.max_lifetime_seconds (or_time claims.iat latest) exp)
+          None
+          (Some LifetimeTooLong))
+        (Some IssuedInFuture))
+      (Some NotYetValid))
+    (Some Expired)
+
+abbrev pub expiry_failure : Claims → Expectations → ℕ → Option ℕ → Option Error
+expiry_failure claims expected now None = Some MissingExpiry
+expiry_failure claims expected now (Some exp) = time_failure claims expected now exp
+
+-- The first check that fails, in this order: iss, aud, exp is there, exp, nbf, iat, the lifetime.
+abbrev pub first_failure : Claims → Expectations → ℕ → Option Error
+first_failure claims expected now =
+  cond (is_text claims.iss expected.issuer)
+    (cond (contains claims.aud expected.audience)
+      (expiry_failure claims expected now claims.exp)
+      (Some WrongAudience))
+    (Some WrongIssuer)
+
+-- The same checks as one statement: `accepted_iff` says that `first_failure` is None exactly when it holds.
+abbrev pub Accepted : Claims → Expectations → ℕ → Type 0
+Accepted claims expected now =
+  (claims.iss ≡ Some expected.issuer)
+    × ((k : ℕ) × (get_elem? claims.aud k ≡ Some expected.audience))
+    × ((exp : ℕ) × (claims.exp ≡ Some exp) × (now < exp + expected.leeway_seconds)
+      × ((longest : ℕ) → expected.max_lifetime_seconds ≡ Some longest
+        → exp ≤ or_time claims.iat (now + expected.leeway_seconds) + longest))
+    × ((nbf : ℕ) → claims.nbf ≡ Some nbf → nbf ≤ now + expected.leeway_seconds)
+    × ((iat : ℕ) → claims.iat ≡ Some iat → iat ≤ now + expected.leeway_seconds)
+
+abbrev pub unless : Claims → Option Error → Result Claims Error
+unless claims None = Ok claims
+unless claims (Some e) = Err e
+
+abbrev pub validate_claims : Limits → (payload : List ℕ) → Expectations → (now : ℕ) → Result Claims Error
+validate_claims limits payload expected now =
+  and_then (read_object limits payload) (λ body.
+    and_then (claims_of body) (λ claims. unless claims (first_failure claims expected now)))

@@ -1,0 +1,134 @@
+//! The claims of a token (RFC 7519, section 4.1, and OpenID Connect Core 1.0, section 3.1.3.7).
+
+use json::Value;
+
+use crate::bytes::same;
+use crate::members::{read_object, text_member, texts_member, time_member};
+use crate::{Claim, Claims, Error, Expectations, Limits};
+
+/// The claims of an object. Each may be absent, and has to have its type if it is there.
+#[total]
+fn claims_of(body: Value) -> Result<Claims, Error>
+    ensures { result ≡ specs.claims_of body }
+{
+    let Some(iss) = text_member(&body, b"iss") else { return Err(Error::MalformedClaim(Claim::Issuer)) };
+    let Some(sub) = text_member(&body, b"sub") else { return Err(Error::MalformedClaim(Claim::Subject)) };
+    let Some(aud) = texts_member(&body, b"aud") else { return Err(Error::MalformedClaim(Claim::Audience)) };
+    let Some(exp) = time_member(&body, b"exp") else { return Err(Error::MalformedClaim(Claim::Expiry)) };
+    let Some(nbf) = time_member(&body, b"nbf") else { return Err(Error::MalformedClaim(Claim::NotBefore)) };
+    let Some(iat) = time_member(&body, b"iat") else { return Err(Error::MalformedClaim(Claim::IssuedAt)) };
+    let Some(jti) = text_member(&body, b"jti") else { return Err(Error::MalformedClaim(Claim::TokenId)) };
+    let Some(nonce) = text_member(&body, b"nonce") else { return Err(Error::MalformedClaim(Claim::Nonce)) };
+    let Some(azp) = text_member(&body, b"azp") else { return Err(Error::MalformedClaim(Claim::AuthorizedParty)) };
+    Ok(Claims { iss, sub, aud, exp, nbf, iat, jti, nonce, azp, body })
+}
+
+#[total]
+fn is_text(text: &Option<Vec<u8>>, expected: &[u8]) -> bool
+    ensures { result ≡ specs.is_text text.now expected.now }
+{
+    match text {
+        Some(text) => return same(text, expected),
+        None => return false,
+    }
+}
+
+#[total]
+fn contains(texts: &[Vec<u8>], expected: &[u8]) -> bool
+    ensures { result ≡ specs.contains texts.now expected.now }
+{
+    let mut i: usize = 0;
+    while i < texts.len() {
+        if same(&texts[i], expected) {
+            return true;
+        }
+        i = i + 1;
+    }
+    false
+}
+
+/// Whether a time is not after `latest`, if there is one. Sums of two times have 128 bits here, so none
+/// overflows.
+#[total]
+fn not_after(time: Option<u64>, latest: u128) -> bool
+    ensures { result ≡ specs.not_after time latest }
+{
+    match time {
+        Some(time) => return time as u128 <= latest,
+        None => return true,
+    }
+}
+
+#[total]
+fn lifetime_fits(longest: Option<u64>, iat: Option<u64>, latest: u128, exp: u64) -> bool
+    requires { latest < 2 ^ 65 }
+    ensures { result ≡ specs.lifetime_fits longest (specs.or_time iat latest) exp }
+{
+    let start = match iat {
+        Some(iat) => iat as u128,
+        None => latest,
+    };
+    match longest {
+        Some(longest) => return exp as u128 <= start + longest as u128,
+        None => return true,
+    }
+}
+
+/// The first check that fails, if one does.
+#[total]
+fn first_failure(claims: &Claims, expected: &Expectations, now: u64) -> Option<Error>
+    ensures { result ≡ specs.first_failure claims.now expected.now now }
+{
+    if !is_text(&claims.iss, &expected.issuer) {
+        return Some(Error::WrongIssuer);
+    }
+    if !contains(&claims.aud, &expected.audience) {
+        return Some(Error::WrongAudience);
+    }
+    let Some(exp) = claims.exp else { return Some(Error::MissingExpiry) };
+    time_failure(claims, expected, now, exp)
+}
+
+#[total]
+fn time_failure(claims: &Claims, expected: &Expectations, now: u64, exp: u64) -> Option<Error>
+    ensures { result ≡ specs.time_failure claims.now expected.now now exp }
+{
+    let latest = now as u128 + expected.leeway_seconds as u128;
+    if now as u128 >= exp as u128 + expected.leeway_seconds as u128 {
+        return Some(Error::Expired);
+    }
+    if !not_after(claims.nbf, latest) {
+        return Some(Error::NotYetValid);
+    }
+    if !not_after(claims.iat, latest) {
+        return Some(Error::IssuedInFuture);
+    }
+    if !lifetime_fits(expected.max_lifetime_seconds, claims.iat, latest, exp) {
+        return Some(Error::LifetimeTooLong);
+    }
+    None
+}
+
+/// The claims of a payload, if it is a JSON object, each claim has its type, and every check passes. `now` is
+/// in seconds since 1970. The error names the first check that fails, in the order of the README.
+///
+/// Call this on the payload that `verify` returns, and on no other.
+#[total]
+pub fn validate_claims(payload: &[u8], expected: &Expectations, now: u64, limits: Limits) -> Result<Claims, Error>
+    ensures { specs.merged result ≡ specs.validate_claims limits payload.now expected.now now }
+    ensures deep { result ≡ Err types.JsonTooDeep → specs.TooDeep limits.max_depth payload.now }
+    ensures shallow { result ≡ Err types.NotJson → ¬ specs.TooDeep limits.max_depth payload.now }
+{
+    let body = match read_object(payload, limits) {
+        Ok(body) => body,
+        Err(e) => return Err(e),
+    };
+    let claims = match claims_of(body) {
+        Ok(claims) => claims,
+        Err(e) => return Err(e),
+    };
+    match first_failure(&claims, expected, now) {
+        Some(e) => return Err(e),
+        None => return Ok(claims),
+    }
+}

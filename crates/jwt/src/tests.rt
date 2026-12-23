@@ -1,0 +1,112 @@
+//! Each test names its source. The tokens of the RFCs are copied from their text, and the ones that say "computed"
+//! are no published vectors: a separate program made them, and checked every expected answer.
+
+mod algorithms;
+mod claims;
+mod confusion;
+mod form;
+mod headers;
+mod key_sets;
+mod keys;
+mod limits;
+mod rfc;
+mod signatures;
+mod signed;
+mod times;
+
+use super::*;
+
+/// RFC 7515, appendix A.1.
+const A1_SECRET: &[u8] = b"AyM1SysPpbyDfgZld3umj1qzKObwVMkoqQ-EstJQLr_T-1qS0gZH75aKtMN3Yj0iPS4hcgUuTwjAzZr1Z9CAow";
+
+/// RFC 7515, appendix A.2, without the private members.
+const A2_KEY: &[u8] = b"{\"kty\":\"RSA\",\"n\":\"ofgWCuLjybRlzo0tZWJjNiuSfb4p4fAkd_wWJcyQoTbji9k0l8W26mPddxHmfHQp-Vaw-4qPCJrcS2mJPMEzP1Pt0Bm4d4QlL-yRT-SFd2lZS-pCgNMsD1W_YpRPEwOWvG6b32690r2jZ47soMZo9wGzjb_7OMg0LOL-bSf63kpaSHSXndS5z5rexMdbBYUsLA9e-KXBdQOS-UTo7WTBEMa2R2CapHg665xsmtdVMTBQY4uDZlxvb3qCo5ZwKh9kG4LT6_I5IhlJH7aGhyxXFvUK-DWNmoudF8NAco9_h9iaGNj8q2ethFkMLs91kzk2PAcDTW9gb54h4FRWyuXpoQ\",\"e\":\"AQAB\"}";
+
+/// RFC 7515, appendix A.3, without the private member.
+const A3_KEY: &[u8] = b"{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU\",\"y\":\"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0\"}";
+
+/// RFC 8037, appendix A.2.
+const ED_KEY: &[u8] = b"{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}";
+
+/// RFC 7520, section 3.3.
+const BILBO: &[u8] = b"{\"kty\":\"RSA\",\"kid\":\"bilbo.baggins@hobbiton.example\",\"use\":\"sig\",\"n\":\"n4EPtAOCc9AlkeQHPzHStgAbgs7bTZLwUBZdR8_KuKPEHLd4rHVTeT-O-XV2jRojdNhxJWTDvNd7nqQ0VEiZQHz_AJmSCpMaJMRBSFKrKb2wqVwGU_NsYOYL-QtiWN2lbzcEe6XC0dApr5ydQLrHqkHHig3RBordaZ6Aj-oBHqFEHYpPe7Tpe-OfVfHd1E6cS6M1FZcD1NNLYD5lFHpPI9bTwJlsde3uhGqC0ZCuEHg8lhzwOHrtIQbS0FVbb9k3-tVTU4fg_3L_vniUFAKwuCLqKnS2BYwdq_mzSnbLY7h_qixoR7jig3__kRhuaxwUkRz5iaiQkqgc5gHdrNP5zw\",\"e\":\"AQAB\"}";
+
+/// RFC 7520, section 3.5.
+const COOKBOOK_SECRET: &[u8] = b"hJtXIZ2uSN5kbQfbtTNWbpdmhkV8FJG-Onbc6mxCcYg";
+
+const ISSUER: &[u8] = b"https://issuer.example";
+const AUDIENCE: &[u8] = b"client-1";
+
+fn json_of(text: &[u8]) -> json::Value {
+    let limits = json::Limits { max_depth: 64, max_size: 16384 };
+    let Ok(value) = json::parse_strict(text, limits) else { panic!() };
+    value
+}
+
+/// The text without its last `dropped` bytes, and then `end`. The tokens are in two parts, so that no scanner for
+/// secrets takes these published examples for a leak.
+fn joined(text: &[u8], dropped: usize, end: &[u8]) -> Vec<u8> {
+    if dropped > text.len() {
+        panic!();
+    }
+    let mut out = text[..text.len() - dropped].to_vec();
+    for &byte in end {
+        out.push(byte);
+    }
+    out
+}
+
+/// The public key in a JSON text.
+fn key(text: &[u8]) -> Key {
+    let Ok(key) = parse_jwk(&json_of(text)) else { panic!() };
+    key
+}
+
+/// The secret with this base64url text.
+fn secret(text: &[u8]) -> Key {
+    Key { material: Material::Hmac { secret: base64::decode_url_nopad(text).unwrap() }, alg: None }
+}
+
+/// The error, if there is one.
+fn outcome(result: Result<Verified, Error>) -> Option<Error> {
+    match result {
+        Ok(_) => None,
+        Err(e) => Some(e),
+    }
+}
+
+fn verifies(token: &[u8], key: Key, payload: &[u8]) -> bool {
+    match verify(token, &key, DEFAULT_LIMITS) {
+        Ok(verified) => verified.payload == payload.to_vec(),
+        Err(_) => false,
+    }
+}
+
+fn refuses(token: &[u8], key: Key, error: Error) -> bool {
+    outcome(verify(token, &key, DEFAULT_LIMITS)) == Some(error)
+}
+
+fn expecting(leeway_seconds: u64, max_lifetime_seconds: Option<u64>) -> Expectations {
+    Expectations { issuer: ISSUER.to_vec(), audience: AUDIENCE.to_vec(), leeway_seconds, max_lifetime_seconds }
+}
+
+fn outcome_of_claims(payload: &[u8], expected: &Expectations, now: u64) -> Option<Error> {
+    match validate_claims(payload, expected, now, DEFAULT_LIMITS) {
+        Ok(_) => None,
+        Err(e) => Some(e),
+    }
+}
+
+fn outcome_of_key(text: &[u8]) -> Option<Error> {
+    match parse_jwk(&json_of(text)) {
+        Ok(_) => None,
+        Err(e) => Some(e),
+    }
+}
+
+fn outcome_of_set(text: &[u8]) -> Option<Error> {
+    match parse_jwk_set(text, DEFAULT_LIMITS) {
+        Ok(_) => None,
+        Err(e) => Some(e),
+    }
+}

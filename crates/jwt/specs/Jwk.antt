@@ -1,0 +1,156 @@
+-- Public keys from JSON Web Keys (RFC 7517, RFC 7518, section 6, and RFC 8037, section 2).
+
+from Rattle.ed25519.specs.Strict use is_small_order
+from Rattle.p256.specs.Schemes use is_point
+from Rattle.rsa.specs.Rfc8017 use key_accepted
+from Rattle.base64.specs.Base64 use decode_url_nopad
+from Rattle.json.specs.Rfc8259 use
+    JsonArray, JsonValue, get, jarr, jbool, jcons, jnil, jnull, jnum, jobj, jstr
+from Rattle.json.specs.Keys use same_bytes
+from Rattle.jwt.specs.Members use and_then, has_member, needed_text, or_error, read_object, text_member
+from Rattle.jwt.specs.Algorithms use algorithm_of, type_allows
+from Rattle.jwt.types use
+    BadKey, Ed25519, Error, Hmac, Key, Limits, Material, NamedKey, NotForSignatures, NotKeySet, NotObject, P256,
+    Rsa, SecretKey, UnsupportedKey
+from Rattle.jwt.specs.Names use
+    EC-text, Ed25519-text, OKP-text, P-256-text, RSA-text, alg-text, crv-text, d-text, dp-text, dq-text,
+    e-text, k-text, keys-text, kid-text, kty-text, n-text, oct-text, oth-text, p-text, q-text, qi-text,
+    sig-text, use-text, x-text, y-text
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, length, not, true, ℕ, ◌&&◌, ◌++◌, ◌||◌,
+    ◌∷◌
+
+-- A member that is base64url without padding, decoded.
+abbrev pub decoded_text : Option (List ℕ) → Option (List ℕ)
+decoded_text None = None
+decoded_text (Some text) = decode_url_nopad text
+
+abbrev pub bytes_member : JsonValue → List ℕ → Option (List ℕ)
+bytes_member object name = decoded_text (needed_text object name)
+
+-- ---- One type of key each
+
+-- RFC 7518, section 6.3.1. The numbers have to pass the policy of the rsa crate, which also refuses a leading
+-- zero byte. Section 2 asks for the fewest bytes, so such a number is malformed, and it isn't repaired.
+abbrev pub rsa_key : JsonValue → Result Material Error
+rsa_key object =
+  and_then (or_error BadKey (bytes_member object n-text)) (λ n.
+    and_then (or_error BadKey (bytes_member object e-text)) (λ e.
+      cond (key_accepted n e) (Ok (Rsa n e)) (Err BadKey)))
+
+-- "crv" has to be there and name this curve.
+abbrev pub is_curve : Option (List ℕ) → List ℕ → Bool
+is_curve None _ = false
+is_curve (Some name) curve = same_bytes name curve
+
+-- SEC 1, section 2.3.3: a point in uncompressed form.
+abbrev pub uncompressed : (x y : List ℕ) → List ℕ
+uncompressed x y = 4 ∷ (x ++ y)
+
+-- RFC 7518, section 6.2.1. Each coordinate has 32 bytes, leading zeros included, and the point is on the curve.
+abbrev pub ec_key : JsonValue → Result Material Error
+ec_key object =
+  cond (is_curve (needed_text object crv-text) P-256-text)
+    (and_then (or_error BadKey (bytes_member object x-text)) (λ x.
+      and_then (or_error BadKey (bytes_member object y-text)) (λ y.
+        cond (eqb (length x) 32 && (eqb (length y) 32 && is_point (uncompressed x y)))
+          (Ok (P256 (uncompressed x y))) (Err BadKey))))
+    (Err UnsupportedKey)
+
+-- RFC 8037, section 2. A key of small order fits signatures to many messages, so it is refused here too.
+abbrev pub okp_key : JsonValue → Result Material Error
+okp_key object =
+  cond (is_curve (needed_text object crv-text) Ed25519-text)
+    (and_then (or_error BadKey (bytes_member object x-text)) (λ x.
+      cond (eqb (length x) 32 && not (is_small_order x)) (Ok (Ed25519 x)) (Err BadKey)))
+    (Err UnsupportedKey)
+
+-- ---- One key
+
+-- The members of private and symmetric keys: RFC 7518, sections 6.2.2, 6.3.2 and 6.4.1, and RFC 8037, section 2.
+abbrev pub has_secret : JsonValue → Bool
+has_secret object =
+  has_member object d-text || (has_member object p-text || (has_member object q-text || (has_member object dp-text
+    || (has_member object dq-text || (has_member object qi-text || (has_member object oth-text
+    || has_member object k-text))))))
+
+-- RFC 7517, section 4.2: "use" may be absent.
+abbrev pub is_for_signatures : Option (Option (List ℕ)) → Bool
+is_for_signatures None = false
+is_for_signatures (Some None) = true
+is_for_signatures (Some (Some purpose)) = same_bytes purpose sig-text
+
+-- Why no member of a key should be read, before its own members are.
+abbrev pub unusable : JsonValue → Option Error
+unusable object =
+  cond (has_secret object) (Some SecretKey)
+    (cond (is_for_signatures (text_member object use-text)) None (Some NotForSignatures))
+
+abbrev pub guarded : Option Error → Result Material Error → Result Material Error
+guarded None material = material
+guarded (Some e) _ = Err e
+
+-- RFC 7517, section 4.1. A symmetric key ("oct") is a secret.
+abbrev pub material_of : JsonValue → List ℕ → Result Material Error
+material_of object kty =
+  cond (same_bytes kty RSA-text) (guarded (unusable object) (rsa_key object))
+    (cond (same_bytes kty EC-text) (guarded (unusable object) (ec_key object))
+      (cond (same_bytes kty OKP-text) (guarded (unusable object) (okp_key object))
+        (cond (same_bytes kty oct-text) (Err SecretKey) (Err UnsupportedKey))))
+
+-- RFC 7517, section 4.4: "alg" may be absent. If it is there, it has to fit the type of the key, and the key
+-- is then for that algorithm alone.
+abbrev pub restricted : Material → Option (List ℕ) → Result Key Error
+restricted material None = Ok (record { material = material; alg = None })
+restricted material (Some name) =
+  and_then (or_error BadKey (algorithm_of name)) (λ alg.
+    cond (type_allows material alg) (Ok (record { material = material; alg = Some alg })) (Err BadKey))
+
+abbrev pub key_of : JsonValue → Result Key Error
+key_of object =
+  and_then (or_error UnsupportedKey (needed_text object kty-text)) (λ kty.
+    and_then (material_of object kty) (λ material.
+      and_then (or_error BadKey (text_member object alg-text)) (restricted material)))
+
+-- ---- A set of keys (RFC 7517, section 5)
+
+abbrev pub named_key : JsonValue → Result NamedKey Error
+named_key object =
+  and_then (key_of object) (λ key.
+    and_then (or_error BadKey (text_member object kid-text)) (λ kid. Ok (record { kid = kid; key = key })))
+
+abbrev pub is_secret_key : Error → Bool
+is_secret_key SecretKey = true
+is_secret_key _ = false
+
+abbrev pub before : NamedKey → Result (List NamedKey) Error → Result (List NamedKey) Error
+before key (Err e) = Err e
+before key (Ok keys) = Ok (key ∷ keys)
+
+-- An entry that can't be used is left out, except for a secret, which refuses the whole set.
+abbrev pub with_entry : Result NamedKey Error → Result (List NamedKey) Error → Result (List NamedKey) Error
+with_entry (Ok key) rest = before key rest
+with_entry (Err e) rest = cond (is_secret_key e) (Err SecretKey) rest
+
+abbrev pub entries : JsonArray → Result (List NamedKey) Error
+entries jnil = Ok []
+entries (jcons value rest) = with_entry (named_key value) (entries rest)
+
+abbrev pub keys_member : Option JsonValue → Result (List NamedKey) Error
+keys_member (Some (jarr items)) = entries items
+keys_member None = Err NotKeySet
+keys_member (Some jnull) = Err NotKeySet
+keys_member (Some (jbool _)) = Err NotKeySet
+keys_member (Some (jnum _)) = Err NotKeySet
+keys_member (Some (jstr _)) = Err NotKeySet
+keys_member (Some (jobj _)) = Err NotKeySet
+
+abbrev pub key_set : Limits → List ℕ → Result (List NamedKey) Error
+key_set limits text = and_then (read_object limits text) (λ set. keys_member (get set keys-text))
+
+-- What the crates that check signatures ask of a key. A symmetric key is never public.
+abbrev pub valid_public : Material → Bool
+valid_public (Rsa n e) = key_accepted n e
+valid_public (P256 point) = is_point point
+valid_public (Ed25519 key) = eqb (length key) 32 && not (is_small_order key)
+valid_public (Hmac _) = false
