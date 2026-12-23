@@ -1,0 +1,118 @@
+//! What is refused, what is waited for, and when.
+
+use super::*;
+
+#[test]
+fn part_of_a_message() {
+    // "Message Formats": the length says when a message is all there
+    assert!(waits_to_the_end(b"D\x00\x00\x00\x10\x00\x02\x00\x00\x00\x0242\xff\xff\xff\xff"));
+    assert!(waits_to_the_end(b"E\x00\x00\x00\x13SERROR\x00C42601\x00\x00"));
+    assert!(waits_to_the_end(b"1\x00\x00\x00\x04"));
+    // what follows a message is left alone
+    match decode_backend(b"Z\x00\x00\x00\x05IN\x00\x00", DEFAULT_LIMITS) {
+        Decoded::Complete(message, size) => assert!(size == 6 && kind_of(&message) == Kind::ReadyForNext),
+        Decoded::Incomplete => assert!(false),
+        Decoded::Invalid(_) => assert!(false),
+    }
+}
+
+#[test]
+fn length_field() {
+    // "Message Formats": the length counts itself, so it is at least 4
+    assert!(refused(b"Z\x00\x00\x00\x03I", Error::LengthTooSmall));
+    assert!(refused(b"Z\x00\x00\x00\x00", Error::LengthTooSmall));
+    // a negative length is read as a large one
+    assert!(refused(b"Z\xff\xff\xff\xff", Error::TooLarge));
+}
+
+#[test]
+fn limits() {
+    // not a rule of the protocol, but this crate's own
+    // the default limits: 64 MiB for a DataRow and 1 MiB for others, refused on the header alone
+    assert!(refused(b"D\x04\x00\x00\x01", Error::TooLarge));
+    assert!(waits(b"D\x04\x00\x00\x00"));
+    assert!(refused(b"C\x00\x10\x00\x01", Error::TooLarge));
+    assert!(waits(b"C\x00\x10\x00\x00"));
+    // limits of the caller
+    let small = Limits { data_row: 14, other: 5 };
+    assert!(refused_within(b"D\x00\x00\x00\x0f", small, Error::TooLarge));
+    assert!(waits_within(b"D\x00\x00\x00\x0e", small));
+    assert!(refused_within(b"Z\x00\x00\x00\x06", small, Error::TooLarge));
+    assert!(!refused_within(b"Z\x00\x00\x00\x05I", small, Error::TooLarge));
+}
+
+#[test]
+fn type_byte() {
+    // CopyInResponse, CopyOutResponse, CopyBothResponse, CopyData, CopyDone and FunctionCallResponse are
+    // refused at the first byte
+    assert!(refused(b"G", Error::Unsupported(b'G')));
+    assert!(refused(b"H", Error::Unsupported(b'H')));
+    assert!(refused(b"W", Error::Unsupported(b'W')));
+    assert!(refused(b"d", Error::Unsupported(b'd')));
+    assert!(refused(b"c", Error::Unsupported(b'c')));
+    assert!(refused(b"V", Error::Unsupported(b'V')));
+    // no backend message has these types: Query and Parse are the client's, and 0 is nobody's
+    assert!(refused(b"Q", Error::UnknownType(b'Q')));
+    assert!(refused(b"P", Error::UnknownType(b'P')));
+    assert!(refused(b"\x00", Error::UnknownType(0)));
+}
+
+#[test]
+fn bytes_left_over() {
+    // "Message Formats", the table of each message
+    // each body with one byte too many
+    assert!(refused(b"R\x00\x00\x00\x09\x00\x00\x00\x00\x00", Error::Malformed));
+    assert!(refused(b"R\x00\x00\x00\x0d\x00\x00\x00\x0512345", Error::Malformed));
+    assert!(refused(b"R\x00\x00\x00\x0c\x00\x00\x00\x0aX\x00\x00\x00", Error::Malformed));
+    assert!(refused(b"S\x00\x00\x00\x09a\x00b\x00\x00", Error::Malformed));
+    assert!(refused(b"K\x00\x00\x00\x0d\x00\x00\x00\x01\x00\x00\x00\x02\x00", Error::Malformed));
+    assert!(refused(b"Z\x00\x00\x00\x06II", Error::Malformed));
+    assert!(refused(b"T\x00\x00\x00\x07\x00\x00\x00", Error::Malformed));
+    assert!(refused(b"D\x00\x00\x00\x0c\x00\x01\x00\x00\x00\x01ab", Error::Malformed));
+    assert!(refused(b"C\x00\x00\x00\x0bBEGIN\x00\x00", Error::Malformed));
+    assert!(refused(b"I\x00\x00\x00\x05\x00", Error::Malformed));
+    assert!(refused(b"E\x00\x00\x00\x0dSERROR\x00\x00\x00", Error::Malformed));
+    assert!(refused(b"1\x00\x00\x00\x05\x00", Error::Malformed));
+    assert!(refused(b"t\x00\x00\x00\x0b\x00\x01\x00\x00\x00\x17\x00", Error::Malformed));
+    assert!(refused(b"A\x00\x00\x00\x0d\x00\x00\x00\x01a\x00b\x00c", Error::Malformed));
+    assert!(refused(b"v\x00\x00\x00\x0d\x00\x00\x00\x00\x00\x00\x00\x00\x00", Error::Malformed));
+}
+
+#[test]
+fn bytes_missing() {
+    // "Message Formats", the table of each message
+    // each body with less than it says or needs
+    assert!(refused(b"R\x00\x00\x00\x07\x00\x00\x00", Error::Malformed));
+    assert!(refused(b"R\x00\x00\x00\x0b\x00\x00\x00\x05123", Error::Malformed));
+    assert!(refused(b"R\x00\x00\x00\x0a\x00\x00\x00\x0aX\x00", Error::Malformed));
+    assert!(refused(b"K\x00\x00\x00\x08\x00\x00\x00\x01", Error::Malformed));
+    assert!(refused(b"Z\x00\x00\x00\x04", Error::Malformed));
+    assert!(refused(b"T\x00\x00\x00\x0d\x00\x01id\x00\x00\x00\x00\x00", Error::Malformed));
+    assert!(refused(b"D\x00\x00\x00\x0b\x00\x02\x00\x00\x00\x01a", Error::Malformed));
+    assert!(refused(b"D\x00\x00\x00\x0c\x00\x01\x00\x00\x00\x03ab", Error::Malformed));
+    assert!(refused(b"E\x00\x00\x00\x0bSERROR\x00", Error::Malformed));
+    assert!(refused(b"E\x00\x00\x00\x04", Error::Malformed));
+}
+
+#[test]
+fn strings() {
+    // "Message Data Types": a String ends with a zero byte, which has to stand inside the message
+    assert!(refused(b"C\x00\x00\x00\x09BEGIN", Error::Malformed));
+    assert!(refused(b"C\x00\x00\x00\x09BEGIN\x00", Error::Malformed));
+    assert!(refused(b"S\x00\x00\x00\x07a\x00b", Error::Malformed));
+}
+
+#[test]
+fn numbers_out_of_range() {
+    // a negative count of columns, values, types or options
+    assert!(refused(b"T\x00\x00\x00\x06\xff\xff", Error::Malformed));
+    assert!(refused(b"D\x00\x00\x00\x06\xff\xff", Error::Malformed));
+    assert!(refused(b"t\x00\x00\x00\x06\x80\x00", Error::Malformed));
+    assert!(refused(b"v\x00\x00\x00\x0c\x00\x00\x00\x00\xff\xff\xff\xff", Error::Malformed));
+    // DataRow: -1 is NULL, and no other negative length means anything
+    assert!(refused(b"D\x00\x00\x00\x0a\x00\x01\xff\xff\xff\xfe", Error::Malformed));
+    assert!(refused(b"D\x00\x00\x00\x0a\x00\x01\x80\x00\x00\x00", Error::Malformed));
+    // ReadyForQuery: only I, T and E
+    assert!(refused(b"Z\x00\x00\x00\x05i", Error::Malformed));
+    assert!(refused(b"Z\x00\x00\x00\x05\x00", Error::Malformed));
+}

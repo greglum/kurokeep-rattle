@@ -1,0 +1,153 @@
+-- What the encoders accept determines what was meant: two accepted messages of one kind that are written the
+-- same are the same.
+
+from Rattle.pgwire.specs.Frontend use
+    about, execute, framed, parse, password, query, sasl_response, target_byte, too_many, unless
+from Rattle.pgwire.specs.Lemmas.Items use number_writes, text_writes
+from Rattle.pgwire.specs.Lemmas.Lists use Writes, counted_writes
+from Rattle.pgwire.specs.Lemmas.Numbers use int16_writes, int32_writes
+from Rattle.pgwire.specs.Lemmas.Steps use choose, is_most, not_less, or_false
+from Rattle.pgwire.specs.Messages use Is16, Is32, IsText, body
+from Rattle.pgwire.specs.Reading use read_counted, read_int16, read_int32, read_string
+from Rattle.pgwire.specs.Wire use All, cstring, each, frame, has_nul, int16, int32
+from Rattle.pgwire.types use EncodeError, NulInString, Portal, Statement, Target, TooLong, TooMany
+from RattleGenerated.Prelude use
+    Bool, Err, List, Ok, Option, Result, Some, [], drop, false, inl, inr, leb, length, ltb, refl, true, ℕ,
+    ◌++◌, ◌+◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+-- ---- What was accepted
+
+pub unless_ok : (bad : Bool) (error : EncodeError) (result : Result (List ℕ) EncodeError) (out : List ℕ)
+    → unless bad error result ≡ Ok out → (bad ≡ false) × (result ≡ Ok out)
+unless_ok true error result out h = absurd (cc only h)
+unless_ok false error result out h = (refl, h)
+
+-- An accepted message is the message, and its length fits in an Int32.
+pub framed_ok : (kind : ℕ) (body out : List ℕ) → framed kind body ≡ Ok out
+    → (4 + length body ≤ 2147483647) × (frame kind body ≡ out)
+framed_ok kind body out h =
+    elim (choose (leb (4 + length body) 2147483647) (Ok (frame kind body)) (Err TooLong) (Ok out) h) [
+      inl (small, is) ↦ (is_most (4 + length body) 2147483647 small, cc only is)
+      | inr (_, bad) ↦ absurd (cc only bad)
+    ]
+
+frame_same : (kind : ℕ) (a b out : List ℕ) → frame kind a ≡ out → frame kind b ≡ out → a ≡ b
+frame_same kind a b out ha hb = ap (drop 5) (ha ∙ sym hb)
+
+pub framed_same : (kind : ℕ) (a b out : List ℕ) → framed kind a ≡ Ok out → framed kind b ≡ Ok out → a ≡ b
+framed_same kind a b out ha hb =
+    frame_same kind a b out (framed_ok kind a out ha).1 (framed_ok kind b out hb).1
+
+-- ---- Parts
+
+-- Two that were written with the same reader in mind, at the front of the same bytes.
+pub same_front : {A : Type 0} (item : List ℕ → Option (A × List ℕ)) (V : A → Type 0) (write : A → List ℕ)
+    → Writes item V write → (a b : A) (r s : List ℕ) → V a → V b → write a ++ r ≡ write b ++ s → (a ≡ b) × (r ≡ s)
+same_front item V write writes a b r s va vb h =
+    let both : Some (a, r) ≡ Some (b, s) = sym (writes a r va) ∙ ap item h ∙ writes b s vb in
+    (cc only both, cc only both)
+
+pub text_same : (a b r s : List ℕ) → has_nul a ≡ false → has_nul b ≡ false → cstring a ++ r ≡ cstring b ++ s
+    → (a ≡ b) × (r ≡ s)
+text_same = same_front read_string IsText cstring text_writes
+
+last_text_same : (a b : List ℕ) → has_nul a ≡ false → has_nul b ≡ false → cstring a ≡ cstring b → a ≡ b
+last_text_same a b ca cb h =
+    (text_same a b [] [] ca cb (append-nil (cstring a) ∙ h ∙ sym (append-nil (cstring b)))).0
+
+-- Lists with their count in front.
+pub list_same : {A : Type 0} (item : List ℕ → Option (A × List ℕ)) (V : A → Type 0) (write : A → List ℕ)
+    → Writes item V write → (a b : List A) (r s : List ℕ) → length a < 65536 → length b < 65536 → All V a → All V b
+    → int16 (length a) ++ (each write a ++ r) ≡ int16 (length b) ++ (each write b ++ s) → (a ≡ b) × (r ≡ s)
+list_same item V write writes a b r s la lb va vb h =
+    let (counts, rests) = same_front read_int16 Is16 int16 int16_writes (length a) (length b) (each write a ++ r)
+        (each write b ++ s) la lb h in
+    let both : Some (a, r) ≡ Some (b, s) =
+      sym (counted_writes item V write writes a r va) ∙ (λ i. read_counted item (counts i) (rests i))
+        ∙ counted_writes item V write writes b s vb in
+    (cc only both, cc only both)
+
+-- ---- The messages
+
+pub query_same : (a b out : List ℕ) → query a ≡ Ok out → query b ≡ Ok out → a ≡ b
+query_same a b out ha hb =
+    let (ca, fa) = unless_ok (has_nul a) NulInString (framed 81 (cstring a)) out ha in
+    let (cb, fb) = unless_ok (has_nul b) NulInString (framed 81 (cstring b)) out hb in
+    last_text_same a b ca cb (framed_same 81 (cstring a) (cstring b) out fa fb)
+
+pub password_same : (a b out : List ℕ) → password a ≡ Ok out → password b ≡ Ok out → a ≡ b
+password_same a b out ha hb =
+    let (ca, fa) = unless_ok (has_nul a) NulInString (framed 112 (cstring a)) out ha in
+    let (cb, fb) = unless_ok (has_nul b) NulInString (framed 112 (cstring b)) out hb in
+    last_text_same a b ca cb (framed_same 112 (cstring a) (cstring b) out fa fb)
+
+pub sasl_response_same : (a b out : List ℕ) → sasl_response a ≡ Ok out → sasl_response b ≡ Ok out → a ≡ b
+sasl_response_same a b out ha hb = framed_same 112 a b out ha hb
+
+target_same : (s t : Target) → target_byte s ≡ target_byte t → s ≡ t
+target_same Statement Statement h = refl
+target_same Portal Portal h = refl
+target_same Statement Portal h = absurd (cc only h)
+target_same Portal Statement h = absurd (cc only h)
+
+-- Describe has the kind 68, and Close has 67.
+pub about_same : (kind : ℕ) (s t : Target) (a b out : List ℕ) → about kind s a ≡ Ok out → about kind t b ≡ Ok out
+    → (s ≡ t) × (a ≡ b)
+about_same kind s t a b out ha hb =
+    let (ca, fa) = unless_ok (has_nul a) NulInString (framed kind (target_byte s ∷ cstring a)) out ha in
+    let (cb, fb) = unless_ok (has_nul b) NulInString (framed kind (target_byte t ∷ cstring b)) out hb in
+    let same = framed_same kind (target_byte s ∷ cstring a) (target_byte t ∷ cstring b) out fa fb in
+    let targets : target_byte s ≡ target_byte t = cc only same in
+    (target_same s t targets, last_text_same a b ca cb (cc only same))
+
+pub execute_same : (a b : List ℕ) (m n : ℕ) (out : List ℕ) → execute a m ≡ Ok out → execute b n ≡ Ok out
+    → (a ≡ b) × (m ≡ n)
+execute_same a b m n out ha hb =
+    let (ca, ga) = unless_ok (has_nul a) NulInString
+        (unless (ltb 2147483647 m) TooMany (framed 69 (cstring a ++ int32 m))) out ha in
+    let (cb, gb) = unless_ok (has_nul b) NulInString
+        (unless (ltb 2147483647 n) TooMany (framed 69 (cstring b ++ int32 n))) out hb in
+    let (ma, fa) = unless_ok (ltb 2147483647 m) TooMany (framed 69 (cstring a ++ int32 m)) out ga in
+    let (nb, fb) = unless_ok (ltb 2147483647 n) TooMany (framed 69 (cstring b ++ int32 n)) out gb in
+    let (texts, rests) = text_same a b (int32 m) (int32 n) ca cb
+        (framed_same 69 (cstring a ++ int32 m) (cstring b ++ int32 n) out fa fb) in
+    let small_m : m < 4294967296 = omega (not_less 2147483647 m ma) in
+    let small_n : n < 4294967296 = omega (not_less 2147483647 n nb) in
+    let numbers : Some (m, []) ≡ Some (n, []) =
+      sym (int32_writes m [] small_m) ∙ ap read_int32 rests ∙ int32_writes n [] small_n in
+    (texts, cc only numbers)
+
+four : (a b c d : List ℕ) → a ++ b ++ c ++ d ≡ a ++ (b ++ (c ++ d))
+four a b c d = simp append_assoc
+
+-- The types are Int32, so they are below 2^32, as they always are in the code.
+pub parse_same : (na nb ta tb a b out : List ℕ) → All Is32 a → All Is32 b
+    → parse na ta a ≡ Ok out → parse nb tb b ≡ Ok out → (na ≡ nb) × (ta ≡ tb) × (a ≡ b)
+parse_same na nb ta tb a b out va vb ha hb =
+    let body_a = cstring na ++ cstring ta ++ int16 (length a) ++ each int32 a in
+    let body_b = cstring nb ++ cstring tb ++ int16 (length b) ++ each int32 b in
+    let (ca, ga) = unless_ok (has_nul na || has_nul ta) NulInString (unless (too_many a) TooMany (framed 80 body_a))
+        out ha in
+    let (cb, gb) = unless_ok (has_nul nb || has_nul tb) NulInString (unless (too_many b) TooMany (framed 80 body_b))
+        out hb in
+    let (ma, fa) = unless_ok (too_many a) TooMany (framed 80 body_a) out ga in
+    let (mb, fb) = unless_ok (too_many b) TooMany (framed 80 body_b) out gb in
+    let (cna, cta) = or_false (has_nul na) (has_nul ta) ca in
+    let (cnb, ctb) = or_false (has_nul nb) (has_nul tb) cb in
+    let types_a = int16 (length a) ++ each int32 a in
+    let types_b = int16 (length b) ++ each int32 b in
+    let (names, r0) =
+      text_same na nb (cstring ta ++ types_a) (cstring tb ++ types_b) cna cnb
+        (sym (four (cstring na) (cstring ta) (int16 (length a)) (each int32 a))
+          ∙ framed_same 80 body_a body_b out fa fb
+          ∙ four (cstring nb) (cstring tb) (int16 (length b)) (each int32 b)) in
+    let (texts, r1) = text_same ta tb types_a types_b cta ctb r0 in
+    let la : length a < 65536 = omega (not_less 65535 (length a) ma) in
+    let lb : length b < 65536 = omega (not_less 65535 (length b) mb) in
+    let ends : int16 (length a) ++ (each int32 a ++ []) ≡ int16 (length b) ++ (each int32 b ++ []) =
+      ap (λ x. int16 (length a) ++ x) (append-nil (each int32 a)) ∙ r1
+        ∙ sym (ap (λ x. int16 (length b) ++ x) (append-nil (each int32 b))) in
+    let types = list_same read_int32 Is32 int32 number_writes a b [] [] la lb va vb ends in
+    (names, texts, types.0)

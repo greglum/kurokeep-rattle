@@ -1,0 +1,158 @@
+//! The messages of the extended query protocol.
+
+use crate::writing::{framed, has_nul, push_int16, push_int32, push_null, push_sized, push_string};
+use crate::{EncodeError, Format, Target};
+
+/// Parse: a statement with the text `text`, whose parameters have these types. The empty name is the
+/// unnamed statement.
+#[total]
+pub fn parse(name: &[u8], text: &[u8], types: &[u32]) -> Result<Vec<u8>, EncodeError>
+    ensures { result ≡ specs.parse name.now text.now types.now }
+{
+    if has_nul(name) || has_nul(text) {
+        return Err(EncodeError::NulInString);
+    }
+    if types.len() > 65535 {
+        return Err(EncodeError::TooMany);
+    }
+    let mut body = Vec::new();
+    push_string(&mut body, name);
+    push_string(&mut body, text);
+    push_int16(&mut body, types.len() as u16);
+    for &one in types {
+        push_int32(&mut body, one);
+    }
+    framed(b'P', &body)
+}
+
+/// How many formats, and each of them.
+#[total]
+fn push_formats(out: &mut Vec<u8>, formats: &[Format])
+    requires { length formats.now ≤ 65535 }
+    ensures { out.new ≡ out.old ++ (specs.int16 (length formats.now) ++ specs.each specs.format_code formats.now) }
+{
+    push_int16(out, formats.len() as u16);
+    for &format in formats {
+        let code = match format {
+            Format::Text => 0,
+            Format::Binary => 1,
+        };
+        push_int16(out, code);
+    }
+}
+
+/// The values, unless one of them alone is too long for a message. In that case, `out` isn't of use.
+#[total]
+fn push_params(out: &mut Vec<u8>, params: &[Option<&[u8]>]) -> bool
+    ensures done {
+        result ≡ true → out.new ≡ out.old ++ specs.each (λ param. specs.value (specs.bytes_of param)) params.now
+    }
+    ensures too_long {
+        result ≡ false → 2147483643 < length (specs.each (λ param. specs.value (specs.bytes_of param)) params.now)
+    }
+{
+    for &param in params {
+        match param {
+            None => push_null(out),
+            Some(bytes) => {
+                if bytes.len() > 2147483643 {
+                    return false;
+                }
+                push_sized(out, bytes);
+            }
+        }
+    }
+    true
+}
+
+/// Bind: a portal for a statement, with the values of its parameters. `None` is NULL. `formats` has no
+/// entry if all values are text, one for all of them, or one for each. `results` says the same of the columns
+/// that come back, where the server checks how many there are.
+#[total]
+pub fn bind(
+    portal: &[u8],
+    statement: &[u8],
+    formats: &[Format],
+    params: &[Option<&[u8]>],
+    results: &[Format],
+) -> Result<Vec<u8>, EncodeError>
+    ensures { result ≡ specs.bind portal.now statement.now formats.now params.now results.now }
+{
+    if has_nul(portal) || has_nul(statement) {
+        return Err(EncodeError::NulInString);
+    }
+    if params.len() > 65535 || results.len() > 65535 {
+        return Err(EncodeError::TooMany);
+    }
+    if formats.len() > 1 && formats.len() != params.len() {
+        return Err(EncodeError::FormatCount);
+    }
+    let mut body = Vec::new();
+    push_string(&mut body, portal);
+    push_string(&mut body, statement);
+    push_formats(&mut body, formats);
+    push_int16(&mut body, params.len() as u16);
+    if !push_params(&mut body, params) {
+        return Err(EncodeError::TooLong);
+    }
+    push_formats(&mut body, results);
+    framed(b'B', &body)
+}
+
+/// `S` for a statement and `P` for a portal.
+#[total]
+fn target_byte(target: Target) -> u8
+    ensures { result ≡ specs.target_byte target }
+{
+    match target {
+        Target::Statement => b'S',
+        Target::Portal => b'P',
+    }
+}
+
+#[total]
+fn about(kind: u8, target: Target, name: &[u8]) -> Result<Vec<u8>, EncodeError>
+    ensures { result ≡ specs.about kind target name.now }
+{
+    if has_nul(name) {
+        return Err(EncodeError::NulInString);
+    }
+    let mut body = Vec::new();
+    body.push(target_byte(target));
+    push_string(&mut body, name);
+    framed(kind, &body)
+}
+
+/// Describe: what a statement takes and returns, or what a portal returns.
+#[total]
+pub fn describe(target: Target, name: &[u8]) -> Result<Vec<u8>, EncodeError>
+    ensures { result ≡ specs.about 68 target name.now }
+{
+    about(b'D', target, name)
+}
+
+/// Close: forget a statement or a portal.
+#[total]
+pub fn close(target: Target, name: &[u8]) -> Result<Vec<u8>, EncodeError>
+    ensures { result ≡ specs.about 67 target name.now }
+{
+    about(b'C', target, name)
+}
+
+/// Execute: run a portal, for at most `rows` rows, or for all of them if `rows` is 0. From 2^31 rows on, this
+/// is refused, since the server would read a negative number and return all rows.
+#[total]
+pub fn execute(portal: &[u8], rows: u32) -> Result<Vec<u8>, EncodeError>
+    ensures { result ≡ specs.execute portal.now rows }
+{
+    if has_nul(portal) {
+        return Err(EncodeError::NulInString);
+    }
+    if rows > 2147483647 {
+        return Err(EncodeError::TooMany);
+    }
+    let mut body = Vec::new();
+    push_string(&mut body, portal);
+    push_int32(&mut body, rows);
+    framed(b'E', &body)
+}

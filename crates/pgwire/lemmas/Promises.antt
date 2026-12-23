@@ -1,0 +1,105 @@
+-- What the contract of `decode_backend` means for a caller. Each fact needs nothing but the contract.
+
+from Rattle.pgwire.specs.Decoding use Decodes, view
+from Rattle.pgwire.specs.Framing use
+    after_length, after_type, frame_of, is_backend_type, is_unsupported, limit_for
+from Rattle.pgwire.specs.Frontend use framed
+from Rattle.pgwire.specs.Lemmas.Decoder use encode_injective, view_cut
+from Rattle.pgwire.specs.Lemmas.Frames use after_length_more
+from Rattle.pgwire.specs.Lemmas.Steps use choose, not_less, past
+from Rattle.pgwire.specs.Messages use encode
+from Rattle.pgwire.types use
+    Complete, Decoded, Error, Incomplete, Invalid, LengthTooSmall, Limits, Message, More, Refused,
+    TooLarge, UnknownType, Unsupported, Whole
+from RattleGenerated.Prelude use
+    List, Some, [], cond, drop, inl, inr, length, ltb, refl, take, ℕ, ⊤, ◌*◌, ◌++◌, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌,
+    ◌≤◌, ◌⊎◌
+from native.List use get_elem?, take-append-drop
+from std.Path use ap, sym, ◌∙◌
+
+-- ---- A message is asked for only as far as the limit goes
+
+more_size : (limit size : ℕ) (l : List ℕ) → after_length limit size l ≡ More → 5 + length l ≤ limit
+more_size limit size l h =
+    let (_, h1) = past (ltb size 4) (Refused LengthTooSmall)
+        (cond (ltb limit size) (Refused TooLarge) (cond (ltb (4 + length l) size) More (Whole (1 + size)))) More
+            (λ e. cc only e) h in
+    let (small, _) = past (ltb limit size) (Refused TooLarge)
+        (cond (ltb (4 + length l) size) More (Whole (1 + size))) More (λ e. cc only e) h1 in
+    omega only (after_length_more limit size l h, not_less limit size small)
+
+type_waits : (limits : Limits) (kind : ℕ) (l : List ℕ) → after_type limits kind l ≡ More
+    → (length (kind ∷ l) < 5) ⊎ (length (kind ∷ l) ≤ limit_for limits kind)
+type_waits limits kind [] h = inl omega
+type_waits limits kind (a ∷ []) h = inl omega
+type_waits limits kind (a ∷ b ∷ []) h = inl omega
+type_waits limits kind (a ∷ b ∷ c ∷ []) h = inl omega
+type_waits limits kind (a ∷ b ∷ c ∷ d ∷ l) h =
+    let size = more_size (limit_for limits kind) (16777216 * a + 65536 * b + 256 * c + d) l h in
+    inr (omega only size)
+
+-- While the decoder asks for more, the input is shorter than a header or within the limit for its type. So
+-- an input that is longer than the limit is always answered with `Complete` or `Invalid`.
+pub waits_for_little : (limits : Limits) (input : List ℕ) → Decodes limits input Incomplete
+    → (length input < 5) ⊎ ((kind : ℕ) × (get_elem? input 0 ≡ Some kind) × (length input ≤ limit_for limits kind))
+waits_for_little limits [] h = inl omega
+waits_for_little limits (kind ∷ l) (h, _) =
+    let (_, h1) = past (is_unsupported kind) (Refused (Unsupported kind))
+        (cond (is_backend_type kind) (after_type limits kind l) (Refused (UnknownType kind))) More (λ e. cc only e) h
+            in
+    elim (choose (is_backend_type kind) (after_type limits kind l) (Refused (UnknownType kind)) More h1) [
+      inl (_, waits) ↦ elim (type_waits limits kind l waits)
+          [ inl short ↦ inl short | inr within ↦ inr (kind, refl, within) ]
+      | inr (_, bad) ↦ absurd (cc only bad)
+    ]
+
+-- ---- There is one answer
+
+-- The same answer, but for where a range starts that says the same bytes.
+abbrev pub Same : List ℕ → Decoded → Decoded → Type 0
+Same input (Complete a size) (Complete b other) = (size ≡ other) × (view input a ≡ view input b)
+Same _ Incomplete Incomplete = ⊤
+Same _ (Invalid error) (Invalid other) = error ≡ other
+Same _ _ _ = ⊥
+
+-- A refused frame, or a message that is all there with a body that is no good.
+abbrev Bad : Limits → List ℕ → Error → Type 0
+Bad limits input error = Decodes limits input (Invalid error)
+
+complete_not_bad : (limits : Limits) (input : List ℕ) (m : Message) (size : ℕ) (error : Error)
+    → Decodes limits input (Complete m size) → Bad limits input error → ⊥
+complete_not_bad limits input m size error (framed, _, _, _, _) (inl refused) = cc only (sym framed ∙ refused)
+complete_not_bad limits input m size error (_, _, _, valid, whole) (inr (_, _, nothing)) =
+    nothing (view (take size input) m) (drop size input) valid
+      (sym (take-append-drop size input) ∙ ap (λ w. w ++ drop size input) whole)
+
+more_not_bad : (limits : Limits) (input : List ℕ) (error : Error)
+    → frame_of limits input ≡ More → Bad limits input error → ⊥
+more_not_bad limits input error more (inl refused) = cc only (sym more ∙ refused)
+more_not_bad limits input error more (inr (_, (size, whole), _)) = cc only (sym more ∙ whole)
+
+bad_same : (limits : Limits) (input : List ℕ) (a b : Error) → Bad limits input a → Bad limits input b → a ≡ b
+bad_same limits input a b (inl ha) (inl hb) = cc only (sym ha ∙ hb)
+bad_same limits input a b (inr (ha, _, _)) (inr (hb, _, _)) = ha ∙ sym hb
+bad_same limits input a b (inl ha) (inr (_, (size, whole), _)) = absurd (cc only (sym ha ∙ whole))
+bad_same limits input a b (inr (_, (size, whole), _)) (inl hb) = absurd (cc only (sym hb ∙ whole))
+
+-- The contract leaves the decoder no choice.
+pub decodes_same : (limits : Limits) (input : List ℕ) (a b : Decoded)
+    → Decodes limits input a → Decodes limits input b → Same input a b
+decodes_same limits input (Complete a size) (Complete b other) (fa, _, ia, va, wa) (fb, _, ib, vb, wb) =
+    let ends : size ≡ other = cc only (sym fa ∙ fb) in
+    let written : encode (view (take size input) a) ≡ encode (view (take other input) b) =
+      sym wa ∙ ap (λ s. take s input) ends ∙ wb in
+    (ends,
+      sym (view_cut size input a ia)
+        ∙ encode_injective (view (take size input) a) (view (take other input) b) va vb written
+        ∙ view_cut other input b ib)
+decodes_same limits input Incomplete Incomplete ha hb = tt
+decodes_same limits input (Invalid a) (Invalid b) ha hb = bad_same limits input a b ha hb
+decodes_same limits input (Complete a size) Incomplete ha hb = cc only (sym ha.0 ∙ hb.0)
+decodes_same limits input Incomplete (Complete b size) ha hb = cc only (sym ha.0 ∙ hb.0)
+decodes_same limits input (Complete a size) (Invalid b) ha hb = complete_not_bad limits input a size b ha hb
+decodes_same limits input (Invalid a) (Complete b size) ha hb = complete_not_bad limits input b size a hb ha
+decodes_same limits input Incomplete (Invalid b) ha hb = more_not_bad limits input b ha.0 hb
+decodes_same limits input (Invalid a) Incomplete ha hb = more_not_bad limits input a hb.0 ha

@@ -1,0 +1,195 @@
+//! The state machines, along the message flows of the documentation ("Message Flow").
+
+use super::*;
+
+/// The state and the last action after these messages.
+fn log_in(policy: Policy, kinds: &[Kind]) -> (StartupState, StartupAction) {
+    let mut now = StartupState::Asked;
+    let mut last = StartupAction::ReadOn;
+    for &kind in kinds {
+        let (next, action) = startup_step(policy, now, kind);
+        now = next;
+        last = action;
+    }
+    (now, last)
+}
+
+fn simple(kinds: &[Kind]) -> (SimpleState, Action) {
+    let mut now = SimpleState::Sent;
+    let mut last = Action::Continue;
+    for &kind in kinds {
+        let (next, action) = simple_step(now, kind);
+        now = next;
+        last = action;
+    }
+    (now, last)
+}
+
+fn extended(requests: &[Request], kinds: &[Kind]) -> (ExtendedState, Action) {
+    let mut now = ExtendedState::Awaiting(0);
+    let mut last = Action::Continue;
+    for &kind in kinds {
+        let (next, action) = extended_step(requests, now, kind);
+        now = next;
+        last = action;
+    }
+    (now, last)
+}
+
+/// Decode a stream of messages one after the other. `None` if one is refused or the last one isn't whole.
+fn kinds_of(stream: &[u8]) -> Option<Vec<Kind>> {
+    let mut kinds: Vec<Kind> = Vec::new();
+    let mut start: usize = 0;
+    while start < stream.len() {
+        match decode_backend(&stream[start..], DEFAULT_LIMITS) {
+            Decoded::Complete(message, size) => {
+                kinds.push(kind_of(&message));
+                start += size;
+            }
+            Decoded::Incomplete => return None,
+            Decoded::Invalid(_) => return None,
+        }
+    }
+    Some(kinds)
+}
+
+#[test]
+fn start_up_with_scram() {
+    // "Start-up" and "SASL Authentication", with the server's messages of rfc7677-sec3-example
+    let stream = b"R\x00\x00\x00\x17\x00\x00\x00\x0aSCRAM-SHA-256\x00\x00R\x00\x00\x00^\x00\x00\x00\x0br=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096R\x00\x00\x006\x00\x00\x00\x0cv=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=R\x00\x00\x00\x08\x00\x00\x00\x00S\x00\x00\x00\x19client_encoding\x00UTF8\x00K\x00\x00\x00\x0c\x00\x00\x00\x07\x00\x00\x00\x09Z\x00\x00\x00\x05I";
+    let Some(kinds) = kinds_of(stream) else {
+        assert!(false);
+        return;
+    };
+    assert!(kinds.len() == 7);
+    let policy = Policy::RequireSasl;
+    assert!(log_in(policy, &kinds[..1]) == (StartupState::SaslStarted, StartupAction::SendSaslInitialResponse));
+    assert!(log_in(policy, &kinds[..2]) == (StartupState::SaslAnswered, StartupAction::SendSaslResponse));
+    assert!(log_in(policy, &kinds[..3]) == (StartupState::SaslFinished, StartupAction::CheckServer));
+    assert!(log_in(policy, &kinds[..4]) == (StartupState::LoggedIn, StartupAction::ReadOn));
+    assert!(log_in(policy, &kinds[..6]) == (StartupState::LoggedIn, StartupAction::ReadOn));
+    assert!(log_in(policy, &kinds) == (StartupState::StartupReady, StartupAction::StartupDone));
+}
+
+#[test]
+fn start_up_that_fails() {
+    // "Start-up": an ErrorResponse ends it at any point, here for a wrong password
+    let stream = b"R\x00\x00\x00\x17\x00\x00\x00\x0aSCRAM-SHA-256\x00\x00R\x00\x00\x00^\x00\x00\x00\x0br=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096E\x00\x00\x00\x13SFATAL\x00C28P01\x00\x00";
+    let Some(kinds) = kinds_of(stream) else {
+        assert!(false);
+        return;
+    };
+    let failed = StartupState::StartupFailed;
+    assert!(log_in(Policy::RequireSasl, &kinds) == (failed, StartupAction::ServerRefused));
+    // nothing gets it going again
+    assert!(log_in(Policy::RequireSasl, &[Kind::Failure, Kind::AuthOk]) == (failed, StartupAction::StartupBroken));
+}
+
+#[test]
+fn weak_ways_to_log_in() {
+    // AuthenticationCleartextPassword, AuthenticationMD5Password, and no password at all
+    let refused = (StartupState::StartupFailed, StartupAction::MethodRefused);
+    assert!(log_in(Policy::RequireSasl, &[Kind::AuthCleartext]) == refused);
+    assert!(log_in(Policy::RequireSasl, &[Kind::AuthMd5]) == refused);
+    assert!(log_in(Policy::RequireSasl, &[Kind::AuthOk]) == refused);
+    assert!(log_in(Policy::AllowAny, &[Kind::AuthOther]) == refused);
+    let sent = StartupState::PasswordSent;
+    assert!(log_in(Policy::AllowAny, &[Kind::AuthCleartext]) == (sent, StartupAction::SendPassword));
+    assert!(log_in(Policy::AllowAny, &[Kind::AuthMd5]) == (sent, StartupAction::SendMd5Password));
+    assert!(log_in(Policy::AllowAny, &[Kind::AuthMd5, Kind::AuthOk]) == (StartupState::LoggedIn, StartupAction::ReadOn));
+    assert!(log_in(Policy::AllowAny, &[Kind::AuthOk]) == (StartupState::LoggedIn, StartupAction::ReadOn));
+}
+
+#[test]
+fn start_up_out_of_order() {
+    // "Start-up" and "SASL Authentication": the order of the messages
+    let broken = (StartupState::StartupFailed, StartupAction::StartupBroken);
+    // no server proof: the AuthenticationOk comes before the AuthenticationSASLFinal
+    assert!(log_in(Policy::RequireSasl, &[Kind::AuthSasl, Kind::AuthOk]) == broken);
+    assert!(log_in(Policy::RequireSasl, &[Kind::AuthSasl, Kind::AuthSaslContinue, Kind::AuthOk]) == broken);
+    // ready before the login
+    assert!(log_in(Policy::RequireSasl, &[Kind::ReadyForNext]) == broken);
+    // a row before the session is ready
+    assert!(log_in(Policy::AllowAny, &[Kind::AuthOk, Kind::Row]) == broken);
+}
+
+#[test]
+fn simple_query_with_two_rows() {
+    // "Simple Query"
+    let stream = b"T\x00\x00\x00\x1a\x00\x01n\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00D\x00\x00\x00\x0b\x00\x01\x00\x00\x00\x011D\x00\x00\x00\x0b\x00\x01\x00\x00\x00\x012C\x00\x00\x00\x0dSELECT 2\x00Z\x00\x00\x00\x05I";
+    let Some(kinds) = kinds_of(stream) else {
+        assert!(false);
+        return;
+    };
+    assert!(kinds.len() == 5);
+    assert!(simple(&kinds[..3]) == (SimpleState::InRows, Action::Continue));
+    // a CommandComplete isn't the end: another statement may follow
+    assert!(simple(&kinds[..4]) == (SimpleState::BetweenStatements, Action::Continue));
+    assert!(simple(&kinds) == (SimpleState::SimpleReady, Action::Done));
+}
+
+#[test]
+fn simple_query_other_ends() {
+    // "Simple Query": an empty text, an error among the rows, and two statements
+    assert!(simple(&[Kind::EmptyQuery, Kind::ReadyForNext]) == (SimpleState::SimpleReady, Action::Done));
+    assert!(simple(&[Kind::Columns, Kind::Row, Kind::Failure]) == (SimpleState::SimpleEnding, Action::QueryFailed));
+    assert!(simple(&[Kind::Failure, Kind::ReadyForNext]) == (SimpleState::SimpleReady, Action::Done));
+    let two = [Kind::Completed, Kind::Columns, Kind::Row, Kind::Completed, Kind::ReadyForNext];
+    assert!(simple(&two) == (SimpleState::SimpleReady, Action::Done));
+    // "Asynchronous Operations": these come at any time
+    let news = [Kind::Notice, Kind::Columns, Kind::Parameter, Kind::Row, Kind::Notification];
+    assert!(simple(&news) == (SimpleState::InRows, Action::Continue));
+}
+
+#[test]
+fn simple_query_out_of_order() {
+    // "Simple Query": the order of the messages
+    let broken = (SimpleState::SimpleFailed, Action::Broken);
+    // a row without columns, ready without an answer, and anything after the end
+    assert!(simple(&[Kind::Row]) == broken);
+    assert!(simple(&[Kind::ReadyForNext]) == broken);
+    assert!(simple(&[Kind::Columns, Kind::ReadyForNext]) == broken);
+    assert!(simple(&[Kind::Completed, Kind::ReadyForNext, Kind::Notice]) == broken);
+    assert!(simple(&[Kind::ParseDone]) == broken);
+}
+
+#[test]
+fn extended_query() {
+    // "Extended Query"
+    let requests = [Request::Parse, Request::Bind, Request::DescribePortal, Request::Execute, Request::Sync];
+    let answers = [Kind::ParseDone, Kind::BindDone, Kind::Columns, Kind::Row, Kind::Row, Kind::Completed, Kind::ReadyForNext];
+    assert!(extended(&requests, &answers[..5]) == (ExtendedState::Awaiting(3), Action::Continue));
+    assert!(extended(&requests, &answers[..6]) == (ExtendedState::Awaiting(4), Action::Continue));
+    assert!(extended(&requests, &answers) == (ExtendedState::ExtendedReady, Action::Done));
+    // a statement is described with its parameters first, and NoData stands for no columns
+    let requests = [Request::DescribeStatement, Request::Close, Request::Sync];
+    let answers = [Kind::Parameters, Kind::NoRows, Kind::CloseDone, Kind::ReadyForNext];
+    assert!(extended(&requests, &answers[..1]) == (ExtendedState::Described(0), Action::Continue));
+    assert!(extended(&requests, &answers) == (ExtendedState::ExtendedReady, Action::Done));
+    // Execute with a limit on the rows ends in a PortalSuspended
+    assert!(extended(&[Request::Execute, Request::Sync], &[Kind::Row, Kind::Suspended]) == (ExtendedState::Awaiting(1), Action::Continue));
+}
+
+#[test]
+fn extended_query_with_an_error() {
+    // "Extended Query": after an ErrorResponse the server skips everything up to the Sync
+    let requests = [Request::Parse, Request::Bind, Request::Execute, Request::Sync];
+    let ending = ExtendedState::ExtendedEnding;
+    assert!(extended(&requests, &[Kind::ParseDone, Kind::Failure]) == (ending, Action::QueryFailed));
+    assert!(extended(&requests, &[Kind::ParseDone, Kind::Failure, Kind::Notice]) == (ending, Action::Continue));
+    let answers = [Kind::ParseDone, Kind::Failure, Kind::ReadyForNext];
+    assert!(extended(&requests, &answers) == (ExtendedState::ExtendedReady, Action::Done));
+}
+
+#[test]
+fn extended_query_out_of_order() {
+    // "Extended Query": the order of the messages
+    let requests = [Request::Parse, Request::Bind, Request::Execute, Request::Sync];
+    let broken = (ExtendedState::ExtendedFailed, Action::Broken);
+    // the answer to Bind before the one to Parse, an answer after an error, and ready before the Sync
+    assert!(extended(&requests, &[Kind::BindDone]) == broken);
+    assert!(extended(&requests, &[Kind::Failure, Kind::BindDone]) == broken);
+    assert!(extended(&requests, &[Kind::ParseDone, Kind::ReadyForNext]) == broken);
+    // no request is left to answer
+    assert!(extended(&[Request::Parse], &[Kind::ParseDone, Kind::ParseDone]) == broken);
+}

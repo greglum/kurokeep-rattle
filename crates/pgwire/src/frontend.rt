@@ -1,0 +1,99 @@
+//! The messages that start a session, and the simple query.
+//!
+//! An encoder writes a string as it is and never escapes anything, since no value belongs in the text of a
+//! query. Values go in a Bind message, apart from the text.
+
+use crate::writing::{framed, has_nul, push_bytes, push_int32, push_null, push_sized, push_string};
+use crate::EncodeError;
+
+/// SSLRequest. The server answers it with one byte, `S` or `N`, which isn't a message.
+pub const SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 4, 210, 22, 47];
+/// Sync ends an extended query, and asks for a ReadyForQuery.
+pub const SYNC: [u8; 5] = [83, 0, 0, 0, 4];
+/// Flush asks for the answers so far.
+pub const FLUSH: [u8; 5] = [72, 0, 0, 0, 4];
+/// Terminate ends the session.
+pub const TERMINATE: [u8; 5] = [88, 0, 0, 0, 4];
+
+/// StartupMessage for protocol 3.0, with the client encoding UTF8.
+#[total]
+pub fn startup(user: &[u8], database: &[u8], application: &[u8]) -> Result<Vec<u8>, EncodeError>
+    ensures { result ≡ specs.startup user.now database.now application.now }
+{
+    if has_nul(user) || has_nul(database) || has_nul(application) {
+        return Err(EncodeError::NulInString);
+    }
+    let mut body = Vec::new();
+    push_int32(&mut body, 196608);
+    push_string(&mut body, b"user");
+    push_string(&mut body, user);
+    push_string(&mut body, b"database");
+    push_string(&mut body, database);
+    push_string(&mut body, b"application_name");
+    push_string(&mut body, application);
+    push_string(&mut body, b"client_encoding");
+    push_string(&mut body, b"UTF8");
+    body.push(0);
+    if body.len() > 2147483643 {
+        return Err(EncodeError::TooLong);
+    }
+    let mut out = Vec::new();
+    push_int32(&mut out, 4 + body.len() as u32);
+    push_bytes(&mut out, &body);
+    Ok(out)
+}
+
+/// PasswordMessage. For the MD5 method, `text` is `md5` and the digits that the documentation says.
+#[total]
+pub fn password(text: &[u8]) -> Result<Vec<u8>, EncodeError>
+    ensures { result ≡ specs.password text.now }
+{
+    if has_nul(text) {
+        return Err(EncodeError::NulInString);
+    }
+    let mut body = Vec::new();
+    push_string(&mut body, text);
+    framed(b'p', &body)
+}
+
+/// SASLInitialResponse, with the client's first message if the mechanism has one.
+#[total]
+pub fn sasl_initial_response(mechanism: &[u8], first: Option<&[u8]>) -> Result<Vec<u8>, EncodeError>
+    ensures { result ≡ specs.sasl_initial_response mechanism.now (specs.bytes_of first) }
+{
+    if has_nul(mechanism) {
+        return Err(EncodeError::NulInString);
+    }
+    let mut body = Vec::new();
+    push_string(&mut body, mechanism);
+    let Some(bytes) = first else {
+        push_null(&mut body);
+        return framed(b'p', &body);
+    };
+    if bytes.len() > 2147483643 {
+        return Err(EncodeError::TooLong);
+    }
+    push_sized(&mut body, bytes);
+    framed(b'p', &body)
+}
+
+/// SASLResponse.
+#[total]
+pub fn sasl_response(message: &[u8]) -> Result<Vec<u8>, EncodeError>
+    ensures { result ≡ specs.sasl_response message.now }
+{
+    framed(b'p', message)
+}
+
+/// Query, the simple protocol. The text must not be built from values that came from outside.
+#[total]
+pub fn query(text: &[u8]) -> Result<Vec<u8>, EncodeError>
+    ensures { result ≡ specs.query text.now }
+{
+    if has_nul(text) {
+        return Err(EncodeError::NulInString);
+    }
+    let mut body = Vec::new();
+    push_string(&mut body, text);
+    framed(b'Q', &body)
+}

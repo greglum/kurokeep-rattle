@@ -1,0 +1,218 @@
+-- As Sent, for the messages with the most parts: StartupMessage, SASLInitialResponse and Bind.
+
+from Prim.Native.Nat use suc
+from Rattle.pgwire.specs.Frontend use
+    bind, bind_body, bytes_of, format_code, formats_fit, framed, name_application, name_database,
+    name_encoding, name_user, sasl_initial_response, sized, startup, startup_body, too_many, unless, utf8
+from Rattle.pgwire.specs.Lemmas.Items use value_writes
+from Rattle.pgwire.specs.Lemmas.Lists use Writes
+from Rattle.pgwire.specs.Lemmas.Sent use framed_ok, framed_same, list_same, same_front, text_same, unless_ok
+from Rattle.pgwire.specs.Lemmas.Steps use choose, not_less, or_false
+from Rattle.pgwire.specs.Messages use IsValue, body
+from Rattle.pgwire.specs.Reading use onward, read_int16, read_value
+from Rattle.pgwire.specs.Wire use All, cstring, each, frame, has_nul, int16, int32, value
+from Rattle.pgwire.types use Binary, Format, FormatCount, NulInString, Text, TooLong, TooMany
+from RattleGenerated.Prelude use
+    Err, List, None, Ok, Option, Some, [], cond, drop, eqb, false, inl, inr, leb, length, not, refl, ℕ, ⊤,
+    ◌++◌, ◌+◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+from RattleOwnership.References use RefValue
+from native.List use length-append
+from std.List use append-nil, append_assoc, map
+from std.Path use ap, sym, ◌∙◌
+
+-- ---- StartupMessage
+
+pub sized_ok : (size : ℕ) (message out : List ℕ) → sized size message ≡ Ok out → message ≡ out
+sized_ok size message out h =
+    elim (choose (leb size 2147483647) (Ok message) (Err TooLong) (Ok out) h) [
+      inl (_, is) ↦ cc only is
+      | inr (_, bad) ↦ absurd (cc only bad)
+    ]
+
+ten : (v nu u nd d np p ne e z : List ℕ)
+    → v ++ (nu ++ u) ++ (nd ++ d) ++ (np ++ p) ++ (ne ++ e) ++ z
+      ≡ v ++ (nu ++ (u ++ (nd ++ (d ++ (np ++ (p ++ (ne ++ (e ++ z))))))))
+ten v nu u nd d np p ne e z = simp append_assoc
+
+-- What stands after the application, after the database and after the user.
+abbrev tail_2 : List ℕ
+tail_2 = cstring name_encoding ++ (cstring utf8 ++ [ 0 ])
+abbrev tail_1 : List ℕ → List ℕ
+tail_1 application = cstring name_application ++ (cstring application ++ tail_2)
+abbrev tail_0 : List ℕ → List ℕ → List ℕ
+tail_0 database application = cstring name_database ++ (cstring database ++ tail_1 application)
+
+startup_parts : (user database application : List ℕ)
+    → startup_body user database application
+      ≡ int32 196608 ++ (cstring name_user ++ (cstring user ++ tail_0 database application))
+startup_parts user database application =
+    ten (int32 196608) (cstring name_user) (cstring user) (cstring name_database) (cstring database)
+      (cstring name_application) (cstring application) (cstring name_encoding) (cstring utf8) [ 0 ]
+
+pub startup_same : (ua ub da db pa pb out : List ℕ) → startup ua da pa ≡ Ok out → startup ub db pb ≡ Ok out
+    → (ua ≡ ub) × (da ≡ db) × (pa ≡ pb)
+startup_same ua ub da db pa pb out ha hb =
+    let body_a = startup_body ua da pa in
+    let body_b = startup_body ub db pb in
+    let whole_a = int32 (4 + length body_a) ++ body_a in
+    let whole_b = int32 (4 + length body_b) ++ body_b in
+    let (ca, fa) = unless_ok (has_nul ua || has_nul da || has_nul pa) NulInString (sized (4 + length body_a) whole_a)
+        out ha in
+    let (cb, fb) = unless_ok (has_nul ub || has_nul db || has_nul pb) NulInString (sized (4 + length body_b) whole_b)
+        out hb in
+    let bodies : startup_body ua da pa ≡ startup_body ub db pb =
+      ap (drop 4) (sized_ok (4 + length body_a) whole_a out fa ∙ sym (sized_ok (4 + length body_b) whole_b out fb)) in
+    let (ca0, cpa) = or_false (has_nul ua || has_nul da) (has_nul pa) ca in
+    let (cua, cda) = or_false (has_nul ua) (has_nul da) ca0 in
+    let (cb0, cpb) = or_false (has_nul ub || has_nul db) (has_nul pb) cb in
+    let (cub, cdb) = or_false (has_nul ub) (has_nul db) cb0 in
+    let (users, r0) = text_same ua ub (tail_0 da pa) (tail_0 db pb) cua cub
+      (ap (drop 9) (sym (startup_parts ua da pa) ∙ bodies ∙ startup_parts ub db pb)) in
+    let (databases, r1) = text_same da db (tail_1 pa) (tail_1 pb) cda cdb (ap (drop 9) r0) in
+    let applications = text_same pa pb tail_2 tail_2 cpa cpb (ap (drop 17) r1) in
+    (users, databases, applications.0)
+
+-- ---- Values
+
+-- Values that stand in one message are short enough for their lengths.
+short_values : (values : List (Option (List ℕ))) → length (each value values) < 2147483648 → All IsValue values
+short_values [] small = tt
+short_values (None ∷ values) small =
+    (tt, short_values values (omega only (small, length-append (int32 4294967295) (each value values))))
+short_values (Some bytes ∷ values) small =
+    let whole = length-append (int32 (length bytes) ++ bytes) (each value values) in
+    let first : length (int32 (length bytes) ++ bytes) ≡ suc (suc (suc (suc (length bytes)))) = refl in
+    (omega only (small, whole, first), short_values values (omega only (small, whole)))
+
+pub sasl_initial_same : (a b : List ℕ) (m n : Option (List ℕ)) (out : List ℕ)
+    → sasl_initial_response a m ≡ Ok out → sasl_initial_response b n ≡ Ok out → (a ≡ b) × (m ≡ n)
+sasl_initial_same a b m n out ha hb =
+    let (ca, fa) = unless_ok (has_nul a) NulInString (framed 112 (cstring a ++ value m)) out ha in
+    let (cb, fb) = unless_ok (has_nul b) NulInString (framed 112 (cstring b ++ value n)) out hb in
+    let (names, rests) = text_same a b (value m) (value n) ca cb
+      (framed_same 112 (cstring a ++ value m) (cstring b ++ value n) out fa fb) in
+    let lone : (a : List ℕ) (m : Option (List ℕ)) → framed 112 (cstring a ++ value m) ≡ Ok out → IsValue m =
+      λ a m f. let bound = (framed_ok 112 (cstring a ++ value m) out f).0 in
+        (short_values [ m ] (omega only (bound, length-append (cstring a) (value m), length-append (value m) []))).0
+            in
+    let firsts = same_front read_value IsValue value value_writes m n [] [] (lone a m fa) (lone b n fb)
+      (append-nil (value m) ∙ rests ∙ sym (append-nil (value n))) in
+    (names, firsts.0)
+
+-- ---- Bind
+
+abbrev read_format : List ℕ → Option (Format × List ℕ)
+read_format l = onward (read_int16 l) λ code rest.
+  cond (eqb code 0) (Some (Text, rest)) (cond (eqb code 1) (Some (Binary, rest)) None)
+
+abbrev AnyFormat : Format → Type 0
+AnyFormat _ = ⊤
+
+format_writes : Writes read_format AnyFormat format_code
+format_writes Text rest valid = refl
+format_writes Binary rest valid = refl
+
+any_formats : (formats : List Format) → All AnyFormat formats
+any_formats [] = tt
+any_formats (_ ∷ formats) = (tt, any_formats formats)
+
+pub each_param : (params : List (Option (RefValue (List ℕ))))
+    → each (λ param. value (bytes_of param)) params ≡ each value (map bytes_of params)
+each_param [] = refl
+each_param (param ∷ params) = ap (λ r. value (bytes_of param) ++ r) (each_param params)
+
+param_count : (params : List (Option (RefValue (List ℕ)))) → length (map bytes_of params) ≡ length params
+param_count [] = refl
+param_count (param ∷ params) = ap suc (param_count params)
+
+eight : (a b c d e f g h : List ℕ)
+    → a ++ b ++ c ++ d ++ e ++ f ++ g ++ h ≡ a ++ (b ++ (c ++ (d ++ (e ++ (f ++ (g ++ h))))))
+eight a b c d e f g h = simp append_assoc
+
+-- The parts of a Bind, each in front of the rest.
+abbrev formats_in_front : List Format → List ℕ → List ℕ
+formats_in_front formats rest = int16 (length formats) ++ (each format_code formats ++ rest)
+
+abbrev params_in_front : List (Option (List ℕ)) → List ℕ → List ℕ
+params_in_front values rest = int16 (length values) ++ (each value values ++ rest)
+
+bind_parts : (portal statement : List ℕ) (formats : List Format) (params : List (Option (RefValue (List ℕ))))
+    (results : List Format)
+    → bind_body portal statement formats params results
+      ≡ cstring portal ++ (cstring statement
+          ++ formats_in_front formats (params_in_front (map bytes_of params) (formats_in_front results [])))
+bind_parts portal statement formats params results =
+    (λ i. cstring portal ++ cstring statement ++ int16 (length formats) ++ each format_code formats
+        ++ int16 (sym (param_count params) i) ++ each_param params i
+        ++ int16 (length results) ++ sym (append-nil (each format_code results)) i)
+      ∙ eight (cstring portal) (cstring statement) (int16 (length formats)) (each format_code formats)
+          (int16 (length (map bytes_of params))) (each value (map bytes_of params)) (int16 (length results))
+          (each format_code results ++ [])
+
+-- What is known of the parts of an accepted Bind.
+abbrev Bound : (portal statement : List ℕ) (formats : List Format) (values : List (Option (List ℕ)))
+    (results : List Format) → Type 0
+Bound portal statement formats values results =
+  (has_nul portal ≡ false) × (has_nul statement ≡ false) × (length formats < 65536) × (length values < 65536)
+    × (length results < 65536) × All IsValue values
+
+fit_count : (formats params : ℕ) → params ≤ 65535 → not (formats_fit formats params) ≡ false → formats < 65536
+fit_count formats params small fits = grind
+
+bind_ok : (portal statement : List ℕ) (formats : List Format) (params : List (Option (RefValue (List ℕ))))
+    (results : List Format) (out : List ℕ) → bind portal statement formats params results ≡ Ok out
+    → Bound portal statement formats (map bytes_of params) results
+      × (frame 66 (bind_body portal statement formats params results) ≡ out)
+bind_ok portal statement formats params results out h =
+    let body = bind_body portal statement formats params results in
+    let count = param_count params in
+    let (clean, h1) = unless_ok (has_nul portal || has_nul statement) NulInString
+        (unless (too_many params || too_many results) TooMany
+            (unless (not (formats_fit (length formats) (length params))) FormatCount (framed 66 body))) out h in
+    let (few, h2) = unless_ok (too_many params || too_many results) TooMany
+        (unless (not (formats_fit (length formats) (length params))) FormatCount (framed 66 body)) out h1 in
+    let (fit, h3) = unless_ok (not (formats_fit (length formats) (length params))) FormatCount (framed 66 body) out
+        h2 in
+    let (small, whole) = framed_ok 66 body out h3 in
+    let (portal_clean, statement_clean) = or_false (has_nul portal) (has_nul statement) clean in
+    let (few_params, few_results) = or_false (too_many params) (too_many results) few in
+    let params_small = not_less 65535 (length params) few_params in
+    let results_small = not_less 65535 (length results) few_results in
+    let values = each value (map bytes_of params) in
+    let rest = formats_in_front results [] in
+    let size : length (bind_body portal statement formats params results)
+        ≡ length (cstring portal ++ (cstring statement
+            ++ formats_in_front formats (params_in_front (map bytes_of params) (formats_in_front results [])))) =
+      ap length (bind_parts portal statement formats params results) in
+    let l0 = length-append (cstring portal)
+        (cstring statement ++ formats_in_front formats (params_in_front (map bytes_of params) rest)) in
+    let l1 = length-append (cstring statement)
+        (formats_in_front formats (params_in_front (map bytes_of params) rest)) in
+    let l2 = length-append (each format_code formats) (params_in_front (map bytes_of params) rest) in
+    let l3 = length-append (each value (map bytes_of params)) rest in
+    ((portal_clean, statement_clean, fit_count (length formats) (length params) params_small fit,
+        omega only (count, params_small), omega only results_small,
+        short_values (map bytes_of params) (omega only (small, size, l0, l1, l2, l3))), whole)
+
+-- The values are compared as bytes, not as the slices that hold them.
+pub bind_same : (pa pb sa sb : List ℕ) (fa fb : List Format) (va vb : List (Option (RefValue (List ℕ))))
+    (ra rb : List Format) (out : List ℕ) → bind pa sa fa va ra ≡ Ok out → bind pb sb fb vb rb ≡ Ok out
+    → (pa ≡ pb) × (sa ≡ sb) × (fa ≡ fb) × (map bytes_of va ≡ map bytes_of vb) × (ra ≡ rb)
+bind_same pa pb sa sb fa fb va vb ra rb out ha hb =
+    let ((cpa, csa, lfa, lva, lra, valid_a), whole_a) = bind_ok pa sa fa va ra out ha in
+    let ((cpb, csb, lfb, lvb, lrb, valid_b), whole_b) = bind_ok pb sb fb vb rb out hb in
+    let end_a = formats_in_front ra [] in
+    let end_b = formats_in_front rb [] in
+    let mid_a = params_in_front (map bytes_of va) end_a in
+    let mid_b = params_in_front (map bytes_of vb) end_b in
+    let (portals, r0) = text_same pa pb (cstring sa ++ formats_in_front fa mid_a)
+        (cstring sb ++ formats_in_front fb mid_b) cpa cpb
+      (sym (bind_parts pa sa fa va ra) ∙ ap (drop 5) (whole_a ∙ sym whole_b) ∙ bind_parts pb sb fb vb rb) in
+    let (statements, r1) = text_same sa sb (formats_in_front fa mid_a) (formats_in_front fb mid_b) csa csb r0 in
+    let (formats, r2) = list_same read_format AnyFormat format_code format_writes fa fb mid_a mid_b lfa lfb
+        (any_formats fa) (any_formats fb) r1 in
+    let (values, r3) = list_same read_value IsValue value value_writes (map bytes_of va) (map bytes_of vb) end_a
+        end_b lva lvb valid_a valid_b r2 in
+    let results = list_same read_format AnyFormat format_code format_writes ra rb [] [] lra lrb (any_formats ra)
+        (any_formats rb) r3 in
+    (portals, statements, formats, values, results.0)

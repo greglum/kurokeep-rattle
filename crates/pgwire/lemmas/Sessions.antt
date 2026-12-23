@@ -1,0 +1,173 @@
+-- What the state machines can't do. Each fact is about the step function that the code is proved equal to.
+
+from Rattle.pgwire.specs.Lemmas.Steps use choose
+from Rattle.pgwire.specs.Queries use
+    answer, answer_at, described, extended_legal, extended_or_broken, extended_step, in_state,
+    is_any_time, is_failure, is_over, simple_legal, simple_or_broken, simple_step
+from Rattle.pgwire.specs.Startup use or_broken, startup_legal, startup_step
+from Rattle.pgwire.types use
+    Action, Asked, AuthSaslFinal, Awaiting, Broken, Continue, Described, Done, ExtendedEnding,
+    ExtendedFailed, ExtendedReady, ExtendedState, Failure, Kind, LoggedIn, Policy, QueryFailed,
+    ReadyForNext, Request, RequireSasl, SaslAnswered, SaslStarted, SimpleFailed, SimpleReady, SimpleState,
+    StartupBroken, StartupDone, StartupFailed, StartupReady, StartupState
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, inl, inr, refl, true, ℕ, ⊤, ◌||◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from native.List use get_elem?
+from std.Path use ap, sym, ◌∙◌
+
+-- ---- Start-up
+
+-- The start-up is done, and its state is ready, only on a ReadyForQuery after an AuthenticationOk.
+pub startup_done_on_ready : (policy : Policy) (now : StartupState) (kind : Kind)
+    → (startup_step policy now kind).1 ≡ StartupDone → (now ≡ LoggedIn) × (kind ≡ ReadyForNext)
+startup_done_on_ready policy now kind h = grind_qf
+
+pub startup_ready_on_ready : (policy : Policy) (now : StartupState) (kind : Kind)
+    → (startup_step policy now kind).0 ≡ StartupReady → (now ≡ LoggedIn) × (kind ≡ ReadyForNext)
+startup_ready_on_ready policy now kind h = grind_qf
+
+-- Whatever the table doesn't allow breaks the start-up, and nothing gets it going again.
+pub startup_unexpected : (policy : Policy) (now : StartupState) (kind : Kind)
+    → startup_legal policy now kind ≡ None → startup_step policy now kind ≡ (StartupFailed, StartupBroken)
+startup_unexpected policy now kind h = ap or_broken h
+
+pub startup_stays_failed : (policy : Policy) (kind : Kind)
+    → startup_step policy StartupFailed kind ≡ (StartupFailed, StartupBroken)
+startup_stays_failed policy kind = refl
+
+-- The state after some messages.
+abbrev pub startup_run : Policy → StartupState → List Kind → StartupState
+startup_run policy now [] = now
+startup_run policy now (kind ∷ kinds) = startup_run policy (startup_step policy now kind).0 kinds
+
+abbrev pub is_final : Kind → Bool
+is_final AuthSaslFinal = true
+is_final _ = false
+
+abbrev pub has_final : List Kind → Bool
+has_final [] = false
+has_final (kind ∷ kinds) = is_final kind || has_final kinds
+
+-- The states before the server's last SASL message.
+abbrev pub is_unproven : StartupState → Bool
+is_unproven Asked = true
+is_unproven SaslStarted = true
+is_unproven SaslAnswered = true
+is_unproven _ = false
+
+unproven_step : (now : StartupState) (kind : Kind) → is_unproven now ≡ true → is_final kind ≡ false
+    → (is_unproven (startup_step RequireSasl now kind).0 ≡ true)
+      ⊎ ((startup_step RequireSasl now kind).0 ≡ StartupFailed)
+unproven_step now kind before other = grind_qf
+
+failed_run : (policy : Policy) (kinds : List Kind) → startup_run policy StartupFailed kinds ≡ StartupFailed
+failed_run policy [] = refl
+failed_run policy (kind ∷ kinds) = failed_run policy kinds
+
+unproven_run : (now : StartupState) (kinds : List Kind) → is_unproven now ≡ true
+    → startup_run RequireSasl now kinds ≡ StartupReady → has_final kinds ≡ true
+unproven_run now [] before h = absurd (cc only (ap is_unproven h, before))
+unproven_run now (kind ∷ kinds) before h =
+    elim (choose (is_final kind) true (has_final kinds) (has_final (kind ∷ kinds)) grind_qf) [
+      inl (_, is) ↦ sym is
+      | inr (other, is) ↦ sym is ∙ elim (unproven_step now kind before other) [
+        inl still ↦ unproven_run (startup_step RequireSasl now kind).0 kinds still h
+        | inr failed ↦
+          let over : StartupFailed ≡ StartupReady =
+            sym (failed_run RequireSasl kinds) ∙ ap (λ s. startup_run RequireSasl s kinds) (sym failed) ∙ h in
+          absurd (cc only over)
+      ]
+    ]
+
+-- Under `RequireSasl` no session gets ready unless the server sent the last SASL message, which is where the
+-- caller checks its signature. So a server can't skip the proof that it knows the password.
+pub ready_needs_final : (kinds : List Kind) → startup_run RequireSasl Asked kinds ≡ StartupReady
+    → has_final kinds ≡ true
+ready_needs_final kinds h = unproven_run Asked kinds refl h
+
+-- ---- Simple query
+
+pub simple_done_on_ready : (now : SimpleState) (kind : Kind)
+    → (simple_step now kind).1 ≡ Done → kind ≡ ReadyForNext
+simple_done_on_ready now kind h = grind_qf
+
+pub simple_ready_on_ready : (now : SimpleState) (kind : Kind)
+    → (simple_step now kind).0 ≡ SimpleReady → kind ≡ ReadyForNext
+simple_ready_on_ready now kind h = grind_qf
+
+pub simple_unexpected : (now : SimpleState) (kind : Kind)
+    → simple_legal now kind ≡ None → simple_step now kind ≡ (SimpleFailed, Broken)
+simple_unexpected now kind h = ap simple_or_broken h
+
+pub simple_stays_failed : (kind : Kind) → simple_step SimpleFailed kind ≡ (SimpleFailed, Broken)
+simple_stays_failed kind = refl
+
+-- ---- Extended query
+
+-- What a legal step can be if it isn't the last one.
+abbrev Goes : Kind → Option (ExtendedState × Action) → Type 0
+Goes kind None = ⊤
+Goes kind (Some step) = ((step.1 ≡ Done) ⊎ (step.0 ≡ ExtendedReady)) → kind ≡ ReadyForNext
+
+answer_goes : (request : Request) (i : ℕ) (kind : Kind) → Goes kind (answer request i kind)
+answer_goes request i kind = grind_qf
+
+at_goes : (r : Option Request) (i : ℕ) (kind : Kind) → Goes kind (answer_at r i kind)
+at_goes None i kind = tt
+at_goes (Some request) i kind = answer_goes request i kind
+
+described_goes : (r : Option Request) (i : ℕ) (kind : Kind) → Goes kind (described r i kind)
+described_goes r i kind = grind_qf
+
+state_goes : (requests : List Request) (now : ExtendedState) (kind : Kind) → Goes kind (in_state requests now kind)
+state_goes requests (Awaiting i) kind = at_goes (get_elem? requests i) i kind
+state_goes requests (Described i) kind = described_goes (get_elem? requests i) i kind
+state_goes requests ExtendedEnding kind = grind_qf
+state_goes requests ExtendedReady kind = tt
+state_goes requests ExtendedFailed kind = tt
+
+-- `inner` is what the state allows.
+legal_goes : (now : ExtendedState) (kind : Kind) (inner : Option (ExtendedState × Action)) (over failed news : Bool)
+    → is_over now ≡ over → Goes kind inner
+    → Goes kind
+        (cond over None (cond failed (Some (ExtendedEnding, QueryFailed)) (cond news (Some (now, Continue)) inner)))
+legal_goes now kind inner true failed news going goes = tt
+legal_goes now kind inner false true news going goes = λ h.
+    absurd (elim h [ inl a ↦ cc only a | inr b ↦ cc only b ])
+legal_goes now kind inner false false true going goes = λ h.
+    absurd (elim h [ inl a ↦ cc only a | inr b ↦ cc only (sym going ∙ ap is_over b) ])
+legal_goes now kind inner false false false going goes = goes
+
+broken_goes : (kind : Kind) (legal : Option (ExtendedState × Action)) → Goes kind legal
+    → ((extended_or_broken legal).1 ≡ Done) ⊎ ((extended_or_broken legal).0 ≡ ExtendedReady) → kind ≡ ReadyForNext
+broken_goes kind None goes h = absurd (elim h [ inl a ↦ cc only a | inr b ↦ cc only b ])
+broken_goes kind (Some step) goes h = goes h
+
+pub extended_done_on_ready : (requests : List Request) (now : ExtendedState) (kind : Kind)
+    → ((extended_step requests now kind).1 ≡ Done) ⊎ ((extended_step requests now kind).0 ≡ ExtendedReady)
+    → kind ≡ ReadyForNext
+extended_done_on_ready requests now kind h =
+    broken_goes kind (extended_legal requests now kind)
+      (legal_goes now kind (in_state requests now kind) (is_over now) (is_failure kind) (is_any_time kind) refl
+        (state_goes requests now kind)) h
+
+pub extended_unexpected : (requests : List Request) (now : ExtendedState) (kind : Kind)
+    → extended_legal requests now kind ≡ None → extended_step requests now kind ≡ (ExtendedFailed, Broken)
+extended_unexpected requests now kind h = ap extended_or_broken h
+
+pub extended_stays_failed : (requests : List Request) (kind : Kind)
+    → extended_step requests ExtendedFailed kind ≡ (ExtendedFailed, Broken)
+extended_stays_failed requests kind = refl
+
+-- After an ErrorResponse nothing but the ReadyForQuery ends the query, whichever requests are left.
+pub error_waits_for_ready : (requests : List Request) (kind : Kind)
+    → (extended_step requests ExtendedEnding kind ≡ (ExtendedReady, Done)) × (kind ≡ ReadyForNext)
+      ⊎ (extended_step requests ExtendedEnding kind ≡ (ExtendedEnding, QueryFailed)) × (kind ≡ Failure)
+      ⊎ (extended_step requests ExtendedEnding kind ≡ (ExtendedEnding, Continue)) × (is_any_time kind ≡ true)
+      ⊎ (extended_step requests ExtendedEnding kind ≡ (ExtendedFailed, Broken))
+error_waits_for_ready requests kind = grind_qf
+
+pub failure_ends : (requests : List Request) (now : ExtendedState) → is_over now ≡ false
+    → extended_step requests now Failure ≡ (ExtendedEnding, QueryFailed)
+failure_ends requests now going =
+    ap (λ t. extended_or_broken (cond t None (Some (ExtendedEnding, QueryFailed)))) going

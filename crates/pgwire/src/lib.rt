@@ -1,0 +1,319 @@
+//! The message codec of the PostgreSQL frontend/backend protocol 3.0, client side (PostgreSQL
+//! documentation, "Frontend/Backend Protocol", sections "Message Flow" and "Message Formats").
+//!
+//! Everything here is a function from bytes or states to values. It opens no socket and copies nothing
+//! that it reads: a decoded message names parts of the input by where they start and end.
+//!
+//! The time depends on the input, so nothing here hides a secret from someone who can measure time.
+
+#![targets("x86_64-linux")]
+
+mod bodies;
+mod decode;
+mod extended;
+mod frames;
+mod frontend;
+mod kinds;
+mod lists;
+mod reading;
+mod simple;
+mod startup;
+mod statements;
+mod values;
+mod writing;
+
+pub use decode::{decode_backend, field};
+pub use extended::extended_step;
+pub use frames::read_frame;
+pub use frontend::{
+    FLUSH, SSL_REQUEST, SYNC, TERMINATE, password, query, sasl_initial_response, sasl_response,
+    startup,
+};
+pub use kinds::kind_of;
+pub use simple::simple_step;
+pub use startup::startup_step;
+pub use statements::{bind, close, describe, execute, parse};
+pub use values::{boolean, bytea, int4, int8};
+
+/// A part of the input: the bytes from `start` up to, and not including, `end`.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+/// The largest value that the length field of a message may have. It counts itself, but not the type byte.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct Limits {
+    /// For a DataRow.
+    pub data_row: usize,
+    /// For every other message.
+    pub other: usize,
+}
+
+/// 64 MiB for a DataRow and 1 MiB for everything else.
+pub const DEFAULT_LIMITS: Limits = Limits { data_row: 67108864, other: 1048576 };
+
+/// Why some input is refused. After any of these the connection can't be used.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// No backend message has this type byte.
+    UnknownType(u8),
+    /// A COPY message or a FunctionCallResponse, which this client never asks for.
+    Unsupported(u8),
+    /// The length field is below 4, although it counts its own four bytes.
+    LengthTooSmall,
+    /// The length field is above the limit.
+    TooLarge,
+    /// The message is all there, and its body isn't one that its type allows.
+    Malformed,
+}
+
+/// What the first bytes say about where a message ends.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Frame {
+    More,
+    Refused(Error),
+    /// The message is the first this many bytes, and they are all there.
+    Whole(usize),
+}
+
+/// The transaction status in a ReadyForQuery.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Status {
+    /// `I`
+    Idle,
+    /// `T`
+    InTransaction,
+    /// `E`: the transaction failed, and refuses statements until it is rolled back.
+    InFailedTransaction,
+}
+
+/// One column of a RowDescription. Numbers are the bits as they were sent: a negative size or modifier has
+/// its highest bit set, as in 65535 for the size -1.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct Column {
+    pub name: Span,
+    pub table: u32,
+    pub attribute: u16,
+    pub type_id: u32,
+    pub type_size: u16,
+    pub type_modifier: u32,
+    /// 0 for text and 1 for binary.
+    pub format: u16,
+}
+
+/// One field of an ErrorResponse or a NoticeResponse.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct Field {
+    /// Such as `S` or `V` for the severity, `C` for the SQLSTATE code and `M` for the message.
+    pub code: u8,
+    pub text: Span,
+}
+
+/// A message from the server.
+#[derive(Drop)]
+pub enum Message {
+    AuthenticationOk,
+    AuthenticationCleartextPassword,
+    /// The four bytes of salt.
+    AuthenticationMd5Password(Span),
+    /// The names of the mechanisms, in the order that the server prefers.
+    AuthenticationSasl(Vec<Span>),
+    AuthenticationSaslContinue(Span),
+    AuthenticationSaslFinal(Span),
+    /// Any other method, with its code and whatever follows that.
+    UnsupportedAuthentication(u32, Span),
+    /// A name and a value.
+    ParameterStatus(Span, Span),
+    /// The process and its secret key, for cancelling a query.
+    BackendKeyData(u32, u32),
+    ReadyForQuery(Status),
+    RowDescription(Vec<Column>),
+    /// One entry for each column, and `None` for NULL.
+    DataRow(Vec<Option<Span>>),
+    CommandComplete(Span),
+    EmptyQueryResponse,
+    ErrorResponse(Vec<Field>),
+    NoticeResponse(Vec<Field>),
+    ParseComplete,
+    BindComplete,
+    CloseComplete,
+    NoData,
+    /// The type of each parameter.
+    ParameterDescription(Vec<u32>),
+    PortalSuspended,
+    /// The process that notified, the channel and the payload.
+    NotificationResponse(u32, Span, Span),
+    /// The newest minor version that the server knows, and the options that it doesn't.
+    NegotiateProtocolVersion(u32, Vec<Span>),
+}
+
+/// What `decode_backend` found at the start of the input.
+#[derive(Drop)]
+pub enum Decoded {
+    /// A message, and how many bytes it takes.
+    Complete(Message, usize),
+    /// Read more, and ask again.
+    Incomplete,
+    Invalid(Error),
+}
+
+/// Why a message can't be written.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum EncodeError {
+    /// A string has a zero byte, which would end it early.
+    NulInString,
+    /// More than 65535 parameters, types or formats, or more than 2147483647 rows.
+    TooMany,
+    /// The number of parameter formats is neither 0, nor 1, nor the number of parameters.
+    FormatCount,
+    /// The message has more than 2147483647 bytes, without its type byte.
+    TooLong,
+}
+
+/// How a value is written.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Format {
+    Text,
+    Binary,
+}
+
+/// What a Describe or a Close is about.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Target {
+    Statement,
+    Portal,
+}
+
+/// Which message it is, without its contents.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Kind {
+    AuthOk,
+    AuthCleartext,
+    AuthMd5,
+    AuthSasl,
+    AuthSaslContinue,
+    AuthSaslFinal,
+    AuthOther,
+    Parameter,
+    KeyData,
+    ReadyForNext,
+    Columns,
+    Row,
+    Completed,
+    EmptyQuery,
+    Failure,
+    Notice,
+    ParseDone,
+    BindDone,
+    CloseDone,
+    NoRows,
+    Parameters,
+    Suspended,
+    Notification,
+    Negotiate,
+}
+
+/// Which ways to log in are allowed.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Policy {
+    /// Only SASL, and only if the server went through all of it. Use this one.
+    RequireSasl,
+    /// Also a password in clear or with MD5, and no password at all.
+    AllowAny,
+}
+
+/// Where a connection's start-up has got to. Start with `Asked`, after the StartupMessage was sent.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum StartupState {
+    Asked,
+    /// A password was sent, in clear or with MD5.
+    PasswordSent,
+    /// The SASLInitialResponse was sent.
+    SaslStarted,
+    /// The SASLResponse was sent.
+    SaslAnswered,
+    /// The server's last SASL message came. The caller has to have checked it.
+    SaslFinished,
+    /// The server let us in, and is still telling us about itself.
+    LoggedIn,
+    StartupReady,
+    StartupFailed,
+}
+
+/// What to do after a message during start-up.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum StartupAction {
+    /// Take from the message what is wanted, and read the next one.
+    ReadOn,
+    SendPassword,
+    SendMd5Password,
+    SendSaslInitialResponse,
+    SendSaslResponse,
+    /// Check the server's signature, and close the connection if it is wrong. Then read the next message.
+    CheckServer,
+    /// Queries can be sent.
+    StartupDone,
+    /// The message is an ErrorResponse. Close the connection.
+    ServerRefused,
+    /// The server asks for a way to log in that isn't allowed. Close the connection.
+    MethodRefused,
+    /// The message doesn't belong here. Close the connection.
+    StartupBroken,
+}
+
+/// Where a simple query has got to. Start with `Sent`, after the Query was sent.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum SimpleState {
+    Sent,
+    /// A statement's rows are coming.
+    InRows,
+    /// At least one statement is done.
+    BetweenStatements,
+    /// Nothing but the ReadyForQuery is left.
+    SimpleEnding,
+    SimpleReady,
+    SimpleFailed,
+}
+
+/// One message that was sent in an extended query. A Flush has no answer, so it isn't one.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Request {
+    Parse,
+    Bind,
+    DescribeStatement,
+    DescribePortal,
+    Execute,
+    Close,
+    Sync,
+}
+
+/// Where an extended query has got to. Start with `Awaiting(0)`.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum ExtendedState {
+    /// The next answer is for the request with this index.
+    Awaiting(usize),
+    /// The request with this index is a DescribeStatement, and its ParameterDescription came.
+    Described(usize),
+    /// Something failed, so the server skips everything up to the Sync.
+    ExtendedEnding,
+    ExtendedReady,
+    ExtendedFailed,
+}
+
+/// What to do after a message in a query.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Take from the message what is wanted, and read the next one.
+    Continue,
+    /// The message is an ErrorResponse. The query failed. Read on until the server is ready.
+    QueryFailed,
+    /// The query is over, and the next one can be sent.
+    Done,
+    /// The message doesn't belong here. Close the connection.
+    Broken,
+}
+
+#[cfg(test)]
+mod tests;

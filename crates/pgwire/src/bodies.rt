@@ -1,0 +1,254 @@
+//! The body of each message. The body starts after the five bytes of type and length, and ends with `input`.
+
+use crate::lists::{columns, fields, names, numbers, row, strings};
+use crate::reading::{count16_at, count32_at, int32_at, string_at};
+use crate::{Message, Span, Status};
+
+/// An authentication request, whose method is the Int32 at the front.
+#[total]
+fn authentication(input: &[u8]) -> Option<Message>
+    requires { 5 ≤ length input.now }
+    ensures reads {
+        specs.wrap (specs.view input.now) result ≡ specs.parse_authentication (drop 5 input.now)
+    }
+    ensures inside { specs.If_some (specs.Inside (length input.now)) result }
+{
+    let Some((code, next)) = int32_at(input, 5) else { return None };
+    let rest = Span { start: next, end: input.len() };
+    if code == 0 {
+        return short(input, next, Message::AuthenticationOk);
+    }
+    if code == 3 {
+        return short(input, next, Message::AuthenticationCleartextPassword);
+    }
+    if code == 5 {
+        if input.len() - next != 4 {
+            return None;
+        }
+        return Some(Message::AuthenticationMd5Password(rest));
+    }
+    if code == 10 {
+        let Some(mechanisms) = names(input, next) else { return None };
+        return Some(Message::AuthenticationSasl(mechanisms));
+    }
+    if code == 11 {
+        return Some(Message::AuthenticationSaslContinue(rest));
+    }
+    if code == 12 {
+        return Some(Message::AuthenticationSaslFinal(rest));
+    }
+    Some(Message::UnsupportedAuthentication(code, rest))
+}
+
+/// `message`, if nothing is left from `at` on.
+#[total]
+fn short(input: &[u8], at: usize, message: Message) -> Option<Message>
+    requires { at ≤ length input.now }
+    ensures reads { result ≡ specs.to_end (Some (message, drop at input.now)) }
+{
+    if at != input.len() {
+        return None;
+    }
+    Some(message)
+}
+
+#[total]
+fn parameter(input: &[u8]) -> Option<Message>
+    requires { 5 ≤ length input.now }
+    ensures reads { specs.wrap (specs.view input.now) result ≡ specs.parse_parameter (drop 5 input.now) }
+    ensures inside { specs.If_some (specs.Inside (length input.now)) result }
+{
+    let Some((name, next)) = string_at(input, 5) else { return None };
+    let Some((text, end)) = string_at(input, next) else { return None };
+    if end != input.len() {
+        return None;
+    }
+    Some(Message::ParameterStatus(name, text))
+}
+
+#[total]
+fn key_data(input: &[u8]) -> Option<Message>
+    requires { 5 ≤ length input.now }
+    ensures reads { specs.wrap (specs.view input.now) result ≡ specs.parse_key_data (drop 5 input.now) }
+    ensures inside { specs.If_some (specs.Inside (length input.now)) result }
+{
+    let Some((process, next)) = int32_at(input, 5) else { return None };
+    let Some((secret, end)) = int32_at(input, next) else { return None };
+    if end != input.len() {
+        return None;
+    }
+    Some(Message::BackendKeyData(process, secret))
+}
+
+#[total]
+fn ready(input: &[u8]) -> Option<Message>
+    requires { 5 ≤ length input.now }
+    ensures reads { specs.wrap (specs.view input.now) result ≡ specs.parse_ready (drop 5 input.now) }
+    ensures inside { specs.If_some (specs.Inside (length input.now)) result }
+{
+    if input.len() != 6 {
+        return None;
+    }
+    let status = input[5];
+    if status == b'I' {
+        return Some(Message::ReadyForQuery(Status::Idle));
+    }
+    if status == b'T' {
+        return Some(Message::ReadyForQuery(Status::InTransaction));
+    }
+    if status == b'E' {
+        return Some(Message::ReadyForQuery(Status::InFailedTransaction));
+    }
+    None
+}
+
+#[total]
+fn row_description(input: &[u8]) -> Option<Message>
+    requires { 5 ≤ length input.now }
+    ensures reads { specs.wrap (specs.view input.now) result ≡ specs.parse_columns (drop 5 input.now) }
+    ensures inside { specs.If_some (specs.Inside (length input.now)) result }
+{
+    let Some((count, next)) = count16_at(input, 5) else { return None };
+    let Some(all) = columns(input, next, count) else { return None };
+    Some(Message::RowDescription(all))
+}
+
+#[total]
+fn data_row(input: &[u8]) -> Option<Message>
+    requires { 5 ≤ length input.now }
+    ensures reads { specs.wrap (specs.view input.now) result ≡ specs.parse_row (drop 5 input.now) }
+    ensures inside { specs.If_some (specs.Inside (length input.now)) result }
+{
+    let Some((count, next)) = count16_at(input, 5) else { return None };
+    let Some(all) = row(input, next, count) else { return None };
+    Some(Message::DataRow(all))
+}
+
+#[total]
+fn command_complete(input: &[u8]) -> Option<Message>
+    requires { 5 ≤ length input.now }
+    ensures reads { specs.wrap (specs.view input.now) result ≡ specs.parse_tag (drop 5 input.now) }
+    ensures inside { specs.If_some (specs.Inside (length input.now)) result }
+{
+    let Some((tag, end)) = string_at(input, 5) else { return None };
+    if end != input.len() {
+        return None;
+    }
+    Some(Message::CommandComplete(tag))
+}
+
+#[total]
+fn parameter_description(input: &[u8]) -> Option<Message>
+    requires { 5 ≤ length input.now }
+    ensures reads {
+        specs.wrap (specs.view input.now) result ≡ specs.parse_parameter_types (drop 5 input.now)
+    }
+    ensures inside { specs.If_some (specs.Inside (length input.now)) result }
+{
+    let Some((count, next)) = count16_at(input, 5) else { return None };
+    let Some(all) = numbers(input, next, count) else { return None };
+    Some(Message::ParameterDescription(all))
+}
+
+#[total]
+fn notification(input: &[u8]) -> Option<Message>
+    requires { 5 ≤ length input.now }
+    ensures reads { specs.wrap (specs.view input.now) result ≡ specs.parse_notification (drop 5 input.now) }
+    ensures inside { specs.If_some (specs.Inside (length input.now)) result }
+{
+    let Some((process, p0)) = int32_at(input, 5) else { return None };
+    let Some((channel, p1)) = string_at(input, p0) else { return None };
+    let Some((payload, p2)) = string_at(input, p1) else { return None };
+    if p2 != input.len() {
+        return None;
+    }
+    Some(Message::NotificationResponse(process, channel, payload))
+}
+
+#[total]
+fn negotiation(input: &[u8]) -> Option<Message>
+    requires { 5 ≤ length input.now }
+    ensures reads { specs.wrap (specs.view input.now) result ≡ specs.parse_negotiation (drop 5 input.now) }
+    ensures inside { specs.If_some (specs.Inside (length input.now)) result }
+{
+    let Some((minor, p0)) = int32_at(input, 5) else { return None };
+    let Some((count, p1)) = count32_at(input, p0) else { return None };
+    let Some(all) = strings(input, p1, count) else { return None };
+    Some(Message::NegotiateProtocolVersion(minor, all))
+}
+
+/// The messages without a body.
+#[total]
+fn no_body(kind: u8, input: &[u8]) -> Option<Message>
+    requires { 5 ≤ length input.now }
+    ensures reads { specs.wrap (specs.view input.now) result ≡ specs.parse_short kind (drop 5 input.now) }
+    ensures inside { specs.If_some (specs.Inside (length input.now)) result }
+{
+    if kind == b'I' {
+        return short(input, 5, Message::EmptyQueryResponse);
+    }
+    if kind == b'1' {
+        return short(input, 5, Message::ParseComplete);
+    }
+    if kind == b'2' {
+        return short(input, 5, Message::BindComplete);
+    }
+    if kind == b'3' {
+        return short(input, 5, Message::CloseComplete);
+    }
+    if kind == b'n' {
+        return short(input, 5, Message::NoData);
+    }
+    if kind == b's' {
+        return short(input, 5, Message::PortalSuspended);
+    }
+    None
+}
+
+/// The message in `input`, which has the type `kind` and nothing after the message.
+#[total]
+pub fn read_body(kind: u8, input: &[u8]) -> Option<Message>
+    requires { 5 ≤ length input.now }
+    ensures reads { specs.wrap (specs.view input.now) result ≡ specs.parse_body kind (drop 5 input.now) }
+    ensures inside { specs.If_some (specs.Inside (length input.now)) result }
+{
+    if kind == b'R' {
+        return authentication(input);
+    }
+    if kind == b'S' {
+        return parameter(input);
+    }
+    if kind == b'K' {
+        return key_data(input);
+    }
+    if kind == b'Z' {
+        return ready(input);
+    }
+    if kind == b'T' {
+        return row_description(input);
+    }
+    if kind == b'D' {
+        return data_row(input);
+    }
+    if kind == b'C' {
+        return command_complete(input);
+    }
+    if kind == b'E' {
+        let Some(all) = fields(input, 5) else { return None };
+        return Some(Message::ErrorResponse(all));
+    }
+    if kind == b'N' {
+        let Some(all) = fields(input, 5) else { return None };
+        return Some(Message::NoticeResponse(all));
+    }
+    if kind == b't' {
+        return parameter_description(input);
+    }
+    if kind == b'A' {
+        return notification(input);
+    }
+    if kind == b'v' {
+        return negotiation(input);
+    }
+    no_body(kind, input)
+}

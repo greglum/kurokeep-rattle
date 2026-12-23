@@ -1,0 +1,252 @@
+-- What each result of the decoder says about messages.
+
+from Prim.Native.Nat use suc, zero
+from Rattle.pgwire.specs.Decoding use
+    ColumnWithin, Decodes, FieldWithin, Inside, NoMessage, ValueWithin, Within, part, view, view_column,
+    view_field, view_value
+from Rattle.pgwire.specs.Framing use after_length, after_type, frame_of, is_backend_type, limit_for
+from Rattle.pgwire.specs.Frontend use framed
+from Rattle.pgwire.specs.Lemmas.Bodies use body_reads
+from Rattle.pgwire.specs.Lemmas.Frames use
+    after_length_is, after_length_more, after_length_whole, frame_written, types_ok, whole_shape
+from Rattle.pgwire.specs.Lemmas.Steps use Bytes, bytes_rest, bytes_take, less, most, no_less
+from Rattle.pgwire.specs.Lemmas.Written use body_writes
+from Rattle.pgwire.specs.Messages use
+    Backend, Valid, authentication_continue, authentication_final, authentication_md5,
+    authentication_other, authentication_sasl, body, command_complete, data_row, encode, error_response,
+    negotiate_version, notice_response, notification_response, parameter_status, row_description,
+    type_byte
+from Rattle.pgwire.specs.Reading use parse_body
+from Rattle.pgwire.specs.Wire use All, int32
+from Rattle.pgwire.types use
+    AuthenticationCleartextPassword, AuthenticationMd5Password, AuthenticationOk, AuthenticationSasl,
+    AuthenticationSaslContinue, AuthenticationSaslFinal, BackendKeyData, BindComplete, CloseComplete,
+    CommandComplete, Complete, DataRow, Decoded, EmptyQueryResponse, ErrorResponse, Incomplete, Invalid,
+    LengthTooSmall, Limits, Message, More, NegotiateProtocolVersion, NoData, NoticeResponse,
+    NotificationResponse, ParameterDescription, ParameterStatus, ParseComplete, PortalSuspended,
+    ReadyForQuery, Refused, RowDescription, Span, TooLarge, UnknownType, Unsupported,
+    UnsupportedAuthentication, Whole
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], cond, drop, inl, inr, length, ltb, refl, take, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌,
+    ◌-◌, ◌/◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
+from native.List use get_elem?, length-append, length-take_of_le, take_left
+from std.List use map
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- A frame that is all there
+
+-- The first `5 + k` bytes of a frame, which are its header and the first `k` bytes after it.
+cut_frame : (kind n k : ℕ) (l : List ℕ) → n ≡ suc (suc (suc (suc k)))
+    → take (suc n) (kind ∷ (int32 n ++ l)) ≡ kind ∷ (int32 n ++ take k l)
+cut_frame kind n k l is = ap (λ s. take (suc s) (kind ∷ (int32 n ++ l))) is
+
+-- A body that reads as a message `m` is the rest of the encoding of `m`.
+pub complete_is : (limits : Limits) (input : List ℕ) (size first : ℕ) (m : Backend) → Bytes input
+    → frame_of limits input ≡ Whole size → get_elem? (take size input) 0 ≡ Some first
+    → parse_body first (drop 5 (take size input)) ≡ Some m
+    → (size ≤ length input) × Valid m × (take size input ≡ encode m)
+complete_is limits input size first m small framed starts parsed =
+    let (kind, n, l, is, _, least, _, all, end) = whole_shape limits input size small framed in
+    let count : n ≡ suc (suc (suc (suc (n - 4)))) = omega only least in
+    let last : size ≡ suc n = omega only end in
+    let whole : take size input ≡ kind ∷ (int32 n ++ take (n - 4) l) =
+      (λ i. take (last i) (is i)) ∙ cut_frame kind n (n - 4) l count in
+    let same : first ≡ kind = cc only (sym starts ∙ ap (λ w. get_elem? w 0) whole) in
+    let small_l = bytes_rest (kind ∷ int32 n) l (subst Bytes is small) in
+    let (valid, type, body_is) =
+      body_reads kind (take (n - 4) l) m (bytes_take (n - 4) l small_l)
+        ((λ i. parse_body (sym same i) (drop 5 (sym whole i))) ∙ parsed) in
+    let fits : n - 4 ≤ length l = omega only (least, all) in
+    let body_size : length (body m) ≡ n - 4 = ap length (sym body_is) ∙ length-take_of_le (n - 4) l fits in
+    let number : n ≡ 4 + length (body m) = omega only (body_size, least) in
+    let input_size : length input ≡ suc (suc (suc (suc (suc (length l))))) = ap length is in
+    (omega only (input_size, all, end), valid,
+      whole ∙ (λ i. sym type i ∷ (int32 (number i) ++ body_is i)))
+
+-- ---- No message is there
+
+pub more_is : (limits : Limits) (input : List ℕ) → frame_of limits input ≡ More → NoMessage input
+more_is limits input h m rest valid is =
+    let short =
+      after_length_more (limit_for limits (type_byte m)) (4 + length (body m)) (body m ++ rest)
+        (sym (frame_written limits m rest) ∙ ap (frame_of limits) (sym is) ∙ h) in
+    let size = length-append (body m) rest in
+    omega only (short, size)
+
+-- The frame of a message ends where the message does.
+pub written_whole : (limits : Limits) (input : List ℕ) (size : ℕ) (m : Backend) (rest : List ℕ)
+    → frame_of limits input ≡ Whole size → input ≡ encode m ++ rest → take size input ≡ encode m
+written_whole limits input size m rest framed is =
+    let (_, _, _, end) =
+      after_length_is (limit_for limits (type_byte m)) (4 + length (body m)) size (body m ++ rest)
+        (sym (frame_written limits m rest) ∙ ap (frame_of limits) (sym is) ∙ framed) in
+    let last : size ≡ length (encode m) = omega only end in
+    (λ i. take (last i) (is i)) ∙ take_left (encode m) rest
+
+pub malformed_is : (limits : Limits) (input : List ℕ) (size first : ℕ)
+    → frame_of limits input ≡ Whole size → get_elem? (take size input) 0 ≡ Some first
+    → parse_body first (drop 5 (take size input)) ≡ None
+    → NoMessage input
+malformed_is limits input size first framed starts failed m rest valid is =
+    let whole = written_whole limits input size m rest framed is in
+    let same : first ≡ type_byte m = cc only (sym starts ∙ ap (λ w. get_elem? w 0) whole) in
+    let both : None ≡ Some m =
+      sym failed ∙ (λ i. parse_body (same i) (drop 5 (whole i))) ∙ body_writes m valid in
+    cc only both
+
+-- ---- Messages and encodings
+
+-- Two messages with the same encoding are the same.
+pub encode_injective : (a b : Backend) → Valid a → Valid b → encode a ≡ encode b → a ≡ b
+encode_injective a b va vb same =
+    let kinds : type_byte a ≡ type_byte b = cc only same in
+    let both : Some a ≡ Some b =
+      sym (body_writes a va) ∙ (λ i. parse_body (kinds i) (drop 5 (same i))) ∙ body_writes b vb in
+    cc only both
+
+-- The message fits the limit for its type.
+abbrev pub Fits : Limits → Backend → Type 0
+Fits limits m = 4 + length (body m) ≤ limit_for limits (type_byte m)
+
+pub frame_fits : (limits : Limits) (m : Backend) (rest : List ℕ) → Fits limits m
+    → frame_of limits (encode m ++ rest) ≡ Whole (length (encode m))
+frame_fits limits m rest fits =
+    let size = length-append (body m) rest in
+    frame_written limits m rest
+      ∙ after_length_whole (limit_for limits (type_byte m)) (4 + length (body m)) (body m ++ rest)
+        omega fits (omega only size)
+      ∙ ap (λ n. Whole n) omega
+
+-- Round trip. A valid message that fits the limit is decoded as itself, whatever follows it, and takes as
+-- many bytes as were written. This follows from the contract of `decode_backend` alone.
+pub round_trip : (limits : Limits) (m : Backend) (rest : List ℕ) (result : Decoded)
+    → Valid m → Fits limits m → Decodes limits (encode m ++ rest) result
+    → (message : Message) × (result ≡ Complete message (length (encode m)))
+      × (view (encode m) message ≡ m)
+round_trip limits m rest (Complete message size) valid fits (framed, _, _, seen, whole) =
+    let same : size ≡ length (encode m) = cc only (sym framed ∙ frame_fits limits m rest fits) in
+    let front : take size (encode m ++ rest) ≡ encode m =
+      ap (λ s. take s (encode m ++ rest)) same ∙ take_left (encode m) rest in
+    (message, ap (Complete message) same,
+      encode_injective (view (encode m) message) m
+        (subst (λ w. Valid (view w message)) front seen) valid
+        (sym (sym front ∙ whole ∙ ap (λ w. encode (view w message)) front)))
+round_trip limits m rest Incomplete valid fits (_, nothing) = absurd (nothing m rest valid refl)
+round_trip limits m rest (Invalid error) valid fits (inl refused) =
+    absurd (cc only (sym refused ∙ frame_fits limits m rest fits))
+round_trip limits m rest (Invalid error) valid fits (inr (_, _, nothing)) = absurd (nothing m rest valid refl)
+
+-- ---- Part of a message
+
+prefix_type : (limits : Limits) (kind n : ℕ) (l more rest : List ℕ) → l ++ more ≡ int32 n ++ rest
+    → 4 ≤ n → n ≤ limit_for limits kind → length l < n → after_type limits kind l ≡ More
+prefix_type limits kind n [] more rest is least most short = refl
+prefix_type limits kind n (a ∷ []) more rest is least most short = refl
+prefix_type limits kind n (a ∷ b ∷ []) more rest is least most short = refl
+prefix_type limits kind n (a ∷ b ∷ c ∷ []) more rest is least most short = refl
+prefix_type limits kind n (a ∷ b ∷ c ∷ d ∷ l) more rest is least most short =
+    let e0 : a ≡ n / 16777216 = cc only is in
+    let e1 : b ≡ n / 65536 % 256 = cc only is in
+    let e2 : c ≡ n / 256 % 256 = cc only is in
+    let e3 : d ≡ n % 256 = cc only is in
+    let size : 16777216 * a + 65536 * b + 256 * c + d ≡ n = omega only (e0, e1, e2, e3) in
+    ap (λ s. after_length (limit_for limits kind) s l) size
+      ∙ ap (λ t. cond t (Refused LengthTooSmall)
+          (cond (ltb (limit_for limits kind) n) (Refused TooLarge)
+              (cond (ltb (4 + length l) n) More (Whole (1 + n))))) (no_less n 4 least)
+      ∙ ap (λ t. cond t (Refused TooLarge) (cond (ltb (4 + length l) n) More (Whole (1 + n))))
+          (no_less (limit_for limits kind) n most)
+      ∙ ap (λ t. cond t More (Whole (1 + n))) (less (4 + length l) n (omega only short))
+
+-- Any part of a message that fits the limit, up to its last byte, is waited for.
+pub prefix_waits : (limits : Limits) (m : Backend) (input more : List ℕ)
+    → Fits limits m → input ++ more ≡ encode m → more ≢ [] → frame_of limits input ≡ More
+prefix_waits limits m [] more fits is left = refl
+prefix_waits limits m input [] fits is left = absurd (left refl)
+prefix_waits limits m (kind ∷ l) (x ∷ more) fits is left =
+    let same : kind ≡ type_byte m = cc only is in
+    let after : l ++ (x ∷ more) ≡ int32 (4 + length (body m)) ++ body m = cc only is in
+    let sizes : length (l ++ (x ∷ more)) ≡ suc (suc (suc (suc (length (body m))))) = ap length after in
+    let split = length-append l (x ∷ more) in
+    let short : length l < 4 + length (body m) = omega only (sizes, split) in
+    let (supported, known) = types_ok m in
+    let waits = prefix_type limits (type_byte m) (4 + length (body m)) l (x ∷ more) (body m) after omega fits short in
+    ap (λ k. frame_of limits (k ∷ l)) same
+      ∙ ap (λ t. cond t (Refused (Unsupported (type_byte m)))
+          (cond (is_backend_type (type_byte m)) (after_type limits (type_byte m) l)
+              (Refused (UnknownType (type_byte m))))) supported
+      ∙ ap (λ t. cond t (after_type limits (type_byte m) l) (Refused (UnknownType (type_byte m)))) known
+      ∙ waits
+
+-- ---- Ranges
+
+cut_part : (a k n : ℕ) (l : List ℕ) → a + k ≤ n → take k (drop a (take n l)) ≡ take k (drop a l)
+cut_part zero zero n l h = refl
+cut_part zero (suc k) zero l h = absurd (omega h)
+cut_part zero (suc k) (suc n) [] h = refl
+cut_part zero (suc k) (suc n) (x ∷ l) h = ap (λ r. x ∷ r) (cut_part zero k n l (omega h))
+cut_part (suc a) k zero l h = absurd (omega h)
+cut_part (suc a) k (suc n) [] h = refl
+cut_part (suc a) k (suc n) (x ∷ l) h = cut_part a k n l (omega h)
+
+part_cut : (size : ℕ) (input : List ℕ) (span : Span) → Within size span
+    → part (take size input) span ≡ part input span
+part_cut size input span within = cut_part span.start (span.end - span.start) size input (omega within)
+
+map_cut : {A B : Type 0} (In : A → Type 0) (f g : A → B) → ((a : A) → In a → f a ≡ g a)
+    → (l : List A) → All In l → map f l ≡ map g l
+map_cut In f g same [] all = refl
+map_cut In f g same (a ∷ l) all = λ i. same a all.0 i ∷ map_cut In f g same l all.1 i
+
+value_cut : (size : ℕ) (input : List ℕ) (v : Option Span) → ValueWithin size v
+    → view_value (take size input) v ≡ view_value input v
+value_cut size input None h = refl
+value_cut size input (Some span) h = ap (λ t. Some t) (part_cut size input span h)
+
+-- The ranges of a complete message can be taken from the whole input, not only from its first bytes.
+pub view_cut : (size : ℕ) (input : List ℕ) (message : Message) → Inside size message
+    → view (take size input) message ≡ view input message
+view_cut size input (AuthenticationMd5Password salt) h = ap authentication_md5 (part_cut size input salt h)
+view_cut size input (AuthenticationSasl mechanisms) h =
+    ap authentication_sasl (map_cut (Within size) (part (take size input)) (part input) (part_cut size input)
+        mechanisms h)
+view_cut size input (AuthenticationSaslContinue message) h =
+    ap authentication_continue (part_cut size input message h)
+view_cut size input (AuthenticationSaslFinal message) h = ap authentication_final (part_cut size input message h)
+view_cut size input (UnsupportedAuthentication code rest) h =
+    ap (authentication_other code) (part_cut size input rest h)
+view_cut size input (ParameterStatus name text) h =
+    λ i. parameter_status (part_cut size input name h.0 i) (part_cut size input text h.1 i)
+view_cut size input (RowDescription columns) h =
+    ap row_description
+      (map_cut (ColumnWithin size) (view_column (take size input)) (view_column input)
+        (λ c inside i. (part_cut size input c.name inside i,
+          c.table, c.attribute, c.type_id, c.type_size, c.type_modifier, c.format)) columns h)
+view_cut size input (DataRow values) h =
+    ap data_row (map_cut (ValueWithin size) (view_value (take size input)) (view_value input) (value_cut size input)
+        values h)
+view_cut size input (CommandComplete tag) h = ap command_complete (part_cut size input tag h)
+view_cut size input (ErrorResponse fields) h =
+    ap error_response
+      (map_cut (FieldWithin size) (view_field (take size input)) (view_field input)
+        (λ f inside i. (f.code, part_cut size input f.text inside i)) fields h)
+view_cut size input (NoticeResponse fields) h =
+    ap notice_response
+      (map_cut (FieldWithin size) (view_field (take size input)) (view_field input)
+        (λ f inside i. (f.code, part_cut size input f.text inside i)) fields h)
+view_cut size input (NotificationResponse process channel payload) h =
+    λ i. notification_response process (part_cut size input channel h.0 i) (part_cut size input payload h.1 i)
+view_cut size input (NegotiateProtocolVersion minor options) h =
+    ap (negotiate_version minor)
+      (map_cut (Within size) (part (take size input)) (part input) (part_cut size input) options h)
+view_cut size input AuthenticationOk h = refl
+view_cut size input AuthenticationCleartextPassword h = refl
+view_cut size input (BackendKeyData process secret) h = refl
+view_cut size input (ReadyForQuery status) h = refl
+view_cut size input EmptyQueryResponse h = refl
+view_cut size input ParseComplete h = refl
+view_cut size input BindComplete h = refl
+view_cut size input CloseComplete h = refl
+view_cut size input NoData h = refl
+view_cut size input (ParameterDescription types) h = refl
+view_cut size input PortalSuspended h = refl

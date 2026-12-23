@@ -1,0 +1,225 @@
+-- How the decoder reads a body, on lists. No public contract mentions this: that it agrees with how the
+-- messages are written is proved in lemmas/.
+
+from Prim.Native.Nat use suc, zero
+from Rattle.pgwire.specs.Messages use
+    Backend, ColumnText, authentication_cleartext, authentication_continue, authentication_final,
+    authentication_md5, authentication_ok, authentication_other, authentication_sasl, backend_key_data,
+    bind_complete, close_complete, command_complete, data_row, empty_query_response, error_response,
+    negotiate_version, no_data, notice_response, notification_response, parameter_description,
+    parameter_status, parse_complete, portal_suspended, ready_for_query, row_description
+from Rattle.pgwire.types use Idle, InFailedTransaction, InTransaction
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], cond, drop, eqb, leb, length, ltb, take, ℕ, ⊤, ◌*◌, ◌++◌, ◌+◌, ◌<◌, ◌∷◌,
+    ◌≤◌
+
+-- A reader returns a value and the bytes after it, or `None`.
+abbrev pub onward : {A B : Type 0} → Option (A × List ℕ) → (A → List ℕ → Option B) → Option B
+onward None _ = None
+onward (Some (one, rest)) next = next one rest
+
+-- Nothing may be left at the end of a body.
+abbrev pub to_end : {A : Type 0} → Option (A × List ℕ) → Option A
+to_end None = None
+to_end (Some (one, [])) = Some one
+to_end (Some (_, _ ∷ _)) = None
+
+abbrev pub wrap : {A B : Type 0} → (A → B) → Option A → Option B
+wrap _ None = None
+wrap f (Some one) = Some (f one)
+
+abbrev pub in_front : List ℕ → Option (List ℕ × List ℕ) → Option (List ℕ × List ℕ)
+in_front _ None = None
+in_front front (Some (text, rest)) = Some (front ++ text, rest)
+
+abbrev pub read_string : List ℕ → Option (List ℕ × List ℕ)
+read_string [] = None
+read_string (byte ∷ rest) = cond (eqb byte 0) (Some ([], rest)) (in_front [ byte ] (read_string rest))
+
+abbrev pub read_int16 : List ℕ → Option (ℕ × List ℕ)
+read_int16 (a ∷ b ∷ rest) = Some (256 * a + b, rest)
+read_int16 _ = None
+
+abbrev pub read_int32 : List ℕ → Option (ℕ × List ℕ)
+read_int32 (a ∷ b ∷ c ∷ d ∷ rest) = Some (16777216 * a + 65536 * b + 256 * c + d, rest)
+read_int32 _ = None
+
+abbrev pub count_below : ℕ → Option (ℕ × List ℕ) → Option (ℕ × List ℕ)
+count_below _ None = None
+count_below limit (Some (n, rest)) = cond (ltb n limit) (Some (n, rest)) None
+
+abbrev pub read_bytes : ℕ → List ℕ → Option (Option (List ℕ) × List ℕ)
+read_bytes size bytes = cond (leb size (length bytes)) (Some (Some (take size bytes), drop size bytes)) None
+
+abbrev pub after_size : ℕ → List ℕ → Option (Option (List ℕ) × List ℕ)
+after_size size rest =
+  cond (eqb size 4294967295) (Some (None, rest)) (cond (ltb size 2147483648) (read_bytes size rest) None)
+
+abbrev pub read_value : List ℕ → Option (Option (List ℕ) × List ℕ)
+read_value bytes = onward (read_int32 bytes) after_size
+
+abbrev pub read_column : List ℕ → Option (ColumnText × List ℕ)
+read_column bytes =
+  onward (read_string bytes) λ name r0.
+  onward (read_int32 r0) λ table r1.
+  onward (read_int16 r1) λ attribute r2.
+  onward (read_int32 r2) λ type_id r3.
+  onward (read_int16 r3) λ type_size r4.
+  onward (read_int32 r4) λ modifier r5.
+  onward (read_int16 r5) λ format r6.
+  Some ((name, table, attribute, type_id, type_size, modifier, format), r6)
+
+abbrev pub read_field : List ℕ → Option ((ℕ × List ℕ) × List ℕ)
+read_field [] = None
+read_field (code ∷ bytes) = onward (read_string bytes) λ text rest. Some ((code, text), rest)
+
+-- ---- Lists
+
+abbrev pub onto : {A : Type 0} → List A → Option (List A × List ℕ) → Option (List A × List ℕ)
+onto _ None = None
+onto front (Some (more, rest)) = Some (front ++ more, rest)
+
+-- So many of one kind.
+abbrev pub read_counted : {A : Type 0} → (List ℕ → Option (A × List ℕ)) → ℕ → List ℕ → Option (List A × List ℕ)
+read_counted _ zero bytes = Some ([], bytes)
+read_counted item (suc n) bytes =
+  onward (item bytes) λ one rest. onto [ one ] (read_counted item n rest)
+
+-- As many of one kind as there are before a zero byte. `fuel` bounds how many are read. The length of the
+-- input is enough.
+abbrev pub read_until_zero :
+    {A : Type 0} → (List ℕ → Option (A × List ℕ)) → (fuel : ℕ) → List ℕ → Option (List A × List ℕ)
+read_until_zero _ zero _ = None
+read_until_zero _ (suc _) [] = None
+read_until_zero item (suc fuel) (byte ∷ bytes) =
+  cond (eqb byte 0) (Some ([], bytes))
+    (onward (item (byte ∷ bytes)) λ one rest. onto [ one ] (read_until_zero item fuel rest))
+
+-- ---- Bodies
+
+abbrev pub parse_empty : Backend → List ℕ → Option Backend
+parse_empty m bytes = to_end (Some (m, bytes))
+
+abbrev pub parse_salt : List ℕ → Option Backend
+parse_salt bytes = cond (eqb (length bytes) 4) (Some (authentication_md5 bytes)) None
+
+abbrev pub parse_mechanisms : List ℕ → Option Backend
+parse_mechanisms bytes = wrap authentication_sasl (to_end (read_until_zero read_string (length bytes) bytes))
+
+abbrev pub parse_method : ℕ → List ℕ → Option Backend
+parse_method code rest =
+  cond (eqb code 0) (parse_empty authentication_ok rest)
+    (cond (eqb code 3) (parse_empty authentication_cleartext rest)
+      (cond (eqb code 5) (parse_salt rest)
+        (cond (eqb code 10) (parse_mechanisms rest)
+          (cond (eqb code 11) (Some (authentication_continue rest))
+            (cond (eqb code 12) (Some (authentication_final rest))
+              (Some (authentication_other code rest)))))))
+
+abbrev pub parse_authentication : List ℕ → Option Backend
+parse_authentication bytes = onward (read_int32 bytes) parse_method
+
+abbrev pub parse_parameter : List ℕ → Option Backend
+parse_parameter bytes =
+  onward (read_string bytes) λ name r0.
+  onward (read_string r0) λ text r1.
+  to_end (Some (parameter_status name text, r1))
+
+abbrev pub parse_key_data : List ℕ → Option Backend
+parse_key_data bytes =
+  onward (read_int32 bytes) λ process r0.
+  onward (read_int32 r0) λ secret r1.
+  to_end (Some (backend_key_data process secret, r1))
+
+abbrev pub parse_status : ℕ → Option Backend
+parse_status byte =
+  cond (eqb byte 73) (Some (ready_for_query Idle))
+    (cond (eqb byte 84) (Some (ready_for_query InTransaction))
+      (cond (eqb byte 69) (Some (ready_for_query InFailedTransaction)) None))
+
+abbrev pub parse_ready : List ℕ → Option Backend
+parse_ready [] = None
+parse_ready (byte ∷ []) = parse_status byte
+parse_ready (_ ∷ _ ∷ _) = None
+
+abbrev pub parse_columns : List ℕ → Option Backend
+parse_columns bytes =
+  onward (count_below 32768 (read_int16 bytes)) λ n rest.
+  wrap row_description (to_end (read_counted read_column n rest))
+
+abbrev pub parse_row : List ℕ → Option Backend
+parse_row bytes =
+  onward (count_below 32768 (read_int16 bytes)) λ n rest.
+  wrap data_row (to_end (read_counted read_value n rest))
+
+abbrev pub parse_tag : List ℕ → Option Backend
+parse_tag bytes = onward (read_string bytes) λ tag rest. to_end (Some (command_complete tag, rest))
+
+abbrev pub parse_fields : List ℕ → Option (List (ℕ × List ℕ))
+parse_fields bytes = to_end (read_until_zero read_field (length bytes) bytes)
+
+abbrev pub parse_parameter_types : List ℕ → Option Backend
+parse_parameter_types bytes =
+  onward (count_below 32768 (read_int16 bytes)) λ n rest.
+  wrap parameter_description (to_end (read_counted read_int32 n rest))
+
+abbrev pub parse_notification : List ℕ → Option Backend
+parse_notification bytes =
+  onward (read_int32 bytes) λ process r0.
+  onward (read_string r0) λ channel r1.
+  onward (read_string r1) λ payload r2.
+  to_end (Some (notification_response process channel payload, r2))
+
+abbrev pub parse_negotiation : List ℕ → Option Backend
+parse_negotiation bytes =
+  onward (read_int32 bytes) λ minor r0.
+  onward (count_below 2147483648 (read_int32 r0)) λ n rest.
+  wrap (negotiate_version minor) (to_end (read_counted read_string n rest))
+
+-- The messages without a body.
+abbrev pub parse_short : ℕ → List ℕ → Option Backend
+parse_short kind bytes =
+  cond (eqb kind 73) (parse_empty empty_query_response bytes)
+    (cond (eqb kind 49) (parse_empty parse_complete bytes)
+      (cond (eqb kind 50) (parse_empty bind_complete bytes)
+        (cond (eqb kind 51) (parse_empty close_complete bytes)
+          (cond (eqb kind 110) (parse_empty no_data bytes)
+            (cond (eqb kind 115) (parse_empty portal_suspended bytes) None)))))
+
+abbrev pub parse_body : ℕ → List ℕ → Option Backend
+parse_body kind bytes =
+  cond (eqb kind 82) (parse_authentication bytes)
+    (cond (eqb kind 83) (parse_parameter bytes)
+      (cond (eqb kind 75) (parse_key_data bytes)
+        (cond (eqb kind 90) (parse_ready bytes)
+          (cond (eqb kind 84) (parse_columns bytes)
+            (cond (eqb kind 68) (parse_row bytes)
+              (cond (eqb kind 67) (parse_tag bytes)
+                (cond (eqb kind 69) (wrap error_response (parse_fields bytes))
+                  (cond (eqb kind 78) (wrap notice_response (parse_fields bytes))
+                    (cond (eqb kind 116) (parse_parameter_types bytes)
+                      (cond (eqb kind 65) (parse_notification bytes)
+                        (cond (eqb kind 118) (parse_negotiation bytes) (parse_short kind bytes))))))))))))
+
+-- ---- What the code's readers return: a value with ranges, and where the next one starts
+
+abbrev pub found : {A B : Type 0} → (List ℕ → A → B) → List ℕ → Option (A × ℕ) → Option (B × List ℕ)
+found _ _ None = None
+found show input (Some (one, next)) = Some (show input one, drop next input)
+
+-- For numbers, which have no ranges.
+abbrev pub plain : {A : Type 0} → List ℕ → A → A
+plain _ one = one
+
+-- The next value starts further on, and still in the input.
+abbrev pub Moves : {A : Type 0} → (at size : ℕ) → (In : ℕ → A → Type 0) → Option (A × ℕ) → Type 0
+Moves _ _ _ None = ⊤
+Moves at size In (Some (one, next)) = (at < next) × (next ≤ size) × In size one
+
+abbrev pub Anywhere : {A : Type 0} → ℕ → A → Type 0
+Anywhere _ _ = ⊤
+
+-- The ranges of what was read, if anything was.
+abbrev pub If_some : {A : Type 0} → (A → Type 0) → Option A → Type 0
+If_some _ None = ⊤
+If_some P (Some one) = P one

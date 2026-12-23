@@ -1,0 +1,111 @@
+-- The answers to a query ("Message Flow", sections "Simple Query", "Extended Query" and "Asynchronous
+-- Operations"), as tables of what may come when.
+
+from Rattle.pgwire.types use
+    Action, Awaiting, BetweenStatements, Bind, BindDone, Broken, Close, CloseDone, Columns, Completed,
+    Continue, DescribePortal, DescribeStatement, Described, Done, EmptyQuery, Execute, ExtendedEnding,
+    ExtendedFailed, ExtendedReady, ExtendedState, Failure, InRows, Kind, NoRows, Notice, Notification,
+    Parameter, Parameters, Parse, ParseDone, QueryFailed, ReadyForNext, Request, Row, Sent, SimpleEnding,
+    SimpleFailed, SimpleReady, SimpleState, Suspended, Sync
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, cond, false, true, ℕ, ◌+◌
+from native.List use get_elem?
+
+-- What may come at any time: NoticeResponse, ParameterStatus and NotificationResponse.
+abbrev pub is_any_time : Kind → Bool
+is_any_time Notice = true
+is_any_time Parameter = true
+is_any_time Notification = true
+is_any_time _ = false
+
+-- ---- Simple query
+
+-- Each statement answers with a CommandComplete, after its rows if it has any. An empty text answers with
+-- an EmptyQueryResponse. After an ErrorResponse, and in the end, comes the ReadyForQuery.
+abbrev pub simple_legal : SimpleState → Kind → Option (SimpleState × Action)
+simple_legal SimpleReady _ = None
+simple_legal SimpleFailed _ = None
+simple_legal _ Failure = Some (SimpleEnding, QueryFailed)
+simple_legal now Notice = Some (now, Continue)
+simple_legal now Parameter = Some (now, Continue)
+simple_legal now Notification = Some (now, Continue)
+simple_legal Sent Columns = Some (InRows, Continue)
+simple_legal Sent Completed = Some (BetweenStatements, Continue)
+simple_legal Sent EmptyQuery = Some (SimpleEnding, Continue)
+simple_legal InRows Row = Some (InRows, Continue)
+simple_legal InRows Completed = Some (BetweenStatements, Continue)
+simple_legal BetweenStatements Columns = Some (InRows, Continue)
+simple_legal BetweenStatements Completed = Some (BetweenStatements, Continue)
+simple_legal BetweenStatements ReadyForNext = Some (SimpleReady, Done)
+simple_legal SimpleEnding ReadyForNext = Some (SimpleReady, Done)
+simple_legal _ _ = None
+
+abbrev pub simple_or_broken : Option (SimpleState × Action) → SimpleState × Action
+simple_or_broken (Some step) = step
+simple_or_broken None = (SimpleFailed, Broken)
+
+abbrev pub simple_step : SimpleState → Kind → SimpleState × Action
+simple_step now kind = simple_or_broken (simple_legal now kind)
+
+-- ---- Extended query
+
+abbrev pub next_request : ℕ → Option (ExtendedState × Action)
+next_request i = Some (Awaiting (i + 1), Continue)
+
+-- What says which columns there will be: a RowDescription, or a NoData in its place.
+abbrev pub columns_answer : ℕ → Kind → Option (ExtendedState × Action)
+columns_answer i Columns = next_request i
+columns_answer i NoRows = next_request i
+columns_answer _ _ = None
+
+-- The answers to one request, which has the index `i`.
+abbrev pub answer : Request → ℕ → Kind → Option (ExtendedState × Action)
+answer Parse i ParseDone = next_request i
+answer Bind i BindDone = next_request i
+answer Close i CloseDone = next_request i
+answer DescribeStatement i Parameters = Some (Described i, Continue)
+answer DescribePortal i kind = columns_answer i kind
+answer Execute i Row = Some (Awaiting i, Continue)
+answer Execute i Completed = next_request i
+answer Execute i EmptyQuery = next_request i
+answer Execute i Suspended = next_request i
+answer Sync _ ReadyForNext = Some (ExtendedReady, Done)
+answer _ _ _ = None
+
+abbrev pub answer_at : Option Request → ℕ → Kind → Option (ExtendedState × Action)
+answer_at None _ _ = None
+answer_at (Some request) i kind = answer request i kind
+
+-- The second answer to a DescribeStatement.
+abbrev pub described : Option Request → ℕ → Kind → Option (ExtendedState × Action)
+described (Some DescribeStatement) i kind = columns_answer i kind
+described _ _ _ = None
+
+-- What the state alone allows. The requests are answered in the order that they were sent. After an
+-- ErrorResponse the server skips the rest, up to the Sync, and answers that.
+abbrev pub in_state : List Request → ExtendedState → Kind → Option (ExtendedState × Action)
+in_state requests (Awaiting i) kind = answer_at (get_elem? requests i) i kind
+in_state requests (Described i) kind = described (get_elem? requests i) i kind
+in_state _ ExtendedEnding ReadyForNext = Some (ExtendedReady, Done)
+in_state _ _ _ = None
+
+abbrev pub is_over : ExtendedState → Bool
+is_over ExtendedReady = true
+is_over ExtendedFailed = true
+is_over _ = false
+
+abbrev pub is_failure : Kind → Bool
+is_failure Failure = true
+is_failure _ = false
+
+abbrev pub extended_legal : List Request → ExtendedState → Kind → Option (ExtendedState × Action)
+extended_legal requests now kind =
+  cond (is_over now) None
+    (cond (is_failure kind) (Some (ExtendedEnding, QueryFailed))
+      (cond (is_any_time kind) (Some (now, Continue)) (in_state requests now kind)))
+
+abbrev pub extended_or_broken : Option (ExtendedState × Action) → ExtendedState × Action
+extended_or_broken (Some step) = step
+extended_or_broken None = (ExtendedFailed, Broken)
+
+abbrev pub extended_step : List Request → ExtendedState → Kind → ExtendedState × Action
+extended_step requests now kind = extended_or_broken (extended_legal requests now kind)

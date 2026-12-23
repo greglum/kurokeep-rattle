@@ -1,0 +1,126 @@
+-- The messages that the client sends, and how each is written ("Message Formats").
+
+from Rattle.pgwire.specs.Messages use body
+from Rattle.pgwire.specs.Wire use cstring, each, frame, has_nul, int16, int32, value
+from Rattle.pgwire.types use
+    Binary, EncodeError, Format, FormatCount, NulInString, Portal, Statement, Target, Text, TooLong,
+    TooMany
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, leb, length, ltb, not, ℕ, ◌++◌, ◌+◌,
+    ◌||◌, ◌∷◌
+from RattleOwnership.References use RefValue
+
+-- The message if its length fits in an Int32, which is signed.
+abbrev pub sized : (size : ℕ) → List ℕ → Result (List ℕ) EncodeError
+sized size message = cond (leb size 2147483647) (Ok message) (Err TooLong)
+
+abbrev pub framed : (kind : ℕ) (body : List ℕ) → Result (List ℕ) EncodeError
+framed kind body = sized (4 + length body) (frame kind body)
+
+-- Refused with `error` if the test holds.
+abbrev pub unless : Bool → EncodeError → Result (List ℕ) EncodeError → Result (List ℕ) EncodeError
+unless bad error result = cond bad (Err error) result
+
+-- ---- Before there is a session
+
+-- "user", "database", "application_name", "client_encoding" and "UTF8"
+abbrev pub name_user : List ℕ
+name_user = [ 117, 115, 101, 114 ]
+abbrev pub name_database : List ℕ
+name_database = [ 100, 97, 116, 97, 98, 97, 115, 101 ]
+abbrev pub name_application : List ℕ
+name_application = [ 97, 112, 112, 108, 105, 99, 97, 116, 105, 111, 110, 95, 110, 97, 109, 101 ]
+abbrev pub name_encoding : List ℕ
+name_encoding = [ 99, 108, 105, 101, 110, 116, 95, 101, 110, 99, 111, 100, 105, 110, 103 ]
+abbrev pub utf8 : List ℕ
+utf8 = [ 85, 84, 70, 56 ]
+
+abbrev pub setting : (name text : List ℕ) → List ℕ
+setting name text = cstring name ++ cstring text
+
+-- StartupMessage has no type byte. 196608 is version 3.0, 3 * 65536.
+abbrev pub startup_body : (user database application : List ℕ) → List ℕ
+startup_body user database application =
+  int32 196608 ++ setting name_user user ++ setting name_database database
+    ++ setting name_application application ++ setting name_encoding utf8 ++ [ 0 ]
+
+abbrev pub startup : (user database application : List ℕ) → Result (List ℕ) EncodeError
+startup user database application =
+  unless (has_nul user || has_nul database || has_nul application) NulInString
+    (let body = startup_body user database application in
+      sized (4 + length body) (int32 (4 + length body) ++ body))
+
+-- Its length is 8, and the number stands where a version would.
+abbrev pub ssl_request : List ℕ
+ssl_request = int32 8 ++ int32 80877103
+
+-- PasswordMessage, SASLInitialResponse and SASLResponse share the type `p`.
+abbrev pub password : List ℕ → Result (List ℕ) EncodeError
+password text = unless (has_nul text) NulInString (framed 112 (cstring text))
+
+-- With no first response, its length is -1.
+abbrev pub sasl_initial_response : (mechanism : List ℕ) (first : Option (List ℕ)) → Result (List ℕ) EncodeError
+sasl_initial_response mechanism first =
+  unless (has_nul mechanism) NulInString (framed 112 (cstring mechanism ++ value first))
+
+abbrev pub sasl_response : List ℕ → Result (List ℕ) EncodeError
+sasl_response message = framed 112 message
+
+-- ---- Queries
+
+abbrev pub query : List ℕ → Result (List ℕ) EncodeError
+query text = unless (has_nul text) NulInString (framed 81 (cstring text))
+
+-- An Int16 that counts. The server and its own client library read it as unsigned, so 65535 fit.
+abbrev pub too_many : {A : Type 0} → List A → Bool
+too_many list = ltb 65535 (length list)
+
+abbrev pub parse : (name text : List ℕ) (types : List ℕ) → Result (List ℕ) EncodeError
+parse name text types =
+  unless (has_nul name || has_nul text) NulInString
+    (unless (too_many types) TooMany
+      (framed 80 (cstring name ++ cstring text ++ int16 (length types) ++ each int32 types)))
+
+abbrev pub format_code : Format → List ℕ
+format_code Text = int16 0
+format_code Binary = int16 1
+
+-- No formats means that all are text, and one format is for all parameters.
+abbrev pub formats_fit : (formats params : ℕ) → Bool
+formats_fit formats params = leb formats 1 || eqb formats params
+
+abbrev pub bytes_of : Option (RefValue (List ℕ)) → Option (List ℕ)
+bytes_of None = None
+bytes_of (Some param) = Some param.now
+
+abbrev pub bind_body :
+    (portal statement : List ℕ) (formats : List Format) (params : List (Option (RefValue (List ℕ))))
+      (results : List Format) → List ℕ
+bind_body portal statement formats params results =
+  cstring portal ++ cstring statement
+    ++ int16 (length formats) ++ each format_code formats
+    ++ int16 (length params) ++ each (λ param. value (bytes_of param)) params
+    ++ int16 (length results) ++ each format_code results
+
+abbrev pub bind :
+    (portal statement : List ℕ) (formats : List Format) (params : List (Option (RefValue (List ℕ))))
+      (results : List Format) → Result (List ℕ) EncodeError
+bind portal statement formats params results =
+  unless (has_nul portal || has_nul statement) NulInString
+    (unless (too_many params || too_many results) TooMany
+      (unless (not (formats_fit (length formats) (length params))) FormatCount
+        (framed 66 (bind_body portal statement formats params results))))
+
+-- `S` for a prepared statement and `P` for a portal.
+abbrev pub target_byte : Target → ℕ
+target_byte Statement = 83
+target_byte Portal = 80
+
+abbrev pub about : (kind : ℕ) → Target → List ℕ → Result (List ℕ) EncodeError
+about kind target name = unless (has_nul name) NulInString (framed kind (target_byte target ∷ cstring name))
+
+-- At most so many rows, or all of them for 0. It is an Int32, so a number from 2^31 on would be negative.
+abbrev pub execute : (portal : List ℕ) (rows : ℕ) → Result (List ℕ) EncodeError
+execute portal rows =
+  unless (has_nul portal) NulInString
+    (unless (ltb 2147483647 rows) TooMany (framed 69 (cstring portal ++ int32 rows)))

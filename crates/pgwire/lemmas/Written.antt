@@ -1,0 +1,152 @@
+-- Any valid message can be read back from how it is written.
+
+from Rattle.pgwire.specs.Lemmas.Items use
+    column_writes, field_writes, fields_start, names_start, names_written, number_writes, text_writes,
+    value_writes
+from Rattle.pgwire.specs.Lemmas.Lists use StartsFilled, Writes, counted_writes, each_long, until_writes
+from Rattle.pgwire.specs.Lemmas.Numbers use int16_writes, int32_writes
+from Rattle.pgwire.specs.Lemmas.Steps use count_fits, or_false
+from Rattle.pgwire.specs.Lemmas.Strings use string_writes
+from Rattle.pgwire.specs.Messages use
+    Backend, Is32, IsColumn, IsField, IsName, IsText, IsValue, Valid, authentication_cleartext,
+    authentication_continue, authentication_final, authentication_md5, authentication_ok,
+    authentication_other, authentication_sasl, backend_key_data, bind_complete, body, close_complete,
+    column, command_complete, data_row, empty_query_response, error_response, is_known_method,
+    negotiate_version, no_data, notice_field, notice_response, notification_response,
+    parameter_description, parameter_status, parse_complete, portal_suspended, ready_for_query,
+    row_description, type_byte
+from Rattle.pgwire.specs.Reading use
+    count_below, onward, parse_body, parse_empty, parse_key_data, parse_mechanisms, parse_method,
+    parse_negotiation, parse_notification, parse_salt, read_column, read_counted, read_field, read_int16,
+    read_int32, read_string, read_until_zero, read_value, to_end, wrap
+from Rattle.pgwire.specs.Wire use All, cstring, each, int16, int32, value
+from Rattle.pgwire.types use Idle, InFailedTransaction, InTransaction
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], cond, eqb, false, length, refl, ℕ, ◌++◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌
+from native.List use length-append
+from std.List use append-nil
+from std.Path use ap, sym, ◌∙◌
+
+-- One reader done, with nothing or something after it.
+then_next : {A B : Type 0} (o : Option (A × List ℕ)) (one : A) (rest : List ℕ) (next : A → List ℕ → Option B)
+    → o ≡ Some (one, rest) → onward o next ≡ next one rest
+then_next o one rest next h = ap (λ o. onward o next) h
+
+last_string : (text : List ℕ) → IsText text → read_string (cstring text) ≡ Some (text, [])
+last_string text clean = ap read_string (sym (append-nil (cstring text))) ∙ string_writes text [] clean
+
+counted_written : {A : Type 0} (item : List ℕ → Option (A × List ℕ)) (V : A → Type 0) (write : A → List ℕ)
+    → Writes item V write → (all : List A) → All V all
+    → to_end (read_counted item (length all) (each write all)) ≡ Some all
+counted_written item V write writes all valid =
+    ap (λ l. to_end (read_counted item (length all) l)) (sym (append-nil (each write all)))
+      ∙ ap to_end (counted_writes item V write writes all [] valid)
+
+until_written : {A : Type 0} (item : List ℕ → Option (A × List ℕ)) (V : A → Type 0) (write : A → List ℕ)
+    → Writes item V write → StartsFilled V write → (all : List A) → All V all
+    → to_end (read_until_zero item (length (each write all ++ [ 0 ])) (each write all ++ [ 0 ])) ≡ Some all
+until_written item V write writes starts all valid =
+    let more = each_long V write starts all valid in
+    let size = length-append (each write all) [ 0 ] in
+    let enough : length all < length (each write all ++ [ 0 ]) = omega only (more, size) in
+    ap to_end (until_writes item V write writes starts (length (each write all ++ [ 0 ])) all [] enough valid)
+
+count16_written : (n : ℕ) (rest : List ℕ) → n < 32768
+    → count_below 32768 (read_int16 (int16 n ++ rest)) ≡ Some (n, rest)
+count16_written n rest small =
+    count_fits 32768 n (read_int16 (int16 n ++ rest)) rest small (int16_writes n rest omega)
+
+count32_written : (n : ℕ) (rest : List ℕ) → n < 2147483648
+    → count_below 2147483648 (read_int32 (int32 n ++ rest)) ≡ Some (n, rest)
+count32_written n rest small =
+    count_fits 2147483648 n (read_int32 (int32 n ++ rest)) rest small (int32_writes n rest omega)
+
+-- A method that isn't known goes past the six tests.
+pub method_other : (code : ℕ) (rest : List ℕ) → is_known_method code ≡ false
+    → parse_method code rest ≡ Some (authentication_other code rest)
+method_other code rest unknown =
+    let (h12, n12) = or_false (eqb code 0 || eqb code 3 || eqb code 5 || eqb code 10 || eqb code 11) (eqb code 12)
+        unknown in
+    let (h11, n11) = or_false (eqb code 0 || eqb code 3 || eqb code 5 || eqb code 10) (eqb code 11) h12 in
+    let (h10, n10) = or_false (eqb code 0 || eqb code 3 || eqb code 5) (eqb code 10) h11 in
+    let (h5, n5) = or_false (eqb code 0 || eqb code 3) (eqb code 5) h10 in
+    let (n0, n3) = or_false (eqb code 0) (eqb code 3) h5 in
+    λ i. cond (n0 i) (parse_empty authentication_ok rest)
+      (cond (n3 i) (parse_empty authentication_cleartext rest)
+        (cond (n5 i) (parse_salt rest)
+          (cond (n10 i) (parse_mechanisms rest)
+            (cond (n11 i) (Some (authentication_continue rest))
+              (cond (n12 i) (Some (authentication_final rest))
+                (Some (authentication_other code rest)))))))
+
+-- The readers of a body one after the other.
+key_data_steps : (l r0 : List ℕ) {process secret : ℕ}
+    → read_int32 l ≡ Some (process, r0) → read_int32 r0 ≡ Some (secret, [])
+    → parse_key_data l ≡ Some (backend_key_data process secret)
+key_data_steps l r0 h0 h1 = rw (h0, h1) refl
+
+notification_steps : (l r0 r1 : List ℕ) {process : ℕ} {channel payload : List ℕ}
+    → read_int32 l ≡ Some (process, r0) → read_string r0 ≡ Some (channel, r1) → read_string r1 ≡ Some (payload, [])
+    → parse_notification l ≡ Some (notification_response process channel payload)
+notification_steps l r0 r1 h0 h1 h2 = rw (h0, h1, h2) refl
+
+negotiation_steps : (l r0 r1 : List ℕ) {minor n : ℕ} {options : List (List ℕ)}
+    → read_int32 l ≡ Some (minor, r0) → count_below 2147483648 (read_int32 r0) ≡ Some (n, r1)
+    → to_end (read_counted read_string n r1) ≡ Some options
+    → parse_negotiation l ≡ Some (negotiate_version minor options)
+negotiation_steps l r0 r1 h0 h1 h2 = rw (h0, h1, h2) refl
+
+pub body_writes : (m : Backend) → Valid m → parse_body (type_byte m) (body m) ≡ Some m
+body_writes authentication_ok v = refl
+body_writes authentication_cleartext v = refl
+body_writes (authentication_md5 salt) v = ap (λ n. cond (eqb n 4) (Some (authentication_md5 salt)) None) v
+body_writes (authentication_sasl mechanisms) v =
+    ap (wrap authentication_sasl) (until_written read_string IsName cstring names_written names_start mechanisms v)
+body_writes (authentication_continue message) v = refl
+body_writes (authentication_final message) v = refl
+body_writes (authentication_other code rest) v =
+    then_next (read_int32 (int32 code ++ rest)) code rest parse_method (int32_writes code rest v.0)
+      ∙ method_other code rest v.1
+body_writes (parameter_status name text) v =
+    then_next (read_string (cstring name ++ cstring text)) name (cstring text) _
+        (string_writes name (cstring text) v.0)
+      ∙ then_next (read_string (cstring text)) text [] _ (last_string text v.1)
+body_writes (backend_key_data process secret) v =
+    key_data_steps (int32 process ++ int32 secret) (int32 secret) (int32_writes process (int32 secret) v.0)
+      (int32_writes secret [] v.1)
+body_writes (ready_for_query Idle) v = refl
+body_writes (ready_for_query InTransaction) v = refl
+body_writes (ready_for_query InFailedTransaction) v = refl
+body_writes (row_description columns) v =
+    then_next (count_below 32768 (read_int16 (int16 (length columns) ++ each column columns)))
+        (length columns) (each column columns) _ (count16_written (length columns) (each column columns) v.0)
+      ∙ ap (wrap row_description) (counted_written read_column IsColumn column column_writes columns v.1)
+body_writes (data_row values) v =
+    then_next (count_below 32768 (read_int16 (int16 (length values) ++ each value values)))
+        (length values) (each value values) _ (count16_written (length values) (each value values) v.0)
+      ∙ ap (wrap data_row) (counted_written read_value IsValue value value_writes values v.1)
+body_writes (command_complete tag) v = then_next (read_string (cstring tag)) tag [] _ (last_string tag v)
+body_writes empty_query_response v = refl
+body_writes (error_response fields) v =
+    ap (wrap error_response) (until_written read_field IsField notice_field field_writes fields_start fields v)
+body_writes (notice_response fields) v =
+    ap (wrap notice_response) (until_written read_field IsField notice_field field_writes fields_start fields v)
+body_writes parse_complete v = refl
+body_writes bind_complete v = refl
+body_writes close_complete v = refl
+body_writes no_data v = refl
+body_writes (parameter_description types) v =
+    then_next (count_below 32768 (read_int16 (int16 (length types) ++ each int32 types)))
+        (length types) (each int32 types) _ (count16_written (length types) (each int32 types) v.0)
+      ∙ ap (wrap parameter_description) (counted_written read_int32 Is32 int32 number_writes types v.1)
+body_writes portal_suspended v = refl
+body_writes (notification_response process channel payload) v =
+    notification_steps (int32 process ++ cstring channel ++ cstring payload) (cstring channel ++ cstring payload)
+      (cstring payload) (int32_writes process (cstring channel ++ cstring payload) v.0)
+      (string_writes channel (cstring payload) v.1) (last_string payload v.2)
+body_writes (negotiate_version minor options) v =
+    negotiation_steps (int32 minor ++ int32 (length options) ++ each cstring options)
+      (int32 (length options) ++ each cstring options) (each cstring options)
+      (int32_writes minor (int32 (length options) ++ each cstring options) v.0)
+      (count32_written (length options) (each cstring options) v.1)
+      (counted_written read_string IsText cstring text_writes options v.2)

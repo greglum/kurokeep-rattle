@@ -1,0 +1,171 @@
+-- One value, one column, one field and one name: what is read is valid and written the same, and what is
+-- valid and written can be read.
+
+from Rattle.pgwire.specs.Lemmas.Lists use Reads, ReadsFilled, StartsFilled, Writes
+from Rattle.pgwire.specs.Lemmas.Numbers use int16_reads, int16_writes, int32_reads, int32_writes
+from Rattle.pgwire.specs.Lemmas.Steps use
+    Bytes, bytes_rest, choose, cond_some, differs, is_equal, is_less, is_most, less, most, onward_some
+from Rattle.pgwire.specs.Lemmas.Strings use name_reads, name_starts, string_reads, string_writes
+from Rattle.pgwire.specs.Messages use Is32, IsColumn, IsField, IsName, IsText, IsValue, column, notice_field
+from Rattle.pgwire.specs.Reading use
+    after_size, onward, read_bytes, read_column, read_field, read_int16, read_int32, read_string,
+    read_value
+from Rattle.pgwire.specs.Wire use cstring, int16, int32, value
+from RattleGenerated.Prelude use
+    List, None, Some, [], cond, drop, eqb, inl, inr, leb, length, ltb, refl, take, ℕ, ◌++◌, ◌<◌, ◌∷◌, ◌≡◌,
+    ◌≤◌
+from native.List use drop_left, length-append, length-take_of_le, take-append-drop, take_left
+from std.List use append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Strings and numbers
+
+pub text_reads : Reads read_string IsText cstring
+text_reads l one rest small h = string_reads l one rest h
+
+pub text_writes : Writes read_string IsText cstring
+text_writes one rest valid = string_writes one rest valid
+
+pub names_read : ReadsFilled read_string IsName cstring
+names_read x l one rest filled small h =
+    let (clean, split) = string_reads (x ∷ l) one rest h in
+    ((name_reads x l one rest filled h, clean), split)
+
+pub names_written : Writes read_string IsName cstring
+names_written one rest valid = string_writes one rest valid.1
+
+pub names_start : StartsFilled IsName cstring
+names_start one valid = name_starts one valid.0 valid.1
+
+pub number_reads : Reads read_int32 Is32 int32
+number_reads l one rest small h = int32_reads l one rest small h
+
+pub number_writes : Writes read_int32 Is32 int32
+number_writes one rest valid = int32_writes one rest valid
+
+-- ---- Values
+
+pub size_fits : (n : ℕ) (r : List ℕ) → n < 2147483648 → after_size n r ≡ read_bytes n r
+size_fits n r small =
+    ap (λ t. cond t (Some (None, r)) (cond (ltb n 2147483648) (read_bytes n r) None)) (differs n 4294967295 omega)
+      ∙ ap (λ t. cond t (read_bytes n r) None) (less n 2147483648 small)
+
+bytes_fit : (bytes rest : List ℕ) → read_bytes (length bytes) (bytes ++ rest) ≡ Some (Some bytes, rest)
+bytes_fit bytes rest =
+    let long : length bytes ≤ length (bytes ++ rest) = omega (length-append bytes rest) in
+    ap (λ t. cond t (Some (Some (take (length bytes) (bytes ++ rest)), drop (length bytes) (bytes ++ rest))) None)
+        (most (length bytes) (length (bytes ++ rest)) long)
+      ∙ (λ i. Some (Some (take_left bytes rest i), drop_left bytes rest i))
+
+pub value_writes : Writes read_value IsValue value
+value_writes None rest valid = refl
+value_writes (Some bytes) rest valid =
+    let small : length bytes < 4294967296 = omega valid in
+    ap (λ o. onward o after_size) (int32_writes (length bytes) (bytes ++ rest) small)
+      ∙ size_fits (length bytes) (bytes ++ rest) valid
+      ∙ bytes_fit bytes rest
+
+pub value_reads : Reads read_value IsValue value
+value_reads l one rest small h =
+    let (n, r, first, more) = onward_some (read_int32 l) after_size (one, rest) h in
+    let (_, split) = int32_reads l n r small first in
+    elim (choose (eqb n 4294967295) (Some (None, r)) (cond (ltb n 2147483648) (read_bytes n r) None)
+        (Some (one, rest)) more) [
+      inl (test, is) ↦
+        let null : None ≡ one = cc only is in
+        let after : r ≡ rest = cc only is in
+        (subst IsValue null tt,
+          split ∙ (λ i. int32 (is_equal n 4294967295 test i) ++ after i) ∙ ap (λ v. value v ++ rest) null)
+      | inr (_, is) ↦
+        let (test, taken) = cond_some (ltb n 2147483648) (read_bytes n r) (one, rest) is in
+        let (enough, same) =
+          cond_some (leb n (length r)) (Some (Some (take n r), drop n r)) (one, rest) taken in
+        let some : Some (take n r) ≡ one = cc only same in
+        let after : drop n r ≡ rest = cc only same in
+        let size : length (take n r) ≡ n = length-take_of_le n r (is_most n (length r) enough) in
+        let bound : length (take n r) < 2147483648 = omega only (size, is_less n 2147483648 test) in
+        (subst IsValue some bound,
+          split ∙ ap (λ x. int32 n ++ x) (sym (take-append-drop n r))
+            ∙ (λ i. int32 (sym size i) ++ (take n r ++ after i))
+            ∙ ap (λ v. value v ++ rest) some)
+    ]
+
+-- ---- Fields
+
+pub field_writes : Writes read_field IsField notice_field
+field_writes f rest valid =
+    ap (λ o. onward o (λ text rest. Some ((f.0, text), rest))) (string_writes f.1 rest valid.1)
+
+pub fields_read : ReadsFilled read_field IsField notice_field
+fields_read x l one rest filled small h =
+    let (text, r, first, more) = onward_some (read_string l) (λ text rest. Some ((x, text), rest)) (one, rest) h in
+    let (clean, split) = string_reads l text r first in
+    let code : (x, text) ≡ one = cc only more in
+    let after : r ≡ rest = cc only more in
+    (subst IsField code (filled, clean),
+      ap (λ y. x ∷ y) split ∙ (λ i. notice_field (code i) ++ after i))
+
+pub fields_start : StartsFilled IsField notice_field
+fields_start one valid = (one.0, cstring one.1, refl, valid.0)
+
+-- ---- Columns
+
+-- The seven readers one after the other.
+pub column_steps :
+    (l r0 r1 r2 r3 r4 r5 r6 : List ℕ) {name : List ℕ} {table attribute type_id type_size modifier format : ℕ}
+    → read_string l ≡ Some (name, r0) → read_int32 r0 ≡ Some (table, r1) → read_int16 r1 ≡ Some (attribute, r2)
+    → read_int32 r2 ≡ Some (type_id, r3) → read_int16 r3 ≡ Some (type_size, r4)
+    → read_int32 r4 ≡ Some (modifier, r5) → read_int16 r5 ≡ Some (format, r6)
+    → read_column l ≡ Some ((name, table, attribute, type_id, type_size, modifier, format), r6)
+column_steps l r0 r1 r2 r3 r4 r5 r6 h0 h1 h2 h3 h4 h5 h6 = rw (h0, h1, h2, h3, h4, h5, h6) refl
+
+seven : (a b c d e f g r : List ℕ)
+    → (a ++ b ++ c ++ d ++ e ++ f ++ g) ++ r ≡ a ++ (b ++ (c ++ (d ++ (e ++ (f ++ (g ++ r))))))
+seven a b c d e f g r = simp append_assoc
+
+pub column_writes : Writes read_column IsColumn column
+column_writes c rest valid =
+    let r5 = int16 c.6 ++ rest in
+    let r4 = int32 c.5 ++ r5 in
+    let r3 = int16 c.4 ++ r4 in
+    let r2 = int32 c.3 ++ r3 in
+    let r1 = int16 c.2 ++ r2 in
+    let r0 = int32 c.1 ++ r1 in
+    ap read_column (seven (cstring c.0) (int32 c.1) (int16 c.2) (int32 c.3) (int16 c.4) (int32 c.5) (int16 c.6) rest)
+      ∙ column_steps (cstring c.0 ++ r0) r0 r1 r2 r3 r4 r5 rest
+        (string_writes c.0 r0 valid.0) (int32_writes c.1 r1 valid.1)
+        (int16_writes c.2 r2 valid.2)
+        (int32_writes c.3 r3 valid.3) (int16_writes c.4 r4 valid.4) (int32_writes c.5 r5 valid.5)
+        (int16_writes c.6 rest valid.6)
+
+pub column_reads : Reads read_column IsColumn column
+column_reads l one rest b0 h =
+    let (name, r0, h0, k0) = onward_some (read_string l) _ (one, rest) h in
+    let (v0, s0) = string_reads l name r0 h0 in
+    let b1 = bytes_rest (cstring name) r0 (subst Bytes s0 b0) in
+    let (table, r1, h1, k1) = onward_some (read_int32 r0) _ (one, rest) k0 in
+    let (v1, s1) = int32_reads r0 table r1 b1 h1 in
+    let b2 = bytes_rest (int32 table) r1 (subst Bytes s1 b1) in
+    let (attribute, r2, h2, k2) = onward_some (read_int16 r1) _ (one, rest) k1 in
+    let (v2, s2) = int16_reads r1 attribute r2 b2 h2 in
+    let b3 = bytes_rest (int16 attribute) r2 (subst Bytes s2 b2) in
+    let (type_id, r3, h3, k3) = onward_some (read_int32 r2) _ (one, rest) k2 in
+    let (v3, s3) = int32_reads r2 type_id r3 b3 h3 in
+    let b4 = bytes_rest (int32 type_id) r3 (subst Bytes s3 b3) in
+    let (type_size, r4, h4, k4) = onward_some (read_int16 r3) _ (one, rest) k3 in
+    let (v4, s4) = int16_reads r3 type_size r4 b4 h4 in
+    let b5 = bytes_rest (int16 type_size) r4 (subst Bytes s4 b4) in
+    let (modifier, r5, h5, k5) = onward_some (read_int32 r4) _ (one, rest) k4 in
+    let (v5, s5) = int32_reads r4 modifier r5 b5 h5 in
+    let b6 = bytes_rest (int32 modifier) r5 (subst Bytes s5 b5) in
+    let (format, r6, h6, k6) = onward_some (read_int16 r5) _ (one, rest) k5 in
+    let (v6, s6) = int16_reads r5 format r6 b6 h6 in
+    let same : (name, table, attribute, type_id, type_size, modifier, format) ≡ one = cc only k6 in
+    let after : r6 ≡ rest = cc only k6 in
+    let whole : l ≡ column (name, table, attribute, type_id, type_size, modifier, format) ++ r6 =
+      s0 ∙ ap (λ x. cstring name ++ x) (s1 ∙ ap (λ x. int32 table ++ x) (s2 ∙ ap (λ x. int16 attribute ++ x)
+          (s3 ∙ ap (λ x. int32 type_id ++ x) (s4 ∙ ap (λ x. int16 type_size ++ x)
+            (s5 ∙ ap (λ x. int32 modifier ++ x) s6)))))
+        ∙ sym (seven (cstring name) (int32 table) (int16 attribute) (int32 type_id) (int16 type_size)
+          (int32 modifier) (int16 format) r6) in
+    (subst IsColumn same (v0, v1, v2, v3, v4, v5, v6), whole ∙ (λ i. column (same i) ++ after i))

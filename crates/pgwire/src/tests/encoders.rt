@@ -1,0 +1,123 @@
+//! What the client sends, byte for byte, and what the encoders refuse.
+
+use super::*;
+
+fn written(result: Result<Vec<u8>, EncodeError>, want: &[u8]) -> bool {
+    match result {
+        Ok(out) => out == want.to_vec(),
+        Err(_) => false,
+    }
+}
+
+fn denied(result: Result<Vec<u8>, EncodeError>, error: EncodeError) -> bool {
+    match result {
+        Ok(_) => false,
+        Err(why) => why == error,
+    }
+}
+
+#[test]
+fn start_of_a_session() {
+    // StartupMessage: the version 196608, then names and values, then a zero byte
+    assert!(written(
+        startup(b"ada", b"shop", b"app"),
+        b"\x00\x00\x00J\x00\x03\x00\x00user\x00ada\x00database\x00shop\x00application_name\x00app\x00client_encoding\x00UTF8\x00\x00",
+    ));
+    assert!(denied(startup(b"a\x00a", b"shop", b"app"), EncodeError::NulInString));
+    assert!(denied(startup(b"ada", b"shop\x00", b"app"), EncodeError::NulInString));
+    assert!(denied(startup(b"ada", b"shop", b"\x00"), EncodeError::NulInString));
+    // SSLRequest, Sync, Flush and Terminate
+    assert!(SSL_REQUEST.to_vec() == b"\x00\x00\x00\x08\x04\xd2\x16/".to_vec());
+    assert!(SYNC.to_vec() == b"S\x00\x00\x00\x04".to_vec());
+    assert!(FLUSH.to_vec() == b"H\x00\x00\x00\x04".to_vec());
+    assert!(TERMINATE.to_vec() == b"X\x00\x00\x00\x04".to_vec());
+}
+
+#[test]
+fn passwords() {
+    // PasswordMessage
+    assert!(written(password(b"secret"), b"p\x00\x00\x00\x0bsecret\x00"));
+    assert!(denied(password(b"sec\x00ret"), EncodeError::NulInString));
+    // SASLInitialResponse, with and without a first response
+    assert!(written(
+        sasl_initial_response(b"SCRAM-SHA-256", Some(b"n,,n=,r=ab")),
+        b"p\x00\x00\x00 SCRAM-SHA-256\x00\x00\x00\x00\x0an,,n=,r=ab",
+    ));
+    assert!(written(sasl_initial_response(b"X", Some(b"")), b"p\x00\x00\x00\x0aX\x00\x00\x00\x00\x00"));
+    assert!(written(sasl_initial_response(b"X", None), b"p\x00\x00\x00\x0aX\x00\xff\xff\xff\xff"));
+    assert!(denied(sasl_initial_response(b"X\x00", None), EncodeError::NulInString));
+    // SASLResponse: only bytes, which may be zero
+    assert!(written(sasl_response(b"c=\x00"), b"p\x00\x00\x00\x07c=\x00"));
+}
+
+#[test]
+fn simple_query() {
+    // Query
+    assert!(written(query(b"SELECT 1"), b"Q\x00\x00\x00\x0dSELECT 1\x00"));
+    assert!(written(query(b""), b"Q\x00\x00\x00\x05\x00"));
+    assert!(denied(query(b"SELECT 1\x00; DROP TABLE t"), EncodeError::NulInString));
+}
+
+#[test]
+fn statements() {
+    // Parse, with two types and with none
+    assert!(written(
+        parse(b"s1", b"SELECT $1, $2", &[23, 25]),
+        b"P\x00\x00\x00\x1fs1\x00SELECT $1, $2\x00\x00\x02\x00\x00\x00\x17\x00\x00\x00\x19",
+    ));
+    assert!(written(parse(b"", b"SELECT 1", &[]), b"P\x00\x00\x00\x10\x00SELECT 1\x00\x00\x00"));
+    assert!(denied(parse(b"s\x00", b"SELECT 1", &[]), EncodeError::NulInString));
+    assert!(denied(parse(b"s", b"SELECT\x001", &[]), EncodeError::NulInString));
+    // Describe and Close, of a statement and of a portal
+    assert!(written(describe(Target::Statement, b"s1"), b"D\x00\x00\x00\x08Ss1\x00"));
+    assert!(written(describe(Target::Portal, b""), b"D\x00\x00\x00\x06P\x00"));
+    assert!(written(close(Target::Statement, b"s1"), b"C\x00\x00\x00\x08Ss1\x00"));
+    assert!(written(close(Target::Portal, b"p"), b"C\x00\x00\x00\x07Pp\x00"));
+    assert!(denied(close(Target::Portal, b"\x00"), EncodeError::NulInString));
+    // Execute: all rows, and at most 100
+    assert!(written(execute(b"", 0), b"E\x00\x00\x00\x09\x00\x00\x00\x00\x00"));
+    assert!(written(execute(b"p", 100), b"E\x00\x00\x00\x0ap\x00\x00\x00\x00d"));
+    assert!(written(execute(b"p", 2147483647), b"E\x00\x00\x00\x0ap\x00\x7f\xff\xff\xff"));
+    assert!(denied(execute(b"p", 2147483648), EncodeError::TooMany));
+}
+
+#[test]
+fn bind_values() {
+    // Bind: a text value, NULL and an empty value, with all results as text
+    let params: [Option<&[u8]>; 3] = [Some(b"42"), None, Some(b"")];
+    assert!(written(
+        bind(b"", b"s1", &[], &params, &[]),
+        b"B\x00\x00\x00\x1c\x00s1\x00\x00\x00\x00\x03\x00\x00\x00\x0242\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00",
+    ));
+    // one format for each value, and one for all results
+    assert!(written(
+        bind(b"p", b"", &[Format::Text, Format::Binary, Format::Text], &params, &[Format::Binary]),
+        b"B\x00\x00\x00#p\x00\x00\x00\x03\x00\x00\x00\x01\x00\x00\x00\x03\x00\x00\x00\x0242\xff\xff\xff\xff\x00\x00\x00\x00\x00\x01\x00\x01",
+    ));
+    // one format for all three values
+    assert!(written(
+        bind(b"", b"", &[Format::Binary], &params, &[]),
+        b"B\x00\x00\x00\x1c\x00\x00\x00\x01\x00\x01\x00\x03\x00\x00\x00\x0242\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00",
+    ));
+    // two formats for three values say nothing
+    assert!(denied(bind(b"", b"", &[Format::Text, Format::Text], &params, &[]), EncodeError::FormatCount));
+    assert!(denied(bind(b"p\x00", b"", &[], &params, &[]), EncodeError::NulInString));
+    assert!(denied(bind(b"", b"\x00", &[], &params, &[]), EncodeError::NulInString));
+}
+
+#[test]
+fn too_many_parameters() {
+    // Parse and Bind count in an Int16, so 65535 is the most
+    let mut types: Vec<u32> = Vec::new();
+    let mut values: Vec<Option<&[u8]>> = Vec::new();
+    for _ in 0..65535usize {
+        types.push(23);
+        values.push(None);
+    }
+    assert!(parse(b"", b"", &types).is_ok());
+    assert!(bind(b"", b"", &[], &values, &[]).is_ok());
+    types.push(23);
+    values.push(None);
+    assert!(denied(parse(b"", b"", &types), EncodeError::TooMany));
+    assert!(denied(bind(b"", b"", &[], &values, &[]), EncodeError::TooMany));
+}

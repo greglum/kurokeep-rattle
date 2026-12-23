@@ -1,0 +1,121 @@
+//! The start of a session, after the StartupMessage was sent.
+
+use crate::{Kind, Policy, StartupAction, StartupState};
+
+#[total]
+fn weak(policy: Policy, next: StartupState, action: StartupAction) -> (StartupState, StartupAction)
+    ensures { result ≡ specs.weak policy next action }
+{
+    match policy {
+        Policy::RequireSasl => return (StartupState::StartupFailed, StartupAction::MethodRefused),
+        Policy::AllowAny => return (next, action),
+    }
+}
+
+/// While the server's answer to the StartupMessage is awaited.
+#[total]
+fn asked(policy: Policy, kind: Kind) -> (StartupState, StartupAction)
+    ensures { result ≡ specs.startup_step policy types.Asked kind }
+{
+    match kind {
+        Kind::AuthSasl => return (StartupState::SaslStarted, StartupAction::SendSaslInitialResponse),
+        Kind::AuthCleartext => return weak(policy, StartupState::PasswordSent, StartupAction::SendPassword),
+        Kind::AuthMd5 => return weak(policy, StartupState::PasswordSent, StartupAction::SendMd5Password),
+        Kind::AuthOk => return weak(policy, StartupState::LoggedIn, StartupAction::ReadOn),
+        Kind::AuthOther => return (StartupState::StartupFailed, StartupAction::MethodRefused),
+        Kind::Failure => return (StartupState::StartupFailed, StartupAction::ServerRefused),
+        Kind::Notice => return (StartupState::Asked, StartupAction::ReadOn),
+        _ => return (StartupState::StartupFailed, StartupAction::StartupBroken),
+    }
+}
+
+/// After the PasswordMessage.
+#[total]
+fn password_sent(kind: Kind) -> (StartupState, StartupAction)
+    ensures { (policy : types.Policy) → result ≡ specs.startup_step policy types.PasswordSent kind }
+{
+    match kind {
+        Kind::AuthOk => return (StartupState::LoggedIn, StartupAction::ReadOn),
+        Kind::Failure => return (StartupState::StartupFailed, StartupAction::ServerRefused),
+        Kind::Notice => return (StartupState::PasswordSent, StartupAction::ReadOn),
+        _ => return (StartupState::StartupFailed, StartupAction::StartupBroken),
+    }
+}
+
+/// After the SASLInitialResponse.
+#[total]
+fn sasl_started(kind: Kind) -> (StartupState, StartupAction)
+    ensures { (policy : types.Policy) → result ≡ specs.startup_step policy types.SaslStarted kind }
+{
+    match kind {
+        Kind::AuthSaslContinue => return (StartupState::SaslAnswered, StartupAction::SendSaslResponse),
+        Kind::Failure => return (StartupState::StartupFailed, StartupAction::ServerRefused),
+        Kind::Notice => return (StartupState::SaslStarted, StartupAction::ReadOn),
+        _ => return (StartupState::StartupFailed, StartupAction::StartupBroken),
+    }
+}
+
+/// After the SASLResponse.
+#[total]
+fn sasl_answered(kind: Kind) -> (StartupState, StartupAction)
+    ensures { (policy : types.Policy) → result ≡ specs.startup_step policy types.SaslAnswered kind }
+{
+    match kind {
+        Kind::AuthSaslFinal => return (StartupState::SaslFinished, StartupAction::CheckServer),
+        Kind::Failure => return (StartupState::StartupFailed, StartupAction::ServerRefused),
+        Kind::Notice => return (StartupState::SaslAnswered, StartupAction::ReadOn),
+        _ => return (StartupState::StartupFailed, StartupAction::StartupBroken),
+    }
+}
+
+/// After the server's last SASL message.
+#[total]
+fn sasl_finished(kind: Kind) -> (StartupState, StartupAction)
+    ensures { (policy : types.Policy) → result ≡ specs.startup_step policy types.SaslFinished kind }
+{
+    match kind {
+        Kind::AuthOk => return (StartupState::LoggedIn, StartupAction::ReadOn),
+        Kind::Failure => return (StartupState::StartupFailed, StartupAction::ServerRefused),
+        Kind::Notice => return (StartupState::SaslFinished, StartupAction::ReadOn),
+        _ => return (StartupState::StartupFailed, StartupAction::StartupBroken),
+    }
+}
+
+/// After AuthenticationOk.
+#[total]
+fn logged_in(kind: Kind) -> (StartupState, StartupAction)
+    ensures { (policy : types.Policy) → result ≡ specs.startup_step policy types.LoggedIn kind }
+{
+    match kind {
+        Kind::Failure => return (StartupState::StartupFailed, StartupAction::ServerRefused),
+        Kind::Notice => return (StartupState::LoggedIn, StartupAction::ReadOn),
+        Kind::Parameter => return (StartupState::LoggedIn, StartupAction::ReadOn),
+        Kind::KeyData => return (StartupState::LoggedIn, StartupAction::ReadOn),
+        Kind::ReadyForNext => return (StartupState::StartupReady, StartupAction::StartupDone),
+        _ => return (StartupState::StartupFailed, StartupAction::StartupBroken),
+    }
+}
+
+/// The next state, and what to do with a message of this kind.
+///
+/// Under `Policy::RequireSasl`, the start-up gets to `StartupReady` only through SASLInitialResponse,
+/// SASLResponse and AuthenticationSASLFinal. A server that skips a part of that is refused.
+#[total]
+pub fn startup_step(policy: Policy, now: StartupState, kind: Kind) -> (StartupState, StartupAction)
+    ensures { result ≡ specs.startup_step policy now kind }
+{
+    match now {
+        StartupState::Asked => return asked(policy, kind),
+        StartupState::PasswordSent => return password_sent(kind),
+        StartupState::SaslStarted => return sasl_started(kind),
+        StartupState::SaslAnswered => return sasl_answered(kind),
+        StartupState::SaslFinished => return sasl_finished(kind),
+        StartupState::LoggedIn => return logged_in(kind),
+        StartupState::StartupReady => {
+            return (StartupState::StartupFailed, StartupAction::StartupBroken);
+        }
+        StartupState::StartupFailed => {
+            return (StartupState::StartupFailed, StartupAction::StartupBroken);
+        }
+    }
+}

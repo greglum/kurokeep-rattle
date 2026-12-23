@@ -1,0 +1,123 @@
+-- What the decoder promises, said by writing messages (Messages) and finding their ends (Framing).
+
+from Rattle.pgwire.specs.Framing use frame_of
+from Rattle.pgwire.specs.Messages use
+    Backend, ColumnText, Valid, authentication_cleartext, authentication_continue, authentication_final,
+    authentication_md5, authentication_ok, authentication_other, authentication_sasl, backend_key_data,
+    bind_complete, close_complete, command_complete, data_row, empty_query_response, encode,
+    error_response, negotiate_version, no_data, notice_response, notification_response,
+    parameter_description, parameter_status, parse_complete, portal_suspended, ready_for_query,
+    row_description
+from Rattle.pgwire.specs.Wire use All
+from Rattle.pgwire.types use
+    AuthenticationCleartextPassword, AuthenticationMd5Password, AuthenticationOk, AuthenticationSasl,
+    AuthenticationSaslContinue, AuthenticationSaslFinal, BackendKeyData, BindComplete, CloseComplete,
+    Column, CommandComplete, Complete, DataRow, Decoded, EmptyQueryResponse, ErrorResponse, Field,
+    Incomplete, Invalid, Limits, Malformed, Message, More, NegotiateProtocolVersion, NoData,
+    NoticeResponse, NotificationResponse, ParameterDescription, ParameterStatus, ParseComplete,
+    PortalSuspended, ReadyForQuery, Refused, RowDescription, Span, UnsupportedAuthentication, Whole
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], cond, drop, eqb, length, take, ℕ, ⊤, ◌++◌, ◌-◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from std.List use map
+
+-- ---- The ranges in a decoded message
+
+abbrev pub part : List ℕ → Span → List ℕ
+part input span = take (span.end - span.start) (drop span.start input)
+
+abbrev pub Within : ℕ → Span → Type 0
+Within size span = (span.start ≤ span.end) × (span.end ≤ size)
+
+abbrev pub view_column : List ℕ → Column → ColumnText
+view_column input c =
+  (part input c.name, c.table, c.attribute, c.type_id, c.type_size, c.type_modifier, c.format)
+
+abbrev pub view_value : List ℕ → Option Span → Option (List ℕ)
+view_value _ None = None
+view_value input (Some span) = Some (part input span)
+
+abbrev pub view_field : List ℕ → Field → ℕ × List ℕ
+view_field input f = (f.code, part input f.text)
+
+-- The message with the bytes of `input` in place of the ranges.
+abbrev pub view : List ℕ → Message → Backend
+view _ AuthenticationOk = authentication_ok
+view _ AuthenticationCleartextPassword = authentication_cleartext
+view input (AuthenticationMd5Password salt) = authentication_md5 (part input salt)
+view input (AuthenticationSasl mechanisms) = authentication_sasl (map (part input) mechanisms)
+view input (AuthenticationSaslContinue message) = authentication_continue (part input message)
+view input (AuthenticationSaslFinal message) = authentication_final (part input message)
+view input (UnsupportedAuthentication code rest) = authentication_other code (part input rest)
+view input (ParameterStatus name text) = parameter_status (part input name) (part input text)
+view _ (BackendKeyData process secret) = backend_key_data process secret
+view _ (ReadyForQuery status) = ready_for_query status
+view input (RowDescription columns) = row_description (map (view_column input) columns)
+view input (DataRow values) = data_row (map (view_value input) values)
+view input (CommandComplete tag) = command_complete (part input tag)
+view _ EmptyQueryResponse = empty_query_response
+view input (ErrorResponse fields) = error_response (map (view_field input) fields)
+view input (NoticeResponse fields) = notice_response (map (view_field input) fields)
+view _ ParseComplete = parse_complete
+view _ BindComplete = bind_complete
+view _ CloseComplete = close_complete
+view _ NoData = no_data
+view _ (ParameterDescription types) = parameter_description types
+view _ PortalSuspended = portal_suspended
+view input (NotificationResponse process channel payload) =
+  notification_response process (part input channel) (part input payload)
+view input (NegotiateProtocolVersion minor options) = negotiate_version minor (map (part input) options)
+
+abbrev pub ColumnWithin : ℕ → Column → Type 0
+ColumnWithin size c = Within size c.name
+
+abbrev pub ValueWithin : ℕ → Option Span → Type 0
+ValueWithin _ None = ⊤
+ValueWithin size (Some span) = Within size span
+
+abbrev pub FieldWithin : ℕ → Field → Type 0
+FieldWithin size f = Within size f.text
+
+-- Every range in the message lies in the first `size` bytes.
+abbrev pub Inside : ℕ → Message → Type 0
+Inside size (AuthenticationMd5Password salt) = Within size salt
+Inside size (AuthenticationSasl mechanisms) = All (Within size) mechanisms
+Inside size (AuthenticationSaslContinue message) = Within size message
+Inside size (AuthenticationSaslFinal message) = Within size message
+Inside size (UnsupportedAuthentication _ rest) = Within size rest
+Inside size (ParameterStatus name text) = Within size name × Within size text
+Inside size (RowDescription columns) = All (ColumnWithin size) columns
+Inside size (DataRow values) = All (ValueWithin size) values
+Inside size (CommandComplete tag) = Within size tag
+Inside size (ErrorResponse fields) = All (FieldWithin size) fields
+Inside size (NoticeResponse fields) = All (FieldWithin size) fields
+Inside size (NotificationResponse _ channel payload) = Within size channel × Within size payload
+Inside size (NegotiateProtocolVersion _ options) = All (Within size) options
+Inside _ _ = ⊤
+
+-- ---- The promise
+
+-- No message that can be written stands at the start of `input`.
+abbrev pub NoMessage : List ℕ → Type 0
+NoMessage input = (m : Backend) (rest : List ℕ) → Valid m → input ≡ encode m ++ rest → ⊥
+
+-- What `decode_backend` says of `input`:
+--   * Complete: the first `size` bytes are the encoding of the message, and hold all its ranges.
+--   * Incomplete: the type and the length are good so far, and the message isn't all there.
+--   * Invalid: the type or the length is refused, or the message is all there and its body is no good.
+abbrev pub Decodes : Limits → List ℕ → Decoded → Type 0
+Decodes limits input (Complete message size) =
+  (frame_of limits input ≡ Whole size)
+  × (size ≤ length input)
+  × Inside size message
+  × Valid (view (take size input) message)
+  × (take size input ≡ encode (view (take size input) message))
+Decodes limits input Incomplete = (frame_of limits input ≡ More) × NoMessage input
+Decodes limits input (Invalid error) =
+  (frame_of limits input ≡ Refused error)
+  ⊎ ((error ≡ Malformed) × ((size : ℕ) × (frame_of limits input ≡ Whole size)) × NoMessage input)
+
+-- ---- A field of an ErrorResponse or a NoticeResponse
+
+abbrev pub find_field : ℕ → List Field → Option Span
+find_field _ [] = None
+find_field code (first ∷ rest) = cond (eqb first.code code) (Some first.text) (find_field code rest)

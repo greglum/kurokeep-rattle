@@ -1,0 +1,138 @@
+//! Round trips of the client's messages: each one is written, and then read back part by part with the
+//! readers that the decoder uses.
+
+use super::*;
+use crate::reading::{int16_at, int32_at, string_at, value_at};
+
+/// Where the body starts, if the type is right and the length fits.
+fn after_head(out: &[u8], kind: u8) -> Option<usize> {
+    if out.len() < 5 {
+        return None;
+    }
+    match int32_at(out, 1) {
+        Some((size, next)) => if out[0] == kind && size as usize == out.len() - 1 { Some(next) } else { None },
+        None => None,
+    }
+}
+
+fn after_string(out: &[u8], at: Option<usize>, want: &[u8]) -> Option<usize> {
+    let Some(at) = at else { return None };
+    if at > out.len() {
+        return None;
+    }
+    match string_at(out, at) {
+        Some((span, next)) => if is(out, span, want) { Some(next) } else { None },
+        None => None,
+    }
+}
+
+fn after_int16(out: &[u8], at: Option<usize>, want: u16) -> Option<usize> {
+    let Some(at) = at else { return None };
+    if at > out.len() {
+        return None;
+    }
+    match int16_at(out, at) {
+        Some((n, next)) => if n == want { Some(next) } else { None },
+        None => None,
+    }
+}
+
+fn after_int32(out: &[u8], at: Option<usize>, want: u32) -> Option<usize> {
+    let Some(at) = at else { return None };
+    if at > out.len() {
+        return None;
+    }
+    match int32_at(out, at) {
+        Some((n, next)) => if n == want { Some(next) } else { None },
+        None => None,
+    }
+}
+
+fn after_value(out: &[u8], at: Option<usize>, want: Option<&[u8]>) -> Option<usize> {
+    let Some(at) = at else { return None };
+    if at > out.len() {
+        return None;
+    }
+    let Some((found, next)) = value_at(out, at) else { return None };
+    let same = match found {
+        Some(span) => match want {
+            Some(bytes) => is(out, span, bytes),
+            None => false,
+        },
+        None => want.is_none(),
+    };
+    if same { Some(next) } else { None }
+}
+
+/// The bytes of an accepted message, and nothing for a refused one.
+fn sent(result: Result<Vec<u8>, EncodeError>) -> Vec<u8> {
+    match result {
+        Ok(out) => out,
+        Err(_) => Vec::new(),
+    }
+}
+
+#[test]
+fn startup_message() {
+    // "Message Formats", StartupMessage
+    let out = sent(startup(b"ada", b"shop", b"app"));
+    // no type byte, so the length counts everything
+    assert!(out.len() == 74);
+    let at = after_int32(&out, Some(0), 74);
+    let at = after_int32(&out, at, 196608);
+    let at = after_string(&out, after_string(&out, at, b"user"), b"ada");
+    let at = after_string(&out, after_string(&out, at, b"database"), b"shop");
+    let at = after_string(&out, after_string(&out, at, b"application_name"), b"app");
+    let at = after_string(&out, after_string(&out, at, b"client_encoding"), b"UTF8");
+    assert!(after_string(&out, at, b"") == Some(out.len()));
+}
+
+#[test]
+fn password_messages() {
+    // "Message Formats", PasswordMessage, SASLInitialResponse and SASLResponse
+    let out = sent(password(b"secret"));
+    assert!(after_string(&out, after_head(&out, b'p'), b"secret") == Some(out.len()));
+    let out = sent(sasl_initial_response(b"SCRAM-SHA-256", Some(b"n,,n=,r=ab")));
+    let at = after_string(&out, after_head(&out, b'p'), b"SCRAM-SHA-256");
+    assert!(after_value(&out, at, Some(b"n,,n=,r=ab")) == Some(out.len()));
+    let out = sent(sasl_initial_response(b"X", None));
+    assert!(after_value(&out, after_string(&out, after_head(&out, b'p'), b"X"), None) == Some(out.len()));
+    let out = sent(sasl_response(b"c=biws"));
+    assert!(after_head(&out, b'p') == Some(5) && is(&out, Span { start: 5, end: out.len() }, b"c=biws"));
+}
+
+#[test]
+fn query_messages() {
+    // "Message Formats", Query, Parse, Describe, Close and Execute
+    let out = sent(query(b"SELECT 1"));
+    assert!(after_string(&out, after_head(&out, b'Q'), b"SELECT 1") == Some(out.len()));
+    let out = sent(parse(b"s1", b"SELECT $1", &[4294967295]));
+    let at = after_string(&out, after_string(&out, after_head(&out, b'P'), b"s1"), b"SELECT $1");
+    assert!(after_int32(&out, after_int16(&out, at, 1), 4294967295) == Some(out.len()));
+    let out = sent(describe(Target::Statement, b"s1"));
+    assert!(after_string(&out, after_head(&out, b'D'), b"Ss1") == Some(out.len()));
+    let out = sent(close(Target::Portal, b"p1"));
+    assert!(after_string(&out, after_head(&out, b'C'), b"Pp1") == Some(out.len()));
+    let out = sent(execute(b"p1", 100));
+    assert!(after_int32(&out, after_string(&out, after_head(&out, b'E'), b"p1"), 100) == Some(out.len()));
+}
+
+#[test]
+fn bind_message() {
+    // "Message Formats", Bind
+    let params: [Option<&[u8]>; 2] = [Some(b"\x00\x01"), None];
+    let out = sent(bind(b"p1", b"s1", &[Format::Binary, Format::Text], &params, &[Format::Text]));
+    let at = after_string(&out, after_string(&out, after_head(&out, b'B'), b"p1"), b"s1");
+    let at = after_int16(&out, after_int16(&out, after_int16(&out, at, 2), 1), 0);
+    let at = after_value(&out, after_value(&out, after_int16(&out, at, 2), Some(b"\x00\x01")), None);
+    assert!(after_int16(&out, after_int16(&out, at, 1), 0) == Some(out.len()));
+}
+
+#[test]
+fn messages_without_contents() {
+    // "Message Formats", Sync, Flush, Terminate and SSLRequest
+    assert!(after_head(&SYNC, b'S') == Some(5));
+    assert!(after_head(&FLUSH, b'H') == Some(5));
+    assert!(after_head(&TERMINATE, b'X') == Some(5));
+    assert!(after_int32(&SSL_REQUEST, after_int32(&SSL_REQUEST, Some(0), 8), 80877103) == Some(8));
+}

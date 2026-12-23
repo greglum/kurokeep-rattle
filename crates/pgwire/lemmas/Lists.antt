@@ -1,0 +1,133 @@
+-- Lists of items. If the reader of one item agrees with its writer, so do the readers of many.
+
+from Prim.Native.Nat use suc, zero
+from Rattle.pgwire.specs.Lemmas.Steps use
+    Bytes, bytes_rest, choose, differs, is_equal, not_equal, onto_some, onward_some
+from Rattle.pgwire.specs.Reading use onto, onward, read_counted, read_until_zero
+from Rattle.pgwire.specs.Wire use All, each
+from RattleGenerated.Prelude use
+    List, Option, Some, [], cond, eqb, inl, inr, length, refl, ℕ, ◌++◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌
+from native.List use length-append
+from std.List use append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- What was read is valid, and is written as it stood there.
+abbrev pub Reads : {A : Type 0} → (item : List ℕ → Option (A × List ℕ)) (V : A → Type 0) (write : A → List ℕ) → Type 0
+Reads {A} item V write =
+  (l : List ℕ) (one : A) (rest : List ℕ) → Bytes l → item l ≡ Some (one, rest) → V one × (l ≡ write one ++ rest)
+
+-- What is valid and was written can be read.
+abbrev pub Writes : {A : Type 0} → (item : List ℕ → Option (A × List ℕ)) (V : A → Type 0) (write : A → List ℕ) → Type
+    0
+Writes {A} item V write = (one : A) (rest : List ℕ) → V one → item (write one ++ rest) ≡ Some (one, rest)
+
+-- ---- So many
+
+pub counted_reads : {A : Type 0} (item : List ℕ → Option (A × List ℕ)) (V : A → Type 0) (write : A → List ℕ)
+    → Reads item V write
+    → (n : ℕ) (l : List ℕ) (all : List A) (rest : List ℕ) → Bytes l → read_counted item n l ≡ Some (all, rest)
+    → (length all ≡ n) × All V all × (l ≡ each write all ++ rest)
+counted_reads item V write reads zero l all rest small h =
+    let empty : [] ≡ all = cc only h in
+    let after : l ≡ rest = cc only h in
+    (ap length (sym empty), subst (All V) empty tt, after ∙ ap (λ a. each write a ++ rest) empty)
+counted_reads item V write reads (suc n) l all rest small h =
+    let (one, r, first, more) = onward_some (item l) (λ one rest. onto [ one ] (read_counted item n rest))
+        (all, rest) h in
+    let (tail, others, whole) = onto_some [ one ] (read_counted item n r) all rest more in
+    let (valid, split) = reads l one r small first in
+    let small_r = bytes_rest (write one) r (subst Bytes split small) in
+    let (size, valids, split_r) = counted_reads item V write reads n r tail rest small_r others in
+    (ap length (sym whole) ∙ ap suc size,
+      subst (All V) whole (valid, valids),
+      split ∙ ap (λ x. write one ++ x) split_r ∙ sym (append_assoc (write one) (each write tail) rest)
+        ∙ ap (λ a. each write a ++ rest) whole)
+
+pub counted_writes : {A : Type 0} (item : List ℕ → Option (A × List ℕ)) (V : A → Type 0) (write : A → List ℕ)
+    → Writes item V write
+    → (all : List A) (rest : List ℕ) → All V all
+    → read_counted item (length all) (each write all ++ rest) ≡ Some (all, rest)
+counted_writes item V write writes [] rest valid = refl
+counted_writes {A} item V write writes (one ∷ all) rest valid =
+    let step : A → List ℕ → Option (List A × List ℕ) = λ one rest. onto [ one ] (read_counted item (length all) rest)
+        in
+    ap (λ l. onward (item l) step) (append_assoc (write one) (each write all) rest)
+      ∙ ap (λ o. onward o step) (writes one (each write all ++ rest) valid.0)
+      ∙ ap (onto [ one ]) (counted_writes item V write writes all rest valid.1)
+
+-- ---- Up to a zero byte
+
+-- As `Reads`, for bytes that don't start with zero.
+abbrev pub ReadsFilled : {A : Type 0} → (item : List ℕ → Option (A × List ℕ)) (V : A → Type 0) (write : A → List ℕ) →
+    Type 0
+ReadsFilled {A} item V write =
+  (x : ℕ) (l : List ℕ) (one : A) (rest : List ℕ) → x ≢ 0 → Bytes (x ∷ l) → item (x ∷ l) ≡ Some (one, rest)
+    → V one × (x ∷ l ≡ write one ++ rest)
+
+-- What is written for an item doesn't start with zero, and isn't empty.
+abbrev pub StartsFilled : {A : Type 0} → (V : A → Type 0) (write : A → List ℕ) → Type 0
+StartsFilled {A} V write =
+  (one : A) → V one → (x : ℕ) × (tail : List ℕ) × (write one ≡ x ∷ tail) × (x ≢ 0)
+
+pub until_reads : {A : Type 0} (item : List ℕ → Option (A × List ℕ)) (V : A → Type 0) (write : A → List ℕ)
+    → ReadsFilled item V write
+    → (fuel : ℕ) (l : List ℕ) (all : List A) (rest : List ℕ) → Bytes l
+    → read_until_zero item fuel l ≡ Some (all, rest)
+    → All V all × (l ≡ each write all ++ (0 ∷ rest))
+until_reads item V write reads zero l all rest small h = absurd (cc only h)
+until_reads item V write reads (suc fuel) [] all rest small h = absurd (cc only h)
+until_reads item V write reads (suc fuel) (x ∷ l) all rest small h =
+    elim (choose (eqb x 0) (Some ([], l))
+        (onward (item (x ∷ l)) (λ one rest. onto [ one ] (read_until_zero item fuel rest))) (Some (all, rest)) h) [
+      inl (test, is) ↦
+        let empty : [] ≡ all = cc only is in
+        let after : l ≡ rest = cc only is in
+        (subst (All V) empty tt,
+          (λ i. is_equal x 0 test i ∷ after i) ∙ ap (λ a. each write a ++ (0 ∷ rest)) empty)
+      | inr (test, is) ↦
+        let (one, r, first, more) = onward_some (item (x ∷ l))
+            (λ one rest. onto [ one ] (read_until_zero item fuel rest)) (all, rest) is in
+        let (tail, others, whole) = onto_some [ one ] (read_until_zero item fuel r) all rest more in
+        let (valid, split) = reads x l one r (not_equal x 0 test) small first in
+        let small_r = bytes_rest (write one) r (subst Bytes split small) in
+        let (valids, split_r) = until_reads item V write reads fuel r tail rest small_r others in
+        (subst (All V) whole (valid, valids),
+          split ∙ ap (λ y. write one ++ y) split_r ∙ sym (append_assoc (write one) (each write tail) (0 ∷ rest))
+            ∙ ap (λ a. each write a ++ (0 ∷ rest)) whole)
+    ]
+
+pub until_step : {A : Type 0} (item : List ℕ → Option (A × List ℕ)) (fuel x : ℕ) (l : List ℕ) → x ≢ 0
+    → read_until_zero item (suc fuel) (x ∷ l)
+      ≡ onward (item (x ∷ l)) (λ one rest. onto [ one ] (read_until_zero item fuel rest))
+until_step item fuel x l filled =
+    ap (λ t. cond t (Some ([], l))
+        (onward (item (x ∷ l)) (λ one rest. onto [ one ] (read_until_zero item fuel rest))))
+      (differs x 0 filled)
+
+pub until_writes : {A : Type 0} (item : List ℕ → Option (A × List ℕ)) (V : A → Type 0) (write : A → List ℕ)
+    → Writes item V write → StartsFilled V write
+    → (fuel : ℕ) (all : List A) (rest : List ℕ) → length all < fuel → All V all
+    → read_until_zero item fuel (each write all ++ (0 ∷ rest)) ≡ Some (all, rest)
+until_writes item V write writes starts zero all rest enough valid = absurd (omega enough)
+until_writes item V write writes starts (suc fuel) [] rest enough valid = refl
+until_writes {A} item V write writes starts (suc fuel) (one ∷ all) rest enough valid =
+    let more = each write all ++ (0 ∷ rest) in
+    let step : A → List ℕ → Option (List A × List ℕ) = λ one rest. onto [ one ] (read_until_zero item fuel rest) in
+    let (x, tail, is, filled) = starts one valid.0 in
+    ap (read_until_zero item (suc fuel))
+        (append_assoc (write one) (each write all) (0 ∷ rest) ∙ ap (λ w. w ++ more) is)
+      ∙ until_step item fuel x (tail ++ more) filled
+      ∙ ap (λ w. onward (item (w ++ more)) step) (sym is)
+      ∙ ap (λ o. onward o step) (writes one more valid.0)
+      ∙ ap (onto [ one ]) (until_writes item V write writes starts fuel all rest (omega enough) valid.1)
+
+-- As many items as this take at least as many bytes.
+pub each_long : {A : Type 0} (V : A → Type 0) (write : A → List ℕ) → StartsFilled V write
+    → (all : List A) → All V all → length all ≤ length (each write all)
+each_long V write starts [] valid = omega
+each_long V write starts (one ∷ all) valid =
+    let (x, tail, is, _) = starts one valid.0 in
+    let size : length (write one) ≡ suc (length tail) = ap length is in
+    let both = length-append (write one) (each write all) in
+    let more = each_long V write starts all valid.1 in
+    omega only (size, both, more)

@@ -1,0 +1,157 @@
+//! The answers to the messages of an extended query, up to and with one Sync.
+
+use crate::{Action, ExtendedState, Kind, Request};
+
+#[total]
+fn next_request(i: usize) -> Option<(ExtendedState, Action)>
+    requires { i < 18446744073709551615 }
+    ensures { result ≡ specs.next_request i }
+{
+    Some((ExtendedState::Awaiting(i + 1), Action::Continue))
+}
+
+/// The answers to an Execute.
+#[total]
+fn answer_execute(i: usize, kind: Kind) -> Option<(ExtendedState, Action)>
+    requires { i < 18446744073709551615 }
+    ensures { result ≡ specs.answer types.Execute i kind }
+{
+    match kind {
+        Kind::Row => return Some((ExtendedState::Awaiting(i), Action::Continue)),
+        Kind::Completed => return next_request(i),
+        Kind::EmptyQuery => return next_request(i),
+        Kind::Suspended => return next_request(i),
+        _ => return None,
+    }
+}
+
+/// A RowDescription, or a NoData in its place.
+#[total]
+fn answer_columns(i: usize, kind: Kind) -> Option<(ExtendedState, Action)>
+    requires { i < 18446744073709551615 }
+    ensures { result ≡ specs.columns_answer i kind }
+{
+    match kind {
+        Kind::Columns => return next_request(i),
+        Kind::NoRows => return next_request(i),
+        _ => return None,
+    }
+}
+
+/// The answers to the request with the index `i`.
+#[total]
+fn answer(request: Request, i: usize, kind: Kind) -> Option<(ExtendedState, Action)>
+    requires { i < 18446744073709551615 }
+    ensures { result ≡ specs.answer request i kind }
+{
+    match request {
+        Request::Parse => match kind {
+            Kind::ParseDone => return next_request(i),
+            _ => return None,
+        },
+        Request::Bind => match kind {
+            Kind::BindDone => return next_request(i),
+            _ => return None,
+        },
+        Request::Close => match kind {
+            Kind::CloseDone => return next_request(i),
+            _ => return None,
+        },
+        Request::DescribeStatement => match kind {
+            Kind::Parameters => return Some((ExtendedState::Described(i), Action::Continue)),
+            _ => return None,
+        },
+        Request::DescribePortal => return answer_columns(i, kind),
+        Request::Execute => return answer_execute(i, kind),
+        Request::Sync => match kind {
+            Kind::ReadyForNext => return Some((ExtendedState::ExtendedReady, Action::Done)),
+            _ => return None,
+        },
+    }
+}
+
+#[total]
+fn is_any_time(kind: Kind) -> bool
+    ensures { result ≡ specs.is_any_time kind }
+{
+    match kind {
+        Kind::Notice => return true,
+        Kind::Parameter => return true,
+        Kind::Notification => return true,
+        _ => return false,
+    }
+}
+
+#[total]
+fn is_failure(kind: Kind) -> bool
+    ensures { result ≡ specs.is_failure kind }
+{
+    match kind {
+        Kind::Failure => return true,
+        _ => return false,
+    }
+}
+
+#[total]
+fn is_over(now: ExtendedState) -> bool
+    ensures { result ≡ specs.is_over now }
+{
+    match now {
+        ExtendedState::ExtendedReady => return true,
+        ExtendedState::ExtendedFailed => return true,
+        _ => return false,
+    }
+}
+
+/// What the state alone allows. An index past `requests` allows nothing.
+#[total]
+fn in_state(requests: &[Request], now: ExtendedState, kind: Kind) -> Option<(ExtendedState, Action)>
+    ensures { result ≡ specs.in_state requests.now now kind }
+{
+    match now {
+        ExtendedState::Awaiting(i) => {
+            if i >= requests.len() {
+                return None;
+            }
+            return answer(requests[i], i, kind);
+        }
+        ExtendedState::Described(i) => {
+            if i >= requests.len() {
+                return None;
+            }
+            match requests[i] {
+                Request::DescribeStatement => return answer_columns(i, kind),
+                _ => return None,
+            }
+        }
+        ExtendedState::ExtendedEnding => match kind {
+            Kind::ReadyForNext => return Some((ExtendedState::ExtendedReady, Action::Done)),
+            _ => return None,
+        },
+        ExtendedState::ExtendedReady => return None,
+        ExtendedState::ExtendedFailed => return None,
+    }
+}
+
+/// The next state, and what to do with a message of this kind.
+///
+/// `requests` are the messages that were sent, in their order, with a Sync at the end. It has to be the same
+/// list at each step. Only a ReadyForQuery gives `Done`.
+#[total]
+pub fn extended_step(requests: &[Request], now: ExtendedState, kind: Kind) -> (ExtendedState, Action)
+    ensures { result ≡ specs.extended_step requests.now now kind }
+{
+    if is_over(now) {
+        return (ExtendedState::ExtendedFailed, Action::Broken);
+    }
+    if is_failure(kind) {
+        return (ExtendedState::ExtendedEnding, Action::QueryFailed);
+    }
+    if is_any_time(kind) {
+        return (now, Action::Continue);
+    }
+    let Some(step) = in_state(requests, now, kind) else {
+        return (ExtendedState::ExtendedFailed, Action::Broken);
+    };
+    step
+}

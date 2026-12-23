@@ -1,0 +1,108 @@
+//! One message of each kind without a list, byte for byte.
+
+use super::*;
+
+#[test]
+fn authentication() {
+    // AuthenticationOk, AuthenticationCleartextPassword and AuthenticationMD5Password
+    assert!(kind(b"R\x00\x00\x00\x08\x00\x00\x00\x00") == Some(Kind::AuthOk));
+    assert!(kind(b"R\x00\x00\x00\x08\x00\x00\x00\x03") == Some(Kind::AuthCleartext));
+    let wire = b"R\x00\x00\x00\x0c\x00\x00\x00\x05\x01\x02\xfe\xff";
+    match whole(wire) {
+        Some(Message::AuthenticationMd5Password(salt)) => assert!(is(wire, salt, b"\x01\x02\xfe\xff")),
+        _ => assert!(false),
+    }
+    // AuthenticationKerberosV5 (2) and AuthenticationGSS (7), which this client doesn't speak
+    assert!(kind(b"R\x00\x00\x00\x08\x00\x00\x00\x02") == Some(Kind::AuthOther));
+    let wire = b"R\x00\x00\x00\x0a\x00\x00\x00\x07xy";
+    match whole(wire) {
+        Some(Message::UnsupportedAuthentication(code, rest)) => assert!(code == 7 && is(wire, rest, b"xy")),
+        _ => assert!(false),
+    }
+}
+
+#[test]
+fn authentication_sasl() {
+    // AuthenticationSASL, with two mechanisms
+    let wire = b"R\x00\x00\x00*\x00\x00\x00\x0aSCRAM-SHA-256-PLUS\x00SCRAM-SHA-256\x00\x00";
+    match whole(wire) {
+        Some(Message::AuthenticationSasl(names)) => {
+            assert!(names.len() == 2);
+            assert!(is(wire, names[0], b"SCRAM-SHA-256-PLUS"));
+            assert!(is(wire, names[1], b"SCRAM-SHA-256"));
+        }
+        _ => assert!(false),
+    }
+    // AuthenticationSASLContinue and AuthenticationSASLFinal, whose data goes up to the end
+    let wire = b"R\x00\x00\x00\x11\x00\x00\x00\x0br=ab,s=cd";
+    match whole(wire) {
+        Some(Message::AuthenticationSaslContinue(data)) => assert!(is(wire, data, b"r=ab,s=cd")),
+        _ => assert!(false),
+    }
+    let wire = b"R\x00\x00\x00\x0c\x00\x00\x00\x0cv=ef";
+    match whole(wire) {
+        Some(Message::AuthenticationSaslFinal(data)) => assert!(is(wire, data, b"v=ef")),
+        _ => assert!(false),
+    }
+}
+
+#[test]
+fn session() {
+    // ParameterStatus
+    let wire = b"S\x00\x00\x00\x18server_version\x0018.1\x00";
+    match whole(wire) {
+        Some(Message::ParameterStatus(name, text)) => {
+            assert!(is(wire, name, b"server_version") && is(wire, text, b"18.1"));
+        }
+        _ => assert!(false),
+    }
+    // BackendKeyData
+    match whole(b"K\x00\x00\x00\x0c\x00\x00\x01\x02\xff\x00\xff\x01") {
+        Some(Message::BackendKeyData(process, secret)) => assert!(process == 258 && secret == 4278255361),
+        _ => assert!(false),
+    }
+    // NotificationResponse
+    let wire = b"A\x00\x00\x00\x0e\x00\x00\x00Mjobs\x00\x00";
+    match whole(wire) {
+        Some(Message::NotificationResponse(process, channel, payload)) => {
+            assert!(process == 77 && is(wire, channel, b"jobs") && is(wire, payload, b""));
+        }
+        _ => assert!(false),
+    }
+}
+
+fn status(input: &[u8]) -> Option<Status> {
+    match whole(input) {
+        Some(Message::ReadyForQuery(status)) => Some(status),
+        _ => None,
+    }
+}
+
+#[test]
+fn ready() {
+    // ReadyForQuery: the three states of a transaction
+    assert!(status(b"Z\x00\x00\x00\x05I") == Some(Status::Idle));
+    assert!(status(b"Z\x00\x00\x00\x05T") == Some(Status::InTransaction));
+    assert!(status(b"Z\x00\x00\x00\x05E") == Some(Status::InFailedTransaction));
+}
+
+#[test]
+fn without_contents() {
+    // EmptyQueryResponse, ParseComplete, BindComplete, CloseComplete, NoData and PortalSuspended
+    assert!(kind(b"I\x00\x00\x00\x04") == Some(Kind::EmptyQuery));
+    assert!(kind(b"1\x00\x00\x00\x04") == Some(Kind::ParseDone));
+    assert!(kind(b"2\x00\x00\x00\x04") == Some(Kind::BindDone));
+    assert!(kind(b"3\x00\x00\x00\x04") == Some(Kind::CloseDone));
+    assert!(kind(b"n\x00\x00\x00\x04") == Some(Kind::NoRows));
+    assert!(kind(b"s\x00\x00\x00\x04") == Some(Kind::Suspended));
+}
+
+#[test]
+fn command_complete() {
+    // CommandComplete
+    let wire = b"C\x00\x00\x00\x0fINSERT 0 1\x00";
+    match whole(wire) {
+        Some(Message::CommandComplete(tag)) => assert!(is(wire, tag, b"INSERT 0 1")),
+        _ => assert!(false),
+    }
+}

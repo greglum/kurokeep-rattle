@@ -1,0 +1,140 @@
+//! The parts of a body: numbers, strings, values, columns and fields.
+//!
+//! Each reader takes the whole message and where to start. It returns what stands there and where the next
+//! part starts, or `None` if no such part stands there.
+
+use crate::{Column, Field, Span};
+
+/// A string, without the zero byte that ends it.
+#[total]
+pub fn string_at(input: &[u8], at: usize) -> Option<(Span, usize)>
+    requires { at ≤ length input.now }
+    ensures reads { specs.found specs.part input.now result ≡ specs.read_string (drop at input.now) }
+    ensures moves { specs.Moves at (length input.now) specs.Within result }
+{
+    let mut i = at;
+    while i < input.len() {
+        if input[i] == 0 {
+            return Some((Span { start: at, end: i }, i + 1));
+        }
+        i += 1;
+    }
+    None
+}
+
+#[total]
+pub fn int16_at(input: &[u8], at: usize) -> Option<(u16, usize)>
+    requires { at ≤ length input.now }
+    ensures reads { specs.found specs.plain input.now result ≡ specs.read_int16 (drop at input.now) }
+    ensures moves { specs.Moves at (length input.now) specs.Anywhere result }
+{
+    if input.len() - at < 2 {
+        return None;
+    }
+    let n = 256 * (input[at] as u16) + input[at + 1] as u16;
+    Some((n, at + 2))
+}
+
+#[total]
+pub fn int32_at(input: &[u8], at: usize) -> Option<(u32, usize)>
+    requires { at ≤ length input.now }
+    ensures reads { specs.found specs.plain input.now result ≡ specs.read_int32 (drop at input.now) }
+    ensures moves { specs.Moves at (length input.now) specs.Anywhere result }
+{
+    if input.len() - at < 4 {
+        return None;
+    }
+    let n = 16777216 * (input[at] as u32)
+        + 65536 * (input[at + 1] as u32)
+        + 256 * (input[at + 2] as u32)
+        + input[at + 3] as u32;
+    Some((n, at + 4))
+}
+
+/// An Int16 that isn't negative.
+#[total]
+pub fn count16_at(input: &[u8], at: usize) -> Option<(usize, usize)>
+    requires { at ≤ length input.now }
+    ensures reads {
+        specs.found specs.plain input.now result
+            ≡ specs.count_below 32768 (specs.read_int16 (drop at input.now))
+    }
+    ensures moves { specs.Moves at (length input.now) specs.Anywhere result }
+{
+    let Some((n, next)) = int16_at(input, at) else { return None };
+    if n >= 32768 {
+        return None;
+    }
+    Some((n as usize, next))
+}
+
+/// An Int32 that isn't negative.
+#[total]
+pub fn count32_at(input: &[u8], at: usize) -> Option<(usize, usize)>
+    requires { at ≤ length input.now }
+    ensures reads {
+        specs.found specs.plain input.now result
+            ≡ specs.count_below 2147483648 (specs.read_int32 (drop at input.now))
+    }
+    ensures moves { specs.Moves at (length input.now) specs.Anywhere result }
+{
+    let Some((n, next)) = int32_at(input, at) else { return None };
+    if n >= 2147483648 {
+        return None;
+    }
+    Some((n as usize, next))
+}
+
+/// The length and the bytes of a column's value, or `None` inside for NULL.
+#[total]
+pub fn value_at(input: &[u8], at: usize) -> Option<(Option<Span>, usize)>
+    requires { at ≤ length input.now }
+    ensures reads { specs.found specs.view_value input.now result ≡ specs.read_value (drop at input.now) }
+    ensures moves { specs.Moves at (length input.now) specs.ValueWithin result }
+{
+    let Some((size, start)) = int32_at(input, at) else { return None };
+    if size == 4294967295 {
+        return Some((None, start));
+    }
+    if size >= 2147483648 {
+        return None;
+    }
+    let size = size as usize;
+    if input.len() - start < size {
+        return None;
+    }
+    let end = start + size;
+    Some((Some(Span { start, end }), end))
+}
+
+/// One column of a RowDescription.
+#[total]
+pub fn column_at(input: &[u8], at: usize) -> Option<(Column, usize)>
+    requires { at ≤ length input.now }
+    ensures reads { specs.found specs.view_column input.now result ≡ specs.read_column (drop at input.now) }
+    ensures moves { specs.Moves at (length input.now) specs.ColumnWithin result }
+{
+    let Some((name, p0)) = string_at(input, at) else { return None };
+    let Some((table, p1)) = int32_at(input, p0) else { return None };
+    let Some((attribute, p2)) = int16_at(input, p1) else { return None };
+    let Some((type_id, p3)) = int32_at(input, p2) else { return None };
+    let Some((type_size, p4)) = int16_at(input, p3) else { return None };
+    let Some((type_modifier, p5)) = int32_at(input, p4) else { return None };
+    let Some((format, p6)) = int16_at(input, p5) else { return None };
+    Some((Column { name, table, attribute, type_id, type_size, type_modifier, format }, p6))
+}
+
+/// One field of an ErrorResponse or a NoticeResponse.
+#[total]
+pub fn field_at(input: &[u8], at: usize) -> Option<(Field, usize)>
+    requires { at ≤ length input.now }
+    ensures reads { specs.found specs.view_field input.now result ≡ specs.read_field (drop at input.now) }
+    ensures moves { specs.Moves at (length input.now) specs.FieldWithin result }
+{
+    if at == input.len() {
+        return None;
+    }
+    let code = input[at];
+    let Some((text, next)) = string_at(input, at + 1) else { return None };
+    Some((Field { code, text }, next))
+}
