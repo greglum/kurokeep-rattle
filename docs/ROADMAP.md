@@ -37,8 +37,9 @@ revocation, path building and a loader for a system trust store.
 
 **M4, TLS 1.3.** The key schedule, record layer, handshake messages and transcript hash are proved
 and committed in `tls13`, and reproduce the RFC 8448 values. The client handshake state
-machine is proved and committed in `handshake`, not yet reviewed. Remaining: joining it to `x509`,
-the socket shell, the server side, and interoperation tests.
+machine is proved and committed in `handshake`, reviewed twice. The socket shell `tlslink` is
+committed and passes 107 live scenarios against OpenSSL and GnuTLS. Remaining: joining it to `x509`,
+answering a certificate request, and the server side.
 
 **M5, HTTP.** The `http1` parsers are proved, reviewed twice and committed. Remaining: server and
 client shells and SSE.
