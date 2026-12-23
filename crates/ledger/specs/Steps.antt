@@ -1,0 +1,81 @@
+-- What an event does to one row.
+
+from Rattle.ledger.specs.Pricing use most, or
+from Rattle.ledger.types use
+    Amount, AmountTooLarge, Dispatch, Dispatched, Entry, Event, IsDispatched, IsReleased, IsReserved, IsSettled,
+    IsUnresolved, MarkUnresolved, OperatorRelease, OperatorSettle, Release, Released, Reserved, Settle, Settled, Spent,
+    Status, StepError, Unresolved
+from RattleGenerated.Prelude use
+    Bool, Err, None, Ok, Option, Result, Some, cond, false, leb, max, true, ℕ, ◌&&◌, ◌+◌
+
+-- The state machine. A settled or a released row takes no event.
+abbrev pub allows : Status → Event → Bool
+allows Reserved Dispatch = true
+allows Reserved Release = true
+allows Reserved (MarkUnresolved _ _) = true
+allows Dispatched (Settle _) = true
+allows Dispatched Release = true
+allows Dispatched (MarkUnresolved _ _) = true
+allows (Unresolved _) (Settle _) = true
+allows (Unresolved _) (OperatorSettle _) = true
+allows (Unresolved _) OperatorRelease = true
+allows _ _ = false
+
+-- The error of an event that a row does not take: it names the row's status.
+abbrev pub because : Status → StepError
+because Reserved = IsReserved
+because Dispatched = IsDispatched
+because (Unresolved _) = IsUnresolved
+because (Settled _) = IsSettled
+because Released = IsReleased
+
+abbrev pub spent_fits : Spent → Bool
+spent_fits spent = leb (spent.input + spent.output) most && leb (or spent.cost 0) most
+
+abbrev pub fits : Event → Bool
+fits (Settle spent) = spent_fits spent
+fits (OperatorSettle spent) = spent_fits spent
+fits (MarkUnresolved _ amount) = leb amount.tokens most && leb (or amount.cost 0) most
+fits Dispatch = true
+fits Release = true
+fits OperatorRelease = true
+
+-- Without a stated cost, the held cost is charged. So a call that had a price is never settled for free by default.
+abbrev pub priced_at : Option ℕ → Spent → Amount → Spent
+priced_at (Some _) spent _ = spent
+priced_at None spent held = record { input = spent.input; output = spent.output; cost = held.cost }
+
+abbrev pub priced : Spent → Amount → Spent
+priced spent held = priced_at spent.cost spent held
+
+abbrev pub greater_cost : (left right : Option ℕ) → Option ℕ
+greater_cost None right = right
+greater_cost (Some left) None = Some left
+greater_cost (Some left) (Some right) = Some (max left right)
+
+abbrev pub status_after : Amount → Event → Status
+status_after _ Dispatch = Dispatched
+status_after held (Settle spent) = Settled (priced spent held)
+status_after held (OperatorSettle spent) = Settled (priced spent held)
+status_after _ Release = Released
+status_after _ OperatorRelease = Released
+status_after _ (MarkUnresolved reason _) = Unresolved reason
+
+-- Only `MarkUnresolved` changes the amount. It never holds less than before.
+abbrev pub held_after : Amount → Event → Amount
+held_after held (MarkUnresolved _ amount) =
+  record { tokens = max held.tokens amount.tokens; cost = greater_cost held.cost amount.cost }
+held_after held Dispatch = held
+held_after held (Settle _) = held
+held_after held (OperatorSettle _) = held
+held_after held Release = held
+held_after held OperatorRelease = held
+
+abbrev pub after : Entry → Event → Entry
+after entry event =
+  record entry { held = held_after entry.held event; status = status_after entry.held event }
+
+abbrev pub step : Entry → Event → Result Entry StepError
+step entry event =
+  cond (allows entry.status event) (cond (fits event) (Ok (after entry event)) (Err AmountTooLarge))
+    (Err (because entry.status))

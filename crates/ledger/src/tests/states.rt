@@ -1,0 +1,143 @@
+//! How a hold ends: LEDGER-010 to 014, 016 to 018, 020 and 024.
+
+use super::*;
+
+fn held() -> Ledger {
+    let mut ledger = Ledger::new();
+    assert!(fresh(ledger.hold(request(1, 50), ample(), WINDOW, NOW)));
+    ledger
+}
+
+#[test]
+fn ledger_010_a_call_that_was_not_sent_costs_nothing() {
+    let mut ledger = held();
+    assert!(ledger.apply(1, Event::Dispatch).is_ok());
+    assert!(ledger.apply(1, Event::Release).is_ok());
+    assert!(is_released(&ledger, 1));
+    assert!(usage_is(&ledger, (0, 0), 0, (0, 0), 0));
+}
+
+#[test]
+fn ledger_011_020_a_failed_call_is_unresolved_and_counts() {
+    let mut ledger = held();
+    assert!(fail(&mut ledger, 1, Reason::ProviderError));
+    assert!(is_unresolved(&ledger, 1, Reason::ProviderError));
+    assert!(usage_is(&ledger, (0, 0), 0, (62, 1), 112));
+}
+
+#[test]
+fn ledger_012_013_014_each_reason_is_kept() {
+    let mut late = held();
+    assert!(fail(&mut late, 1, Reason::UpstreamFailed));
+    assert!(is_unresolved(&late, 1, Reason::UpstreamFailed));
+    let mut cut = held();
+    assert!(fail(&mut cut, 1, Reason::StreamEnded));
+    assert!(is_unresolved(&cut, 1, Reason::StreamEnded));
+    let mut silent = held();
+    assert!(fail(&mut silent, 1, Reason::NoUsage));
+    assert!(is_unresolved(&silent, 1, Reason::NoUsage));
+}
+
+#[test]
+fn ledger_016_the_operator_settles_an_unresolved_call() {
+    let mut ledger = held();
+    assert!(fail(&mut ledger, 1, Reason::ProviderError));
+    assert!(ledger.apply(1, Event::OperatorSettle(spent(2, 3))).is_ok());
+    assert!(is_settled(&ledger, 1, 2, 3, 8));
+    assert!(usage_is(&ledger, (5, 8), 0, (0, 0), 0));
+}
+
+#[test]
+fn ledger_017_the_operator_releases_an_unresolved_call() {
+    let mut ledger = held();
+    assert!(fail(&mut ledger, 1, Reason::ProviderError));
+    assert!(ledger.apply(1, Event::OperatorRelease).is_ok());
+    assert!(usage_is(&ledger, (0, 0), 0, (0, 0), 0));
+}
+
+#[test]
+fn ledger_018_a_call_ends_once() {
+    let mut settled = held();
+    assert!(serve(&mut settled, 1, 2, 3));
+    assert!(error_of(settled.apply(1, Event::OperatorRelease)) == Some(StepError::IsSettled));
+    assert!(is_settled(&settled, 1, 2, 3, 8));
+    let mut released = held();
+    assert!(fail(&mut released, 1, Reason::ProviderError));
+    assert!(released.apply(1, Event::OperatorRelease).is_ok());
+    assert!(error_of(released.apply(1, Event::OperatorRelease)) == Some(StepError::IsReleased));
+    assert!(error_of(released.apply(1, Event::OperatorSettle(spent(2, 3)))) == Some(StepError::IsReleased));
+    assert!(is_released(&released, 1));
+    assert!(usage_is(&released, (0, 0), 0, (0, 0), 0));
+}
+
+#[test]
+fn ledger_024_an_unresolved_call_holds_the_highest_price() {
+    let rates = Rates {
+        input: 1000000,
+        output: 2000000,
+        cache_read: Some(500000),
+        cache_write: Some(5000000),
+        reasoning: Some(7000000),
+    };
+    let mut call = request(1, 50);
+    call.amount.cost = hold_cost(rates, INPUT, 50);
+    let mut ledger = Ledger::new();
+    assert!(fresh(ledger.hold(call, ample(), WINDOW, NOW)));
+    assert!(fail(&mut ledger, 1, Reason::ProviderError));
+    assert!(usage_is(&ledger, (0, 0), 0, (62, 1), 410));
+}
+
+#[test]
+fn a_call_that_cost_more_than_its_hold_is_charged_in_full() {
+    let mut ledger = held();
+    assert!(serve(&mut ledger, 1, 100, 100));
+    assert!(usage_is(&ledger, (200, 300), 0, (0, 0), 0));
+}
+
+#[test]
+fn a_settlement_without_a_cost_charges_the_held_cost() {
+    let mut ledger = held();
+    assert!(ledger.apply(1, Event::Dispatch).is_ok());
+    assert!(ledger.apply(1, Event::Settle(Spent { input: 2, output: 3, cost: None })).is_ok());
+    assert!(is_settled(&ledger, 1, 2, 3, 112));
+}
+
+#[test]
+fn an_unresolved_call_can_hold_more_but_never_less() {
+    let mut ledger = held();
+    assert!(ledger.apply(1, Event::Dispatch).is_ok());
+    let most = Amount { tokens: 70, cost: Some(100) };
+    assert!(ledger.apply(1, Event::MarkUnresolved(Reason::StreamEnded, most)).is_ok());
+    assert!(usage_is(&ledger, (0, 0), 0, (70, 1), 112));
+}
+
+#[test]
+fn each_refused_event_names_the_status() {
+    let mut ledger = held();
+    let settle = Event::Settle(spent(2, 3));
+    assert!(error_of(ledger.apply(2, Event::Dispatch)) == Some(StepError::UnknownRequest));
+    assert!(error_of(ledger.apply(1, settle)) == Some(StepError::IsReserved));
+    assert!(ledger.apply(1, Event::Dispatch).is_ok());
+    assert!(error_of(ledger.apply(1, Event::Dispatch)) == Some(StepError::IsDispatched));
+    assert!(error_of(ledger.apply(1, Event::OperatorRelease)) == Some(StepError::IsDispatched));
+    let zero = Amount { tokens: 0, cost: None };
+    assert!(ledger.apply(1, Event::MarkUnresolved(Reason::NoUsage, zero)).is_ok());
+    assert!(error_of(ledger.apply(1, Event::Release)) == Some(StepError::IsUnresolved));
+    // A usage that arrives late still settles the call.
+    assert!(ledger.apply(1, settle).is_ok());
+}
+
+#[test]
+fn amounts_that_do_not_fit_are_refused_and_change_nothing() {
+    let mut ledger = held();
+    assert!(ledger.apply(1, Event::Dispatch).is_ok());
+    let over = Spent { input: MAX_AMOUNT, output: 1, cost: Some(0) };
+    assert!(error_of(ledger.apply(1, Event::Settle(over))) == Some(StepError::AmountTooLarge));
+    let most = Spent { input: MAX_AMOUNT, output: 0, cost: Some(0) };
+    assert!(ledger.apply(1, Event::Settle(most)).is_ok());
+    let wide = app_only(AppLimit { tokens: 18446744073709551615, cost: None, calls: 100 });
+    assert!(fresh(ledger.hold(request(2, 50), wide, WINDOW, NOW)));
+    assert!(ledger.apply(2, Event::Dispatch).is_ok());
+    assert!(error_of(ledger.apply(2, Event::Settle(spent(2, 3)))) == Some(StepError::TotalTooLarge));
+    assert!(usage_is(&ledger, (9223372036854775807, 0), 62, (0, 0), 112));
+}

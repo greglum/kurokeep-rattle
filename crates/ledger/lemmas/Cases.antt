@@ -1,0 +1,147 @@
+-- What an operation did, read off its answer.
+
+from Rattle.ledger.specs.Admission use
+    Answer, checks, entry_of, first, or_answer, recall, takes_over, unless, window_checks, with_app
+from Rattle.ledger.specs.Calendar use month
+from Rattle.ledger.specs.Operations use
+    apply, apply_to, find, hold, hold_answer, is_some, keep_answer, latest, put, stepped, totals_after, written_with
+from Rattle.ledger.specs.Rows use same_digest
+from Rattle.ledger.specs.Steps use after, allows, because, fits, step
+from Rattle.ledger.specs.Sums use all_used
+from Rattle.ledger.types use
+    AmountTooLarge, AppLimit, Duplicate, Entry, Event, Fresh, HoldError, IdempotencyReused, Ledger, Limits, Request,
+    StepError, Total, Window
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use elements, get_elem?, lengths, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- A step
+
+pub step_ok : (old : Entry) (event : Event) (new : Entry) → step old event ≡ Ok new
+    → (allows old.status event ≡ true) × (fits event ≡ true) × (new ≡ after old event)
+step_ok old event new h = go (allows old.status event) (fits event) h
+  where
+    go : (a f : Bool)
+        → cond a (cond f (Ok (after old event)) (Err AmountTooLarge)) (Err (because old.status)) ≡ Ok new
+        → (a ≡ true) × (f ≡ true) × (new ≡ after old event)
+    go true true k = (refl, refl, cc only k)
+    go true false k = absurd (cc only k)
+    go false _ k = absurd (cc only k)
+
+-- ---- apply
+
+-- The event was applied: there is a row, it takes the event, and the new row and the new totals are written.
+abbrev pub Done : Ledger → (request : ℕ) → Event → (next : Ledger) → Type 0
+Done ledger request event next =
+  (old : Entry) × (new : Entry) × (totals : List Total) × (find request ledger.entries ≡ Some old)
+    × (step old event ≡ Ok new) × (totals_after new new.status ledger.totals ≡ Some totals)
+    × (next ≡ record { entries = put new ledger.entries; totals = totals })
+
+-- An event is refused, and then nothing changes, or it is applied.
+pub apply_cases : (ledger : Ledger) (request : ℕ) (event : Event)
+    → ((apply ledger request event).0 ≡ ledger) ⊎ Done ledger request event (apply ledger request event).0
+apply_cases ledger request event = go (find request ledger.entries) refl
+  where
+    write : (old new : Entry) → find request ledger.entries ≡ Some old → step old event ≡ Ok new
+        → (r : Option (List Total)) → totals_after new new.status ledger.totals ≡ r
+        → ((written_with ledger new r).0 ≡ ledger) ⊎ Done ledger request event (written_with ledger new r).0
+    write old new found stepped_ok None _ = inl refl
+    write old new found stepped_ok (Some totals) is = inr (old, new, totals, found, stepped_ok, is, refl)
+    move : (old : Entry) → find request ledger.entries ≡ Some old → (r : Result Entry StepError) → step old event ≡ r
+        → ((stepped ledger r).0 ≡ ledger) ⊎ Done ledger request event (stepped ledger r).0
+    move old found (Err _) _ = inl refl
+    move old found (Ok new) is = write old new found is (totals_after new new.status ledger.totals) refl
+    go : (r : Option Entry) → find request ledger.entries ≡ r
+        → ((apply_to ledger event r).0 ≡ ledger) ⊎ Done ledger request event (apply_to ledger event r).0
+    go None _ = inl refl
+    go (Some old) found = move old found (step old event) refl
+
+-- ---- hold
+
+recall_not_fresh : (request : Request) (newest : Option Entry) (entry : Entry)
+    → recall request newest ≡ Some (Ok (Fresh entry)) → ⊥
+recall_not_fresh request None entry h = absurd (cc only h)
+recall_not_fresh request (Some row) entry h =
+    go (same_digest row.fingerprint request.fingerprint) (takes_over request row) h
+  where
+    go : (s t : Bool)
+        → cond s (cond t None (Some (Ok (Duplicate row.request row.status)))) (Some (Err IdempotencyReused))
+          ≡ Some (Ok (Fresh entry))
+        → ⊥
+    go true true k = absurd (cc only k)
+    go true false k = absurd (cc only k)
+    go false _ k = absurd (cc only k)
+
+-- Every check passed.
+abbrev pub Granted : Ledger → Request → Limits → Window → (now : ℕ) → Type 0
+Granted ledger request limits window now =
+  (app : AppLimit) × (limits.app ≡ Some app) × (first (window_checks request.issued window now) ≡ None)
+    × (recall request (latest request ledger.entries) ≡ None)
+    × (first (checks request limits app (is_some (find request.request ledger.entries))
+        (all_used request (month now) ledger.entries ledger.totals)) ≡ None)
+
+pub fresh_is : (ledger : Ledger) (request : Request) (limits : Limits) (window : Window) (now : ℕ) (entry : Entry)
+    → hold_answer ledger request limits window now ≡ Ok (Fresh entry)
+    → Granted ledger request limits window now × (entry ≡ entry_of request now)
+fresh_is ledger request limits window now entry h =
+    windows (first (window_checks request.issued window now)) refl h
+  where
+    newest : Option Entry
+    newest = latest request ledger.entries
+    taken : Bool
+    taken = is_some (find request.request ledger.entries)
+    Goal : Type 0
+    Goal = Granted ledger request limits window now × (entry ≡ entry_of request now)
+    check : (app : AppLimit) → limits.app ≡ Some app → first (window_checks request.issued window now) ≡ None
+        → recall request newest ≡ None → (r : Option HoldError)
+        → first (checks request limits app taken (all_used request (month now) ledger.entries ledger.totals)) ≡ r
+        → unless r (Ok (Fresh (entry_of request now))) ≡ Ok (Fresh entry) → Goal
+    check app limited open_ new_ None is k = ((app, limited, open_, new_, is), cc only k)
+    check app limited open_ new_ (Some _) _ k = absurd (cc only k)
+    look : (app : AppLimit) → limits.app ≡ Some app → first (window_checks request.issued window now) ≡ None
+        → (r : Option Answer) → recall request newest ≡ r
+        → or_answer r (unless (first (checks request limits app taken
+              (all_used request (month now) ledger.entries ledger.totals))) (Ok (Fresh (entry_of request now))))
+          ≡ Ok (Fresh entry)
+        → Goal
+    look app limited open_ None is k =
+      check app limited open_ is
+        (first (checks request limits app taken (all_used request (month now) ledger.entries ledger.totals))) refl k
+    look app limited open_ (Some answer) is k = absurd (recall_not_fresh request newest entry (is ∙ ap Some k))
+    limit : first (window_checks request.issued window now) ≡ None → (r : Option AppLimit) → limits.app ≡ r
+        → with_app request limits now newest taken (all_used request (month now) ledger.entries ledger.totals) r
+          ≡ Ok (Fresh entry)
+        → Goal
+    limit open_ None _ k = absurd (cc only k)
+    limit open_ (Some app) is k = look app is open_ (recall request newest) refl k
+    windows : (r : Option HoldError) → first (window_checks request.issued window now) ≡ r
+        → unless r (with_app request limits now newest taken
+              (all_used request (month now) ledger.entries ledger.totals) limits.app)
+          ≡ Ok (Fresh entry)
+        → Goal
+    windows None is k = limit is limits.app refl k
+    windows (Some _) _ k = absurd (cc only k)
+
+-- A request is refused or is a duplicate, and then nothing changes, or every check passed and there is one more row.
+pub hold_cases : (ledger : Ledger) (request : Request) (limits : Limits) (window : Window) (now : ℕ)
+    → ((hold ledger request limits window now).0 ≡ ledger)
+      ⊎ (Granted ledger request limits window now
+        × ((hold ledger request limits window now).0
+            ≡ record ledger { entries = ledger.entries ++ [ entry_of request now ] }))
+hold_cases ledger request limits window now = go (hold_answer ledger request limits window now) refl
+  where
+    go : (r : Answer) → hold_answer ledger request limits window now ≡ r
+        → (keep_answer ledger r ≡ ledger)
+          ⊎ (Granted ledger request limits window now
+            × (keep_answer ledger r ≡ record ledger { entries = ledger.entries ++ [ entry_of request now ] }))
+    go (Err _) _ = inl refl
+    go (Ok (Duplicate _ _)) _ = inl refl
+    go (Ok (Fresh entry)) is =
+      let fresh : Granted ledger request limits window now × (entry ≡ entry_of request now) =
+          fresh_is ledger request limits window now entry is in
+      inr (fresh.0, ap (λ (e : Entry). record ledger { entries = ledger.entries ++ [ e ] }) fresh.1)

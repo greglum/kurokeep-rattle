@@ -1,0 +1,169 @@
+-- An app never has more open calls than its limit.
+
+from Rattle.ledger.specs.Admission use entry_of
+from Rattle.ledger.specs.Operations use
+    apply, drop_stale, empty, hold, is_stale, reconcile, release_stale, suspend, suspended
+from Rattle.ledger.specs.Rows use held, in_phase
+from Rattle.ledger.specs.Runs use Applies, CallsCapped, Holds, Op, Reconciles, ReleasesStale, run
+from Rattle.ledger.specs.Steps use after, allows, fits, status_after, step
+from Rattle.ledger.specs.Sums use sum
+from Rattle.ledger.specs.Lemmas.Cases use Done, Granted, apply_cases, hold_cases, step_ok
+from Rattle.ledger.specs.Lemmas.Granted use granted_calls
+from Rattle.ledger.specs.Lemmas.Sound use Sound, done_sum, sound_empty, sound_op
+from Rattle.ledger.specs.Lemmas.Sums use eqb_is, map_sum, sum-append, sum_less
+from Rattle.ledger.types use
+    Amount, App, AppLimit, Calls, Dispatch, Dispatched, Entry, Event, InFlight, Ledger, Limits, MarkUnresolved,
+    OperatorRelease, OperatorSettle, Reason, Release, Released, Request, Reserved, Settle, Settled, Status, Unresolved,
+    Window
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use elements, get_elem?, lengths, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- 1 for an open call of the app.
+abbrev pub open_call : (app : ℕ) → Entry → ℕ
+open_call app = held (App app) Calls InFlight
+
+abbrev pub open_calls : (app : ℕ) → Ledger → ℕ
+open_calls app ledger = sum (open_call app) ledger.entries
+
+
+-- No event opens a call again.
+stays_closed : (status : Status) (event : Event) (amount : Amount) → allows status event ≡ true
+    → cond (in_phase InFlight (status_after amount event)) 1 0 ≤ cond (in_phase InFlight status) 1 0
+stays_closed Reserved Dispatch amount _ = omega
+stays_closed Reserved (Settle _) amount h = absurd (cc only h)
+stays_closed Reserved Release amount _ = omega
+stays_closed Reserved (MarkUnresolved _ _) amount _ = omega
+stays_closed Reserved (OperatorSettle _) amount h = absurd (cc only h)
+stays_closed Reserved OperatorRelease amount h = absurd (cc only h)
+stays_closed Dispatched Dispatch amount h = absurd (cc only h)
+stays_closed Dispatched (Settle _) amount _ = omega
+stays_closed Dispatched Release amount _ = omega
+stays_closed Dispatched (MarkUnresolved _ _) amount _ = omega
+stays_closed Dispatched (OperatorSettle _) amount h = absurd (cc only h)
+stays_closed Dispatched OperatorRelease amount h = absurd (cc only h)
+stays_closed (Unresolved _) Dispatch amount h = absurd (cc only h)
+stays_closed (Unresolved _) (Settle _) amount _ = omega
+stays_closed (Unresolved _) Release amount h = absurd (cc only h)
+stays_closed (Unresolved _) (MarkUnresolved _ _) amount h = absurd (cc only h)
+stays_closed (Unresolved _) (OperatorSettle _) amount _ = omega
+stays_closed (Unresolved _) OperatorRelease amount _ = omega
+stays_closed (Settled _) Dispatch amount h = absurd (cc only h)
+stays_closed (Settled _) (Settle _) amount h = absurd (cc only h)
+stays_closed (Settled _) Release amount h = absurd (cc only h)
+stays_closed (Settled _) (MarkUnresolved _ _) amount h = absurd (cc only h)
+stays_closed (Settled _) (OperatorSettle _) amount h = absurd (cc only h)
+stays_closed (Settled _) OperatorRelease amount h = absurd (cc only h)
+stays_closed Released Dispatch amount h = absurd (cc only h)
+stays_closed Released (Settle _) amount h = absurd (cc only h)
+stays_closed Released Release amount h = absurd (cc only h)
+stays_closed Released (MarkUnresolved _ _) amount h = absurd (cc only h)
+stays_closed Released (OperatorSettle _) amount h = absurd (cc only h)
+stays_closed Released OperatorRelease amount h = absurd (cc only h)
+
+kept_less : (s : Bool) (a b : ℕ) → a ≤ b → cond s a 0 ≤ cond s b 0
+kept_less true a b h = h
+kept_less false a b h = omega
+
+step_call : (app : ℕ) (old : Entry) (event : Event) (new : Entry) → step old event ≡ Ok new
+    → open_call app new ≤ open_call app old
+step_call app old event new stepped = go (step_ok old event new stepped)
+  where
+    go : (allows old.status event ≡ true) × (fits event ≡ true) × (new ≡ after old event)
+        → open_call app new ≤ open_call app old
+    go (allowed, _, is) =
+      omega only (ap (open_call app) is
+        , kept_less (eqb old.app app) (cond (in_phase InFlight (status_after old.held event)) 1 0)
+            (cond (in_phase InFlight old.status) 1 0) (stays_closed old.status event old.held allowed))
+
+suspend_call : (app : ℕ) (reason : Reason) (e : Entry) → open_call app (suspend reason e) ≤ open_call app e
+suspend_call app reason e =
+    kept_less (eqb e.app app) (cond (in_phase InFlight (suspended reason e.status)) 1 0) (cond (in_phase InFlight e.status) 1 0)
+      (go e.status)
+  where
+    go : (status : Status)
+        → cond (in_phase InFlight (suspended reason status)) 1 0 ≤ cond (in_phase InFlight status) 1 0
+    go Reserved = omega
+    go Dispatched = omega
+    go (Unresolved _) = omega
+    go (Settled _) = omega
+    go Released = omega
+
+drop_call : (app now age : ℕ) (e : Entry) → open_call app (drop_stale now age e) ≤ open_call app e
+drop_call app now age e = go (is_stale now age e)
+  where
+    go : (t : Bool) → open_call app (cond t (record e { status = Released }) e) ≤ open_call app e
+    go true = kept_less (eqb e.app app) 0 (cond (in_phase InFlight e.status) 1 0) omega
+    go false = omega
+
+hold_calls : (app most_allowed : ℕ) (ledger : Ledger) (request : Request) (limits : Limits) (window : Window) (now : ℕ)
+    → (request.app ≡ app → (limit : AppLimit) × (limits.app ≡ Some limit) × (limit.calls ≤ most_allowed))
+    → open_calls app ledger ≤ most_allowed → open_calls app (hold ledger request limits window now).0 ≤ most_allowed
+hold_calls app most_allowed ledger request limits window now capped before =
+    go (hold_cases ledger request limits window now)
+  where
+    limited : (granted : Granted ledger request limits window now) → (is : request.app ≡ app)
+        → (limit : AppLimit) × (limits.app ≡ Some limit) × (limit.calls ≤ most_allowed)
+        → open_calls app ledger + 1 ≤ most_allowed
+    limited granted is (limit, limit_is, capped_) =
+      let free : open_calls request.app ledger < (granted.0).calls =
+          granted_calls ledger request limits window now granted in
+      let same : granted.0 ≡ limit = cc only (sym granted.1 ∙ limit_is) in
+      omega only (free, ap (λ (l : AppLimit). l.calls) same, capped_, ap (λ (n : ℕ). open_calls n ledger) is)
+    room : Granted ledger request limits window now → (t : Bool) → eqb request.app app ≡ t
+        → open_calls app ledger + cond t 1 0 ≤ most_allowed
+    room granted true is =
+      limited granted (eqb_is request.app app is) (capped (eqb_is request.app app is))
+    room granted false _ = omega only (before)
+    go : ((hold ledger request limits window now).0 ≡ ledger)
+          ⊎ (Granted ledger request limits window now
+            × ((hold ledger request limits window now).0
+                ≡ record ledger { entries = ledger.entries ++ [ entry_of request now ] }))
+        → open_calls app (hold ledger request limits window now).0 ≤ most_allowed
+    go (inl same) = omega only (ap (open_calls app) same, before)
+    go (inr (granted, is)) =
+      omega only (ap (open_calls app) is, sum-append (open_call app) ledger.entries [ entry_of request now ]
+        , room granted (eqb request.app app) refl)
+
+apply_calls : (app : ℕ) (ledger : Ledger) (request : ℕ) (event : Event) → Sound ledger
+    → open_calls app (apply ledger request event).0 ≤ open_calls app ledger
+apply_calls app ledger request event sound = go (apply_cases ledger request event)
+  where
+    go : ((apply ledger request event).0 ≡ ledger) ⊎ Done ledger request event (apply ledger request event).0
+        → open_calls app (apply ledger request event).0 ≤ open_calls app ledger
+    go (inl same) = omega only (ap (open_calls app) same)
+    go (inr (old, new, totals, found, stepped, follow, is)) =
+      omega only (done_sum (open_call app) ledger request event (apply ledger request event).0 sound
+          (old, new, totals, found, stepped, follow, is)
+        , step_call app old event new stepped)
+
+calls_bounded : (app most_allowed : ℕ) (ledger : Ledger) (ops : List Op) → Sound ledger
+    → CallsCapped app most_allowed ops → open_calls app ledger ≤ most_allowed
+    → open_calls app (run ledger ops) ≤ most_allowed
+calls_bounded app most_allowed ledger [] sound _ before = before
+calls_bounded app most_allowed ledger (Holds request limits window now ∷ ops) sound (capped, rest) before =
+    calls_bounded app most_allowed (hold ledger request limits window now).0 ops
+      (sound_op ledger (Holds request limits window now) sound) rest
+      (hold_calls app most_allowed ledger request limits window now capped before)
+calls_bounded app most_allowed ledger (Applies request event ∷ ops) sound capped before =
+    calls_bounded app most_allowed (apply ledger request event).0 ops (sound_op ledger (Applies request event) sound)
+      capped (omega only (before, apply_calls app ledger request event sound))
+calls_bounded app most_allowed ledger (Reconciles reason ∷ ops) sound capped before =
+    calls_bounded app most_allowed (reconcile reason ledger) ops (sound_op ledger (Reconciles reason) sound) capped
+      (omega only (before, map_sum (open_call app) (suspend reason) ledger.entries
+        , sum_less (λ e. open_call app (suspend reason e)) (open_call app) (suspend_call app reason) ledger.entries))
+calls_bounded app most_allowed ledger (ReleasesStale now age ∷ ops) sound capped before =
+    calls_bounded app most_allowed (release_stale now age ledger) ops (sound_op ledger (ReleasesStale now age) sound)
+      capped
+      (omega only (before, map_sum (open_call app) (drop_stale now age) ledger.entries
+        , sum_less (λ e. open_call app (drop_stale now age e)) (open_call app) (drop_call app now age) ledger.entries))
+
+-- After any sequence of operations, an app has at most as many open calls as its limit allows.
+pub calls_never_over : (app most_allowed : ℕ) (ops : List Op) → CallsCapped app most_allowed ops
+    → open_calls app (run empty ops) ≤ most_allowed
+calls_never_over app most_allowed ops capped = calls_bounded app most_allowed empty ops sound_empty capped omega

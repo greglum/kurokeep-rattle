@@ -1,0 +1,174 @@
+//! The whole ledger as a value.
+
+use crate::admit::admit;
+use crate::book::post;
+use crate::calendar::month;
+use crate::rows::same_key;
+use crate::step::step;
+use crate::sums::{all_used, report};
+use crate::{Admitted, Entry, Event, HoldError, Ledger, Limits, Reason, Report, Request, Status, StepError, Window};
+
+/// The row of a request.
+#[total]
+fn find(entries: &Vec<Entry>, request: u128) -> Option<Entry>
+    ensures { result ≡ specs.find request entries.now }
+{
+    for &entry in entries {
+        if entry.request == request {
+            return Some(entry);
+        }
+    }
+    None
+}
+
+/// The newest row under the idempotency key of a request.
+#[total]
+fn latest(entries: &Vec<Entry>, request: Request) -> Option<Entry>
+    ensures { result ≡ specs.latest request entries.now }
+{
+    let mut found = None;
+    for &entry in entries {
+        if same_key(entry, request) {
+            found = Some(entry);
+        }
+    }
+    found
+}
+
+/// The rows with `new` in place of the one that has its request id.
+#[total]
+fn put(entries: &Vec<Entry>, new: Entry) -> Vec<Entry>
+    ensures { result ≡ specs.put new entries.now }
+{
+    let mut out = Vec::new();
+    for &entry in entries {
+        if entry.request == new.request {
+            out.push(new);
+        } else {
+            out.push(entry);
+        }
+    }
+    out
+}
+
+#[total]
+fn suspend(entry: Entry, reason: Reason) -> Entry
+    ensures { result ≡ specs.suspend reason entry }
+{
+    let mut next = entry;
+    match entry.status {
+        Status::Reserved => next.status = Status::Unresolved(reason),
+        Status::Dispatched => next.status = Status::Unresolved(reason),
+        _ => {}
+    }
+    next
+}
+
+/// Whether nothing was sent for a row, and its hold is more than `age` seconds old.
+#[total]
+fn is_stale(entry: Entry, now: u64, age: u64) -> bool
+    ensures { result ≡ specs.is_stale now age entry }
+{
+    match entry.status {
+        Status::Reserved => return entry.held_at as u128 + (age as u128) < now as u128,
+        _ => return false,
+    }
+}
+
+impl Ledger {
+    #[total]
+    pub fn new() -> Ledger
+        ensures { result ≡ specs.empty }
+    {
+        Ledger { entries: Vec::new(), totals: Vec::new() }
+    }
+
+    /// Holds the amount of a request, unless something speaks against it. See `admit`.
+    #[total]
+    pub fn hold(
+        &mut self,
+        request: Request,
+        limits: Limits,
+        window: Window,
+        now: u64,
+    ) -> Result<Admitted, HoldError>
+        ensures state { self.new ≡ (specs.hold self.old request limits window now).0 }
+        ensures answer { result ≡ (specs.hold self.old request limits window now).1 }
+    {
+        let used = all_used(&self.entries, &self.totals, request, month(now));
+        let newest = latest(&self.entries, request);
+        let taken = find(&self.entries, request.request).is_some();
+        let answer = admit(request, limits, window, now, newest, taken, used);
+        if let Ok(Admitted::Fresh(entry)) = answer {
+            self.entries.push(entry);
+        }
+        answer
+    }
+
+    /// Applies an event to the row of a request, and adds to the month's total if that settles it. Returns the new
+    /// row.
+    #[total]
+    pub fn apply(&mut self, request: u128, event: Event) -> Result<Entry, StepError>
+        ensures state { self.new ≡ (specs.apply self.old request event).0 }
+        ensures answer { result ≡ (specs.apply self.old request event).1 }
+    {
+        let Some(entry) = find(&self.entries, request) else { return Err(StepError::UnknownRequest) };
+        let next = match step(entry, event) {
+            Ok(next) => next,
+            Err(error) => return Err(error),
+        };
+        if let Status::Settled(spent) = next.status {
+            if !post(&mut self.totals, next.app, next.month, spent) {
+                return Err(StepError::TotalTooLarge);
+            }
+        }
+        self.entries = put(&self.entries, next);
+        Ok(next)
+    }
+
+    /// Marks every open hold unresolved. For startup, when nothing can be running, and for the end of shutdown. The
+    /// amounts stay held until each request is settled or released.
+    #[total]
+    pub fn reconcile(&mut self, reason: Reason)
+        ensures { self.new ≡ specs.reconcile reason self.old }
+    {
+        let mut out = Vec::new();
+        for &entry in &self.entries {
+            out.push(suspend(entry, reason));
+        }
+        self.entries = out;
+    }
+
+    /// Releases every hold that is more than `age` seconds old and was never dispatched. `age` has to be more than
+    /// a live request can wait before its dispatch.
+    #[total]
+    pub fn release_stale(&mut self, now: u64, age: u64)
+        ensures { self.new ≡ specs.release_stale now age self.old }
+    {
+        let mut out = Vec::new();
+        for &entry in &self.entries {
+            let mut next = entry;
+            if is_stale(entry, now, age) {
+                next.status = Status::Released;
+            }
+            out.push(next);
+        }
+        self.entries = out;
+    }
+
+    /// The row of a request.
+    #[total]
+    pub fn entry(&self, request: u128) -> Option<Entry>
+        ensures { result ≡ specs.find request self.now.entries }
+    {
+        find(&self.entries, request)
+    }
+
+    /// What an app settled in a month, and what it holds now.
+    #[total]
+    pub fn report(&self, app: u128, month: u64) -> Report
+        ensures { result ≡ specs.report app month self.now.entries self.now.totals }
+    {
+        report(&self.entries, &self.totals, app, month)
+    }
+}

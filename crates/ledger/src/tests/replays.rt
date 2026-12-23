@@ -1,0 +1,137 @@
+//! One hold for each request: LEDGER-001 to 006, 008, 009, 015 and 021.
+
+use super::*;
+
+#[test]
+fn ledger_001_002_a_call_settles_with_the_reported_tokens() {
+    let mut ledger = Ledger::new();
+    assert!(fresh(ledger.hold(request(1, 50), ample(), WINDOW, NOW)));
+    let Some(held) = ledger.entry(1) else { panic!() };
+    assert!(held.held.tokens == 62 && held.held.cost == Some(112));
+    assert!(serve(&mut ledger, 1, 4, 5));
+    assert!(is_settled(&ledger, 1, 4, 5, 14));
+}
+
+#[test]
+fn ledger_003_usage_shows_what_was_spent_and_no_open_hold() {
+    let mut ledger = Ledger::new();
+    for id in 1..4 {
+        assert!(fresh(ledger.hold(request(id, 50), ample(), WINDOW, NOW)));
+        assert!(serve(&mut ledger, id, 2, 3));
+    }
+    assert!(usage_is(&ledger, (15, 24), 0, (0, 0), 0));
+}
+
+/// The same body under the same key, which the gateway sees as a new request id.
+fn again(first: Request, id: u128) -> Request {
+    let mut next = first;
+    next.request = id;
+    next
+}
+
+#[test]
+fn ledger_004_a_replay_names_the_first_request_and_charges_nothing() {
+    let mut ledger = Ledger::new();
+    let first = request(1, 50);
+    assert!(fresh(ledger.hold(first, ample(), WINDOW, NOW)));
+    assert!(serve(&mut ledger, 1, 2, 3));
+    assert!(usage_is(&ledger, (5, 8), 0, (0, 0), 0));
+    let answer = ledger.hold(again(first, 2), ample(), WINDOW, NOW + 1);
+    assert!(duplicate_of(answer) == Some(1));
+    match answer {
+        Ok(Admitted::Duplicate(_, Status::Settled(spent))) => assert!(spent.cost == Some(8)),
+        _ => assert!(false),
+    }
+    assert!(usage_is(&ledger, (5, 8), 0, (0, 0), 0));
+    assert!(ledger.entry(2).is_none());
+}
+
+#[test]
+fn ledger_005_a_key_for_something_else_is_a_conflict() {
+    let mut ledger = Ledger::new();
+    let first = request(1, 50);
+    assert!(fresh(ledger.hold(first, ample(), WINDOW, NOW)));
+    let mut other = again(first, 2);
+    other.fingerprint = digest(1001);
+    assert!(refusal(ledger.hold(other, ample(), WINDOW, NOW)) == Some(HoldError::IdempotencyReused));
+    assert!(ledger.entry(2).is_none());
+}
+
+#[test]
+fn ledger_006_a_key_has_to_be_from_the_last_day() {
+    let mut ledger = Ledger::new();
+    let mut old = request(1, 50);
+    old.issued = NOW - 90000;
+    assert!(refusal(ledger.hold(old, ample(), WINDOW, NOW)) == Some(HoldError::IdempotencyTooOld));
+    let mut early = request(2, 50);
+    early.issued = NOW + 3600;
+    assert!(refusal(ledger.hold(early, ample(), WINDOW, NOW)) == Some(HoldError::IdempotencyFromFuture));
+    // The last second at each end.
+    old.issued = NOW - 86400;
+    assert!(fresh(ledger.hold(old, ample(), WINDOW, NOW)));
+    early.issued = NOW + 60;
+    assert!(fresh(ledger.hold(early, ample(), WINDOW, NOW)));
+}
+
+#[test]
+fn ledger_008_the_second_of_two_equal_calls_is_a_duplicate_at_once() {
+    let mut ledger = Ledger::new();
+    let first = request(1, 50);
+    assert!(fresh(ledger.hold(first, ample(), WINDOW, NOW)));
+    assert!(duplicate_of(ledger.hold(again(first, 2), ample(), WINDOW, NOW)) == Some(1));
+    assert!(usage_is(&ledger, (0, 0), 62, (0, 0), 112));
+}
+
+#[test]
+fn ledger_009_another_principal_can_use_an_equal_key() {
+    let mut ledger = Ledger::new();
+    let first = request(1, 50);
+    assert!(fresh(ledger.hold(first, ample(), WINDOW, NOW)));
+    let mut other = again(first, 2);
+    other.principal = PRINCIPAL + 1;
+    assert!(fresh(ledger.hold(other, ample(), WINDOW, NOW)));
+    let mut elsewhere = again(first, 3);
+    elsewhere.app = APP + 1;
+    assert!(fresh(ledger.hold(elsewhere, ample(), WINDOW, NOW)));
+}
+
+#[test]
+fn ledger_015_a_failed_call_is_not_sent_again() {
+    let mut ledger = Ledger::new();
+    let first = request(1, 50);
+    assert!(fresh(ledger.hold(first, ample(), WINDOW, NOW)));
+    assert!(fail(&mut ledger, 1, Reason::ProviderError));
+    let answer = ledger.hold(again(first, 2), ample(), WINDOW, NOW);
+    match answer {
+        Ok(Admitted::Duplicate(id, Status::Unresolved(reason))) => {
+            assert!(id == 1 && reason == Reason::ProviderError)
+        }
+        _ => assert!(false),
+    }
+}
+
+#[test]
+fn a_failover_takes_the_key_of_a_released_attempt_only() {
+    let mut ledger = Ledger::new();
+    let first = request(1, 50);
+    assert!(fresh(ledger.hold(first, ample(), WINDOW, NOW)));
+    let mut second = again(first, 2);
+    second.failover_from = Some(1);
+    // The first attempt can still reach a vendor.
+    assert!(duplicate_of(ledger.hold(second, ample(), WINDOW, NOW)) == Some(1));
+    assert!(ledger.apply(1, Event::Release).is_ok());
+    // A retry that names no attempt gets the released row, and nothing is sent.
+    assert!(duplicate_of(ledger.hold(again(first, 3), ample(), WINDOW, NOW)) == Some(1));
+    assert!(fresh(ledger.hold(second, ample(), WINDOW, NOW)));
+    // From now on the key belongs to the second attempt.
+    assert!(duplicate_of(ledger.hold(again(first, 4), ample(), WINDOW, NOW)) == Some(2));
+}
+
+#[test]
+fn a_request_id_is_used_once() {
+    let mut ledger = Ledger::new();
+    assert!(fresh(ledger.hold(request(1, 50), ample(), WINDOW, NOW)));
+    let mut other = request(1, 50);
+    other.key = digest(99);
+    assert!(refusal(ledger.hold(other, ample(), WINDOW, NOW)) == Some(HoldError::RequestIdTaken));
+}

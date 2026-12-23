@@ -1,0 +1,126 @@
+//! What one row says: whom it belongs to, what it holds and what it spent.
+
+use crate::{Digest, Entry, Measure, Phase, Request, Account, Status};
+
+#[total]
+pub fn or_zero(cost: Option<u64>) -> u64
+    ensures { result ≡ specs.or cost 0 }
+{
+    match cost {
+        Some(cost) => return cost,
+        None => return 0,
+    }
+}
+
+#[total]
+pub fn same_digest(left: Digest, right: Digest) -> bool
+    ensures { result ≡ specs.same_digest left right }
+{
+    left.high == right.high && left.low == right.low
+}
+
+/// Whether there is an id, and it is this one.
+#[total]
+pub fn is_id(id: Option<u128>, wanted: u128) -> bool
+    ensures { result ≡ specs.is_id id wanted }
+{
+    match id {
+        Some(id) => return id == wanted,
+        None => return false,
+    }
+}
+
+/// Whether a row was made under the idempotency key of a request. Keys belong to a principal in an app.
+#[total]
+pub fn same_key(entry: Entry, request: Request) -> bool
+    ensures { result ≡ specs.same_key request entry }
+{
+    entry.app == request.app && entry.principal == request.principal && same_digest(entry.key, request.key)
+}
+
+#[total]
+pub fn in_account(account: Account, entry: Entry) -> bool
+    ensures { result ≡ specs.in_account account entry }
+{
+    match account {
+        Account::App(app) => return entry.app == app,
+        Account::Principal(app, principal) => return entry.app == app && entry.principal == principal,
+        Account::ApiKey(key) => return is_id(entry.api_key, key),
+        Account::Keep => return true,
+    }
+}
+
+#[total]
+pub fn in_phase(phase: Phase, status: Status) -> bool
+    ensures { result ≡ specs.in_phase phase status }
+{
+    match status {
+        Status::Reserved => match phase {
+            Phase::Uncertain => return false,
+            _ => return true,
+        },
+        Status::Dispatched => match phase {
+            Phase::Uncertain => return false,
+            _ => return true,
+        },
+        Status::Unresolved(_) => match phase {
+            Phase::InFlight => return false,
+            _ => return true,
+        },
+        Status::Settled(_) => return false,
+        Status::Released => return false,
+    }
+}
+
+/// What a row counts for, if it is held in this phase.
+#[total]
+pub fn held(account: Account, measure: Measure, phase: Phase, entry: Entry) -> u64
+    ensures { result ≡ specs.held account measure phase entry }
+{
+    if !in_account(account, entry) {
+        return 0;
+    }
+    if !in_phase(phase, entry.status) {
+        return 0;
+    }
+    match measure {
+        Measure::Tokens => return entry.held.tokens,
+        Measure::Cost => return or_zero(entry.held.cost),
+        Measure::Calls => return 1,
+    }
+}
+
+/// What a row counts for, if it was settled in this month. Settled calls are not counted.
+#[total]
+pub fn settled(account: Account, measure: Measure, month: u64, entry: Entry) -> u128
+    ensures value { result ≡ specs.settled account measure month entry }
+    ensures range { result < 2 ^ 65 }
+{
+    if !in_account(account, entry) {
+        return 0;
+    }
+    if entry.month != month {
+        return 0;
+    }
+    match entry.status {
+        Status::Settled(spent) => match measure {
+            Measure::Tokens => return spent.input as u128 + spent.output as u128,
+            Measure::Cost => return or_zero(spent.cost) as u128,
+            Measure::Calls => return 0,
+        },
+        _ => return 0,
+    }
+}
+
+/// What a row counts for against a monthly limit: what it spent if it was settled in this month, and what it holds
+/// in any month.
+#[total]
+pub fn counted(account: Account, measure: Measure, month: u64, entry: Entry) -> u128
+    ensures value { result ≡ specs.counted account measure month entry }
+    ensures range { result < 2 ^ 65 }
+{
+    if in_phase(Phase::AnyHeld, entry.status) {
+        return held(account, measure, Phase::AnyHeld, entry) as u128;
+    }
+    settled(account, measure, month, entry)
+}

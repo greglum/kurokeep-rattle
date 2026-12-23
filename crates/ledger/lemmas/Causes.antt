@@ -1,0 +1,255 @@
+-- Every error has its cause: what must be true of the ledger and the request when it is given.
+
+from Rattle.ledger.specs.Admission use
+    Answer, Check, app_checks, checks, entry_of, first, keep_checks, key_checks, key_limit, or_answer, over_cost,
+    principal_checks, recall, row_checks, takes_over, unless, unpriced, window_checks, with_app
+from Rattle.ledger.specs.Calendar use month
+from Rattle.ledger.specs.Operations use find, hold, is_some, latest
+from Rattle.ledger.specs.Pricing use most, or
+from Rattle.ledger.specs.Rows use amount_of, counted, held, same_digest
+from Rattle.ledger.specs.Runs use app_limit_of, limit_of, principal_limit_of
+from Rattle.ledger.specs.Sums use all_used, key_used, sum, used
+from Rattle.ledger.specs.Lemmas.Granted use used_is
+from Rattle.ledger.specs.Lemmas.Sound use Sound, app_totaled, keep_totaled
+from Rattle.ledger.types use
+    Account, ApiKey, App, AppCallsFull, AppCostSpent, AppLimit, AppTokensSpent, AppUnpriced, Calls, Cost, Duplicate,
+    Entry, Fresh, HoldError, HoldTooLarge, IdempotencyFromFuture, IdempotencyReused, IdempotencyTooOld, InFlight, Keep,
+    KeepCostSpent, KeyCostSpent, KeyUnpriced, Ledger, Limits, Measure, NoAppLimit, Principal, PrincipalCostSpent,
+    PrincipalLimit, PrincipalTokensSpent, PrincipalUnpriced, Request, RequestIdTaken, Tokens, Used, Window
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use elements, get_elem?, lengths, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The causes
+
+-- There is a limit, and what counts against it this month and the new amount are over it together.
+abbrev pub Over : Ledger → Request → Limits → (now : ℕ) → Account → Measure → Type 0
+Over ledger request limits now account measure =
+  (limit : ℕ) × (limit_of account measure limits ≡ Some limit)
+    × (limit < sum (counted account measure (month now)) ledger.entries + amount_of measure request.amount)
+
+-- There is a cost limit, and the request has no price.
+abbrev pub NoPrice : Request → Limits → Account → Type 0
+NoPrice request limits account =
+  (request.amount.cost ≡ None) × (limit : ℕ) × (limit_of account Cost limits ≡ Some limit)
+
+abbrev pub HoldCause : Ledger → Request → Limits → Window → (now : ℕ) → HoldError → Type 0
+HoldCause ledger request limits window now IdempotencyTooOld = request.issued + window.past < now
+HoldCause ledger request limits window now IdempotencyFromFuture = now + window.future < request.issued
+HoldCause ledger request limits window now NoAppLimit = limits.app ≡ None
+HoldCause ledger request limits window now IdempotencyReused =
+  (e : Entry) × (latest request ledger.entries ≡ Some e) × (same_digest e.fingerprint request.fingerprint ≡ false)
+HoldCause ledger request limits window now RequestIdTaken =
+  (e : Entry) × (find request.request ledger.entries ≡ Some e)
+HoldCause ledger request limits window now HoldTooLarge =
+  (most < request.amount.tokens) ⊎ (most < or request.amount.cost 0)
+HoldCause ledger request limits window now AppUnpriced = NoPrice request limits (App request.app)
+HoldCause ledger request limits window now AppCallsFull =
+  (app : AppLimit) × (limits.app ≡ Some app)
+    × (app.calls ≤ sum (held (App request.app) Calls InFlight) ledger.entries)
+HoldCause ledger request limits window now AppTokensSpent = Over ledger request limits now (App request.app) Tokens
+HoldCause ledger request limits window now AppCostSpent = Over ledger request limits now (App request.app) Cost
+HoldCause ledger request limits window now PrincipalUnpriced =
+  NoPrice request limits (Principal request.app request.principal)
+HoldCause ledger request limits window now PrincipalTokensSpent =
+  Over ledger request limits now (Principal request.app request.principal) Tokens
+HoldCause ledger request limits window now PrincipalCostSpent =
+  Over ledger request limits now (Principal request.app request.principal) Cost
+HoldCause ledger request limits window now KeepCostSpent = Over ledger request limits now Keep Cost
+HoldCause ledger request limits window now KeyUnpriced =
+  (key : ℕ) × (request.api_key ≡ Some key) × NoPrice request limits (ApiKey key)
+HoldCause ledger request limits window now KeyCostSpent =
+  (key : ℕ) × (request.api_key ≡ Some key) × Over ledger request limits now (ApiKey key) Cost
+
+-- ---- A list of checks
+
+abbrev pub AllCaused : (HoldError → Type 0) → List Check → Type 0
+AllCaused _ [] = ⊤
+AllCaused Cause ((fails, error) ∷ rest) = (fails ≡ true → Cause error) × AllCaused Cause rest
+
+caused : (Cause : HoldError → Type 0) (list : List Check) (error : HoldError) → AllCaused Cause list
+    → first list ≡ Some error → Cause error
+caused Cause [] error _ h = absurd (cc only h)
+caused Cause ((true, name) ∷ rest) error (why, _) h = subst Cause (cc only h) (why refl)
+caused Cause ((false, name) ∷ rest) error (_, more) h = caused Cause rest error more h
+
+caused-append : (Cause : HoldError → Type 0) (xs ys : List Check) → AllCaused Cause xs → AllCaused Cause ys
+    → AllCaused Cause (xs ++ ys)
+caused-append Cause [] ys _ all_ys = all_ys
+caused-append Cause ((_, _) ∷ xs) ys (why, more) all_ys = (why, caused-append Cause xs ys more all_ys)
+
+unpriced_is : (cost limit : Option ℕ) → unpriced cost limit ≡ true
+    → (cost ≡ None) × (l : ℕ) × (limit ≡ Some l)
+unpriced_is None (Some l) _ = (refl, l, refl)
+unpriced_is None None h = absurd (cc only h)
+unpriced_is (Some _) (Some _) h = absurd (cc only h)
+unpriced_is (Some _) None h = absurd (cc only h)
+
+over_is : (counts : ℕ) (cost limit : Option ℕ) → over_cost counts cost limit ≡ true
+    → (l : ℕ) × (limit ≡ Some l) × (l < counts + or cost 0)
+over_is counts (Some cost) (Some l) h = (l, refl, grind only (h))
+over_is counts None (Some _) h = absurd (cc only h)
+over_is counts None None h = absurd (cc only h)
+over_is counts (Some _) None h = absurd (cc only h)
+
+either_is : (a b : Bool) → a || b ≡ true → (a ≡ true) ⊎ (b ≡ true)
+either_is true b _ = inl refl
+either_is false b h = inr h
+
+-- ---- The checks of a hold
+
+tokens_over : (limit used_ counts tokens : ℕ) → used_ ≡ counts → ltb limit (used_ + tokens) ≡ true
+    → limit < counts + tokens
+tokens_over limit used_ counts tokens same h = grind only (same, h)
+
+all_caused : (ledger : Ledger) (request : Request) (limits : Limits) (window : Window) (now : ℕ) → Sound ledger
+    → (app : AppLimit) → limits.app ≡ Some app
+    → AllCaused (HoldCause ledger request limits window now)
+        (checks request limits app (is_some (find request.request ledger.entries))
+          (all_used request (month now) ledger.entries ledger.totals))
+all_caused ledger request limits window now sound app app_is =
+    caused-append Cause (row_checks request.amount taken) (app_on ++ (principal_on ++ (keep_on ++ key_on))) rows
+      (caused-append Cause app_on (principal_on ++ (keep_on ++ key_on)) apps
+        (caused-append Cause principal_on (keep_on ++ key_on) (principals limits.principal refl)
+          (caused-append Cause keep_on key_on keeps (keys request.api_key refl))))
+  where
+    Cause : HoldError → Type 0
+    Cause = HoldCause ledger request limits window now
+    now_used : Used
+    now_used = all_used request (month now) ledger.entries ledger.totals
+    taken : Bool
+    taken = is_some (find request.request ledger.entries)
+    app_on : List Check
+    app_on = app_checks request.amount app now_used
+    principal_on : List Check
+    principal_on = principal_checks request.amount limits.principal now_used
+    keep_on : List Check
+    keep_on = keep_checks request.amount limits.keep_cost now_used
+    key_on : List Check
+    key_on = key_checks request.amount (key_limit request.api_key limits.key_cost) now_used
+    there : (r : Option Entry) → find request.request ledger.entries ≡ r → is_some r ≡ true → Cause RequestIdTaken
+    there None _ k = absurd (cc only k)
+    there (Some e) is _ = (e, is)
+    large : (ltb most request.amount.tokens ≡ true) ⊎ (ltb most (or request.amount.cost 0) ≡ true) → Cause HoldTooLarge
+    large (inl k) = inl (grind only (k))
+    large (inr k) = inr (grind only (k))
+    rows : AllCaused Cause (row_checks request.amount taken)
+    rows =
+      ( there (find request.request ledger.entries) refl
+      , ( λ k. large (either_is (ltb most request.amount.tokens) (ltb most (or request.amount.cost 0)) k), tt ) )
+    no_price : (account : Account) (limit : Option ℕ) → limit_of account Cost limits ≡ limit
+        → unpriced request.amount.cost limit ≡ true → NoPrice request limits account
+    no_price account limit is k = go (unpriced_is request.amount.cost limit k)
+      where
+        go : (request.amount.cost ≡ None) × (l : ℕ) × (limit ≡ Some l) → NoPrice request limits account
+        go (none, l, some) = (none, l, is ∙ some)
+    over : (account : Account) (limit : Option ℕ) (counts : ℕ) → limit_of account Cost limits ≡ limit
+        → counts ≡ sum (counted account Cost (month now)) ledger.entries
+        → over_cost counts request.amount.cost limit ≡ true → Over ledger request limits now account Cost
+    over account limit counts is same k = go (over_is counts request.amount.cost limit k)
+      where
+        go : (l : ℕ) × (limit ≡ Some l) × (l < counts + or request.amount.cost 0)
+            → Over ledger request limits now account Cost
+        go (l, some, more) = (l, is ∙ some, omega only (more, same))
+    app_limit_is : (m : Measure) → limit_of (App request.app) m limits ≡ app_limit_of m (Some app)
+    app_limit_is m = ap (app_limit_of m) app_is
+    app_counts : (m : Measure) → used (App request.app) m (month now) ledger.entries ledger.totals
+        ≡ sum (counted (App request.app) m (month now)) ledger.entries
+    app_counts m = used_is (App request.app) (app_totaled request.app) m (month now) ledger sound
+    apps : AllCaused Cause (app_checks request.amount app now_used)
+    apps =
+      ( no_price (App request.app) app.cost (app_limit_is Cost)
+      , ( λ k. (app, app_is, grind only (k))
+      , ( λ k. (app.tokens, app_limit_is Tokens, tokens_over app.tokens now_used.app_tokens
+                    (sum (counted (App request.app) Tokens (month now)) ledger.entries) request.amount.tokens (app_counts Tokens) k)
+      , ( over (App request.app) app.cost now_used.app_cost (app_limit_is Cost) (app_counts Cost), tt ) ) ) )
+    principals : (p : Option PrincipalLimit) → limits.principal ≡ p → AllCaused Cause (principal_checks request.amount p now_used)
+    principals None _ = tt
+    principals (Some p) is =
+      ( no_price (Principal request.app request.principal) p.cost (ap (principal_limit_of Cost) is)
+      , ( λ k. (p.tokens, ap (principal_limit_of Tokens) is, tokens_over p.tokens now_used.principal_tokens now_used.principal_tokens request.amount.tokens refl k)
+      , ( over (Principal request.app request.principal) p.cost now_used.principal_cost (ap (principal_limit_of Cost) is) refl
+        , tt ) ) )
+    keeps : AllCaused Cause (keep_checks request.amount limits.keep_cost now_used)
+    keeps =
+      ( over Keep limits.keep_cost now_used.keep_cost refl (used_is Keep keep_totaled Cost (month now) ledger sound)
+      , tt )
+    keys : (k : Option ℕ) → request.api_key ≡ k
+        → AllCaused Cause (key_checks request.amount (key_limit request.api_key limits.key_cost) now_used)
+    keys None is = (λ k. absurd (nothing k), (λ k. absurd (nothing_over k), tt))
+      where
+        no_limit : key_limit request.api_key limits.key_cost ≡ None
+        no_limit = ap (λ (o : Option ℕ). key_limit o limits.key_cost) is
+        nothing : unpriced request.amount.cost (key_limit request.api_key limits.key_cost) ≡ true → ⊥
+        nothing k = absurd (cc only ((unpriced_is request.amount.cost None (sym (ap (unpriced request.amount.cost) no_limit) ∙ k)).2))
+        nothing_over : over_cost now_used.key_cost request.amount.cost (key_limit request.api_key limits.key_cost) ≡ true
+            → ⊥
+        nothing_over k = absurd (cc only ((over_is now_used.key_cost request.amount.cost None
+          (sym (ap (over_cost now_used.key_cost request.amount.cost) no_limit) ∙ k)).1))
+    keys (Some key) is =
+      ( λ k. (key, is, no_price (ApiKey key) (key_limit request.api_key limits.key_cost) (sym limited) k)
+      , ( λ k. (key, is, over (ApiKey key) (key_limit request.api_key limits.key_cost) now_used.key_cost (sym limited)
+                (ap (λ (o : Option ℕ). key_used o (month now) ledger.entries) is) k)
+        , tt ) )
+      where
+        limited : key_limit request.api_key limits.key_cost ≡ limits.key_cost
+        limited = ap (λ (o : Option ℕ). key_limit o limits.key_cost) is
+
+-- Why a request was refused. The spec of `hold` gives the errors in their order, so every check before is passed.
+pub hold_refused : (ledger : Ledger) (request : Request) (limits : Limits) (window : Window) (now : ℕ)
+    (error : HoldError) → Sound ledger → (hold ledger request limits window now).1 ≡ Err error
+    → HoldCause ledger request limits window now error
+hold_refused ledger request limits window now error sound h =
+    windows (first (window_checks request.issued window now)) refl h
+  where
+    Cause : HoldError → Type 0
+    Cause = HoldCause ledger request limits window now
+    newest : Option Entry
+    newest = latest request ledger.entries
+    taken : Bool
+    taken = is_some (find request.request ledger.entries)
+    now_used : Used
+    now_used = all_used request (month now) ledger.entries ledger.totals
+    check : (app : AppLimit) → limits.app ≡ Some app → (r : Option HoldError)
+        → first (checks request limits app taken now_used) ≡ r
+        → unless r (Ok (Fresh (entry_of request now))) ≡ Err error → Cause error
+    check app limited None _ k = absurd (cc only k)
+    check app limited (Some e) is k =
+      caused Cause (checks request limits app taken now_used) error
+        (all_caused ledger request limits window now sound app limited) (is ∙ ap Some (cc only k))
+    reused : (r : Option Entry) → newest ≡ r → recall request r ≡ Some (Err error) → Cause error
+    reused None _ k = absurd (cc only k)
+    reused (Some e) is k = go (same_digest e.fingerprint request.fingerprint) refl (takes_over request e) k
+      where
+        go : (s : Bool) → same_digest e.fingerprint request.fingerprint ≡ s → (t : Bool)
+            → cond s (cond t None (Some (Ok (Duplicate e.request e.status)))) (Some (Err IdempotencyReused)) ≡ Some (Err error)
+            → Cause error
+        go true _ true j = absurd (cc only j)
+        go true _ false j = absurd (cc only j)
+        go false other _ j =
+          let same : IdempotencyReused ≡ error = cc only j in
+          subst Cause same (e, is, other)
+    look : (app : AppLimit) → limits.app ≡ Some app → (r : Option Answer) → recall request newest ≡ r
+        → or_answer r (unless (first (checks request limits app taken now_used)) (Ok (Fresh (entry_of request now))))
+          ≡ Err error
+        → Cause error
+    look app limited None _ k = check app limited (first (checks request limits app taken now_used)) refl k
+    look app limited (Some answer) is k = reused newest refl (is ∙ ap Some k)
+    limit : (r : Option AppLimit) → limits.app ≡ r → with_app request limits now newest taken now_used r ≡ Err error
+        → Cause error
+    limit None is k =
+      let same : NoAppLimit ≡ error = cc only k in
+      subst Cause same is
+    limit (Some app) is k = look app is (recall request newest) refl k
+    windowed : AllCaused Cause (window_checks request.issued window now)
+    windowed = (λ k. grind only (k), (λ k. grind only (k), tt))
+    windows : (r : Option HoldError) → first (window_checks request.issued window now) ≡ r
+        → unless r (with_app request limits now newest taken now_used limits.app) ≡ Err error → Cause error
+    windows None _ k = limit limits.app refl k
+    windows (Some e) is k =
+      caused Cause (window_checks request.issued window now) error windowed (is ∙ ap Some (cc only k))

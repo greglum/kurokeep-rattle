@@ -1,0 +1,317 @@
+//! The money rules of the keep: holds before dispatch, settlement at the actual cost, and monthly limits.
+//!
+//! Everything here is a pure function. The state is a value, time is an argument, and nothing does IO. There are
+//! two levels. `month`, `hold_cost`, `settled_cost`, `admit`, `step` and `add_settled` work on one row and on sums
+//! that a database can compute, so a transaction can call them. `Ledger` applies them to a whole ledger in memory.
+//! The theorems in `lemmas/` are about any sequence of its operations.
+//!
+//! Money is counted in microdollars.
+
+#![targets("x86_64-linux")]
+
+mod admit;
+mod book;
+mod calendar;
+mod ledger;
+mod pricing;
+mod rows;
+mod step;
+mod sums;
+
+pub use admit::admit;
+pub use book::add_settled;
+pub use calendar::month;
+pub use pricing::{hold_cost, settled_cost};
+pub use step::step;
+
+/// The most tokens or microdollars that one row or one total can have: the greatest PostgreSQL `bigint`.
+pub const MAX_AMOUNT: u64 = 9223372036854775807;
+
+/// 32 bytes, such as a SHA-256, as two big-endian halves.
+#[derive(Copy, Clone)]
+pub struct Digest {
+    pub high: u128,
+    pub low: u128,
+}
+
+/// Prices in microdollars for a million tokens. A kind of token without a rate has the plain one.
+#[derive(Copy, Clone)]
+pub struct Rates {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: Option<u64>,
+    pub cache_write: Option<u64>,
+    pub reasoning: Option<u64>,
+}
+
+/// What a vendor reports. The last three are parts of `input` and `output`, and 0 if they are not reported.
+#[derive(Copy, Clone)]
+pub struct Usage {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub reasoning: u64,
+}
+
+/// Tokens, and microdollars if the call has a price.
+#[derive(Copy, Clone)]
+pub struct Amount {
+    pub tokens: u64,
+    pub cost: Option<u64>,
+}
+
+/// What a call used in the end. Without a cost, the held cost stands.
+#[derive(Copy, Clone)]
+pub struct Spent {
+    pub input: u64,
+    pub output: u64,
+    pub cost: Option<u64>,
+}
+
+/// Why nobody knows yet what a call cost.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Reason {
+    NoUsage,
+    InvalidUsage,
+    ProviderError,
+    StreamEnded,
+    ClientDisconnect,
+    SlowClient,
+    ContentFilter,
+    UpstreamFailed,
+    DeadlinePassed,
+    Shutdown,
+    ProcessRestart,
+}
+
+/// Where a request stands. `Reserved` and `Dispatched` are open. `Unresolved` still holds its amount.
+#[derive(Copy, Clone)]
+pub enum Status {
+    /// The amount is held, and nothing was sent.
+    Reserved,
+    /// The call may have reached the vendor.
+    Dispatched,
+    /// The call ended, and what it cost is not known.
+    Unresolved(Reason),
+    /// The hold was replaced by the actual cost. This is final.
+    Settled(Spent),
+    /// The hold was returned, and nothing was charged. This is final.
+    Released,
+}
+
+/// One row of the ledger.
+#[derive(Copy, Clone)]
+pub struct Entry {
+    pub request: u128,
+    pub app: u128,
+    pub principal: u128,
+    pub api_key: Option<u128>,
+    /// The digest of the idempotency key.
+    pub key: Digest,
+    /// The digest of all that makes the request what it is: the same key with another one is a conflict.
+    pub fingerprint: Digest,
+    /// The month that the request is charged to, counted from January 1970, in UTC.
+    pub month: u64,
+    /// When the hold was made, in seconds since 1970.
+    pub held_at: u64,
+    pub held: Amount,
+    pub status: Status,
+}
+
+/// A request for a hold.
+#[derive(Copy, Clone)]
+pub struct Request {
+    pub request: u128,
+    pub app: u128,
+    pub principal: u128,
+    pub api_key: Option<u128>,
+    pub key: Digest,
+    pub fingerprint: Digest,
+    /// The time that the idempotency key names, in seconds since 1970.
+    pub issued: u64,
+    pub amount: Amount,
+    /// The attempt that this one replaces. If it was released, its idempotency key moves to this request.
+    pub failover_from: Option<u128>,
+}
+
+/// The limits of an app for each month, and how many of its calls may be open at once.
+#[derive(Copy, Clone)]
+pub struct AppLimit {
+    pub tokens: u64,
+    pub cost: Option<u64>,
+    pub calls: u32,
+}
+
+/// The limits of one principal within an app for each month.
+#[derive(Copy, Clone)]
+pub struct PrincipalLimit {
+    pub tokens: u64,
+    pub cost: Option<u64>,
+}
+
+/// The limits that a hold has to respect. An app without limits can't spend. The others are optional.
+#[derive(Copy, Clone)]
+pub struct Limits {
+    pub app: Option<AppLimit>,
+    pub principal: Option<PrincipalLimit>,
+    /// The monthly cost limit of the API key. It counts only if the request has one.
+    pub key_cost: Option<u64>,
+    /// The monthly cost limit of the whole keep.
+    pub keep_cost: Option<u64>,
+}
+
+/// Which idempotency keys are taken, in seconds before and after now.
+#[derive(Copy, Clone)]
+pub struct Window {
+    pub past: u64,
+    pub future: u64,
+}
+
+/// What counts against each limit already: what the month settled, and all that is held.
+#[derive(Copy, Clone)]
+pub struct Used {
+    pub app_tokens: u128,
+    pub app_cost: u128,
+    /// The app's open calls.
+    pub app_calls: u128,
+    pub principal_tokens: u128,
+    pub principal_cost: u128,
+    pub key_cost: u128,
+    pub keep_cost: u128,
+}
+
+/// What an app settled in one month.
+#[derive(Copy, Clone)]
+pub struct Total {
+    pub app: u128,
+    pub month: u64,
+    pub tokens: u64,
+    pub cost: u64,
+}
+
+/// The rows, oldest first, and the running totals of what was settled.
+///
+/// The fields are private, so every ledger comes from `new` and the operations below.
+#[derive(Drop)]
+pub struct Ledger {
+    entries: Vec<Entry>,
+    totals: Vec<Total>,
+}
+
+/// The answer to a request for a hold.
+#[derive(Copy, Clone)]
+pub enum Admitted {
+    /// The amount is held now. Only this answer allows a dispatch.
+    Fresh(Entry),
+    /// The idempotency key was used before: by this request, which stands like this. Dispatch nothing.
+    Duplicate(u128, Status),
+}
+
+/// What can happen to a row.
+#[derive(Copy, Clone)]
+pub enum Event {
+    /// The call is about to be sent. Commit this before sending.
+    Dispatch,
+    /// The vendor reported the usage of a call that ended.
+    Settle(Spent),
+    /// Nothing reached the vendor.
+    Release,
+    /// The call ended without a final usage. The amount is the most that it can still cost.
+    MarkUnresolved(Reason, Amount),
+    /// The operator says what an unresolved call cost.
+    OperatorSettle(Spent),
+    /// The operator says that an unresolved call cost nothing.
+    OperatorRelease,
+}
+
+/// What spend is counted for.
+#[derive(Copy, Clone)]
+pub enum Account {
+    App(u128),
+    /// An app, and a principal in it.
+    Principal(u128, u128),
+    ApiKey(u128),
+    Keep,
+}
+
+/// What is counted.
+#[derive(Copy, Clone)]
+pub enum Measure {
+    Tokens,
+    Cost,
+    Calls,
+}
+
+/// Which held rows are counted.
+#[derive(Copy, Clone)]
+pub enum Phase {
+    /// `Reserved` and `Dispatched`.
+    InFlight,
+    /// `Unresolved`.
+    Uncertain,
+    /// All three.
+    AnyHeld,
+}
+
+/// What an app spent in a month, and what it holds.
+#[derive(Copy, Clone)]
+pub struct Report {
+    pub settled_tokens: u128,
+    pub settled_cost: u128,
+    pub open_tokens: u128,
+    pub unresolved_tokens: u128,
+    pub unresolved_calls: u128,
+    pub held_cost: u128,
+}
+
+/// Why a hold was refused. The ledger is unchanged.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum HoldError {
+    /// The idempotency key is older than `Window::past`.
+    IdempotencyTooOld,
+    /// The idempotency key is from more than `Window::future` after now.
+    IdempotencyFromFuture,
+    /// The app has no limits, so it can't spend.
+    NoAppLimit,
+    /// The idempotency key was used for another request.
+    IdempotencyReused,
+    /// The request id has a row already, and its idempotency key did not answer for it.
+    RequestIdTaken,
+    /// The tokens or the cost are over `MAX_AMOUNT`.
+    HoldTooLarge,
+    /// The app has a cost limit, and the call has no price.
+    AppUnpriced,
+    /// The app has as many open calls as it may have.
+    AppCallsFull,
+    AppTokensSpent,
+    AppCostSpent,
+    /// The principal has a cost limit, and the call has no price.
+    PrincipalUnpriced,
+    PrincipalTokensSpent,
+    PrincipalCostSpent,
+    KeepCostSpent,
+    /// The API key has a cost limit, and the call has no price.
+    KeyUnpriced,
+    KeyCostSpent,
+}
+
+/// Why a row did not change. The ledger is unchanged.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum StepError {
+    /// No row has this request id.
+    UnknownRequest,
+    /// The next five name the status of the row, which does not allow the event.
+    IsReserved,
+    IsDispatched,
+    IsUnresolved,
+    IsSettled,
+    IsReleased,
+    /// The tokens or the cost of the event are over `MAX_AMOUNT`.
+    AmountTooLarge,
+    /// The month's total would be over `MAX_AMOUNT`.
+    TotalTooLarge,
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,116 @@
+-- The operations on a whole ledger. Each gives the ledger after it, and its answer.
+
+from Rattle.ledger.specs.Admission use Answer, admit
+from Rattle.ledger.specs.Books use post
+from Rattle.ledger.specs.Calendar use month
+from Rattle.ledger.specs.Rows use same_key
+from Rattle.ledger.specs.Steps use step
+from Rattle.ledger.specs.Sums use all_used
+from Rattle.ledger.types use
+    Dispatched, Duplicate, Entry, Event, Fresh, Ledger, Limits, Reason, Released, Request, Reserved, Settled, Status,
+    StepError, Total, TotalTooLarge, UnknownRequest, Unresolved, Window
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, ltb, true, ℕ, ◌++◌, ◌+◌, ◌∷◌
+
+abbrev pub empty : Ledger
+empty = record { entries = []; totals = [] }
+
+abbrev pub is_some : Option Entry → Bool
+is_some None = false
+is_some (Some _) = true
+
+abbrev pub or_else : (first second : Option Entry) → Option Entry
+or_else None second = second
+or_else (Some entry) _ = Some entry
+
+-- The row of a request.
+abbrev pub find : (request : ℕ) → List Entry → Option Entry
+find _ [] = None
+find request (entry ∷ rest) = cond (eqb entry.request request) (Some entry) (find request rest)
+
+-- The last row under the idempotency key of a request, which is the newest.
+abbrev pub latest : Request → List Entry → Option Entry
+latest _ [] = None
+latest request (entry ∷ rest) = or_else (latest request rest) (cond (same_key request entry) (Some entry) None)
+
+abbrev pub map_rows : (Entry → Entry) → List Entry → List Entry
+map_rows _ [] = []
+map_rows f (entry ∷ rest) = f entry ∷ map_rows f rest
+
+abbrev pub put : Entry → List Entry → List Entry
+put new = map_rows (λ entry. cond (eqb entry.request new.request) new entry)
+
+-- ---- hold
+
+abbrev pub keep_answer : Ledger → Answer → Ledger
+keep_answer ledger (Ok (Fresh entry)) = record ledger { entries = ledger.entries ++ [ entry ] }
+keep_answer ledger (Ok (Duplicate _ _)) = ledger
+keep_answer ledger (Err _) = ledger
+
+abbrev pub hold_answer : Ledger → Request → Limits → Window → (now : ℕ) → Answer
+hold_answer ledger request limits window now =
+  admit request limits window now (latest request ledger.entries) (is_some (find request.request ledger.entries))
+    (all_used request (month now) ledger.entries ledger.totals)
+
+abbrev pub hold : Ledger → Request → Limits → Window → (now : ℕ) → Ledger × Answer
+hold ledger request limits window now =
+  (keep_answer ledger (hold_answer ledger request limits window now), hold_answer ledger request limits window now)
+
+-- ---- apply
+
+abbrev pub Applied : Type 0
+Applied = Ledger × Result Entry StepError
+
+-- The totals once a row has a new status: they change only if that settles it.
+abbrev pub totals_after : Entry → Status → List Total → Option (List Total)
+totals_after entry (Settled spent) totals = post entry.app entry.month spent totals
+totals_after _ Reserved totals = Some totals
+totals_after _ Dispatched totals = Some totals
+totals_after _ (Unresolved _) totals = Some totals
+totals_after _ Released totals = Some totals
+
+abbrev pub written_with : Ledger → Entry → Option (List Total) → Applied
+written_with ledger _ None = (ledger, Err TotalTooLarge)
+written_with ledger next (Some totals) = (record { entries = put next ledger.entries; totals = totals }, Ok next)
+
+abbrev pub stepped : Ledger → Result Entry StepError → Applied
+stepped ledger (Err error) = (ledger, Err error)
+stepped ledger (Ok next) = written_with ledger next (totals_after next next.status ledger.totals)
+
+abbrev pub apply_to : Ledger → Event → Option Entry → Applied
+apply_to ledger _ None = (ledger, Err UnknownRequest)
+apply_to ledger event (Some entry) = stepped ledger (step entry event)
+
+abbrev pub apply : Ledger → (request : ℕ) → Event → Applied
+apply ledger request event = apply_to ledger event (find request ledger.entries)
+
+-- ---- After a crash
+
+abbrev pub suspended : Reason → Status → Status
+suspended reason Reserved = Unresolved reason
+suspended reason Dispatched = Unresolved reason
+suspended _ (Unresolved reason) = Unresolved reason
+suspended _ (Settled spent) = Settled spent
+suspended _ Released = Released
+
+abbrev pub suspend : Reason → Entry → Entry
+suspend reason entry = record entry { status = suspended reason entry.status }
+
+abbrev pub reconcile : Reason → Ledger → Ledger
+reconcile reason ledger = record ledger { entries = map_rows (suspend reason) ledger.entries }
+
+abbrev pub is_reserved : Status → Bool
+is_reserved Reserved = true
+is_reserved Dispatched = false
+is_reserved (Unresolved _) = false
+is_reserved (Settled _) = false
+is_reserved Released = false
+
+abbrev pub is_stale : (now age : ℕ) → Entry → Bool
+is_stale now age entry = cond (is_reserved entry.status) (ltb (entry.held_at + age) now) false
+
+abbrev pub drop_stale : (now age : ℕ) → Entry → Entry
+drop_stale now age entry = cond (is_stale now age entry) (record entry { status = Released }) entry
+
+abbrev pub release_stale : (now age : ℕ) → Ledger → Ledger
+release_stale now age ledger = record ledger { entries = map_rows (drop_stale now age) ledger.entries }

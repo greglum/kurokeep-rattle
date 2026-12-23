@@ -1,0 +1,149 @@
+//! Replays of the conformance cases that need no server, and the edges of each rule. The expected numbers were worked
+//! out from the case texts, apart from this crate.
+//!
+//! The cases price an input token at 1 microdollar and an output token at 2. This crate does not estimate input
+//! tokens: the tests hold 12 input tokens where a case only needs some.
+//!
+//! This file holds what the cases share.
+
+mod calendar;
+mod limits;
+mod prices;
+mod recovery;
+mod replays;
+mod states;
+
+use super::*;
+
+/// 2026-09-21 14:13:20 UTC.
+const NOW: u64 = 1790000000;
+/// September 2026.
+const SEPTEMBER: u64 = 680;
+const APP: u128 = 10;
+const PRINCIPAL: u128 = 20;
+const INPUT: u64 = 12;
+/// A day back and a minute ahead.
+const WINDOW: Window = Window { past: 86400, future: 60 };
+const AMPLE: AppLimit = AppLimit { tokens: 10000000, cost: Some(1000000000), calls: 100 };
+
+fn plain() -> Rates {
+    Rates { input: 1000000, output: 2000000, cache_read: None, cache_write: None, reasoning: None }
+}
+
+fn digest(low: u128) -> Digest {
+    Digest { high: 7, low }
+}
+
+/// Limits for the app only.
+fn app_only(app: AppLimit) -> Limits {
+    Limits { app: Some(app), principal: None, key_cost: None, keep_cost: None }
+}
+
+fn ample() -> Limits {
+    app_only(AMPLE)
+}
+
+/// A request with its own idempotency key, for 12 input tokens and at most `output` output tokens.
+fn request(id: u128, output: u32) -> Request {
+    Request {
+        request: id,
+        app: APP,
+        principal: PRINCIPAL,
+        api_key: None,
+        key: digest(id),
+        fingerprint: digest(1000),
+        issued: NOW,
+        amount: Amount { tokens: INPUT + output as u64, cost: hold_cost(plain(), INPUT, output as u64) },
+        failover_from: None,
+    }
+}
+
+fn fresh(answer: Result<Admitted, HoldError>) -> bool {
+    match answer {
+        Ok(Admitted::Fresh(_)) => true,
+        _ => false,
+    }
+}
+
+/// The request id that a duplicate names.
+fn duplicate_of(answer: Result<Admitted, HoldError>) -> Option<u128> {
+    match answer {
+        Ok(Admitted::Duplicate(id, _)) => Some(id),
+        _ => None,
+    }
+}
+
+fn refusal(answer: Result<Admitted, HoldError>) -> Option<HoldError> {
+    match answer {
+        Err(error) => Some(error),
+        Ok(_) => None,
+    }
+}
+
+fn error_of(answer: Result<Entry, StepError>) -> Option<StepError> {
+    match answer {
+        Err(error) => Some(error),
+        Ok(_) => None,
+    }
+}
+
+/// What a vendor reported, at the plain prices.
+fn spent(input: u64, output: u64) -> Spent {
+    let usage = Usage { input, output, cache_read: 0, cache_write: 0, reasoning: 0 };
+    Spent { input, output, cost: settled_cost(plain(), usage) }
+}
+
+/// Dispatches and settles a hold.
+fn serve(ledger: &mut Ledger, id: u128, input: u64, output: u64) -> bool {
+    let sent = ledger.apply(id, Event::Dispatch).is_ok();
+    let done = ledger.apply(id, Event::Settle(spent(input, output))).is_ok();
+    sent && done
+}
+
+/// Dispatches a hold and loses track of it.
+fn fail(ledger: &mut Ledger, id: u128, reason: Reason) -> bool {
+    let sent = ledger.apply(id, Event::Dispatch).is_ok();
+    let lost = ledger.apply(id, Event::MarkUnresolved(reason, Amount { tokens: 0, cost: Some(0) })).is_ok();
+    sent && lost
+}
+
+fn is_settled(ledger: &Ledger, id: u128, input: u64, output: u64, cost: u64) -> bool {
+    let Some(entry) = ledger.entry(id) else { return false };
+    match entry.status {
+        Status::Settled(spent) => spent.input == input && spent.output == output && spent.cost == Some(cost),
+        _ => false,
+    }
+}
+
+fn is_released(ledger: &Ledger, id: u128) -> bool {
+    let Some(entry) = ledger.entry(id) else { return false };
+    match entry.status {
+        Status::Released => true,
+        _ => false,
+    }
+}
+
+fn is_unresolved(ledger: &Ledger, id: u128, wanted: Reason) -> bool {
+    let Some(entry) = ledger.entry(id) else { return false };
+    match entry.status {
+        Status::Unresolved(reason) => reason == wanted,
+        _ => false,
+    }
+}
+
+/// The settled tokens and cost, the open and the unresolved tokens, the unresolved calls and the held cost.
+fn usage_is(
+    ledger: &Ledger,
+    settled: (u128, u128),
+    open: u128,
+    unresolved: (u128, u128),
+    held_cost: u128,
+) -> bool {
+    let report = ledger.report(APP, SEPTEMBER);
+    report.settled_tokens == settled.0
+        && report.settled_cost == settled.1
+        && report.open_tokens == open
+        && report.unresolved_tokens == unresolved.0
+        && report.unresolved_calls == unresolved.1
+        && report.held_cost == held_cost
+}

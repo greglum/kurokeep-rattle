@@ -1,0 +1,98 @@
+//! What a call costs in microdollars. Prices are for a million tokens, and are rounded up once for the whole call.
+
+use crate::{Rates, Usage, MAX_AMOUNT};
+
+#[total]
+fn or(value: Option<u64>, otherwise: u64) -> u64
+    ensures { result ≡ specs.or value otherwise }
+{
+    match value {
+        Some(value) => return value,
+        None => return otherwise,
+    }
+}
+
+#[total]
+fn greater(left: u64, right: u64) -> u64
+    ensures { result ≡ max left right }
+{
+    if left < right { right } else { left }
+}
+
+#[total]
+fn lesser(left: u64, right: u64) -> u64
+    ensures { result ≡ min left right }
+{
+    if left < right { left } else { right }
+}
+
+/// The highest rate that an input token can have.
+#[total]
+fn top_input(rates: Rates) -> u64
+    ensures { result ≡ specs.top_input rates }
+{
+    greater(rates.input, greater(or(rates.cache_write, 0), or(rates.cache_read, 0)))
+}
+
+/// The highest rate that an output token can have.
+#[total]
+fn top_output(rates: Rates) -> u64
+    ensures { result ≡ specs.top_output rates }
+{
+    greater(rates.output, or(rates.reasoning, 0))
+}
+
+#[total]
+fn times(tokens: u64, rate: u64) -> u128
+    ensures value { result ≡ tokens * rate }
+    ensures range { result ≤ tokens * 18446744073709551615 }
+{
+    tokens as u128 * rate as u128
+}
+
+/// Whole microdollars for a sum of tokens times rates, rounded up, if they are not over `MAX_AMOUNT`.
+#[total]
+fn whole(millionths: u128) -> Option<u64>
+    requires { millionths + 999999 < 2 ^ 128 }
+    ensures { result ≡ specs.up_to_max (specs.rounded_up millionths) }
+{
+    let cost = (millionths + 999999) / 1000000;
+    if cost > MAX_AMOUNT as u128 {
+        return None;
+    }
+    Some(cost as u64)
+}
+
+/// What to hold for a call: every input token at the highest input rate, and every output token at the highest
+/// output rate. None if the tokens or the cost are over `MAX_AMOUNT`.
+#[total]
+pub fn hold_cost(rates: Rates, input: u64, output: u64) -> Option<u64>
+    ensures { result ≡ specs.hold_cost rates input output }
+{
+    if input > MAX_AMOUNT || output > MAX_AMOUNT {
+        return None;
+    }
+    whole(times(input, top_input(rates)) + times(output, top_output(rates)))
+}
+
+/// What a call cost, with cache reads, cache writes and reasoning at their own rates. A vendor that reports more
+/// of these than the totals have is cut to the totals, cache writes first. None if the tokens or the cost are over
+/// `MAX_AMOUNT`.
+#[total]
+pub fn settled_cost(rates: Rates, usage: Usage) -> Option<u64>
+    ensures { result ≡ specs.settled_cost rates usage }
+{
+    if usage.input > MAX_AMOUNT || usage.output > MAX_AMOUNT {
+        return None;
+    }
+    let written = lesser(usage.cache_write, usage.input);
+    let read = lesser(usage.cache_read, usage.input - written);
+    let reasoned = lesser(usage.reasoning, usage.output);
+    whole(
+        times(usage.input - written - read, rates.input)
+            + times(read, or(rates.cache_read, rates.input))
+            + times(written, or(rates.cache_write, rates.input))
+            + times(usage.output - reasoned, rates.output)
+            + times(reasoned, or(rates.reasoning, rates.output)),
+    )
+}

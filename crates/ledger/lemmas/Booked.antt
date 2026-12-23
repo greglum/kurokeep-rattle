@@ -1,0 +1,116 @@
+-- The running totals grow by what is settled, and by nothing else.
+
+from Rattle.ledger.specs.Books use add_settled, in_front, more, post, starting
+from Rattle.ledger.specs.Lemmas.Sums use eqb_is
+from Rattle.ledger.specs.Pricing use most, or
+from Rattle.ledger.specs.Rows use spent_of
+from Rattle.ledger.specs.Sums use booked, sum, total_of, totals_in
+from Rattle.ledger.types use Account, Calls, Cost, Measure, Spent, Tokens, Total
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use elements, get_elem?, lengths, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- What a settled call adds to a sum of totals.
+abbrev pub added : Account → Measure → (wanted : ℕ) → (app month : ℕ) → Spent → ℕ
+added account measure wanted app month spent =
+  cond (totals_in account app) (cond (eqb month wanted) (spent_of measure spent) 0) 0
+
+more_counts : (measure : Measure) (total : Total) (spent : Spent)
+    → total_of measure (more total spent) ≡ total_of measure total + spent_of measure spent
+more_counts Tokens total spent = omega
+more_counts Cost total spent = refl
+more_counts Calls total spent = refl
+
+booked_more : (account : Account) (measure : Measure) (wanted : ℕ) (total : Total) (spent : Spent)
+    → booked account measure wanted (more total spent)
+      ≡ booked account measure wanted total + added account measure wanted total.app total.month spent
+booked_more account measure wanted total spent = go (totals_in account total.app) (eqb total.month wanted)
+  where
+    go : (s m : Bool)
+        → cond s (cond m (total_of measure (more total spent)) 0) 0
+          ≡ cond s (cond m (total_of measure total) 0) 0 + cond s (cond m (spent_of measure spent) 0) 0
+    go true true = more_counts measure total spent
+    go true false = refl
+    go false _ = refl
+
+add_is : (total : Total) (spent : Spent) (new : Total) → add_settled total spent ≡ Some new → new ≡ more total spent
+add_is total spent new h = go (leb (total.tokens + spent.input + spent.output) most
+      && leb (total.cost + or spent.cost 0) most) h
+  where
+    go : (t : Bool) → cond t (Some (more total spent)) None ≡ Some new → new ≡ more total spent
+    go true k = cc only k
+    go false k = absurd (cc only k)
+
+started : (account : Account) (measure : Measure) (wanted : ℕ) (total : Total) (spent : Spent) (rest new : List Total)
+    → starting (add_settled total spent) rest ≡ Some new
+    → sum (booked account measure wanted) new
+      ≡ booked account measure wanted total + sum (booked account measure wanted) rest
+        + added account measure wanted total.app total.month spent
+started account measure wanted total spent rest new h = go (add_settled total spent) refl h
+  where
+    go : (r : Option Total) → add_settled total spent ≡ r → starting r rest ≡ Some new
+        → sum (booked account measure wanted) new
+          ≡ booked account measure wanted total + sum (booked account measure wanted) rest
+            + added account measure wanted total.app total.month spent
+    go None _ k = absurd (cc only k)
+    go (Some t) is k =
+      let new_is : new ≡ t ∷ rest = cc only k in
+      omega only (ap (sum (booked account measure wanted)) new_is
+        , ap (booked account measure wanted) (add_is total spent t is), booked_more account measure wanted total spent)
+
+zero_of : (measure : Measure) (app month : ℕ)
+    → total_of measure (record { app = app; month = month; tokens = 0; cost = 0 }) ≡ 0
+zero_of Tokens _ _ = refl
+zero_of Cost _ _ = refl
+zero_of Calls _ _ = refl
+
+booked_empty : (account : Account) (measure : Measure) (wanted app month : ℕ)
+    → booked account measure wanted (record { app = app; month = month; tokens = 0; cost = 0 }) ≡ 0
+booked_empty account measure wanted app month = go (totals_in account app) (eqb month wanted)
+  where
+    go : (s m : Bool)
+        → cond s (cond m (total_of measure (record { app = app; month = month; tokens = 0; cost = 0 })) 0) 0 ≡ 0
+    go true true = zero_of measure app month
+    go true false = refl
+    go false _ = refl
+
+-- Every sum over the totals grows by what was settled.
+pub post_adds : (account : Account) (measure : Measure) (wanted app month : ℕ) (spent : Spent) (totals new : List Total)
+    → post app month spent totals ≡ Some new
+    → sum (booked account measure wanted) new
+      ≡ sum (booked account measure wanted) totals + added account measure wanted app month spent
+post_adds account measure wanted app month spent [] new h =
+    omega only (started account measure wanted (record { app = app; month = month; tokens = 0; cost = 0 }) spent [] new h
+      , booked_empty account measure wanted app month)
+post_adds account measure wanted app month spent (total ∷ rest) new h =
+    go (post_adds account measure wanted app month spent rest) (eqb total.app app) refl (eqb total.month month) refl h
+  where
+    Later : Type 0
+    Later = (later : List Total) → post app month spent rest ≡ Some later
+      → sum (booked account measure wanted) later
+        ≡ sum (booked account measure wanted) rest + added account measure wanted app month spent
+    Goal : Type 0
+    Goal = sum (booked account measure wanted) new
+      ≡ booked account measure wanted total + sum (booked account measure wanted) rest
+        + added account measure wanted app month spent
+    there : Later → (r : Option (List Total)) → post app month spent rest ≡ r → in_front [ total ] r ≡ Some new → Goal
+    there _ None _ k = absurd (cc only k)
+    there ih (Some later) is k =
+      let new_is : new ≡ total ∷ later = cc only k in
+      omega only (ap (sum (booked account measure wanted)) new_is, ih later is)
+    go : Later → (a : Bool) → eqb total.app app ≡ a → (m : Bool) → eqb total.month month ≡ m
+        → cond (a && m) (starting (add_settled total spent) rest) (in_front [ total ] (post app month spent rest))
+          ≡ Some new
+        → Goal
+    go _ true a true m k =
+      let same : added account measure wanted total.app total.month spent ≡ added account measure wanted app month spent =
+          ap (λ (n : ℕ). added account measure wanted n total.month spent) (eqb_is total.app app a)
+            ∙ ap (λ (n : ℕ). added account measure wanted app n spent) (eqb_is total.month month m) in
+      omega only (started account measure wanted total spent rest new k, same)
+    go ih true _ false _ k = there ih (post app month spent rest) refl k
+    go ih false _ _ _ k = there ih (post app month spent rest) refl k

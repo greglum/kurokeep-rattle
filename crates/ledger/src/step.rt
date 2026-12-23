@@ -1,0 +1,140 @@
+//! What an event does to one row.
+
+use crate::rows::or_zero;
+use crate::{Amount, Entry, Event, Spent, Status, StepError, MAX_AMOUNT};
+
+/// Whether a row with this status takes this event.
+#[total]
+fn allows(status: Status, event: Event) -> bool
+    ensures { result ≡ specs.allows status event }
+{
+    match status {
+        Status::Reserved => match event {
+            Event::Dispatch => return true,
+            Event::Release => return true,
+            Event::MarkUnresolved(_, _) => return true,
+            _ => return false,
+        },
+        Status::Dispatched => match event {
+            Event::Settle(_) => return true,
+            Event::Release => return true,
+            Event::MarkUnresolved(_, _) => return true,
+            _ => return false,
+        },
+        Status::Unresolved(_) => match event {
+            Event::Settle(_) => return true,
+            Event::OperatorSettle(_) => return true,
+            Event::OperatorRelease => return true,
+            _ => return false,
+        },
+        Status::Settled(_) => return false,
+        Status::Released => return false,
+    }
+}
+
+/// The error that names a status.
+#[total]
+fn because(status: Status) -> StepError
+    ensures { result ≡ specs.because status }
+{
+    match status {
+        Status::Reserved => return StepError::IsReserved,
+        Status::Dispatched => return StepError::IsDispatched,
+        Status::Unresolved(_) => return StepError::IsUnresolved,
+        Status::Settled(_) => return StepError::IsSettled,
+        Status::Released => return StepError::IsReleased,
+    }
+}
+
+#[total]
+fn spent_fits(spent: Spent) -> bool
+    ensures { result ≡ specs.spent_fits spent }
+{
+    spent.input as u128 + spent.output as u128 <= MAX_AMOUNT as u128 && or_zero(spent.cost) <= MAX_AMOUNT
+}
+
+#[total]
+fn fits(event: Event) -> bool
+    ensures { result ≡ specs.fits event }
+{
+    match event {
+        Event::Settle(spent) => return spent_fits(spent),
+        Event::OperatorSettle(spent) => return spent_fits(spent),
+        Event::MarkUnresolved(_, amount) => {
+            return amount.tokens <= MAX_AMOUNT && or_zero(amount.cost) <= MAX_AMOUNT;
+        }
+        _ => return true,
+    }
+}
+
+#[total]
+fn greater(left: u64, right: u64) -> u64
+    ensures { result ≡ max left right }
+{
+    if left < right { right } else { left }
+}
+
+/// The greater of two costs. Either may be unknown.
+#[total]
+fn greater_cost(left: Option<u64>, right: Option<u64>) -> Option<u64>
+    ensures { result ≡ specs.greater_cost left right }
+{
+    match left {
+        None => return right,
+        Some(left) => match right {
+            None => return Some(left),
+            Some(right) => return Some(greater(left, right)),
+        },
+    }
+}
+
+/// What was spent, at the held cost if no cost is given.
+#[total]
+fn priced(spent: Spent, held: Amount) -> Spent
+    ensures { result ≡ specs.priced spent held }
+{
+    match spent.cost {
+        Some(_) => return spent,
+        None => return Spent { input: spent.input, output: spent.output, cost: held.cost },
+    }
+}
+
+/// The row after an event that it takes.
+#[total]
+fn after(entry: Entry, event: Event) -> Entry
+    ensures { result ≡ specs.after entry event }
+{
+    let mut next = entry;
+    match event {
+        Event::Dispatch => next.status = Status::Dispatched,
+        Event::Settle(spent) => next.status = Status::Settled(priced(spent, entry.held)),
+        Event::OperatorSettle(spent) => next.status = Status::Settled(priced(spent, entry.held)),
+        Event::Release => next.status = Status::Released,
+        Event::OperatorRelease => next.status = Status::Released,
+        Event::MarkUnresolved(reason, amount) => {
+            next.status = Status::Unresolved(reason);
+            next.held = Amount {
+                tokens: greater(entry.held.tokens, amount.tokens),
+                cost: greater_cost(entry.held.cost, amount.cost),
+            };
+        }
+    }
+    next
+}
+
+/// The row after an event, or why it stays as it is.
+///
+/// A settled row has the actual cost, also if that is more than what was held. A row that is marked unresolved holds
+/// the amount of the event, and never less than before.
+#[total]
+pub fn step(entry: Entry, event: Event) -> Result<Entry, StepError>
+    ensures { result ≡ specs.step entry event }
+{
+    if !allows(entry.status, event) {
+        return Err(because(entry.status));
+    }
+    if !fits(event) {
+        return Err(StepError::AmountTooLarge);
+    }
+    Ok(after(entry, event))
+}

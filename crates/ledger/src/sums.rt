@@ -1,0 +1,124 @@
+//! Sums over the rows. A sum has 128 bits, so none overflows.
+
+use crate::rows::{counted, held};
+use crate::{Entry, Measure, Phase, Report, Request, Account, Total, Used};
+
+/// What is held.
+#[total]
+pub fn sum_held(entries: &Vec<Entry>, account: Account, measure: Measure, phase: Phase) -> u128
+    ensures value { result ≡ specs.sum (specs.held account measure phase) entries.now }
+    ensures range { result < 2 ^ 127 }
+{
+    let mut sum = 0u128;
+    for &entry in entries {
+        sum += held(account, measure, phase, entry) as u128;
+    }
+    sum
+}
+
+/// What counts against a monthly limit, from the rows alone.
+#[total]
+pub fn sum_counted(entries: &Vec<Entry>, account: Account, measure: Measure, month: u64) -> u128
+    ensures { result ≡ specs.sum (specs.counted account measure month) entries.now }
+{
+    let mut sum = 0u128;
+    for &entry in entries {
+        sum += counted(account, measure, month, entry);
+    }
+    sum
+}
+
+/// Whether the totals of an app count for an account. There are none for a principal or an API key.
+#[total]
+fn totals_in(account: Account, app: u128) -> bool
+    ensures { result ≡ specs.totals_in account app }
+{
+    match account {
+        Account::App(wanted) => return app == wanted,
+        Account::Keep => return true,
+        _ => return false,
+    }
+}
+
+/// What a total counts for.
+#[total]
+fn booked(account: Account, measure: Measure, month: u64, total: Total) -> u64
+    ensures { result ≡ specs.booked account measure month total }
+{
+    if !totals_in(account, total.app) {
+        return 0;
+    }
+    if total.month != month {
+        return 0;
+    }
+    match measure {
+        Measure::Tokens => return total.tokens,
+        Measure::Cost => return total.cost,
+        Measure::Calls => return 0,
+    }
+}
+
+/// What a month settled, from the running totals.
+#[total]
+pub fn sum_booked(totals: &Vec<Total>, account: Account, measure: Measure, month: u64) -> u128
+    ensures value { result ≡ specs.sum (specs.booked account measure month) totals.now }
+    ensures range { result < 2 ^ 127 }
+{
+    let mut sum = 0u128;
+    for &total in totals {
+        sum += booked(account, measure, month, total) as u128;
+    }
+    sum
+}
+
+/// What counts against a monthly limit of an app or of the keep: the running totals, and all that is held.
+#[total]
+fn sum_used(entries: &Vec<Entry>, totals: &Vec<Total>, account: Account, measure: Measure, month: u64) -> u128
+    ensures { result ≡ specs.used account measure month entries.now totals.now }
+{
+    sum_booked(totals, account, measure, month) + sum_held(entries, account, measure, Phase::AnyHeld)
+}
+
+#[total]
+fn key_used(entries: &Vec<Entry>, key: Option<u128>, month: u64) -> u128
+    ensures { result ≡ specs.key_used key month entries.now }
+{
+    match key {
+        Some(key) => return sum_counted(entries, Account::ApiKey(key), Measure::Cost, month),
+        None => return 0,
+    }
+}
+
+/// All that `admit` needs to know about the ledger's sums.
+#[total]
+pub fn all_used(entries: &Vec<Entry>, totals: &Vec<Total>, request: Request, month: u64) -> Used
+    ensures { result ≡ specs.all_used request month entries.now totals.now }
+{
+    let app = Account::App(request.app);
+    let principal = Account::Principal(request.app, request.principal);
+    Used {
+        app_tokens: sum_used(entries, totals, app, Measure::Tokens, month),
+        app_cost: sum_used(entries, totals, app, Measure::Cost, month),
+        app_calls: sum_held(entries, app, Measure::Calls, Phase::InFlight),
+        principal_tokens: sum_counted(entries, principal, Measure::Tokens, month),
+        principal_cost: sum_counted(entries, principal, Measure::Cost, month),
+        key_cost: key_used(entries, request.api_key, month),
+        keep_cost: sum_used(entries, totals, Account::Keep, Measure::Cost, month),
+    }
+}
+
+/// What an app settled in a month, and what it holds now.
+#[total]
+pub fn report(entries: &Vec<Entry>, totals: &Vec<Total>, app: u128, month: u64) -> Report
+    ensures { result ≡ specs.report app month entries.now totals.now }
+{
+    let app = Account::App(app);
+    Report {
+        settled_tokens: sum_booked(totals, app, Measure::Tokens, month),
+        settled_cost: sum_booked(totals, app, Measure::Cost, month),
+        open_tokens: sum_held(entries, app, Measure::Tokens, Phase::InFlight),
+        unresolved_tokens: sum_held(entries, app, Measure::Tokens, Phase::Uncertain),
+        unresolved_calls: sum_held(entries, app, Measure::Calls, Phase::Uncertain),
+        held_cost: sum_held(entries, app, Measure::Cost, Phase::AnyHeld),
+    }
+}

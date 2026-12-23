@@ -1,0 +1,115 @@
+-- After a crash: what `reconcile` and `release_stale` leave behind.
+
+from Rattle.ledger.specs.Operations use
+    drop_stale, find, is_reserved, is_stale, reconcile, release_stale, suspend, suspended
+from Rattle.ledger.specs.Rows use held, in_phase, settled
+from Rattle.ledger.specs.Sums use sum
+from Rattle.ledger.specs.Lemmas.Limits use held_dropped, held_suspended
+from Rattle.ledger.specs.Lemmas.Sound use drop_keeps, drop_settled, suspend_keeps, suspend_settled
+from Rattle.ledger.specs.Lemmas.Sums use find-map, in_some, map_sum, sum_less, sum_same
+from Rattle.ledger.types use
+    Account, AnyHeld, Dispatched, Entry, InFlight, Ledger, Measure, Reason, Released, Reserved, Settled, Status,
+    Unresolved
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use elements, get_elem?, lengths, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- reconcile
+
+closed : (reason : Reason) (status : Status) → in_phase InFlight (suspended reason status) ≡ false
+closed reason Reserved = refl
+closed reason Dispatched = refl
+closed reason (Unresolved _) = refl
+closed reason (Settled _) = refl
+closed reason Released = refl
+
+-- No row is open afterwards, however young it is.
+pub none_open : (reason : Reason) (ledger : Ledger) (id : ℕ) (e : Entry)
+    → find id (reconcile reason ledger).entries ≡ Some e → in_phase InFlight e.status ≡ false
+none_open reason ledger id e h =
+    go (find id ledger.entries) (sym (find-map (suspend reason) (suspend_keeps reason) id ledger.entries) ∙ h)
+  where
+    go : (r : Option Entry) → in_some (suspend reason) r ≡ Some e → in_phase InFlight e.status ≡ false
+    go None k = absurd (cc only k)
+    go (Some x) k =
+      let same : suspend reason x ≡ e = cc only k in
+      ap (λ (r : Entry). in_phase InFlight r.status) (sym same) ∙ closed reason x.status
+
+-- What is held and what is settled stay the same, for every account, measure and month.
+pub reconcile_keeps : (reason : Reason) (ledger : Ledger) (account : Account) (measure : Measure) (month : ℕ)
+    → (sum (held account measure AnyHeld) (reconcile reason ledger).entries
+          ≡ sum (held account measure AnyHeld) ledger.entries)
+      × (sum (settled account measure month) (reconcile reason ledger).entries
+          ≡ sum (settled account measure month) ledger.entries)
+reconcile_keeps reason ledger account measure month =
+    ( map_sum (held account measure AnyHeld) (suspend reason) ledger.entries
+        ∙ sum_same (λ e. held account measure AnyHeld (suspend reason e)) (held account measure AnyHeld)
+            (held_suspended reason account measure) ledger.entries
+    , map_sum (settled account measure month) (suspend reason) ledger.entries
+        ∙ sum_same (λ e. settled account measure month (suspend reason e)) (settled account measure month)
+            (suspend_settled reason account measure month) ledger.entries )
+
+-- ---- release_stale
+
+-- Only a reserved row can be stale, and only once it is older than the age.
+pub stale_is : (now age : ℕ) (e : Entry) → is_stale now age e ≡ true → (e.status ≡ Reserved) × (e.held_at + age < now)
+stale_is now age e h = go e.status refl (ap (λ (t : Bool). cond t (ltb (e.held_at + age) now) false) refl ∙ h)
+  where
+    go : (status : Status) → e.status ≡ status → cond (is_reserved status) (ltb (e.held_at + age) now) false ≡ true
+        → (e.status ≡ Reserved) × (e.held_at + age < now)
+    go Reserved is k = (is, grind only (k))
+    go Dispatched _ k = absurd (cc only k)
+    go (Unresolved _) _ k = absurd (cc only k)
+    go (Settled _) _ k = absurd (cc only k)
+    go Released _ k = absurd (cc only k)
+
+-- No row is stale afterwards.
+pub none_stale : (now age : ℕ) (ledger : Ledger) (id : ℕ) (e : Entry)
+    → find id (release_stale now age ledger).entries ≡ Some e → is_stale now age e ≡ false
+none_stale now age ledger id e h =
+    go (find id ledger.entries) (sym (find-map (drop_stale now age) (drop_keeps now age) id ledger.entries) ∙ h)
+  where
+    dropped : (x : Entry) (t : Bool) → is_stale now age x ≡ t
+        → is_stale now age (cond t (record x { status = Released }) x) ≡ false
+    dropped x true _ = refl
+    dropped x false is = is
+    go : (r : Option Entry) → in_some (drop_stale now age) r ≡ Some e → is_stale now age e ≡ false
+    go None k = absurd (cc only k)
+    go (Some x) k =
+      let same : drop_stale now age x ≡ e = cc only k in
+      ap (is_stale now age) (sym same) ∙ dropped x (is_stale now age x) refl
+
+-- A stale row is released, and every other row stays as it was.
+pub stale_ends : (now age : ℕ) (ledger : Ledger) (id : ℕ) (e : Entry) → find id ledger.entries ≡ Some e
+    → is_stale now age e ≡ true
+    → find id (release_stale now age ledger).entries ≡ Some (record e { status = Released })
+stale_ends now age ledger id e found stale =
+    find-map (drop_stale now age) (drop_keeps now age) id ledger.entries
+      ∙ ap (in_some (drop_stale now age)) found
+      ∙ ap (λ (t : Bool). Some (cond t (record e { status = Released }) e)) stale
+
+pub others_stay : (now age : ℕ) (ledger : Ledger) (id : ℕ) (e : Entry) → find id ledger.entries ≡ Some e
+    → is_stale now age e ≡ false → find id (release_stale now age ledger).entries ≡ Some e
+others_stay now age ledger id e found young =
+    find-map (drop_stale now age) (drop_keeps now age) id ledger.entries
+      ∙ ap (in_some (drop_stale now age)) found
+      ∙ ap (λ (t : Bool). Some (cond t (record e { status = Released }) e)) young
+
+-- What is settled stays the same, and no more is held than before.
+pub release_keeps : (now age : ℕ) (ledger : Ledger) (account : Account) (measure : Measure) (month : ℕ)
+    → (sum (held account measure AnyHeld) (release_stale now age ledger).entries
+          ≤ sum (held account measure AnyHeld) ledger.entries)
+      × (sum (settled account measure month) (release_stale now age ledger).entries
+          ≡ sum (settled account measure month) ledger.entries)
+release_keeps now age ledger account measure month =
+    ( omega only (map_sum (held account measure AnyHeld) (drop_stale now age) ledger.entries
+        , sum_less (λ e. held account measure AnyHeld (drop_stale now age e)) (held account measure AnyHeld)
+            (held_dropped now age account measure) ledger.entries)
+    , map_sum (settled account measure month) (drop_stale now age) ledger.entries
+        ∙ sum_same (λ e. settled account measure month (drop_stale now age e)) (settled account measure month)
+            (drop_settled now age account measure month) ledger.entries )

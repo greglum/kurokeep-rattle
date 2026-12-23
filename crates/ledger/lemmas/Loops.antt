@@ -1,0 +1,149 @@
+-- What the loops need: how the definitions go on from one row to the next.
+
+from Rattle.ledger.specs.Books use add_settled, in_front, post, starting
+from Rattle.ledger.specs.Calendar use month_from, month_seconds
+from Rattle.ledger.specs.Operations use latest, or_else
+from Rattle.ledger.specs.Rows use same_key
+from Rattle.ledger.types use Entry, Request, Spent, Total
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next, take_next
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use elements, get_elem?, lengths, set, set-eq-take-append-cons-drop
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- latest
+
+pub latest_step : (request : Request) (entry : Entry) (rest : List Entry) (found : Option Entry)
+    → or_else (latest request (entry ∷ rest)) found
+      ≡ or_else (latest request rest) (cond (same_key request entry) (Some entry) found)
+latest_step request entry rest found = go (latest request rest) (same_key request entry)
+  where
+    go : (later : Option Entry) (same : Bool)
+        → or_else (or_else later (cond same (Some entry) None)) found ≡ or_else later (cond same (Some entry) found)
+    go None true = refl
+    go None false = refl
+    go (Some _) _ = refl
+
+-- ---- The calendar
+
+pub month_done : (fuel index left : ℕ) → left < fuel → left < month_seconds index → month_from fuel index left ≡ index
+month_done zero index left enough _ = absurd omega
+month_done (suc fuel) index left _ less =
+    let is : ltb left (month_seconds index) ≡ true = grind only (less) in
+    ap (λ (t : Bool). cond t index (month_from fuel (suc index) (left - month_seconds index))) is
+
+pub month_next : (fuel index left : ℕ) → left < fuel → month_seconds index ≤ left → 0 < month_seconds index
+    → (less : ℕ) × (left - month_seconds index < less)
+      × (month_from less (suc index) (left - month_seconds index) ≡ month_from fuel index left)
+month_next zero index left enough _ _ = absurd omega
+month_next (suc fuel) index left enough more some =
+    let is : ltb left (month_seconds index) ≡ false = grind only (more) in
+    ( fuel, omega only (enough, more, some)
+    , sym (ap (λ (t : Bool). cond t index (month_from fuel (suc index) (left - month_seconds index))) is) )
+
+-- ---- Totals
+
+front_front : (left right : List Total) (rest : Option (List Total))
+    → in_front left (in_front right rest) ≡ in_front (left ++ right) rest
+front_front left right None = refl
+front_front left right (Some rest) = ap Some (sym (append_assoc left right rest))
+
+pub front_nil : (rest : Option (List Total)) → in_front [] rest ≡ rest
+front_nil None = refl
+front_nil (Some _) = refl
+
+-- A total that is passed over.
+pub post_other : (app month : ℕ) (spent : Spent) (left : List Total) (total : Total) (rest : List Total)
+    → eqb total.app app && eqb total.month month ≡ false
+    → in_front (left ++ [ total ]) (post app month spent rest) ≡ in_front left (post app month spent (total ∷ rest))
+post_other app month spent left total rest other =
+    sym (front_front left [ total ] (post app month spent rest))
+      ∙ ap (in_front left) (sym (ap (λ (t : Bool). cond t (starting (add_settled total spent) rest)
+        (in_front [ total ] (post app month spent rest))) other))
+
+pub post_here : (app month : ℕ) (spent : Spent) (left : List Total) (total : Total) (rest : List Total)
+    → eqb total.app app && eqb total.month month ≡ true
+    → in_front left (post app month spent (total ∷ rest)) ≡ in_front left (starting (add_settled total spent) rest)
+post_here app month spent left total rest same =
+    ap (in_front left) (ap (λ (t : Bool). cond t (starting (add_settled total spent) rest)
+      (in_front [ total ] (post app month spent rest))) same)
+
+-- The row at an index splits a list there.
+drop_at : (xs : List Total) (i : ℕ) (x : Total) → get_elem? xs i ≡ Some x → drop i xs ≡ x ∷ drop (suc i) xs
+drop_at [] i x h = absurd (cc only h)
+drop_at (y ∷ xs) zero x h = let same : y ≡ x = cc only h in ap (λ (z : Total). z ∷ xs) same
+drop_at (y ∷ xs) (suc i) x h = drop_at xs i x h
+
+take_at : (xs : List Total) (i : ℕ) (x : Total) → get_elem? xs i ≡ Some x → take (suc i) xs ≡ take i xs ++ [ x ]
+take_at [] i x h = absurd (cc only h)
+take_at (y ∷ xs) zero x h = let same : y ≡ x = cc only h in ap (λ (z : Total). [ z ]) same
+take_at (y ∷ xs) (suc i) x h = ap (λ (r : List Total). y ∷ r) (take_at xs i x h)
+
+inside : (xs : List Total) (i : ℕ) (x : Total) → get_elem? xs i ≡ Some x → i < length xs
+inside [] i x h = absurd (cc only h)
+inside (y ∷ xs) zero x h = omega
+inside (y ∷ xs) (suc i) x h = omega (inside xs i x h)
+
+-- What the loop knows: the totals before `i` are none of the app and the month.
+abbrev pub Passed : (app month : ℕ) → Spent → List Total → ℕ → Type 0
+Passed app month spent xs i = in_front (take i xs) (post app month spent (drop i xs)) ≡ post app month spent xs
+
+pub pass : (app month : ℕ) (spent : Spent) (xs : List Total) (i next : ℕ) (x : Total) → get_elem? xs i ≡ Some x
+    → next ≡ i + 1 → eqb x.app app && eqb x.month month ≡ false
+    → Passed app month spent xs i → Passed app month spent xs next
+pass app month spent xs i next x at up other before =
+    let next_is : next ≡ suc i = omega only up in
+    subst (λ (n : ℕ). Passed app month spent xs n) (sym next_is)
+      (ap (λ (l : List Total). in_front l (post app month spent (drop (suc i) xs))) (take_at xs i x at)
+        ∙ post_other app month spent (take i xs) x (drop (suc i) xs) other
+        ∙ ap (λ (l : List Total). in_front (take i xs) (post app month spent l)) (sym (drop_at xs i x at))
+        ∙ before)
+
+here : (app month : ℕ) (spent : Spent) (xs : List Total) (i : ℕ) (x : Total) → get_elem? xs i ≡ Some x
+    → eqb x.app app && eqb x.month month ≡ true → Passed app month spent xs i
+    → post app month spent xs ≡ in_front (take i xs) (starting (add_settled x spent) (drop (suc i) xs))
+here app month spent xs i x at same before =
+    sym before
+      ∙ ap (λ (l : List Total). in_front (take i xs) (post app month spent l)) (drop_at xs i x at)
+      ∙ post_here app month spent (take i xs) x (drop (suc i) xs) same
+
+pub post_refused : (app month : ℕ) (spent : Spent) (xs : List Total) (i : ℕ) (x : Total) → get_elem? xs i ≡ Some x
+    → eqb x.app app && eqb x.month month ≡ true → Passed app month spent xs i → add_settled x spent ≡ None
+    → post app month spent xs ≡ None
+post_refused app month spent xs i x at same before none =
+    here app month spent xs i x at same before
+      ∙ ap (λ (t : Option Total). in_front (take i xs) (starting t (drop (suc i) xs))) none
+
+pub post_set : (app month : ℕ) (spent : Spent) (xs : List Total) (i : ℕ) (x new : Total) → get_elem? xs i ≡ Some x
+    → eqb x.app app && eqb x.month month ≡ true → Passed app month spent xs i → add_settled x spent ≡ Some new
+    → post app month spent xs ≡ Some (set xs i new)
+post_set app month spent xs i x new at same before done =
+    here app month spent xs i x at same before
+      ∙ ap (λ (t : Option Total). in_front (take i xs) (starting t (drop (suc i) xs))) done
+      ∙ ap Some (sym (set-eq-take-append-cons-drop xs i new (inside xs i x at)))
+
+take_all : (xs : List Total) (i : ℕ) → length xs ≤ i → take i xs ≡ xs
+take_all [] zero h = refl
+take_all [] (suc i) h = refl
+take_all (x ∷ xs) zero h = absurd omega
+take_all (x ∷ xs) (suc i) h = ap (λ (r : List Total). x ∷ r) (take_all xs i (omega only h))
+
+drop_all : (xs : List Total) (i : ℕ) → length xs ≤ i → drop i xs ≡ []
+drop_all [] zero h = refl
+drop_all [] (suc i) h = refl
+drop_all (x ∷ xs) zero h = absurd omega
+drop_all (x ∷ xs) (suc i) h = drop_all xs i (omega only h)
+
+-- No total is the one: a new one follows the others.
+pub post_new : (app month : ℕ) (spent : Spent) (xs : List Total) (i : ℕ) (new : Option Total) → length xs ≤ i
+    → Passed app month spent xs i → add_settled (record { app = app; month = month; tokens = 0; cost = 0 }) spent ≡ new
+    → post app month spent xs ≡ in_front xs (starting new [])
+post_new app month spent xs i new end before is =
+    sym before
+      ∙ ap (λ (l : List Total). in_front (take i xs) (post app month spent l)) (drop_all xs i end)
+      ∙ ap (λ (l : List Total). in_front l (post app month spent [])) (take_all xs i end)
+      ∙ ap (λ (t : Option Total). in_front xs (starting t [])) is

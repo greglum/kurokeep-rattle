@@ -1,0 +1,228 @@
+//! Whether a request gets its hold.
+
+use crate::calendar::month;
+use crate::rows::{is_id, or_zero, same_digest};
+use crate::{
+    Admitted, Amount, AppLimit, Entry, HoldError, Limits, PrincipalLimit, Request, Status, Used, Window, MAX_AMOUNT,
+};
+
+/// Whether an amount doesn't fit under a limit, next to what is used.
+#[total]
+fn over(used: u128, amount: u64, limit: u64) -> bool
+    ensures { result ≡ ltb limit (used + amount) }
+{
+    amount > limit || used > (limit - amount) as u128
+}
+
+/// Whether a cost doesn't fit under a cost limit. Without one or the other nothing is over.
+#[total]
+fn over_cost(used: u128, cost: Option<u64>, limit: Option<u64>) -> bool
+    ensures { result ≡ specs.over_cost used cost limit }
+{
+    match limit {
+        Some(limit) => match cost {
+            Some(cost) => return over(used, cost, limit),
+            None => return false,
+        },
+        None => return false,
+    }
+}
+
+/// Whether there is a cost limit, and no cost to hold against it.
+#[total]
+fn unpriced(cost: Option<u64>, limit: Option<u64>) -> bool
+    ensures { result ≡ specs.unpriced cost limit }
+{
+    match limit {
+        Some(_) => match cost {
+            Some(_) => return false,
+            None => return true,
+        },
+        None => return false,
+    }
+}
+
+/// The API key's limit, if the request has a key.
+#[total]
+fn key_limit(key: Option<u128>, limit: Option<u64>) -> Option<u64>
+    ensures { result ≡ specs.key_limit key limit }
+{
+    match key {
+        Some(_) => return limit,
+        None => return None,
+    }
+}
+
+#[total]
+fn window_refusal(issued: u64, window: Window, now: u64) -> Option<HoldError>
+    ensures { result ≡ specs.first (specs.window_checks issued window now) }
+{
+    if issued as u128 + (window.past as u128) < now as u128 {
+        return Some(HoldError::IdempotencyTooOld);
+    }
+    if now as u128 + (window.future as u128) < issued as u128 {
+        return Some(HoldError::IdempotencyFromFuture);
+    }
+    None
+}
+
+#[total]
+fn row_refusal(amount: Amount, taken: bool) -> Option<HoldError>
+    ensures { result ≡ specs.first (specs.row_checks amount taken) }
+{
+    if taken {
+        return Some(HoldError::RequestIdTaken);
+    }
+    if amount.tokens > MAX_AMOUNT || or_zero(amount.cost) > MAX_AMOUNT {
+        return Some(HoldError::HoldTooLarge);
+    }
+    None
+}
+
+#[total]
+fn app_refusal(amount: Amount, limit: AppLimit, used: Used) -> Option<HoldError>
+    ensures { result ≡ specs.first (specs.app_checks amount limit used) }
+{
+    if unpriced(amount.cost, limit.cost) {
+        return Some(HoldError::AppUnpriced);
+    }
+    if used.app_calls >= limit.calls as u128 {
+        return Some(HoldError::AppCallsFull);
+    }
+    if over(used.app_tokens, amount.tokens, limit.tokens) {
+        return Some(HoldError::AppTokensSpent);
+    }
+    if over_cost(used.app_cost, amount.cost, limit.cost) {
+        return Some(HoldError::AppCostSpent);
+    }
+    None
+}
+
+#[total]
+fn principal_refusal(amount: Amount, limit: Option<PrincipalLimit>, used: Used) -> Option<HoldError>
+    ensures { result ≡ specs.first (specs.principal_checks amount limit used) }
+{
+    let Some(limit) = limit else { return None };
+    if unpriced(amount.cost, limit.cost) {
+        return Some(HoldError::PrincipalUnpriced);
+    }
+    if over(used.principal_tokens, amount.tokens, limit.tokens) {
+        return Some(HoldError::PrincipalTokensSpent);
+    }
+    if over_cost(used.principal_cost, amount.cost, limit.cost) {
+        return Some(HoldError::PrincipalCostSpent);
+    }
+    None
+}
+
+#[total]
+fn keep_refusal(amount: Amount, limit: Option<u64>, used: Used) -> Option<HoldError>
+    ensures { result ≡ specs.first (specs.keep_checks amount limit used) }
+{
+    if over_cost(used.keep_cost, amount.cost, limit) {
+        return Some(HoldError::KeepCostSpent);
+    }
+    None
+}
+
+#[total]
+fn key_refusal(amount: Amount, limit: Option<u64>, used: Used) -> Option<HoldError>
+    ensures { result ≡ specs.first (specs.key_checks amount limit used) }
+{
+    if unpriced(amount.cost, limit) {
+        return Some(HoldError::KeyUnpriced);
+    }
+    if over_cost(used.key_cost, amount.cost, limit) {
+        return Some(HoldError::KeyCostSpent);
+    }
+    None
+}
+
+/// The first check that fails, in the order of the README.
+#[total]
+fn refusal(request: Request, limits: Limits, app: AppLimit, taken: bool, used: Used) -> Option<HoldError>
+    ensures { result ≡ specs.first (specs.checks request limits app taken used) }
+{
+    if let Some(error) = row_refusal(request.amount, taken) {
+        return Some(error);
+    }
+    if let Some(error) = app_refusal(request.amount, app, used) {
+        return Some(error);
+    }
+    if let Some(error) = principal_refusal(request.amount, limits.principal, used) {
+        return Some(error);
+    }
+    if let Some(error) = keep_refusal(request.amount, limits.keep_cost, used) {
+        return Some(error);
+    }
+    key_refusal(request.amount, key_limit(request.api_key, limits.key_cost), used)
+}
+
+/// Whether a request takes over the idempotency key of an earlier attempt, which was released.
+#[total]
+fn takes_over(request: Request, entry: Entry) -> bool
+    ensures { result ≡ specs.takes_over request entry }
+{
+    match entry.status {
+        Status::Released => return is_id(request.failover_from, entry.request),
+        _ => return false,
+    }
+}
+
+/// The answer that an idempotency key gives because of the newest row that was made under it, if it gives one.
+#[total]
+fn recall(request: Request, newest: Option<Entry>) -> Option<Result<Admitted, HoldError>>
+    ensures { result ≡ specs.recall request newest }
+{
+    let Some(entry) = newest else { return None };
+    if !same_digest(entry.fingerprint, request.fingerprint) {
+        return Some(Err(HoldError::IdempotencyReused));
+    }
+    if takes_over(request, entry) {
+        return None;
+    }
+    Some(Ok(Admitted::Duplicate(entry.request, entry.status)))
+}
+
+/// Decides on a hold.
+///
+/// - `newest` is the newest row under the request's idempotency key, for its app and principal.
+/// - `taken` says whether the request id has a row.
+/// - `used` is what counts against each limit in the month of `now`.
+///
+/// `Fresh` has the row to insert. Any other answer changes nothing.
+#[total]
+pub fn admit(
+    request: Request,
+    limits: Limits,
+    window: Window,
+    now: u64,
+    newest: Option<Entry>,
+    taken: bool,
+    used: Used,
+) -> Result<Admitted, HoldError>
+    ensures { result ≡ specs.admit request limits window now newest taken used }
+{
+    if let Some(error) = window_refusal(request.issued, window, now) {
+        return Err(error);
+    }
+    let Some(app) = limits.app else { return Err(HoldError::NoAppLimit) };
+    if let Some(answer) = recall(request, newest) {
+        return answer;
+    }
+    if let Some(error) = refusal(request, limits, app, taken, used) {
+        return Err(error);
+    }
+    Ok(Admitted::Fresh(Entry {
+        request: request.request,
+        app: request.app,
+        principal: request.principal,
+        api_key: request.api_key,
+        key: request.key,
+        fingerprint: request.fingerprint,
+        month: month(now),
+        held_at: now,
+        held: request.amount,
+        status: Status::Reserved,
+    }))
+}

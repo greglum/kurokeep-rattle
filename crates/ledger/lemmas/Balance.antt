@@ -1,0 +1,223 @@
+-- Nothing is lost and nothing is counted twice: every microdollar and token is settled, held or given back.
+
+from Rattle.ledger.specs.Operations use apply, apply_to, empty, find, put, stepped, totals_after, written_with
+from Rattle.ledger.specs.Rows use amount_of, counted, held, in_phase, in_account, settled, spent_of, status_spent
+from Rattle.ledger.specs.Runs use Op, run
+from Rattle.ledger.specs.Steps use after, allows, fits, held_after, priced, status_after, step
+from Rattle.ledger.specs.Sums use report, sum
+from Rattle.ledger.specs.Lemmas.Cases use Done, step_ok
+from Rattle.ledger.specs.Lemmas.History use final_takes_none
+from Rattle.ledger.specs.Lemmas.Sound use Sound, always_sound, app_totaled, done_sum, account_same, spent_none, within
+from Rattle.ledger.specs.Lemmas.Sums use sum_both
+from Rattle.ledger.types use
+    Account, AnyHeld, App, Cost, Dispatched, Entry, Event, InFlight, Ledger, Measure, Release, Released, Reserved,
+    Settle, Settled, Spent, Status, StepError, Tokens, Total, Uncertain, Unresolved
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use elements, get_elem?, lengths, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The report
+
+-- A held row is either open or unresolved.
+phases : (account : Account) (measure : Measure) (e : Entry)
+    → held account measure AnyHeld e ≡ held account measure InFlight e + held account measure Uncertain e
+phases account measure e = go (in_account account e) e.status
+  where
+    n : ℕ
+    n = amount_of measure e.held
+    go : (s : Bool) (status : Status)
+        → cond s (cond (in_phase AnyHeld status) n 0) 0
+          ≡ cond s (cond (in_phase InFlight status) n 0) 0 + cond s (cond (in_phase Uncertain status) n 0) 0
+    go false status = refl
+    go true Reserved = omega
+    go true Dispatched = omega
+    go true (Unresolved _) = omega
+    go true (Settled _) = refl
+    go true Released = refl
+
+-- After any sequence of operations, the running totals of a report are the sums of the settled rows, and the settled,
+-- open and unresolved amounts together are all that the rows count for.
+pub conserved : (ops : List Op) (app month : ℕ)
+    → (((report app month (run empty ops).entries (run empty ops).totals).settled_tokens
+          ≡ sum (settled (App app) Tokens month) (run empty ops).entries)
+        × ((report app month (run empty ops).entries (run empty ops).totals).settled_cost
+          ≡ sum (settled (App app) Cost month) (run empty ops).entries))
+      × (((report app month (run empty ops).entries (run empty ops).totals).settled_tokens
+            + (report app month (run empty ops).entries (run empty ops).totals).open_tokens
+            + (report app month (run empty ops).entries (run empty ops).totals).unresolved_tokens
+          ≡ sum (counted (App app) Tokens month) (run empty ops).entries)
+        × ((report app month (run empty ops).entries (run empty ops).totals).settled_cost
+            + (report app month (run empty ops).entries (run empty ops).totals).held_cost
+          ≡ sum (counted (App app) Cost month) (run empty ops).entries))
+conserved ops app month =
+    let tokens : _ ≡ sum (settled (App app) Tokens month) (run empty ops).entries =
+        (always_sound ops).1 (App app) (app_totaled app) Tokens month in
+    let cost : _ ≡ sum (settled (App app) Cost month) (run empty ops).entries =
+        (always_sound ops).1 (App app) (app_totaled app) Cost month in
+    ( (tokens, cost)
+    , ( omega only (tokens
+          , sum_both (counted (App app) Tokens month) (settled (App app) Tokens month) (held (App app) Tokens AnyHeld)
+              (λ e. refl) (run empty ops).entries
+          , sum_both (held (App app) Tokens AnyHeld) (held (App app) Tokens InFlight) (held (App app) Tokens Uncertain)
+              (phases (App app) Tokens) (run empty ops).entries)
+      , omega only (cost
+          , sum_both (counted (App app) Cost month) (settled (App app) Cost month) (held (App app) Cost AnyHeld)
+              (λ e. refl) (run empty ops).entries) ) )
+
+-- ---- What an applied event did
+
+pub apply_ok : (ledger : Ledger) (request : ℕ) (event : Event) (new : Entry)
+    → (apply ledger request event).1 ≡ Ok new
+    → (old : Entry) × (totals : List Total) × (find request ledger.entries ≡ Some old) × (step old event ≡ Ok new)
+      × (totals_after new new.status ledger.totals ≡ Some totals)
+      × ((apply ledger request event).0 ≡ record { entries = put new ledger.entries; totals = totals })
+apply_ok ledger request event new h = go (find request ledger.entries) refl h
+  where
+    Goal : Ledger → Type 0
+    Goal next =
+      (old : Entry) × (totals : List Total) × (find request ledger.entries ≡ Some old) × (step old event ≡ Ok new)
+        × (totals_after new new.status ledger.totals ≡ Some totals)
+        × (next ≡ record { entries = put new ledger.entries; totals = totals })
+    write : (old : Entry) → find request ledger.entries ≡ Some old → (next : Entry) → step old event ≡ Ok next
+        → (r : Option (List Total)) → totals_after next next.status ledger.totals ≡ r
+        → (written_with ledger next r).1 ≡ Ok new → Goal (written_with ledger next r).0
+    write old found next stepped_ok None _ k = absurd (cc only k)
+    write old found next stepped_ok (Some totals) is k =
+      let same : next ≡ new = cc only k in
+      ( old, totals, found, stepped_ok ∙ ap Ok same
+      , sym (ap (λ (e : Entry). totals_after e e.status ledger.totals) same) ∙ is
+      , ap (λ (e : Entry). record { entries = put e ledger.entries; totals = totals }) same )
+    move : (old : Entry) → find request ledger.entries ≡ Some old → (r : Result Entry StepError) → step old event ≡ r
+        → (stepped ledger r).1 ≡ Ok new → Goal (stepped ledger r).0
+    move old found (Err _) _ k = absurd (cc only k)
+    move old found (Ok next) is k = write old found next is (totals_after next next.status ledger.totals) refl k
+    go : (r : Option Entry) → find request ledger.entries ≡ r → (apply_to ledger event r).1 ≡ Ok new
+        → Goal (apply_to ledger event r).0
+    go None _ k = absurd (cc only k)
+    go (Some old) found k = move old found (step old event) refl k
+
+-- What a row adds to a sum, if it is in the account.
+abbrev pub share : Account → Entry → ℕ → ℕ
+share account entry n = cond (in_account account entry) n 0
+
+allowed_held : (status : Status) (event : Event) → allows status event ≡ true → in_phase AnyHeld status ≡ true
+allowed_held Reserved event _ = refl
+allowed_held Dispatched event _ = refl
+allowed_held (Unresolved _) event _ = refl
+allowed_held (Settled s) event h = absurd (cc only (h, final_takes_none (Settled s) event refl))
+allowed_held Released event h = absurd (cc only (h, final_takes_none Released event refl))
+
+-- How an event moves the held and the settled sums, for every account, measure and month: what the row held goes away,
+-- and what it holds and has spent afterwards comes in. No other row changes them.
+abbrev pub Moves : Ledger → Entry → Event → (next : Ledger) → Type 0
+Moves ledger old event next =
+  (account : Account) (measure : Measure) (month : ℕ)
+    → (sum (held account measure AnyHeld) next.entries + share account old (amount_of measure old.held)
+          ≡ sum (held account measure AnyHeld) ledger.entries
+            + share account old
+                (cond (in_phase AnyHeld (status_after old.held event)) (amount_of measure (held_after old.held event)) 0))
+      × (sum (settled account measure month) next.entries
+          ≡ sum (settled account measure month) ledger.entries
+            + share account old (cond (eqb old.month month) (status_spent measure (status_after old.held event)) 0))
+
+pub moves : (ledger : Ledger) (request : ℕ) (event : Event) (new : Entry) → Sound ledger
+    → (apply ledger request event).1 ≡ Ok new
+    → (old : Entry) × (find request ledger.entries ≡ Some old)
+      × Moves ledger old event (apply ledger request event).0
+moves ledger request event new sound ok = go (apply_ok ledger request event new ok)
+  where
+    next : Ledger
+    next = (apply ledger request event).0
+    parts : (old : Entry) (totals : List Total) → find request ledger.entries ≡ Some old → step old event ≡ Ok new
+        → totals_after new new.status ledger.totals ≡ Some totals
+        → next ≡ record { entries = put new ledger.entries; totals = totals }
+        → (allows old.status event ≡ true) × (fits event ≡ true) × (new ≡ after old event) → Moves ledger old event next
+    parts old totals found stepped_ok follow is (allowed, _, new_is) account measure month =
+      let done : Done ledger request event next = (old, new, totals, found, stepped_ok, follow, is) in
+      let same : in_account account (after old event) ≡ in_account account old =
+          account_same account old (held_after old.held event) (status_after old.held event) in
+      let had : held account measure AnyHeld old ≡ share account old (amount_of measure old.held) =
+          ap (λ (t : Bool). share account old (cond t (amount_of measure old.held) 0))
+            (allowed_held old.status event allowed) in
+      ( omega only (done_sum (held account measure AnyHeld) ledger request event next sound done, had
+          , ap (held account measure AnyHeld) new_is
+          , ap (λ (s : Bool). cond s
+                (cond (in_phase AnyHeld (status_after old.held event)) (amount_of measure (held_after old.held event)) 0)
+                0) same)
+      , omega only (done_sum (settled account measure month) ledger request event next sound done
+          , within (in_account account old) (eqb old.month month) (status_spent measure old.status)
+              (spent_none measure old.status event allowed)
+          , ap (settled account measure month) new_is
+          , ap (λ (s : Bool). cond s
+                (cond (eqb old.month month) (status_spent measure (status_after old.held event)) 0) 0) same) )
+    go : (old : Entry) × (totals : List Total) × (find request ledger.entries ≡ Some old) × (step old event ≡ Ok new)
+          × (totals_after new new.status ledger.totals ≡ Some totals)
+          × (next ≡ record { entries = put new ledger.entries; totals = totals })
+        → (old : Entry) × (find request ledger.entries ≡ Some old) × Moves ledger old event next
+    go (old, totals, found, stepped_ok, follow, is) =
+      (old, found, parts old totals found stepped_ok follow is (step_ok old event new stepped_ok))
+
+share_none : (s : Bool) (n : ℕ) → n ≡ 0 → cond s n 0 ≡ 0
+share_none true n h = h
+share_none false n h = refl
+
+-- A settlement takes the held amount away and charges the cost to the month of the hold, for the same row.
+pub settle_moves : (ledger : Ledger) (request : ℕ) (spent : Spent) (new : Entry) → Sound ledger
+    → (apply ledger request (Settle spent)).1 ≡ Ok new
+    → (old : Entry) × (find request ledger.entries ≡ Some old)
+      × ((account : Account) (measure : Measure) (month : ℕ)
+        → (sum (held account measure AnyHeld) (apply ledger request (Settle spent)).0.entries
+              + share account old (amount_of measure old.held)
+              ≡ sum (held account measure AnyHeld) ledger.entries)
+          × (sum (settled account measure month) (apply ledger request (Settle spent)).0.entries
+              ≡ sum (settled account measure month) ledger.entries
+                + share account old (cond (eqb old.month month) (spent_of measure (priced spent old.held)) 0)))
+settle_moves ledger request spent new sound ok = go (moves ledger request (Settle spent) new sound ok)
+  where
+    go : (old : Entry) × (find request ledger.entries ≡ Some old)
+          × Moves ledger old (Settle spent) (apply ledger request (Settle spent)).0
+        → (old : Entry) × (find request ledger.entries ≡ Some old)
+          × ((account : Account) (measure : Measure) (month : ℕ)
+            → (sum (held account measure AnyHeld) (apply ledger request (Settle spent)).0.entries
+                  + share account old (amount_of measure old.held)
+                  ≡ sum (held account measure AnyHeld) ledger.entries)
+              × (sum (settled account measure month) (apply ledger request (Settle spent)).0.entries
+                  ≡ sum (settled account measure month) ledger.entries
+                    + share account old (cond (eqb old.month month) (spent_of measure (priced spent old.held)) 0)))
+    go (old, found, moved) =
+      ( old, found
+      , λ account measure month.
+          ( omega only ((moved account measure month).0, share_none (in_account account old) 0 refl), (moved account measure month).1 ) )
+
+-- A release gives the whole held amount back and charges nothing.
+pub release_moves : (ledger : Ledger) (request : ℕ) (new : Entry) → Sound ledger
+    → (apply ledger request Release).1 ≡ Ok new
+    → (old : Entry) × (find request ledger.entries ≡ Some old)
+      × ((account : Account) (measure : Measure) (month : ℕ)
+        → (sum (held account measure AnyHeld) (apply ledger request Release).0.entries
+              + share account old (amount_of measure old.held)
+              ≡ sum (held account measure AnyHeld) ledger.entries)
+          × (sum (settled account measure month) (apply ledger request Release).0.entries
+              ≡ sum (settled account measure month) ledger.entries))
+release_moves ledger request new sound ok = go (moves ledger request Release new sound ok)
+  where
+    go : (old : Entry) × (find request ledger.entries ≡ Some old)
+          × Moves ledger old Release (apply ledger request Release).0
+        → (old : Entry) × (find request ledger.entries ≡ Some old)
+          × ((account : Account) (measure : Measure) (month : ℕ)
+            → (sum (held account measure AnyHeld) (apply ledger request Release).0.entries
+                  + share account old (amount_of measure old.held)
+                  ≡ sum (held account measure AnyHeld) ledger.entries)
+              × (sum (settled account measure month) (apply ledger request Release).0.entries
+                  ≡ sum (settled account measure month) ledger.entries))
+    go (old, found, moved) =
+      ( old, found
+      , λ account measure month.
+          ( omega only ((moved account measure month).0, share_none (in_account account old) 0 refl)
+          , omega only ((moved account measure month).1
+              , within (in_account account old) (eqb old.month month) 0 refl) ) )

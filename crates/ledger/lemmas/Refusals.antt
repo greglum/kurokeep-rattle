@@ -1,0 +1,151 @@
+-- Every error of an event has its cause.
+
+from Rattle.ledger.specs.Books use add_settled, in_front, more, post, starting
+from Rattle.ledger.specs.Operations use apply, apply_to, find, stepped, totals_after, written_with
+from Rattle.ledger.specs.Pricing use most, or
+from Rattle.ledger.specs.Rows use settled, spent_of
+from Rattle.ledger.specs.Steps use after, allows, because, fits, step
+from Rattle.ledger.specs.Sums use booked, sum
+from Rattle.ledger.specs.Lemmas.Sound use Sound, app_totaled
+from Rattle.ledger.types use
+    AmountTooLarge, App, Cost, Dispatched, Entry, Event, IsDispatched, IsReleased, IsReserved, IsSettled, IsUnresolved,
+    Ledger, Reason, Released, Reserved, Settled, Spent, Status, StepError, Tokens, Total, TotalTooLarge, UnknownRequest,
+    Unresolved
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use elements, get_elem?, lengths, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The causes
+
+-- The row has this status, and in this status it does not take the event.
+abbrev pub NotNow : Ledger → (request : ℕ) → Event → Status → Type 0
+NotNow ledger request event status =
+  (e : Entry) × (find request ledger.entries ≡ Some e) × (e.status ≡ status) × (allows status event ≡ false)
+
+abbrev pub StepCause : Ledger → (request : ℕ) → Event → StepError → Type 0
+StepCause ledger request event UnknownRequest = find request ledger.entries ≡ None
+StepCause ledger request event IsReserved = NotNow ledger request event Reserved
+StepCause ledger request event IsDispatched = NotNow ledger request event Dispatched
+StepCause ledger request event IsUnresolved = (reason : Reason) × NotNow ledger request event (Unresolved reason)
+StepCause ledger request event IsSettled = (spent : Spent) × NotNow ledger request event (Settled spent)
+StepCause ledger request event IsReleased = NotNow ledger request event Released
+StepCause ledger request event AmountTooLarge =
+  (e : Entry) × (find request ledger.entries ≡ Some e) × (allows e.status event ≡ true) × (fits event ≡ false)
+StepCause ledger request event TotalTooLarge =
+  (e : Entry) × (new : Entry) × (spent : Spent) × (find request ledger.entries ≡ Some e) × (step e event ≡ Ok new)
+    × (new.status ≡ Settled spent)
+    × ((most < sum (settled (App new.app) Tokens new.month) ledger.entries + spent_of Tokens spent)
+      ⊎ (most < sum (settled (App new.app) Cost new.month) ledger.entries + spent_of Cost spent))
+
+-- ---- A total that would be too large
+
+abbrev pub TooMuch : (app month : ℕ) → Spent → List Total → Type 0
+TooMuch app month spent totals =
+  (most < sum (booked (App app) Tokens month) totals + spent_of Tokens spent)
+    ⊎ (most < sum (booked (App app) Cost month) totals + spent_of Cost spent)
+
+add_refused : (total : Total) (spent : Spent) (rest : List Total) → starting (add_settled total spent) rest ≡ None
+    → (most < total.tokens + spent.input + spent.output) ⊎ (most < total.cost + or spent.cost 0)
+add_refused total spent rest h =
+    go (leb (total.tokens + spent.input + spent.output) most) refl (leb (total.cost + or spent.cost 0) most) refl h
+  where
+    go : (a : Bool) → leb (total.tokens + spent.input + spent.output) most ≡ a
+        → (b : Bool) → leb (total.cost + or spent.cost 0) most ≡ b
+        → starting (cond (a && b) (Some (more total spent)) None) rest ≡ None
+        → (most < total.tokens + spent.input + spent.output) ⊎ (most < total.cost + or spent.cost 0)
+    go false is _ _ _ = inl (grind only (is))
+    go true _ false is _ = inr (grind only (is))
+    go true _ true _ k = absurd (cc only k)
+
+post_refused_is : (app month : ℕ) (spent : Spent) (totals : List Total) → post app month spent totals ≡ None
+    → TooMuch app month spent totals
+post_refused_is app month spent [] h =
+    go (add_refused (record { app = app; month = month; tokens = 0; cost = 0 }) spent [] h)
+  where
+    go : (most < 0 + spent.input + spent.output) ⊎ (most < 0 + or spent.cost 0) → TooMuch app month spent []
+    go (inl k) = inl (omega only (k))
+    go (inr k) = inr (omega only (k))
+post_refused_is app month spent (total ∷ rest) h =
+    go (post_refused_is app month spent rest) (eqb total.app app) refl (eqb total.month month) refl h
+  where
+    later : TooMuch app month spent rest → TooMuch app month spent (total ∷ rest)
+    later (inl k) = inl (omega only (k))
+    later (inr k) = inr (omega only (k))
+    front : (r : Option (List Total)) → in_front [ total ] r ≡ None → r ≡ None
+    front None _ = refl
+    front (Some _) k = absurd (cc only k)
+    here : eqb total.app app ≡ true → eqb total.month month ≡ true
+        → (most < total.tokens + spent.input + spent.output) ⊎ (most < total.cost + or spent.cost 0)
+        → TooMuch app month spent (total ∷ rest)
+    here a m (inl k) =
+      inl (omega only (k, ap (λ (t : Bool). cond t (cond (eqb total.month month) total.tokens 0) 0) a
+        , ap (λ (t : Bool). cond t total.tokens 0) m))
+    here a m (inr k) =
+      inr (omega only (k, ap (λ (t : Bool). cond t (cond (eqb total.month month) total.cost 0) 0) a
+        , ap (λ (t : Bool). cond t total.cost 0) m))
+    go : (post app month spent rest ≡ None → TooMuch app month spent rest)
+        → (a : Bool) → eqb total.app app ≡ a → (m : Bool) → eqb total.month month ≡ m
+        → cond (a && m) (starting (add_settled total spent) rest) (in_front [ total ] (post app month spent rest)) ≡ None
+        → TooMuch app month spent (total ∷ rest)
+    go _ true a true m k = here a m (add_refused total spent rest k)
+    go ih true _ false _ k = later (ih (front (post app month spent rest) k))
+    go ih false _ _ _ k = later (ih (front (post app month spent rest) k))
+
+-- ---- Why an event was refused
+
+pub apply_refused : (ledger : Ledger) (request : ℕ) (event : Event) (error : StepError) → Sound ledger
+    → (apply ledger request event).1 ≡ Err error → StepCause ledger request event error
+apply_refused ledger request event error (_, balanced) h = go (find request ledger.entries) refl h
+  where
+    Cause : StepError → Type 0
+    Cause = StepCause ledger request event
+    named : (e : Entry) → find request ledger.entries ≡ Some e → (status : Status) → e.status ≡ status
+        → allows status event ≡ false → Cause (because status)
+    named e found Reserved is no_ = (e, found, is, no_)
+    named e found Dispatched is no_ = (e, found, is, no_)
+    named e found (Unresolved reason) is no_ = (reason, (e, found, is, no_))
+    named e found (Settled spent) is no_ = (spent, (e, found, is, no_))
+    named e found Released is no_ = (e, found, is, no_)
+    too_much : (e new : Entry) → find request ledger.entries ≡ Some e → step e event ≡ Ok new
+        → (status : Status) → new.status ≡ status → totals_after new status ledger.totals ≡ None → Cause TotalTooLarge
+    too_much e new found ok Reserved _ k = absurd (cc only k)
+    too_much e new found ok Dispatched _ k = absurd (cc only k)
+    too_much e new found ok (Unresolved _) _ k = absurd (cc only k)
+    too_much e new found ok Released _ k = absurd (cc only k)
+    too_much e new found ok (Settled spent) is k =
+      (e, new, spent, found, ok, is, more_ (post_refused_is new.app new.month spent ledger.totals k))
+      where
+        more_ : TooMuch new.app new.month spent ledger.totals
+            → (most < sum (settled (App new.app) Tokens new.month) ledger.entries + spent_of Tokens spent)
+              ⊎ (most < sum (settled (App new.app) Cost new.month) ledger.entries + spent_of Cost spent)
+        more_ (inl j) = inl (omega only (j, balanced (App new.app) (app_totaled new.app) Tokens new.month))
+        more_ (inr j) = inr (omega only (j, balanced (App new.app) (app_totaled new.app) Cost new.month))
+    write : (e new : Entry) → find request ledger.entries ≡ Some e → step e event ≡ Ok new
+        → (r : Option (List Total)) → totals_after new new.status ledger.totals ≡ r
+        → (written_with ledger new r).1 ≡ Err error → Cause error
+    write e new found ok None is k =
+      let same : TotalTooLarge ≡ error = cc only k in
+      subst Cause same (too_much e new found ok new.status refl is)
+    write e new found ok (Some _) _ k = absurd (cc only k)
+    move : (e : Entry) → find request ledger.entries ≡ Some e
+        → (a : Bool) → allows e.status event ≡ a → (f : Bool) → fits event ≡ f
+        → (stepped ledger (cond a (cond f (Ok (after e event)) (Err AmountTooLarge)) (Err (because e.status)))).1
+          ≡ Err error
+        → step e event ≡ cond a (cond f (Ok (after e event)) (Err AmountTooLarge)) (Err (because e.status))
+        → Cause error
+    move e found true _ true _ k ok =
+      write e (after e event) found ok (totals_after (after e event) (after e event).status ledger.totals) refl k
+    move e found true a false f k _ =
+      let same : AmountTooLarge ≡ error = cc only k in
+      subst Cause same (e, found, a, f)
+    move e found false a _ _ k _ = subst Cause (cc only k) (named e found e.status refl a)
+    go : (r : Option Entry) → find request ledger.entries ≡ r → (apply_to ledger event r).1 ≡ Err error → Cause error
+    go None is k =
+      let same : UnknownRequest ≡ error = cc only k in
+      subst Cause same is
+    go (Some e) found k = move e found (allows e.status event) refl (fits event) refl k refl
