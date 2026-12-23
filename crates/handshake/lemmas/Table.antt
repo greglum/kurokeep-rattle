@@ -7,7 +7,7 @@ from RattleGenerated.Prelude use
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 from Rattle.handshake.specs.Lemmas.Settling use settle-next
 from Rattle.handshake.specs.Exchange use on_first_hello, on_second_hello
-from Rattle.handshake.specs.Flight use on_certificate, on_finished, on_settings, on_signature
+from Rattle.handshake.specs.Flight use on_certificate, on_finished, on_request, on_settings, on_signature
 from Rattle.handshake.specs.Late use on_key_update, on_ticket
 from Rattle.handshake.specs.Look use arrival, arrived, effect_of, if_fits, is_open, look, on_input, on_message, on_next, on_record
 from Rattle.handshake.specs.Machine use act, advance, fail, go_on, is_reading, settle
@@ -21,19 +21,33 @@ from Rattle.tls13.specs.Records use is_empty
 from Rattle.tls13.types use AlertDescription, HelloFields, Message, RecordType
 from std.Path use ap, ◌∙◌
 
+-- Where a CertificateRequest(13) fits: after EncryptedExtensions and before the server's Certificate, and only once. `asked` says that
+-- one came.
+abbrev pub takes_request : Stage → (asked : Bool) → Bool
+takes_request (Stage.FirstHello _) asked = false
+takes_request (Stage.SecondHello _ _ _) asked = false
+takes_request (Stage.Settings _) asked = false
+takes_request (Stage.Certificates _ _) asked = not asked
+takes_request (Stage.Judging _ _) asked = false
+takes_request (Stage.Signature _ _ _) asked = false
+takes_request (Stage.Finish _ _) asked = false
+takes_request Stage.Open asked = false
+takes_request Stage.Drained asked = false
+takes_request (Stage.Ended _) asked = false
+
 -- The order of the handshake. ServerHello(2), Finished(20) and KeyUpdate(24) change keys, so they must be the last thing in
 -- their record.
-abbrev pub in_order : Stage → (kind : ℕ) (last : Bool) → Bool
-in_order (Stage.FirstHello _) kind last = eqb kind 2 && last
-in_order (Stage.SecondHello _ _ _) kind last = eqb kind 2 && last
-in_order (Stage.Settings _) kind last = eqb kind 8
-in_order (Stage.Certificates _ _) kind last = eqb kind 11
-in_order (Stage.Judging _ _) kind last = false
-in_order (Stage.Signature _ _ _) kind last = eqb kind 15
-in_order (Stage.Finish _ _) kind last = eqb kind 20 && last
-in_order Stage.Open kind last = eqb kind 4 || (eqb kind 24 && last)
-in_order Stage.Drained kind last = false
-in_order (Stage.Ended _) kind last = false
+abbrev pub in_order : Stage → (asked : Bool) (kind : ℕ) (last : Bool) → Bool
+in_order (Stage.FirstHello _) asked kind last = eqb kind 2 && last
+in_order (Stage.SecondHello _ _ _) asked kind last = eqb kind 2 && last
+in_order (Stage.Settings _) asked kind last = eqb kind 8
+in_order (Stage.Certificates _ _) asked kind last = (eqb kind 13 && not asked) || eqb kind 11
+in_order (Stage.Judging _ _) asked kind last = false
+in_order (Stage.Signature _ _ _) asked kind last = eqb kind 15
+in_order (Stage.Finish _ _) asked kind last = eqb kind 20 && last
+in_order Stage.Open asked kind last = eqb kind 4 || (eqb kind 24 && last)
+in_order Stage.Drained asked kind last = false
+in_order (Stage.Ended _) asked kind last = false
 
 abbrev pub unexpected : Result Turn AlertDescription
 unexpected = Err AlertDescription.UnexpectedMessage
@@ -79,7 +93,8 @@ refused-settles : (now : Connection) (alert : AlertDescription) → look now ≡
 unfolding advance
 refused-settles now alert is = settle-next now ∙ ap (λ found. go_on settle (act now found)) is
 
-table-refuses : (now : Connection) (message : Message) (last : Bool) → in_order now.stage message.kind last ≡ false
+table-refuses : (now : Connection) (message : Message) (last : Bool)
+    → in_order now.stage now.counts.certificate_due message.kind last ≡ false
     → on_message now message last ≡ unexpected
 unfolding on_message
 table-refuses now message last out = go now.stage out
@@ -92,13 +107,15 @@ table-refuses now message last out = go now.stage out
     late true other one two is = absurd (cc only is)
     late false true one two is = absurd (cc only is)
     late false false one two is = refl
-    go : (stage : Stage) → in_order stage message.kind last ≡ false
+    go : (stage : Stage) → in_order stage now.counts.certificate_due message.kind last ≡ false
         → elim stage [
               Stage.FirstHello asked ↦ if_fits (eqb message.kind 2 && last) (on_first_hello now asked message)
             | Stage.SecondHello session_id scalars before ↦
               if_fits (eqb message.kind 2 && last) (on_second_hello now session_id scalars before message)
             | Stage.Settings master ↦ if_fits (eqb message.kind 8) (on_settings now master message)
-            | Stage.Certificates master protocol ↦ if_fits (eqb message.kind 11) (on_certificate now master protocol message)
+            | Stage.Certificates master protocol ↦
+              cond (eqb message.kind 13 && not now.counts.certificate_due) (on_request now master protocol message)
+                (if_fits (eqb message.kind 11) (on_certificate now master protocol message))
             | Stage.Judging _ _ ↦ Err AlertDescription.UnexpectedMessage
             | Stage.Signature master protocol key ↦ if_fits (eqb message.kind 15) (on_signature now master protocol key message)
             | Stage.Finish master protocol ↦ if_fits (eqb message.kind 20 && last) (on_finished now master protocol message)
@@ -112,7 +129,9 @@ table-refuses now message last out = go now.stage out
     go (Stage.SecondHello session_id scalars before) is =
       unfit (eqb message.kind 2 && last) (on_second_hello now session_id scalars before message) is
     go (Stage.Settings master) is = unfit (eqb message.kind 8) (on_settings now master message) is
-    go (Stage.Certificates master protocol) is = unfit (eqb message.kind 11) (on_certificate now master protocol message) is
+    go (Stage.Certificates master protocol) is =
+      late (eqb message.kind 13 && not now.counts.certificate_due) (eqb message.kind 11) (on_request now master protocol message)
+        (on_certificate now master protocol message) is
     go (Stage.Judging _ _) is = refl
     go (Stage.Signature master protocol key) is = unfit (eqb message.kind 15) (on_signature now master protocol key message) is
     go (Stage.Finish master protocol) is = unfit (eqb message.kind 20 && last) (on_finished now master protocol message) is
@@ -132,33 +151,39 @@ message-refused now message rest reading next refused =
 -- keys is due: `fail` ends the connection with one alert, under the keys that `now` has for writing. So nothing was sent before.
 pub out_of_order-refused : (now : Connection) (message : Message) (rest : Slice) → is_reading now.stage ≡ true
     → next_message now.pending ≡ Ok (Some (message, rest))
-    → in_order now.stage message.kind (is_empty rest.now) ≡ false
+    → in_order now.stage now.counts.certificate_due message.kind (is_empty rest.now) ≡ false
     → settle now ≡ fail now AlertDescription.UnexpectedMessage
 out_of_order-refused now message rest reading next out =
     message-refused now message rest reading next (table-refuses now message (is_empty rest.now) out)
 
--- certificate_request(13) has no place at any stage.
-pub certificate_request-out : (stage : Stage) (kind : ℕ) (last : Bool) → kind ≡ 13 → in_order stage kind last ≡ false
-certificate_request-out stage kind last is = ap (λ k. in_order stage k last) is ∙ nowhere stage
+pub request-out : (stage : Stage) (asked : Bool) (kind : ℕ) (last : Bool) → kind ≡ 13 → takes_request stage asked ≡ false
+    → in_order stage asked kind last ≡ false
+request-out stage asked kind last is out = ap (λ k. in_order stage asked k last) is ∙ nowhere stage out
   where
-    nowhere : (stage : Stage) → in_order stage 13 last ≡ false
-    nowhere (Stage.FirstHello _) = refl
-    nowhere (Stage.SecondHello _ _ _) = refl
-    nowhere (Stage.Settings _) = refl
-    nowhere (Stage.Certificates _ _) = refl
-    nowhere (Stage.Judging _ _) = refl
-    nowhere (Stage.Signature _ _ _) = refl
-    nowhere (Stage.Finish _ _) = refl
-    nowhere Stage.Open = refl
-    nowhere Stage.Drained = refl
-    nowhere (Stage.Ended _) = refl
+    twice : (asked : Bool) → not asked ≡ false → (not asked || false) ≡ false
+    twice true _ = refl
+    twice false h = absurd (cc only h)
+    nowhere : (stage : Stage) → takes_request stage asked ≡ false → in_order stage asked 13 last ≡ false
+    nowhere (Stage.FirstHello _) _ = refl
+    nowhere (Stage.SecondHello _ _ _) _ = refl
+    nowhere (Stage.Settings _) _ = refl
+    nowhere (Stage.Certificates _ _) h = twice asked h
+    nowhere (Stage.Judging _ _) _ = refl
+    nowhere (Stage.Signature _ _ _) _ = refl
+    nowhere (Stage.Finish _ _) _ = refl
+    nowhere Stage.Open _ = refl
+    nowhere Stage.Drained _ = refl
+    nowhere (Stage.Ended _) _ = refl
 
+-- A CertificateRequest(13) anywhere else: before EncryptedExtensions, after the server's Certificate, or a second one. After the
+-- handshake too, because this client offers no post_handshake_auth.
 pub certificate_request-refused : (now : Connection) (message : Message) (rest : Slice) → is_reading now.stage ≡ true
     → next_message now.pending ≡ Ok (Some (message, rest)) → message.kind ≡ 13
+    → takes_request now.stage now.counts.certificate_due ≡ false
     → settle now ≡ fail now AlertDescription.UnexpectedMessage
-certificate_request-refused now message rest reading next kind =
+certificate_request-refused now message rest reading next kind out =
     out_of_order-refused now message rest reading next
-      (certificate_request-out now.stage message.kind (is_empty rest.now) kind)
+      (request-out now.stage now.counts.certificate_due message.kind (is_empty rest.now) kind out)
 
 again : (now : Connection) (session_id : List ℕ) (scalars : Scalars) (before : Retried) (message : Message) (h : HelloFields)
     → hello message.body.now ≡ Some h → is_retry h ≡ true

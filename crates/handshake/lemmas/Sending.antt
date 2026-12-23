@@ -5,14 +5,14 @@ from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
-from Rattle.handshake.specs.Flight use application_keys, own_finished
+from Rattle.handshake.specs.Flight use application_keys, certificate_if, own_finished, own_flight
 from Rattle.handshake.specs.Late use updated
 from Rattle.handshake.specs.Lemmas.Account use
     Book, HasKeys, book-alert, book-finished, book-keys, book-pieces, book-second, book-stop,
     book-update
 from Rattle.handshake.specs.Lemmas.History use Event, call, sent_by, settle-ends
 from Rattle.handshake.specs.Lemmas.Moves use Agrees, Turned
-from Rattle.handshake.specs.Lemmas.Writing use Progress, is_finished
+from Rattle.handshake.specs.Lemmas.Writing use Progress, is_finished, no_certificate
 from Rattle.handshake.specs.Lemmas.Seen use Seen, Took, look-seen
 from Rattle.handshake.specs.Look use look
 from Rattle.handshake.specs.Machine use
@@ -23,6 +23,7 @@ from Rattle.handshake.specs.Outgoing use
 from Rattle.handshake.specs.Wire use Connection, has_keys, hashed, keyed, sealed, with_change
 from Rattle.handshake.types use Effect, Ending, Half, Look, Scalars, Stage, Step, Turn, Verdict
 from Rattle.tls13.specs.Messages use message_of
+from Rattle.tls13.specs.Lemmas.Steps use then_some
 from Rattle.tls13.specs.Reading use then
 from Rattle.tls13.specs.Schedule use c_ap_traffic, derived, digest_bytes, finished_digest, s_ap_traffic, suite_of
 from Rattle.tls13.types use AlertDescription, ContentType, Digest, KeyShare, Message, Secret, Suite
@@ -100,6 +101,25 @@ own-has Half.Plain master log mine is = absurd (cc only is)
 own-has Half.Shut master log mine is = absurd (cc only is)
 own-has (Half.Keyed _ _ _) master log mine is = _
 
+certificate-is : (asked : Bool) → certificate_if asked ≡ no_certificate asked
+certificate-is true = refl
+certificate-is false = refl
+
+-- What goes out after the server's Finished: the empty Certificate if the server asked, then a Finished(20), and nothing else. The
+-- hash in that Finished is of all messages before it, with the empty Certificate.
+pub own-flight : (write : Half) (master : Secret) (log : List ℕ) (asked : Bool) (mine : List ℕ)
+    → own_flight write master log asked ≡ Some mine
+    → (body : List ℕ) × (mine ≡ no_certificate asked ++ message_of 20 body)
+        × (own_finished write master (log ++ no_certificate asked) ≡ Some (message_of 20 body)) × HasKeys write
+own-flight write master log asked mine is =
+  let (finished, made, both) =
+      then_some (own_finished write master (log ++ certificate_if asked)) (λ it. Some (certificate_if asked ++ it)) mine is in
+  let (body, same) = own-finished write master (log ++ certificate_if asked) finished made in
+  let whole : certificate_if asked ++ finished ≡ mine = cc only both in
+  (body, sym whole ∙ (λ i. certificate-is asked i ++ same i),
+    ap (λ c. own_finished write master (log ++ c)) (sym (certificate-is asked)) ∙ made ∙ ap Some same,
+    own-has write master (log ++ certificate_if asked) finished made)
+
 pub own-keys : (master : Secret) (log : List ℕ) (keys : Half × Half) → application_keys master log ≡ Some keys
     → (theirs ours : Secret) × (keys ≡ (keyed theirs, keyed ours))
 unfolding application_keys
@@ -150,23 +170,25 @@ turn-account compatible now message size turn bytes (Turned.asks_again asked req
       subst (λ w. Book compatible w (bytes ++ with_change due more) Progress.Second false) (sym plain)
         (book-second compatible due second bytes more made first),
       (plain, refl))
-turn-account compatible now message size turn bytes (Turned.agrees scalars suite share secret master theirs ours is both keys) account =
+turn-account compatible now message size turn bytes (Turned.agrees scalars suite share secret master theirs ours is both keys _) account =
     hello-account compatible now message scalars suite share ours master bytes is account
-turn-account compatible now message size turn bytes (Turned.settles master settings is _) account =
+turn-account compatible now message size turn bytes (Turned.settles master settings is _ _) account =
     at compatible now (Stage.Settings master) bytes is account
-turn-account compatible now message size turn bytes (Turned.shows master protocol entries is) account =
+turn-account compatible now message size turn bytes (Turned.requests master protocol is _ _ _) account =
+    at compatible now (Stage.Certificates master protocol) bytes is account
+turn-account compatible now message size turn bytes (Turned.shows master protocol entries is _) account =
     quietly compatible (Stage.Judging master protocol) now.write now.counts.change_due bytes
       (at compatible now (Stage.Certificates master protocol) bytes is account)
-turn-account compatible now message size turn bytes (Turned.proves master protocol key it is read holds) account =
+turn-account compatible now message size turn bytes (Turned.proves master protocol key it is read holds _) account =
     at compatible now (Stage.Signature master protocol key) bytes is account
-turn-account compatible now message size turn bytes (Turned.finishes master protocol mine more keys is good own made new) account =
+turn-account compatible now message size turn bytes (Turned.finishes master protocol mine more keys is good own made new _) account =
     let (progress, book, early) = at compatible now (Stage.Finish master protocol) bytes is account in
-    let (body, same) = own-finished now.write master (now.log ++ message.whole.now) mine own in
+    let asked = now.counts.certificate_due in
+    let (body, same, _, has) = own-flight now.write master (now.log ++ message.whole.now) asked mine own in
     let (theirs, ours, both) = own-keys master (now.log ++ message.whole.now) keys new in
     let sent = bytes ++ with_change now.counts.change_due more in
     let done : Book compatible (keyed ours) sent Progress.Done false =
-        book-finished compatible progress now.counts.change_due now.write body bytes more ours early
-          (own-has now.write master (now.log ++ message.whole.now) mine own)
+        book-finished compatible progress now.counts.change_due now.write asked body bytes more ours early has
           (ap (sealed now.write ContentType.Handshake) (sym same) ∙ made) book in
     (Progress.Done, subst (λ w. Book compatible w sent Progress.Done false) (sym (ap (λ (k : Half × Half). k.1) both)) done, refl)
 turn-account compatible now message size turn bytes (Turned.ticket is) account = at compatible now Stage.Open bytes is account

@@ -161,6 +161,20 @@ class Server:
             ask = KEY_UPDATE_PEER if words[1] == "ask" else 0
             self.check(self.again(lambda: self.lib.gnutls_session_key_update(self.session, ask)))
             return "ok"
+        if words[0] == "updates":
+            # One after the other, and after each one some bytes, if there are any.
+            for _ in range(int(words[1])):
+                self.check(self.again(lambda: self.lib.gnutls_session_key_update(
+                    self.session, KEY_UPDATE_PEER if words[2] == "ask" else 0)))
+                self.send(bytes.fromhex(words[3]) if len(words) > 3 else b"")
+            return "ok"
+        if words[0] == "empty":
+            for _ in range(int(words[1])):
+                self.check(self.again(lambda: self.lib.gnutls_record_send2(self.session, b"", 0, 1, 0)))
+            return "ok"
+        if words[0] == "alert":
+            self.check(self.again(lambda: self.lib.gnutls_alert_send(self.session, int(words[1]), int(words[2]))))
+            return "ok"
         if words[0] == "bye":
             how = SHUT_WRITE if words[1] == "write" else SHUT_BOTH
             code = self.again(lambda: self.lib.gnutls_bye(self.session, how))

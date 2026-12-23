@@ -1,4 +1,5 @@
-//! The messages of the server from EncryptedExtensions to Finished, and the client's Finished (RFC 8446, sections 4.3 and 4.4).
+//! The messages of the server from EncryptedExtensions to Finished, and the client's flight after them (RFC 8446, sections 4.3
+//! and 4.4).
 
 use crate::buffer::{append, copied, joined};
 use crate::machine::same_name;
@@ -47,6 +48,25 @@ pub fn on_settings(now: &Client, master: &Secret, message: &Message) -> Result<T
             return Ok(heard(now, stage, message.whole, None));
         }
     }
+}
+
+/// Section 4.3.2: the server asks for a certificate. This client has none, so the empty Certificate is due before its
+/// Finished. The server's own Certificate is still waited for.
+#[total]
+pub fn on_request(
+    now: &Client,
+    master: &Secret,
+    protocol: &Option<Vec<u8>>,
+    message: &Message,
+) -> Result<Turn, AlertDescription>
+    ensures { result ≡ specs.on_request now.now master.now protocol.now message.now }
+{
+    if let Some(alert) = tls13::certificate_request_problem(message.body) {
+        return Err(alert);
+    }
+    let stage = Stage::Certificates(same_secret(master), same_name(protocol));
+    let counts = Counts { certificate_due: true, ..now.counts };
+    Ok(Turn { counts, ..heard(now, stage, message.whole, None) })
 }
 
 /// Section 4.4.2. `next_message` reads no longer message than 2^17 bytes, so the first test never fails.
@@ -109,7 +129,7 @@ fn finished_problem(read: &Half, log: &[u8], master: &Secret, body: &[u8]) -> Op
     }
 }
 
-/// Section 4.4.4: the client's Finished. `log` ends with the server's.
+/// Section 4.4.4: the client's Finished. `log` has all messages before it.
 #[total]
 fn own_finished(write: &Half, master: &Secret, log: &[u8]) -> Option<Vec<u8>>
     ensures { result ≡ specs.own_finished write.now master.now log.now }
@@ -123,6 +143,28 @@ fn own_finished(write: &Half, master: &Secret, log: &[u8]) -> Option<Vec<u8>>
     }
 }
 
+/// Section 4.4.2: the empty Certificate, if the server asked for one.
+#[total]
+fn certificate_if(due: bool) -> Vec<u8>
+    ensures { result ≡ specs.certificate_if due }
+{
+    if due {
+        return tls13::empty_certificate();
+    }
+    Vec::new()
+}
+
+/// Section 4.4: what the client sends after the server's Finished, with which `log` ends. The hash in the client's own Finished
+/// covers the empty Certificate too. No CertificateVerify comes after an empty Certificate (section 4.4.3).
+#[total]
+fn own_flight(write: &Half, master: &Secret, log: &[u8], due: bool) -> Option<Vec<u8>>
+    ensures { result ≡ specs.own_flight write.now master.now log.now due }
+{
+    let certificate = certificate_if(due);
+    let Some(finished) = own_finished(write, master, &joined(log, &certificate)) else { return None };
+    Some(joined(&certificate, &finished))
+}
+
 /// Section 7.1: the keys for application data, those of the server first. `log` ends with the server's Finished.
 #[total]
 fn application_keys(master: &Secret, log: &[u8]) -> Option<(Half, Half)>
@@ -134,8 +176,9 @@ fn application_keys(master: &Secret, log: &[u8]) -> Option<(Half, Half)>
     Some((keyed(theirs), keyed(ours)))
 }
 
-/// The server's Finished is good: the client's goes out with the keys of the handshake, after the change_cipher_spec if that is
-/// still due, and both directions get the keys for application data.
+/// The server's Finished is good: the client's flight goes out in one record with the keys of the handshake, after the
+/// change_cipher_spec if that is still due, and both directions get the keys for application data. These come from the
+/// messages up to the server's Finished.
 #[total]
 fn completed(
     counts: Counts,
@@ -146,7 +189,9 @@ fn completed(
 ) -> Result<Turn, AlertDescription>
     ensures { result ≡ specs.completed counts write.now master.now protocol.now before }
 {
-    let Some(mine) = own_finished(write, master, &before) else { return Err(AlertDescription::InternalError) };
+    let Some(mine) = own_flight(write, master, &before, counts.certificate_due) else {
+        return Err(AlertDescription::InternalError);
+    };
     let Some(bytes) = sealed(write, ContentType::Handshake, &mine) else {
         return Err(AlertDescription::InternalError);
     };
@@ -157,7 +202,7 @@ fn completed(
     append(&mut log, &mine);
     Ok(Turn {
         stage: Stage::Open,
-        counts: Counts { change_due: false, ..counts },
+        counts: Counts { change_due: false, certificate_due: false, ..counts },
         offers: None,
         log: Some(log),
         read: Some(read),

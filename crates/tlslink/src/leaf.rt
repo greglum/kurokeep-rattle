@@ -1,0 +1,47 @@
+//! The verdict of a caller who says only whether the chain is good. The key is read here, from the server's own certificate.
+
+use handshake::{Chain, ChainFault, LeafKey, Verdict};
+use x509::PublicKey;
+
+use crate::Failure;
+use crate::bytes::{certificate, copied};
+
+#[total]
+fn leaf_key(key: PublicKey<'_>) -> LeafKey
+    ensures { result ≡ specs.leaf_key key }
+{
+    match key {
+        PublicKey::Rsa { n, e } => return LeafKey::Rsa(copied(n), copied(e)),
+        PublicKey::P256 { point } => return LeafKey::P256(copied(point)),
+        PublicKey::P384 { point } => return LeafKey::P384(copied(point)),
+        PublicKey::Ed25519 { key } => return LeafKey::Ed25519(copied(key)),
+    }
+}
+
+/// The key in this certificate. `None` if `x509` can't read it, or doesn't know such a key.
+#[total]
+fn key_in(der: &[u8]) -> Option<LeafKey>
+    ensures { result ≡ specs.key_in der.now }
+{
+    match x509::parse_certificate(der) {
+        Ok(it) => return Some(leaf_key(it.body().key())),
+        Err(_) => return None,
+    }
+}
+
+/// What to tell `handshake`, and what to tell the caller besides, if there is no key to go on with.
+#[total]
+pub fn ruled(chain: &Chain, said: Result<(), ChainFault>) -> (Verdict, Option<Failure>)
+    ensures { result ≡ specs.ruled chain.now said }
+{
+    if let Err(why) = said {
+        return (Verdict::Refused(why), None);
+    }
+    let Some(der) = certificate(chain, 0) else {
+        return (Verdict::Refused(ChainFault::Unsupported), Some(Failure::LeafUnread));
+    };
+    match key_in(der) {
+        Some(key) => return (Verdict::Accepted(key), None),
+        None => return (Verdict::Refused(ChainFault::Unsupported), Some(Failure::LeafUnread)),
+    }
+}

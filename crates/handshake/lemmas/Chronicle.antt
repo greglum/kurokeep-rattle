@@ -6,13 +6,16 @@ from RattleGenerated.Prelude use
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 from Rattle.handshake.specs.Exchange use log_after_retry, second_hello_message
+from Rattle.handshake.specs.Flight use own_finished
 from Rattle.handshake.specs.Lemmas.History use Event, after, call, sent_by
 from Rattle.handshake.specs.Lemmas.Notes use Noting, notes_in
+from Rattle.handshake.specs.Lemmas.Writing use no_certificate
 from Rattle.handshake.specs.Wire use Connection, plain_flight, sealed, with_change
 from Rattle.handshake.types use Asked, Effect, Half, Look, Stage, Step
 from Rattle.tls13.specs.Messages use message_of, next_message
 from Rattle.tls13.specs.Reading use Slice
-from Rattle.tls13.types use ContentType, Message, RetryRequest
+from Rattle.tls13.types use ContentType, Message, RetryRequest, Secret
+from native.List use get_or
 from std.Path use ◌∙◌
 
 -- ---- What is noted
@@ -89,6 +92,33 @@ abbrev pub AllMessages : List (List ℕ) → Type 0
 AllMessages [] = ⊤
 AllMessages (one ∷ before) = IsMessage one × AllMessages before
 
+-- The type of a message is its first byte.
+abbrev pub kind_of : (whole : List ℕ) → ℕ
+kind_of whole = get_or whole 0 0
+
+abbrev pub kinds : List (List ℕ) → List ℕ
+kinds [] = []
+kinds (newest ∷ before) = kind_of newest ∷ kinds before
+
+-- The messages of the server that came by this stage, the newest first: ServerHello(2), EncryptedExtensions(8), perhaps one
+-- CertificateRequest(13), Certificate(11), CertificateVerify(15) and Finished(20). `asked` says whether there was a request. A
+-- HelloRetryRequest isn't counted here: see `Front`.
+abbrev pub so_far : Stage → (asked : Bool) → List ℕ
+so_far (Stage.FirstHello _) asked = []
+so_far (Stage.SecondHello _ _ _) asked = []
+so_far (Stage.Settings _) asked = [ 2 ]
+so_far (Stage.Certificates _ _) asked = cond asked [ 13, 8, 2 ] [ 8, 2 ]
+so_far (Stage.Judging _ _) asked = 11 ∷ cond asked [ 13, 8, 2 ] [ 8, 2 ]
+so_far (Stage.Signature _ _ _) asked = 11 ∷ cond asked [ 13, 8, 2 ] [ 8, 2 ]
+so_far (Stage.Finish _ _) asked = 15 ∷ 11 ∷ cond asked [ 13, 8, 2 ] [ 8, 2 ]
+so_far Stage.Open asked = 20 ∷ 15 ∷ 11 ∷ cond asked [ 13, 8, 2 ] [ 8, 2 ]
+so_far Stage.Drained asked = 20 ∷ 15 ∷ 11 ∷ cond asked [ 13, 8, 2 ] [ 8, 2 ]
+so_far (Stage.Ended _) asked = 20 ∷ 15 ∷ 11 ∷ cond asked [ 13, 8, 2 ] [ 8, 2 ]
+
+-- Whole messages, and these are their types.
+abbrev pub Course : (path : List ℕ) → List (List ℕ) → Type 0
+Course path heard = AllMessages heard × (kinds heard ≡ path)
+
 -- ---- What was sent
 
 -- One of the calls asked to send these bytes.
@@ -113,39 +143,52 @@ pub data Front (first : Connection) (hello : List ℕ) (events : List Event) : (
       → plain_flight (length second) 0x0303 second ≡ Some bytes → Sends first events (with_change due bytes)
       → Front first hello events (log_after_retry retry.suite hello request second) request
 
--- The client's Finished(20), which a call sent, with a change_cipher_spec before it if one was due.
-abbrev pub Own : (first : Connection) → List Event → (own : List ℕ) → Type 0
-Own first events own =
-  (write : Half) × (body bytes : List ℕ) × (due : Bool) × (own ≡ message_of 20 body) × (sealed write ContentType.Handshake own ≡ Some bytes)
-    × Sends first events (with_change due bytes)
+-- The client's flight after the server's Finished, `own`: if the server asked for a certificate, an empty Certificate(11), and then
+-- the Finished(20). There is nothing between them and nothing else, so no CertificateVerify. The hash in the Finished is of the
+-- messages up to the server's Finished, `before`, and of the empty Certificate. A call sent it, in one record, with a
+-- change_cipher_spec before it if one was due.
+abbrev pub Own : (first : Connection) → List Event → (asked : Bool) (before own : List ℕ) → Type 0
+Own first events asked before own =
+  (write : Half) × (master : Secret) × (body bytes : List ℕ) × (due : Bool) × (own ≡ no_certificate asked ++ message_of 20 body)
+    × (own_finished write master (before ++ no_certificate asked) ≡ Some (message_of 20 body))
+    × (sealed write ContentType.Handshake own ≡ Some bytes) × Sends first events (with_change due bytes)
 
 -- ---- What the transcript is
 
--- Before the client's Finished. `stream` is all that came, and `pending` is what of it was not read yet.
-abbrev pub Running : (first : Connection) (hello : List ℕ) → List Event → (log pending stream : List ℕ) → Type 0
-Running first hello events log pending stream =
-  (front taken : List ℕ) × (heard : List (List ℕ)) × Front first hello events front taken × AllMessages heard
+-- Before the client's flight. `path` has the types of the messages that came, `stream` is all that came, and `pending` is what of it
+-- was not read yet.
+abbrev pub Running : (first : Connection) (hello : List ℕ) → List Event → (path log pending stream : List ℕ) → Type 0
+Running first hello events path log pending stream =
+  (front taken : List ℕ) × (heard : List (List ℕ)) × Front first hello events front taken × Course path heard
     × (log ≡ front ++ joined heard) × (stream ≡ taken ++ (joined heard ++ pending))
 
--- After it: the messages of the handshake, `heard`, are in the transcript, with the client's Finished after them. Later ones
--- are not.
+-- After it: the messages of the handshake, `heard`, are in the transcript, with the client's flight after them. Later ones
+-- are not. The empty Certificate is in that flight exactly if a CertificateRequest is in `heard`.
 abbrev pub Finished : (first : Connection) (hello : List ℕ) → List Event → (log pending stream : List ℕ) → Type 0
 Finished first hello events log pending stream =
-  (front taken : List ℕ) × (heard late : List (List ℕ)) × (own : List ℕ) × Front first hello events front taken
-    × AllMessages heard × AllMessages late × Own first events own × (log ≡ (front ++ joined heard) ++ own)
+  (front taken : List ℕ) × (heard late : List (List ℕ)) × (own : List ℕ) × (asked : Bool) × Front first hello events front taken
+    × Course (so_far Stage.Open asked) heard × AllMessages late × Own first events asked (front ++ joined heard) own × (log ≡ (front ++ joined heard) ++ own)
     × (stream ≡ taken ++ (joined heard ++ (joined late ++ pending)))
 
-abbrev pub Told : (first : Connection) (hello : List ℕ) → List Event → Stage → (log pending stream : List ℕ) → Type 0
-Told first hello events (Stage.FirstHello asked) log pending stream =
-  (first.stage ≡ Stage.FirstHello asked) × (log ≡ hello) × (stream ≡ pending)
-Told first hello events (Stage.SecondHello _ _ _) log pending stream =
+-- By the stage. `asked` says whether a CertificateRequest came: the connection has it as a count.
+abbrev pub Told : (first : Connection) (hello : List ℕ) → List Event → Stage → (asked : Bool) (log pending stream : List ℕ) → Type 0
+Told first hello events (Stage.FirstHello made) asked log pending stream =
+  (first.stage ≡ Stage.FirstHello made) × (log ≡ hello) × (stream ≡ pending)
+Told first hello events (Stage.SecondHello _ _ _) asked log pending stream =
   (taken : List ℕ) × Front first hello events log taken × (stream ≡ taken ++ pending)
-Told first hello events (Stage.Settings _) log pending stream = Running first hello events log pending stream
-Told first hello events (Stage.Certificates _ _) log pending stream = Running first hello events log pending stream
-Told first hello events (Stage.Judging _ _) log pending stream = Running first hello events log pending stream
-Told first hello events (Stage.Signature _ _ _) log pending stream = Running first hello events log pending stream
-Told first hello events (Stage.Finish _ _) log pending stream = Running first hello events log pending stream
-Told first hello events Stage.Open log pending stream = Finished first hello events log pending stream
-Told first hello events Stage.Drained log pending stream = Finished first hello events log pending stream
-Told first hello events (Stage.Ended _) log pending stream =
-  (rest : List ℕ) × (Running first hello events log rest stream ⊎ Finished first hello events log rest stream)
+Told first hello events (Stage.Settings master) asked log pending stream =
+  Running first hello events (so_far (Stage.Settings master) asked) log pending stream
+Told first hello events (Stage.Certificates master protocol) asked log pending stream =
+  Running first hello events (so_far (Stage.Certificates master protocol) asked) log pending stream
+Told first hello events (Stage.Judging master protocol) asked log pending stream =
+  Running first hello events (so_far (Stage.Judging master protocol) asked) log pending stream
+Told first hello events (Stage.Signature master protocol key) asked log pending stream =
+  Running first hello events (so_far (Stage.Signature master protocol key) asked) log pending stream
+Told first hello events (Stage.Finish master protocol) asked log pending stream =
+  Running first hello events (so_far (Stage.Finish master protocol) asked) log pending stream
+Told first hello events Stage.Open asked log pending stream = Finished first hello events log pending stream
+Told first hello events Stage.Drained asked log pending stream = Finished first hello events log pending stream
+Told first hello events (Stage.Ended _) asked log pending stream =
+  (rest : List ℕ)
+    × (((stage : Stage) × Running first hello events (so_far stage asked) log rest stream)
+      ⊎ Finished first hello events log rest stream)

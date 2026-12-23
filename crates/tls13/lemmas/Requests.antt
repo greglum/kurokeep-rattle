@@ -1,0 +1,173 @@
+-- What a CertificateRequest must be to be let through (RFC 8446, sections 4.2 and 4.3.2), and what answers it.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.tls13.specs.Extensions use among, extension_list, extensions_of, found, has_duplicate
+from Rattle.tls13.specs.Lemmas.Exact use ExtensionFits, empty_is, extensions-sound, extensions-written
+from Rattle.tls13.specs.Lemmas.Lists use Bytes, Each, Shrinks
+from Rattle.tls13.specs.Lemmas.Reading use vector-size
+from Rattle.tls13.specs.Lemmas.Steps use
+    and_true, cond_none, cond_true, equal_number, fine_both, fine_if, fine_unless, then_is, then_some
+from Rattle.tls13.specs.Lemmas.Written use vector-sound-1, vector-sound-2, vector-written-1, vector-written-2
+from Rattle.tls13.specs.Messages use groups_problem, table
+from Rattle.tls13.specs.Reading use Slice, ref, then, vector, vector_of
+from Rattle.tls13.specs.Records use is_empty
+from Rattle.tls13.specs.Requests use
+    authorities_problem, authority, certificate_request_problem, empty_certificate, request_extension_problem,
+    request_list_problem, request_of, request_parts
+from Rattle.tls13.types use AlertDescription, Extension
+from std.List use append-nil
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub authority-shrinks : Shrinks authority
+unfolding authority
+authority-shrinks input it h =
+    let (name, first, next) = then_some (vector 2 input) _ it h in
+    let (_, is) = cond_none (is_empty name.0.now) (Some name) it next in
+    let same : name ≡ it = cc only is in
+    omega only (vector-size 2 input name first, ap (λ (p : Slice × Slice). length p.1.now) same)
+
+-- ---- The frame of the message
+
+-- Extension extensions<2..2^16-1>
+abbrev pub RequestFits : (context : List ℕ) (list : List Extension) → Type 0
+RequestFits context list =
+  (length context < 256) × Each ExtensionFits list × (2 ≤ length (extensions_of list)) × (length (extensions_of list) < 65536)
+
+pub request-written : (context : List ℕ) (list : List Extension) → RequestFits context list
+    → request_parts (request_of context list) ≡ Some (ref context, list)
+unfolding request_parts
+request-written context list (context_fits, each, some, list_fits) =
+    let content = extensions_of list in
+    let last = vector_of 2 content in
+    let enough : leb 2 (length content) ≡ true = grind only some in
+    let read : List Extension → Option (Slice × List Extension) = λ extensions. Some (ref context, extensions) in
+    let at_list : Slice × Slice → Option (Slice × List Extension) = λ list.
+          cond (is_empty list.1.now && leb 2 (length list.0.now)) (then (extension_list list.0.now) read) None in
+    then_is (vector 1 (vector_of 1 context ++ last)) _ (ref context, ref last) (vector-written-1 context last context_fits)
+      ∙ then_is (vector 2 last) at_list (ref content, ref [])
+          (ap (vector 2) (sym (append-nil last)) ∙ vector-written-2 content [] list_fits)
+      ∙ ap (λ b. cond b (then (extension_list content) read) None) enough
+      ∙ then_is (extension_list content) read list (extensions-written list each)
+
+pub request-sound : (body : List ℕ) (it : Slice × List Extension) → Bytes body → request_parts body ≡ Some it
+    → RequestFits it.0.now it.1 × (body ≡ request_of it.0.now it.1)
+unfolding request_parts
+request-sound body it bytes read =
+    let (context, is1, next1) = then_some (vector 1 body) _ it read in
+    let (context_fits, front, _, bytes1) = vector-sound-1 body context bytes is1 in
+    let (content, is2, next2) = then_some (vector 2 context.1.now) _ it next1 in
+    let (content_fits, back, inside, _) = vector-sound-2 context.1.now content bytes1 is2 in
+    let (test, next3) = cond_true (is_empty content.1.now && leb 2 (length content.0.now)) _ it next2 in
+    let (none, enough) = and_true (is_empty content.1.now) (leb 2 (length content.0.now)) test in
+    let (list, is3, next4) = then_some (extension_list content.0.now) _ it next3 in
+    let (each, whole) = extensions-sound content.0.now list inside is3 in
+    let some : 2 ≤ length content.0.now = grind only enough in
+    let last : context.1.now ≡ vector_of 2 (extensions_of list) =
+        back ∙ ap (λ l. vector_of 2 content.0.now ++ l) (empty_is content.1.now none) ∙ append-nil (vector_of 2 content.0.now)
+          ∙ ap (vector_of 2) whole in
+    let made : (context.0, list) ≡ it = cc only next4 in
+    subst (λ (it : Slice × List Extension). RequestFits it.0.now it.1 × (body ≡ request_of it.0.now it.1)) made
+      ((context_fits, each, subst (λ l. 2 ≤ length l) whole some, subst (λ l. length l < 65536) whole content_fits),
+        front ∙ ap (λ l. vector_of 1 context.0.now ++ l) last)
+
+-- ---- The extensions
+
+-- A list of signature schemes in its extension, or certificate_authorities with its names, or one of the three whose data is not
+-- looked at, or an extension that is not in the table of section 4.2.
+abbrev pub RequestExtension : Extension → Type 0
+RequestExtension x =
+  (((x.number ≡ 13) ⊎ (x.number ≡ 50)) × (groups_problem (Some x.content) ≡ None))
+    ⊎ (((x.number ≡ 47) × (authorities_problem x.content.now ≡ None))
+      ⊎ ((among [ 5, 18, 48 ] x.number ≡ true) ⊎ (among table x.number ≡ false)))
+
+one_fine : (x : Extension) → request_extension_problem x.number x.content ≡ None → RequestExtension x
+one_fine x h =
+    go (eqb x.number 13) (eqb x.number 50) (eqb x.number 47) (among [ 5, 18, 48 ] x.number) (among table x.number)
+      refl refl refl refl refl h
+  where
+    go : (a b c d e : Bool) → eqb x.number 13 ≡ a → eqb x.number 50 ≡ b → eqb x.number 47 ≡ c
+        → among [ 5, 18, 48 ] x.number ≡ d → among table x.number ≡ e
+        → cond a (groups_problem (Some x.content)) (cond b (groups_problem (Some x.content))
+            (cond c (authorities_problem x.content.now) (cond d None (cond e (Some AlertDescription.IllegalParameter) None))))
+          ≡ None
+        → RequestExtension x
+    go true _ _ _ _ is _ _ _ _ fine = inl (inl (equal_number x.number 13 is), fine)
+    go false true _ _ _ _ is _ _ _ fine = inl (inr (equal_number x.number 50 is), fine)
+    go false false true _ _ _ _ is _ _ fine = inr (inl (equal_number x.number 47 is, fine))
+    go false false false true _ _ _ _ is _ _ = inr (inr (inl is))
+    go false false false false true _ _ _ _ _ fine = absurd (cc only fine)
+    go false false false false false _ _ _ _ is _ = inr (inr (inr is))
+
+all_fine : (list : List Extension) → request_list_problem list ≡ None → Each RequestExtension list
+all_fine [] _ = _
+all_fine (x ∷ xs) h =
+    let (this, others) = fine_both (request_extension_problem x.number x.content) (request_list_problem xs) h in
+    (one_fine x this, all_fine xs others)
+
+-- ---- What is let through
+
+-- The body is the encoding of an empty context and this list. No extension comes twice, each is one that may be there, and
+-- signature_algorithms is.
+abbrev pub Asked : (body : List ℕ) (list : List Extension) → Type 0
+Asked body list =
+  (request_parts body ≡ Some (ref [], list)) × RequestFits [] list × (body ≡ request_of [] list)
+    × (has_duplicate list ≡ false) × Each RequestExtension list × ((schemes : Slice) × (found list 13 ≡ Some schemes))
+
+judge : List Extension → Option AlertDescription
+judge list =
+  cond (has_duplicate list) (Some AlertDescription.IllegalParameter)
+    (elim (request_list_problem list) [
+        Some alert ↦ Some alert
+      | None ↦ elim (found list 13) [ None ↦ Some AlertDescription.MissingExtension | Some _ ↦ None ]
+    ])
+
+there : (o : Option Slice) → elim o [ None ↦ Some AlertDescription.MissingExtension | Some _ ↦ None ] ≡ None
+    → (schemes : Slice) × (o ≡ Some schemes)
+there None h = absurd (cc only h)
+there (Some schemes) _ = (schemes, refl)
+
+pub request-accepted : (body : List ℕ) → Bytes body → certificate_request_problem body ≡ None
+    → (list : List Extension) × Asked body list
+unfolding certificate_request_problem judge
+request-accepted body bytes h = go (request_parts body) refl h
+  where
+    go : (read : Option (Slice × List Extension)) → request_parts body ≡ read
+        → elim read [
+              None ↦ Some AlertDescription.DecodeError
+            | Some (context, list) ↦ cond (is_empty context.now) (judge list) (Some AlertDescription.IllegalParameter)
+          ] ≡ None
+        → (list : List Extension) × Asked body list
+    go None _ e = absurd (cc only e)
+    go (Some (context, list)) read e =
+        let (none, e1) = fine_if (is_empty context.now) _ _ e in
+        let (once, e2) = fine_unless (has_duplicate list) _ _ e1 in
+        let (fine, e3) = fine_both (request_list_problem list) _ e2 in
+        let empty : context ≡ ref [] = ap ref (empty_is context.now none) in
+        let is : request_parts body ≡ Some (ref [], list) = read ∙ ap (λ c. Some (c, list)) empty in
+        let (fits, whole) = request-sound body (ref [], list) bytes is in
+        (list, (is, fits, whole, once, all_fine list fine, there (found list 13) e3))
+
+-- Section 4.3.2: without signature_algorithms no request is let through.
+pub request-needs_schemes : (body : List ℕ) (it : Slice × List Extension) → request_parts body ≡ Some it → found it.1 13 ≡ None
+    → certificate_request_problem body ≢ None
+unfolding certificate_request_problem judge
+request-needs_schemes body (context, list) read missing h =
+    let e = ap (λ o. elim o [
+                  None ↦ Some AlertDescription.DecodeError
+                | Some (context, list) ↦ cond (is_empty context.now) (judge list) (Some AlertDescription.IllegalParameter)
+              ]) (sym read) ∙ h in
+    let (_, e1) = fine_if (is_empty context.now) (judge list) _ e in
+    let (_, e2) = fine_unless (has_duplicate list) _ _ e1 in
+    let (_, e3) = fine_both (request_list_problem list) _ e2 in
+    let (schemes, is) = there (found list 13) e3 in
+    cc only (missing, is)
+
+-- ---- The answer
+
+-- Its 8 bytes: the type 11, the length 4, an empty context and an empty list.
+pub empty_certificate-is : empty_certificate ≡ [ 11, 0, 0, 4, 0, 0, 0, 0 ]
+empty_certificate-is = refl

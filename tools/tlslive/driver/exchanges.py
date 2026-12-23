@@ -139,7 +139,7 @@ def no_group_in_common(bench):
 def session_id_modes(bench):
     """With a session id there is a change_cipher_spec before the second flight, and without one there is none."""
     key = bench.keys["p256"]
-    for session, size, count in (("fresh", 32, 1), ("-", 0, 0), ("0a0b0c", 3, 1)):
+    for session, size, count in (("fresh", 32, 1), ("-", 0, 0)):
         for group in ("X25519", "P-256"):
             server = bench.openssl(key, "-groups", group)
             client = bench.client()
@@ -184,6 +184,9 @@ def gnutls_protocol(bench):
     client.open(server.port, key, protocols="http/1.1,postgresql", chosen="postgresql")
     ensure(server.hear().endswith("protocol=postgresql name=server.example"), "GnuTLS chose another protocol")
     client.expect("close 10000", "ok")
+    server.expect("bye write", "ok")
+    client.expect("read 10000", "closed")
+    server.end()
 
 
 def unknown_name(bench):

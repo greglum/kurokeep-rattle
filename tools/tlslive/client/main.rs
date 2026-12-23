@@ -7,6 +7,7 @@
 
 mod commands;
 mod show;
+mod timing;
 
 use commands::Client;
 use std::io::{self, BufRead, Write};

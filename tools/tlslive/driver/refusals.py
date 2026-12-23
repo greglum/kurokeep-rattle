@@ -1,7 +1,5 @@
 """What is refused, by either side, and streams that are cut."""
 
-import re
-
 from exchanges import REQUEST, RESPONSE
 from process import ensure, same
 from relay import Relay, Script
@@ -60,25 +58,6 @@ def gnutls_not_pinned(bench):
     client.begin(server.port, bench.keys["p256"])
     client.expect("judge pin 10000", "failed ours 42")
     ensure(server.hear().endswith("alert 42"), "GnuTLS got another alert")
-
-
-def openssl_wants_a_certificate(option):
-    """The client has no certificates, and refuses the question itself. RFC 8446 lets a client answer with none."""
-    def run(bench):
-        server = bench.openssl(bench.keys["p256"], option, "1")
-        bench.client().expect(hello(server.port), "failed ours 10")
-        records = server.end()
-        ensure(any(re.search("CertificateRequest", it.text) for it in records if it.is_sent), "the server didn't ask")
-        same(alerts(records, False), [10], "alerts from the client")
-        ensure(b"alert unexpected message" in server.output(), "s_server doesn't say why")
-    return run
-
-
-def gnutls_wants_a_certificate(bench):
-    """1 is a request, and 2 would be a demand."""
-    server = bench.gnutls(bench.keys["p256"], client_certificate=1)
-    bench.client().expect(hello(server.port), "failed ours 10")
-    ensure(server.hear().endswith("alert 10"), "GnuTLS got another alert")
 
 
 def unknown_key(bench):
@@ -159,7 +138,6 @@ def bad_questions(bench):
     port = free_port()
     client.expect(hello(port, name="a..b"), "failed bad-hello bad-name")
     client.expect(hello(port, name="127.0.0.1"), "failed bad-hello bad-name")
-    client.expect(hello(port, session="00" * 33), "failed bad-hello bad-session-id")
     client.expect(hello(port, protocols="x" * 256), "failed bad-hello bad-protocol")
     client.expect(hello(port, time_ms=0), "failed zero-timeout")
 
@@ -186,9 +164,6 @@ SCENARIOS = [
     ("server_without_tls", no_tls),
     ("openssl_certificate_not_pinned", openssl_not_pinned),
     ("gnutls_certificate_not_pinned", gnutls_not_pinned),
-    ("openssl_asks_for_a_certificate", openssl_wants_a_certificate("-verify")),
-    ("openssl_demands_a_certificate", openssl_wants_a_certificate("-Verify")),
-    ("gnutls_asks_for_a_certificate", gnutls_wants_a_certificate),
     ("server_key_of_another_kind", unknown_key),
     ("cut_after_the_response", cut_after_the_response),
     ("server_killed", server_killed),

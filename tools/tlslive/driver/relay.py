@@ -16,13 +16,17 @@ class Relay:
     `records` is how many whole records from the server are passed on, and `extra` how many bytes of the one after them.
     What comes later is held back until `release`. If `cut` is set, the connection to the client is closed there instead.
     `drip` is the time to wait after each single byte. With `gather`, all that the server says until `release` is passed on in
-    one piece.
+    one piece. `preamble` is a pair: what the client has to send first, in the clear, and the answer to that. Only then is there a
+    connection to the server. With `narrow`, few bytes of the client fit in the connection while nobody reads.
     """
 
-    def __init__(self, port, records=None, extra=0, cut=False, drip=None, gather=False):
+    def __init__(self, port, records=None, extra=0, cut=False, drip=None, gather=False,
+                 preamble=None, narrow=False):
         self.records, self.extra, self.cut, self.drip, self.gather = records, extra, cut, drip, gather
-        self.server_port = port
+        self.server_port, self.preamble, self.came_first = port, preamble, b""
         self.listener = socket.create_server(("127.0.0.1", 0))
+        if narrow:
+            self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
         self.port = self.listener.getsockname()[1]
         self.open = threading.Event()
         self.reading = threading.Event()
@@ -34,14 +38,36 @@ class Relay:
     def run(self):
         try:
             client, _ = self.listener.accept()
+            self.sockets.append(client)
+            if self.preamble and not self.answered(client, *self.preamble):
+                return
             server = socket.create_connection(("127.0.0.1", self.server_port))
         except OSError:
             return
         for it in (client, server):
             it.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        self.sockets += [client, server]
+        self.sockets.append(server)
         threading.Thread(target=self.up, args=(client, server), daemon=True).start()
         self.down(server, client)
+
+    def answered(self, client, question, answer):
+        """Whether the client asked this. Nothing that comes after the question is read here."""
+        while len(self.came_first) < len(question):
+            more = client.recv(len(question) - len(self.came_first))
+            if not more:
+                return False
+            self.came_first += more
+        if self.came_first != question:
+            client.close()
+            return False
+        client.sendall(answer)
+        return True
+
+    def reset(self):
+        """The connection to the client is gone at once, whatever is still on its way."""
+        client = self.sockets[1]
+        client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        client.close()
 
     def up(self, client, server):
         try:

@@ -15,10 +15,14 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+import chains
+import endings
 import exchanges
 import refusals
+import requests
 import traffic
 import waits
+from pattern import pattern
 from process import Client
 from servers import KEYS, GnuTls, Key, OpenSsl, messages
 
@@ -56,6 +60,9 @@ class Bench:
     def digest(content):
         return hashlib.sha256(content).hexdigest()
 
+    def pattern_digest(self, count):
+        return self.digest(pattern(count))
+
     def stop(self):
         for stop in reversed(self.started):
             stop()
@@ -90,7 +97,7 @@ def show_hello(bench):
 
 def main():
     program, words = sys.argv[1], sys.argv[2:]
-    scenarios = [it for part in (exchanges, traffic, refusals, waits) for it in part.SCENARIOS]
+    scenarios = [it for part in (exchanges, requests, chains, traffic, endings, refusals, waits) for it in part.SCENARIOS]
     folder = tempfile.mkdtemp(prefix="tlslive-")
     failed = 0
     try:

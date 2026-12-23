@@ -1,0 +1,140 @@
+//! CertificateRequest (RFC 8446, section 4.3.2), and the answer of a client that has no certificate (section 4.4.2).
+
+use crate::extensions::{among, extension_list, found, has_duplicate};
+use crate::messages::{groups_problem, is_in_table};
+use crate::read::{vector8, vector16};
+use crate::write::message;
+use crate::{AlertDescription, Extension};
+
+/// certificate_request_context and the extensions, which take at least 2 bytes. Nothing comes after them.
+#[total]
+fn request_parts<'a>(body: &'a [u8]) -> Option<(&'a [u8], Vec<Extension<'a>>)>
+    ensures { result ≡ specs.request_parts body.now }
+{
+    let Some((context, rest)) = vector8(body) else { return None };
+    let Some((list, rest)) = vector16(rest) else { return None };
+    if rest.len() != 0 {
+        return None;
+    }
+    if list.len() < 2 {
+        return None;
+    }
+    let Some(extensions) = extension_list(list) else { return None };
+    Some((context, extensions))
+}
+
+/// One name in certificate_authorities. It is not empty.
+#[total]
+fn authority<'a>(input: &'a [u8]) -> Option<(&'a [u8], &'a [u8])>
+    ensures { result ≡ specs.authority input.now }
+{
+    let Some((name, rest)) = vector16(input) else { return None };
+    if name.len() == 0 {
+        return None;
+    }
+    Some((name, rest))
+}
+
+#[total]
+fn authority_list<'a>(input: &'a [u8]) -> Option<Vec<&'a [u8]>>
+    ensures { result ≡ specs.authority_list input.now }
+{
+    let mut out = Vec::new();
+    let mut rest = input;
+    while rest.len() > 0 {
+        let Some((one, after)) = authority(rest) else { return None };
+        out.push(one);
+        rest = after;
+    }
+    Some(out)
+}
+
+/// Section 4.2.4: certificate_authorities is a list of at least one name. What the names are makes no difference to a client
+/// that has no certificate.
+#[total]
+fn authorities_problem(content: &[u8]) -> Option<AlertDescription>
+    ensures { result ≡ specs.authorities_problem content.now }
+{
+    let Some((list, rest)) = vector16(content) else { return Some(AlertDescription::DecodeError) };
+    if rest.len() != 0 {
+        return Some(AlertDescription::DecodeError);
+    }
+    if list.len() < 3 {
+        return Some(AlertDescription::DecodeError);
+    }
+    if authority_list(list).is_none() {
+        return Some(AlertDescription::DecodeError);
+    }
+    None
+}
+
+/// What is wrong with one extension of the request. signature_algorithms (13) and signature_algorithms_cert (50) are lists
+/// of at least one scheme, with 2 bytes each. The data of status_request (5), signed_certificate_timestamp (18) and
+/// oid_filters (48) is not looked at. Any other extension of the table of section 4.2 may not be there, and one that is not in
+/// the table is ignored.
+#[total]
+fn request_extension_problem(number: u16, content: &[u8]) -> Option<AlertDescription>
+    ensures { result ≡ specs.request_extension_problem number content }
+{
+    if number == 13 {
+        return groups_problem(Some(content));
+    }
+    if number == 50 {
+        return groups_problem(Some(content));
+    }
+    if number == 47 {
+        return authorities_problem(content);
+    }
+    if among(&[5, 18, 48], number) {
+        return None;
+    }
+    if is_in_table(number) {
+        return Some(AlertDescription::IllegalParameter);
+    }
+    None
+}
+
+#[total]
+fn request_list_problem(list: &[Extension]) -> Option<AlertDescription>
+    ensures { result ≡ specs.request_list_problem list.now }
+{
+    let mut i: usize = 0;
+    while i < list.len() {
+        if let Some(alert) = request_extension_problem(list[i].number, list[i].content) {
+            return Some(alert);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Section 4.3.2: what is wrong with a CertificateRequest that comes in the handshake. Its context has to be empty there, so the
+/// answer repeats nothing. It must have signature_algorithms.
+#[total]
+pub fn certificate_request_problem(body: &[u8]) -> Option<AlertDescription>
+    ensures { result ≡ specs.certificate_request_problem body.now }
+{
+    let Some((context, list)) = request_parts(body) else { return Some(AlertDescription::DecodeError) };
+    if context.len() != 0 {
+        return Some(AlertDescription::IllegalParameter);
+    }
+    if has_duplicate(&list) {
+        return Some(AlertDescription::IllegalParameter);
+    }
+    if let Some(alert) = request_list_problem(&list) {
+        return Some(alert);
+    }
+    if found(&list, 13).is_none() {
+        return Some(AlertDescription::MissingExtension);
+    }
+    None
+}
+
+/// Section 4.4.2: the Certificate message of a client that was asked for a certificate and has none. Its context and its
+/// list are empty. No CertificateVerify comes after it (section 4.4.3).
+#[total]
+pub fn empty_certificate() -> Vec<u8>
+    ensures { result ≡ specs.empty_certificate }
+{
+    message(11, &[0, 0, 0, 0])
+}

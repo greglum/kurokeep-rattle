@@ -6,10 +6,12 @@ use std::time::Duration;
 
 use super::*;
 use crate::bytes::{certificate, front, leaf_of, past};
-use crate::clock::{is_usable, time_left};
+use crate::clock::{is_usable, spent, time_left};
 use crate::endings::{connect_failure, read_hitch, start_failure, while_sending, write_failure};
-use crate::turns::{cut, heard, judged, next, outgoing};
-use handshake::{ChainFault, Client, EntrySpan, Opening, Span, Step, Verdict};
+use crate::leaf::ruled;
+use crate::slot::{entered, settled};
+use crate::turns::{cut, heard, judged, next, outgoing, received};
+use handshake::{ChainFault, Client, EntrySpan, LeafKey, Opening, Span, Step, Verdict};
 
 /// Whether this says to give up for this reason, and to send so many bytes.
 fn stops(next: Next, reason: Failure, count: usize) -> bool {
@@ -122,6 +124,7 @@ fn only_three_failures_keep_the_connection() {
         Failure::Stalled,
         Failure::ReadFailed,
         Failure::WriteFailed,
+        Failure::LeafUnread,
         Failure::Ended(Ending::Truncated),
         Failure::Ended(Ending::Theirs(0)),
         Failure::AlreadyOver,
@@ -137,6 +140,9 @@ fn what_an_error_means() {
     assert!(read_hitch(ErrorKind::Interrupted) == Hitch::Retry);
     assert!(read_hitch(ErrorKind::WouldBlock) == Hitch::Broken(Failure::TimedOut));
     assert!(read_hitch(ErrorKind::ConnectionReset) == Hitch::EndOfStream);
+    // ETIMEDOUT: Linux gave the connection up. That isn't silence.
+    assert!(read_hitch(ErrorKind::TimedOut) == Hitch::Broken(Failure::ReadFailed));
+    assert!(write_failure(ErrorKind::TimedOut) == Some(Failure::WriteFailed));
     assert!(read_hitch(ErrorKind::Other) == Hitch::Broken(Failure::ReadFailed));
     assert!(write_failure(ErrorKind::Interrupted) == None);
     assert!(write_failure(ErrorKind::WouldBlock) == Some(Failure::Stalled));
@@ -152,6 +158,7 @@ fn only_bad_luck_is_tried_again() {
     assert!(start_failure(StartFault::BadKey, 1) == None);
     assert!(start_failure(StartFault::BadKey, 0) == Some(Failure::NoRandomness));
     assert!(start_failure(StartFault::BadName, 3) == Some(Failure::BadHello(StartFault::BadName)));
+    assert!(start_failure(StartFault::BadLimits, 3) == Some(Failure::BadHello(StartFault::BadLimits)));
 }
 
 #[test]
@@ -161,6 +168,113 @@ fn time_runs_out_to_the_nanosecond() {
     assert!(time_left(allowed, Duration::from_nanos(999)) == Ok(Duration::from_nanos(1)));
     assert!(time_left(allowed, allowed) == Err(Failure::TimedOut));
     assert!(time_left(allowed, Duration::from_nanos(1001)) == Err(Failure::TimedOut));
+}
+
+#[test]
+fn a_clock_that_goes_back_gives_nothing_back() {
+    let (one, two) = (Duration::from_nanos(1), Duration::from_nanos(2));
+    assert!(spent(Duration::ZERO, Some(one)) == Ok(one));
+    assert!(spent(one, Some(one)) == Ok(one));
+    assert!(spent(two, Some(one)) == Err(Failure::NoClock));
+    // Before the beginning of the call.
+    assert!(spent(Duration::ZERO, None) == Err(Failure::NoClock));
+}
+
+/// Whether a call can go on with this wire and this time.
+fn goes(entry: Entry<u8, u8>, wire: u8, time: u8) -> bool {
+    match entry {
+        Entry::Go(found, left) => found == wire && left == time,
+        _ => false,
+    }
+}
+
+fn is_refused(entry: Entry<u8, u8>, now: Option<u8>, gone: Option<u8>, answer: Failure) -> bool {
+    match entry {
+        Entry::Refused(left, dropped, failure) => left == now && dropped == gone && failure == answer,
+        _ => false,
+    }
+}
+
+// The number stands for the socket, and 60 for the time.
+#[test]
+fn a_fatal_failure_takes_the_wire() {
+    assert!(goes(entered(Some(7), Ok(60)), 7, 60));
+    assert!(is_refused(entered(Some(7), Err(Failure::ZeroTimeout)), Some(7), None, Failure::ZeroTimeout));
+    assert!(is_refused(entered(Some(7), Err(Failure::NoClock)), None, Some(7), Failure::NoClock));
+    assert!(settled(7u8, Ok(5u8)) == (Some(7), None, Ok(5)));
+    assert!(settled::<u8, u8>(7, Err(Failure::TimedOut)) == (Some(7), None, Err(Failure::TimedOut)));
+    assert!(settled::<u8, u8>(7, Err(Failure::Shut)) == (Some(7), None, Err(Failure::Shut)));
+    assert!(settled::<u8, u8>(7, Err(Failure::Stalled)) == (None, Some(7), Err(Failure::Stalled)));
+}
+
+// Also if the call has no time, or there is no clock.
+#[test]
+fn a_link_that_is_over_says_so_first() {
+    assert!(is_refused(entered(None, Ok(60)), None, None, Failure::AlreadyOver));
+    assert!(is_refused(entered(None, Err(Failure::ZeroTimeout)), None, None, Failure::AlreadyOver));
+    assert!(is_refused(entered(None, Err(Failure::NoClock)), None, None, Failure::AlreadyOver));
+}
+
+#[test]
+fn what_a_read_gives() {
+    assert!(matches!(received(Next::Deliver(b"x".to_vec())), Ok(Received::Content(_))));
+    assert!(matches!(received(Next::Finished), Ok(Received::Closed)));
+    assert!(matches!(received(Next::Stop(Failure::TimedOut, Vec::new())), Err(Failure::TimedOut)));
+    assert!(matches!(received(Next::Read), Err(Failure::Unexpected)));
+}
+
+/// A body with these certificates one after the other.
+fn chain_of(certificates: &[Vec<u8>]) -> Chain {
+    let mut body = Vec::new();
+    let mut entries = Vec::new();
+    for der in certificates {
+        let span = Span { start: body.len(), size: der.len() };
+        entries.push(EntrySpan { certificate: span, extensions: Span { start: 0, size: 0 } });
+        body.extend_from_slice(der);
+    }
+    Chain { body, entries }
+}
+
+/// Certificates that were made for this test, for a key of P-256, of Ed25519 and of Ed448, which isn't known. Each is signed by its
+/// own key, and those keys weren't kept.
+fn made(which: usize) -> Vec<u8> {
+    let text: &[u8] = match which {
+        0 => b"3082013e3081e4a003020102020101300a06082a8648ce3d04030230193117301506035504030c0e7365727665722e6578616d706c65301e170d3236303130313030303030305a170d3236303133313030303030305a30193117301506035504030c0e7365727665722e6578616d706c653059301306072a8648ce3d020106082a8648ce3d030107034200049f2432cd37e77971e057ce8bb4560fce00d2a5696e1bd6d13aedac7c09787f873fd80494165520fd15882299d44a06b1cfb8db2132fd2d9b8f61fd7d7764c39da31d301b30190603551d1104123010820e7365727665722e6578616d706c65300a06082a8648ce3d04030203490030460221008121505283c4d793b1081bf88dd22b6f8538ff94ca7c1d8def268e9cb0e83a12022100aa925bf3aebb04ea64a801e926df19575dbeaf854705677a21c4e388e90b93ed",
+        1 => b"3081fa3081ada003020102020101300506032b657030183116301406035504030c0d6f746865722e6578616d706c65301e170d3236303130313030303030305a170d3236303133313030303030305a30183116301406035504030c0d6f746865722e6578616d706c65302a300506032b65700321006bc12ec9ed1dfa8cda6877942dda5870b02380992ec9f9ad001563f86485e400a31c301a30180603551d110411300f820d6f746865722e6578616d706c65300506032b65700341002deb929a35f3bfcc783c0db45de24a5db2830df8e24f16e026f435503ebd8a65328e7ad9ef698e91dbc2d13ed55dff8da00db77d50fa7a6071a6c0ae117aea0c",
+        _ => b"308201453081c6a003020102020101300506032b657130183116301406035504030c0d74686972642e6578616d706c65301e170d3236303130313030303030305a170d3236303133313030303030305a30183116301406035504030c0d74686972642e6578616d706c653043300506032b6571033a0091f316525be615144ea29928b3a9398f9cd483e48dd36040c2473201735a95a3cf501e553fb7a8a3ebaa01366352ee3730608623949e84d180a31c301a30180603551d110411300f820d74686972642e6578616d706c65300506032b657103730086ca7d7b97d016fd317b5c34a84a4056e6d56b6fdfd18c3e4cf574e95f62722bf6dfef2cee304d4785a1853c10ded81a917dd7274a8ef78600a7356ec7d2071b2bb86e4402318dfaa9583fd4e458c1b604c31b7b47ae50e1a84bac65ae340f12c2f46cba93f63b6e851046844bc874113800",
+    };
+    hex::decode(text).unwrap()
+}
+
+fn is_unread(answer: (Verdict, Option<Failure>)) -> bool {
+    matches!(answer, (Verdict::Refused(ChainFault::Unsupported), Some(Failure::LeafUnread)))
+}
+
+// The caller can't name a key here. It is always the one in the first certificate.
+#[test]
+fn the_key_is_that_of_the_first_certificate() {
+    match ruled(&chain_of(&[made(0), made(1)]), Ok(())) {
+        (Verdict::Accepted(LeafKey::P256(point)), None) => assert!(point == hex::decode(b"049f2432cd37e77971e057ce8bb4560fce00d2a5696e1bd6d13aedac7c09787f873fd80494165520fd15882299d44a06b1cfb8db2132fd2d9b8f61fd7d7764c39d").unwrap()),
+        _ => panic!(),
+    }
+    match ruled(&chain_of(&[made(1), made(0)]), Ok(())) {
+        (Verdict::Accepted(LeafKey::Ed25519(key)), None) => assert!(key == hex::decode(b"6bc12ec9ed1dfa8cda6877942dda5870b02380992ec9f9ad001563f86485e400").unwrap()),
+        _ => panic!(),
+    }
+}
+
+// The next certificate doesn't stand in for one that has no key that is known, or that can't be read.
+#[test]
+fn a_leaf_without_a_key_is_refused() {
+    assert!(is_unread(ruled(&chain_of(&[made(2), made(0)]), Ok(()))));
+    assert!(is_unread(ruled(&chain_of(&[b"no DER".to_vec(), made(0)]), Ok(()))));
+    assert!(is_unread(ruled(&chain_of(&[]), Ok(()))));
+}
+
+#[test]
+fn a_refusal_is_passed_on() {
+    let answer = ruled(&chain_of(&[made(0)]), Err(ChainFault::Expired));
+    assert!(matches!(answer, (Verdict::Refused(ChainFault::Expired), None)));
 }
 
 #[test]

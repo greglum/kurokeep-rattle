@@ -1,0 +1,84 @@
+-- CertificateRequest, and the answer of a client without a certificate: RFC 8446, sections 4.3.2 and 4.4.2.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.tls13.specs.Extensions use among, extension_list, extensions_of, found, has_duplicate
+from Rattle.tls13.specs.Messages use certificate_of, groups_problem, message_of, table
+from Rattle.tls13.specs.Reading use Slice, all, then, vector, vector_of
+from Rattle.tls13.specs.Records use is_empty
+from Rattle.tls13.types use AlertDescription, Extension
+
+-- ---- struct { opaque certificate_request_context<0..2^8-1>; Extension extensions<2..2^16-1>; } CertificateRequest;
+
+abbrev pub request_of : (context : List ℕ) (list : List Extension) → List ℕ
+request_of context list = vector_of 1 context ++ vector_of 2 (extensions_of list)
+
+unfoldable pub request_parts : List ℕ → Option (Slice × List Extension)
+request_parts body =
+  then (vector 1 body) (λ context.
+    then (vector 2 context.1.now) (λ list.
+      cond (is_empty list.1.now && leb 2 (length list.0.now))
+        (then (extension_list list.0.now) (λ extensions. Some (context.0, extensions))) None))
+
+-- ---- Section 4.2.4: opaque DistinguishedName<1..2^16-1>;
+-- struct { DistinguishedName authorities<3..2^16-1>; } CertificateAuthoritiesExtension;
+
+unfoldable pub authority : List ℕ → Option (Slice × Slice)
+authority input = then (vector 2 input) (λ name. cond (is_empty name.0.now) None (Some name))
+
+unfoldable pub authority_list : List ℕ → Option (List Slice)
+authority_list input = all authority input
+
+unfoldable pub authorities_problem : List ℕ → Option AlertDescription
+authorities_problem content =
+  elim (vector 2 content) [
+      None ↦ Some AlertDescription.DecodeError
+    | Some (list, rest) ↦
+      cond (is_empty rest.now && leb 3 (length list.now))
+        (elim (authority_list list.now) [ None ↦ Some AlertDescription.DecodeError | Some _ ↦ None ])
+        (Some AlertDescription.DecodeError)
+  ]
+
+-- ---- The extensions
+
+-- The table of section 4.2 allows six in a CertificateRequest: status_request (5), signature_algorithms (13),
+-- signed_certificate_timestamp (18), certificate_authorities (47), oid_filters (48) and signature_algorithms_cert (50). The
+-- lists of signature schemes are written like the list of groups that `groups_problem` reads: numbers of 2 bytes, at least one.
+-- "Clients MUST ignore unrecognized extensions."
+abbrev pub request_extension_problem : (number : ℕ) (content : Slice) → Option AlertDescription
+request_extension_problem number content =
+  cond (eqb number 13) (groups_problem (Some content))
+    (cond (eqb number 50) (groups_problem (Some content))
+      (cond (eqb number 47) (authorities_problem content.now)
+        (cond (among [ 5, 18, 48 ] number) None
+          (cond (among table number) (Some AlertDescription.IllegalParameter) None))))
+
+abbrev pub request_list_problem : List Extension → Option AlertDescription
+request_list_problem [] = None
+request_list_problem (x ∷ xs) =
+  elim (request_extension_problem x.number x.content) [ Some alert ↦ Some alert | None ↦ request_list_problem xs ]
+
+-- In the handshake the context "SHALL be zero length", and "The "signature_algorithms" extension MUST be specified". Without it
+-- the alert is "missing_extension" (section 6.2).
+unfoldable pub certificate_request_problem : List ℕ → Option AlertDescription
+certificate_request_problem body =
+  elim (request_parts body) [
+      None ↦ Some AlertDescription.DecodeError
+    | Some (context, list) ↦
+      cond (is_empty context.now)
+        (cond (has_duplicate list) (Some AlertDescription.IllegalParameter)
+          (elim (request_list_problem list) [
+              Some alert ↦ Some alert
+            | None ↦ elim (found list 13) [ None ↦ Some AlertDescription.MissingExtension | Some _ ↦ None ]
+          ]))
+        (Some AlertDescription.IllegalParameter)
+  ]
+
+-- ---- Section 4.4.2: "If the server requests client authentication but no suitable certificate is available, the client MUST
+-- send a Certificate message containing no certificates". The context is that of the request, which is empty.
+
+abbrev pub empty_certificate : List ℕ
+empty_certificate = message_of 11 (certificate_of [] [])

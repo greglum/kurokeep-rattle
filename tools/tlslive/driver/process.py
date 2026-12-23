@@ -6,6 +6,10 @@ import threading
 import time
 
 
+# How much later than its deadline a call may end, in seconds, but for the time in which the client got no processor.
+SLACK = 0.3
+
+
 class Failed(Exception):
     """A scenario didn't go as it should."""
 
@@ -69,21 +73,22 @@ class Client(Lines):
 
     def __init__(self, program, log):
         super().__init__([program], log)
-        self.took = 0.0
-
-    def ask(self, line, seconds=20):
-        start = time.monotonic()
-        answer = super().ask(line, seconds)
-        self.took = time.monotonic() - start
-        return answer
 
     def expect(self, line, wanted, seconds=20):
         same(self.ask(line, seconds), wanted, line[:80])
 
     def late(self, line, wanted, allowed):
-        """The call ends this way, at its deadline: not before it, and not much later."""
+        """The call ends this way, at its deadline: not before it, and not much later.
+
+        The client itself measures how long the call took. So the time to start the client doesn't count, which on a busy machine can be
+        seconds by itself. It also says for how much of that it was ready to run and got no processor. No program can end a call
+        while it doesn't run, so that time is taken off the upper bound, and off no other one. The kernel may wake a waiting read up
+        to one of its ticks early, which is less than 10 ms.
+        """
         self.expect(line, wanted)
-        ensure(allowed - 0.01 <= self.took <= allowed + 0.6, f"{line[:60]}: took {self.took:.3f} s, not {allowed} s")
+        took, waited = (int(it) / 1e6 for it in self.ask("took").split()[1:])
+        ensure(allowed - 0.01 <= took and took - waited <= allowed + SLACK,
+               f"{line[:60]}: took {took:.3f} s, of which {waited:.3f} s without a processor, not {allowed} s")
 
     def begin(self, port, key, name="server.example", protocols="-", session="fresh", time_ms=10000):
         """Everything up to the verdict."""
@@ -109,4 +114,5 @@ class Client(Lines):
         self.expect("read 10000", "closed")
         self.expect("read 10000", "closed")
         self.expect("write 00 10000", "failed shut")
+        self.expect("write - 10000", "failed shut")
         self.expect("over", "false")

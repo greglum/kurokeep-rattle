@@ -10,7 +10,8 @@ from Rattle.handshake.specs.Wire use Connection, hashed, keyed, sealed, with_cha
 from Rattle.handshake.types use Chain, Counts, EntrySpan, Half, LeafKey, Stage, Step, Turn
 from Rattle.tls13.specs.Messages use
     certificate, certificate_verify, encrypted_extensions, entry_of, finished_problem, message_of, signed_content
-from Rattle.tls13.specs.Reading use Slice, all_of, then
+from Rattle.tls13.specs.Reading use Slice, all_of, then, unless
+from Rattle.tls13.specs.Requests use certificate_request_problem, empty_certificate
 from Rattle.tls13.specs.Schedule use c_ap_traffic, derived, digest_bytes, finished_digest, s_ap_traffic, suite_of
 from Rattle.tls13.types use AlertDescription, ContentType, Entry, Handshake, Message, Secret, ServerSettings, Signed
 
@@ -38,6 +39,26 @@ with_settings now master message (Ok settings) =
 
 unfoldable pub on_settings : Connection → Secret → Message → Result Turn AlertDescription
 on_settings now master message = with_settings now master message (encrypted_extensions now.offers now.protocols message.body.now)
+
+-- ---- CertificateRequest
+
+-- The server asks for a certificate, and this client has none: "the client MUST send a Certificate message containing no
+-- certificates" (section 4.4.2). It is due from here on. The stage stays the same: the server's own Certificate comes next.
+abbrev pub requested : Connection → Stage → (whole : List ℕ) → Turn
+requested now stage whole = record {
+  stage = stage;
+  counts = record now.counts { certificate_due = true };
+  offers = None;
+  log = Some (now.log ++ whole);
+  read = None;
+  write = None;
+  step = None;
+}
+
+unfoldable pub on_request : Connection → Secret → Option (List ℕ) → Message → Result Turn AlertDescription
+on_request now master protocol message =
+  unless (certificate_request_problem message.body.now)
+    (Ok (requested now (Stage.Certificates master protocol) message.whole.now))
 
 -- ---- Certificate
 
@@ -107,6 +128,17 @@ own_finished (Half.Keyed traffic _ _) master log =
 own_finished Half.Plain master log = None
 own_finished Half.Shut master log = None
 
+abbrev pub certificate_if : (due : Bool) → List ℕ
+certificate_if due = cond due empty_certificate []
+
+-- Section 4.4: {Certificate*} {CertificateVerify*} {Finished}. The first is sent only if the server asked, and it is empty. "Clients
+-- MUST send this message whenever authenticating via a certificate (i.e., when the Certificate message is non-empty)", so there is no
+-- CertificateVerify. The hash in the Finished is of all messages before it, also the client's Certificate. `log` is
+-- ClientHello...server Finished.
+abbrev pub own_flight : (write : Half) → Secret → (log : List ℕ) (due : Bool) → Option (List ℕ)
+own_flight write master log due =
+  then (own_finished write master (log ++ certificate_if due)) (λ mine. Some (certificate_if due ++ mine))
+
 -- The keys for reading and for writing. `log` is ClientHello...server Finished.
 unfoldable pub application_keys : Secret → (log : List ℕ) → Option (Half × Half)
 application_keys master log =
@@ -116,7 +148,7 @@ application_keys master log =
 abbrev pub opened : Counts → (protocol : Option (List ℕ)) (log bytes : List ℕ) → Half × Half → Turn
 opened counts protocol log bytes keys = record {
   stage = Stage.Open;
-  counts = record counts { change_due = false };
+  counts = record counts { change_due = false; certificate_due = false };
   offers = None;
   log = Some log;
   read = Some keys.0;
@@ -128,11 +160,13 @@ abbrev pub or_internal : {A : Type 0} → Option A → Result A AlertDescription
 or_internal None = Err AlertDescription.InternalError
 or_internal (Some a) = Ok a
 
--- This is the second flight, if there was no retry. `before` ends with the server's Finished. The client's goes out with the keys of the handshake.
+-- This is the second flight, if there was no retry. `before` ends with the server's Finished. The client's goes out with the keys of
+-- the handshake, in one record with the empty Certificate if that is due: messages of one type "MAY be coalesced into a single
+-- TLSPlaintext record" (section 5.1).
 unfoldable pub completed : Counts → (write : Half) → Secret → (protocol : Option (List ℕ)) (before : List ℕ) → Result Turn AlertDescription
 completed counts write master protocol before =
   or_internal
-    (then (own_finished write master before) (λ mine.
+    (then (own_flight write master before counts.certificate_due) (λ mine.
       then (sealed write ContentType.Handshake mine) (λ bytes.
         then (application_keys master before) (λ keys. Some (opened counts protocol (before ++ mine) bytes keys)))))
 

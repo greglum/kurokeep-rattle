@@ -51,13 +51,22 @@ def free_port():
             pass
 
 
-def unread(port):
-    """How many bytes wait in the socket that is connected to this port."""
+def waiting(port, which):
     with open("/proc/net/tcp", encoding="ascii") as table:
         lines = [line.split() for line in list(table)[1:]]
-    counts = [int(it[4].split(":")[1], 16) for it in lines if it[2].endswith(f":{port:04X}") and it[3] == "01"]
+    counts = [int(it[4].split(":")[which], 16) for it in lines if it[2].endswith(f":{port:04X}") and it[3] == "01"]
     same(len(counts), 1, "the number of connections to the port")
     return counts[0]
+
+
+def unsent(port):
+    """How many bytes the socket that is connected to this port has still to send, or has sent and got no answer for."""
+    return waiting(port, 0)
+
+
+def unread(port):
+    """How many bytes wait there to be read."""
+    return waiting(port, 1)
 
 
 def is_listening(port):

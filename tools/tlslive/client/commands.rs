@@ -4,32 +4,43 @@
 //! | --- | --- |
 //! | `pin PATH` | `ok`. `judge pin` then accepts only the certificate whose DER is in this file |
 //! | `connect ADDRESS NAME PROTOCOLS SESSION MS` | `judge COUNT`, with the number of certificates |
-//! | `judge pin MS`, `judge refuse MS` | `open PROTOCOL` |
+//! | `begin ADDRESS NAME PROTOCOLS SESSION MS` | the same, after the question and answer in the clear with which PostgreSQL begins |
+//! | `certificate NUMBER` | `certificate HEX`, one of those that the server showed |
+//! | `judge pin MS`, `judge refuse MS` | `open PROTOCOL`. The key is left to `Pending::answer` |
+//! | `verdict PATH MS` | the same with `Pending::judge`, and with the key of the certificate in this file |
 //! | `write HEX MS`, `pattern COUNT PIECE MS` | `ok`. The second writes COUNT bytes of `pattern`, PIECE at a time |
 //! | `read MS` | `content HEX` or `closed` |
 //! | `collect COUNT MS` | `collected COUNT SHA256 READS`, once so many bytes came. Each read has its own timeout |
 //! | `update ask MS`, `update quiet MS`, `close MS` | `ok` |
 //! | `leaf` | `leaf HEX`, the certificate that the connection keeps |
 //! | `over` | `true` or `false` |
+//! | `took` | `took MICROS WAITED`, about the last other command, and with `pattern` about its last write: see `timing` |
 //! | `drop` | `ok`. The socket is closed, and nothing is sent before |
 //!
-//! PROTOCOLS has commas in between, and SESSION is `fresh`, `-` or hexadecimal digits.
+//! PROTOCOLS has commas in between, and SESSION is `fresh` or `-`.
 //!
 //! With `pattern` and `collect`, each write and each read has its own timeout.
 //!
 //! What fails is answered with `failed` and the reason.
 
 use crate::show;
+use crate::timing::Watch;
 use handshake::{ChainFault, LeafKey, Server, Verdict};
-use std::net::SocketAddr;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 use tlslink::{Failure, Hello, Link, Pending, Received, Session};
 use x509::PublicKey;
 
 type Answer = Result<String, String>;
 
+/// SSLRequest of PostgreSQL: its length, and the number that stands for it.
+const SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 4, 210, 22, 47];
+
 pub struct Client {
     pin: Vec<u8>,
+    watch: Watch,
+    took: (Duration, Duration),
     pending: Option<Pending>,
     link: Option<Link>,
 }
@@ -54,7 +65,7 @@ fn bytes(word: &str) -> Result<Vec<u8>, String> {
     hex::decode(word.as_bytes()).ok_or_else(|| String::from("bad hexadecimal digits"))
 }
 
-/// The public key of a certificate, for `handshake`.
+/// The public key of a certificate, for a `Verdict` that the caller makes.
 fn key_of(der: &[u8]) -> Option<LeafKey> {
     let certificate = x509::parse_certificate(der).ok()?;
     Some(match certificate.body().key() {
@@ -67,11 +78,17 @@ fn key_of(der: &[u8]) -> Option<LeafKey> {
 
 impl Client {
     pub fn new() -> Client {
-        Client { pin: Vec::new(), pending: None, link: None }
+        Client { pin: Vec::new(), watch: Watch::new(), took: (Duration::ZERO, Duration::ZERO), pending: None, link: None }
     }
 
     pub fn run(&mut self, words: &[&str]) -> String {
-        match self.answer(words) {
+        if let ["took"] = words {
+            return format!("took {} {}", self.took.0.as_micros(), self.took.1.as_micros());
+        }
+        self.watch = Watch::new();
+        let answer = self.answer(words);
+        self.took = self.watch.stop();
+        match answer {
             Ok(answer) => answer,
             Err(why) => why,
         }
@@ -92,9 +109,23 @@ impl Client {
                 Ok(String::from("ok"))
             }
             ["connect", address, name, protocols, session, time] => {
-                self.connect(address, name, protocols, session, millis(time)?)
+                self.connect(address, name, protocols, session, millis(time)?, false)
+            }
+            ["begin", address, name, protocols, session, time] => {
+                self.connect(address, name, protocols, session, millis(time)?, true)
+            }
+            ["certificate", count] => {
+                let pending = self.pending.as_ref().ok_or_else(|| String::from("nothing to judge"))?;
+                let der = pending.certificate(number(count)?).ok_or_else(|| String::from("no such certificate"))?;
+                Ok(format!("certificate {}", show::hex(der)))
             }
             ["judge", how, time] => self.judge(how, millis(time)?),
+            ["verdict", path, time] => {
+                let der = std::fs::read(path).map_err(|_| String::from("no such file"))?;
+                let key = key_of(&der).ok_or_else(|| String::from("no key"))?;
+                let pending = self.pending.take().ok_or_else(|| String::from("nothing to judge"))?;
+                self.open(pending.judge(Verdict::Accepted(key), millis(time)?))
+            }
             ["write", content, time] => {
                 let content = bytes(content)?;
                 done(self.link()?.write(&content, millis(time)?))
@@ -119,18 +150,30 @@ impl Client {
         }
     }
 
-    fn connect(&mut self, address: &str, name: &str, protocols: &str, session: &str, time: Duration) -> Answer {
+    fn connect(
+        &mut self,
+        address: &str,
+        name: &str,
+        protocols: &str,
+        session: &str,
+        time: Duration,
+        asks: bool,
+    ) -> Answer {
         let address = address.parse::<SocketAddr>().map_err(|_| String::from("bad address"))?;
         let names: Vec<Vec<u8>> =
             protocols.split(',').filter(|it| *it != "-").map(|it| it.as_bytes().to_vec()).collect();
-        let session_id = if session == "fresh" { Vec::new() } else { bytes(session)? };
         let hello = Hello {
             server: if name == "-" { Server::Address } else { Server::Name(name.as_bytes()) },
             protocols: &names,
-            session: if session == "fresh" { Session::Fresh } else { Session::Exactly(&session_id) },
+            session: if session == "fresh" { Session::Fresh } else { Session::None },
             limits: handshake::standard_limits(),
         };
-        let pending = tlslink::connect(&address, &hello, time).map_err(show::failure)?;
+        let came = if asks {
+            tlslink::begin(self.asked(&address, time)?, &hello, time)
+        } else {
+            tlslink::connect(&address, &hello, time)
+        };
+        let pending = came.map_err(show::failure)?;
         let mut count = 0;
         while pending.certificate(count).is_some() {
             count += 1;
@@ -139,15 +182,27 @@ impl Client {
         Ok(format!("judge {count}"))
     }
 
+    /// Asks for TLS in the clear, and reads the one byte that is the answer, and no more.
+    fn asked(&self, address: &SocketAddr, time: Duration) -> Result<TcpStream, String> {
+        let broken = |_| String::from("no answer in the clear");
+        let mut stream = TcpStream::connect_timeout(address, time).map_err(broken)?;
+        stream.set_read_timeout(Some(time)).map_err(broken)?;
+        stream.write_all(&SSL_REQUEST).map_err(broken)?;
+        let mut answer = [0u8; 1];
+        stream.read_exact(&mut answer).map_err(broken)?;
+        if answer == *b"S" { Ok(stream) } else { Err(String::from("refused in the clear")) }
+    }
+
     /// Nothing but a comparison with the certificate that the driver made. No chain is validated here.
     fn judge(&mut self, how: &str, time: Duration) -> Answer {
         let pending = self.pending.take().ok_or_else(|| String::from("nothing to judge"))?;
-        let leaf = pending.certificate(0).unwrap_or_default().to_vec();
-        let verdict = match key_of(&leaf) {
-            Some(key) if how == "pin" && leaf == self.pin => Verdict::Accepted(key),
-            _ => Verdict::Refused(ChainFault::Bad),
-        };
-        let link = pending.judge(verdict, time).map_err(show::failure)?;
+        let is_good = how == "pin" && pending.certificate(0) == Some(self.pin.as_slice());
+        let said = if is_good { Ok(()) } else { Err(ChainFault::Bad) };
+        self.open(pending.answer(said, time))
+    }
+
+    fn open(&mut self, came: Result<Link, Failure>) -> Answer {
+        let link = came.map_err(show::failure)?;
         let protocol = match link.protocol() {
             Some(name) => String::from_utf8_lossy(name).into_owned(),
             None => String::from("-"),
@@ -157,11 +212,13 @@ impl Client {
     }
 
     fn pattern(&mut self, count: usize, piece: usize, time: Duration) -> Answer {
-        let link = self.link()?;
+        let link = self.link.as_mut().ok_or_else(|| String::from("no link"))?;
         let mut start = 0;
         while start < count {
             let size = piece.min(count - start);
-            link.write(&pattern(start, size), time).map_err(show::failure)?;
+            let content = pattern(start, size);
+            self.watch = Watch::new();
+            link.write(&content, time).map_err(show::failure)?;
             start += size;
         }
         Ok(String::from("ok"))

@@ -87,6 +87,8 @@ ClientHello after a HelloRetryRequest.
   `protocols`, or `None` if it said nothing. `finished_problem(traffic, transcript, body)` says what is wrong
   with the server's Finished, if anything, and `ticket_problem(body)` the same for a NewSessionTicket. Tickets are not
   used.
+- `certificate_request_problem(body)` says what is wrong with a CertificateRequest that comes in the handshake (section 4.3.2),
+  if anything. `empty_certificate()` is the answer of a client that has no certificate (section 4.4.2): 8 bytes.
 - `signed_content(transcript)` has the bytes that the signature in CertificateVerify has to be of.
 - `found(list, number)` finds an extension, and `extensions_problem` checks a list of them.
 - `alert(description)`, `read_alert(content)` and `is_fatal(description)` are for alerts (section 6). `AlertDescription` has
@@ -139,7 +141,9 @@ Every decoder takes one whole body. If it ends too early, or something follows i
 | An alert that isn't 2 bytes | `decode_error` |
 | close_notify or user_canceled with a level that is neither 1 nor 2 | `illegal_parameter` |
 | In EncryptedExtensions: `server_name` or `early_data` that isn't empty, or `supported_groups` that isn't a list of at least one group | `decode_error` |
-| A Certificate with a request context | `illegal_parameter` |
+| A Certificate or a CertificateRequest with a request context | `illegal_parameter` |
+| A CertificateRequest without `signature_algorithms` | `missing_extension` |
+| A CertificateRequest whose `signature_algorithms` or `signature_algorithms_cert` isn't a list of at least one scheme, or whose `certificate_authorities` isn't a list of at least one name, each with at least one byte | `decode_error` |
 | A Certificate with no certificate in it | `decode_error` |
 | A CertificateVerify with a scheme that wasn't offered for handshakes, such as `rsa_pkcs1_sha256` | `illegal_parameter` |
 | A Finished with the wrong length | `decode_error` |
@@ -164,6 +168,12 @@ Some of these are choices, because the RFC names no alert or leaves it open:
   says was offered is handed on in `ServerSettings` and not checked. `client_hello` offers no other one that may be there.
 - A ServerHello with the version 0x0300, a downgrade sentinel and no `supported_versions` is `illegal_parameter`. Section 4.1.3
   asks for that alert, and appendix D.5 for `protocol_version`. The sentinel is looked at first.
+- The context of a CertificateRequest "SHALL be zero length" in the handshake, and no alert is named for another one. So it is
+  refused, and not repeated in the answer.
+- In a CertificateRequest the data of `status_request`, `signed_certificate_timestamp` and `oid_filters` is not checked, and the
+  names in `certificate_authorities` are only counted out and not read: they would help to choose a certificate, and there is
+  none to choose. The numbers of the schemes aren't looked at either. Extensions that aren't in the table of section 4.2 are
+  ignored, as section 4.3.2 asks.
 - A NewSessionTicket with a lifetime over 604800 seconds is not refused, though section 4.6.1 says that a server must not send
   one. Tickets are never stored here, so the lifetime is never used.
 - `supported_versions` is looked at before anything else in a ServerHello (section 4.2.1). Without it, only the random value
@@ -208,6 +218,8 @@ what every `&[u8]` is.
 | The protocol that `encrypted_extensions` returns is one of those that were offered, and that means that it is in the list | `protocol-offered`, `offered-listed` in [Whole](lemmas/Whole.antt) |
 | What an accepted Certificate must be: no context, at least one entry, and only extensions that may be there. And CertificateVerify, with its scheme | `certificate-accepted`, `certificate_verify-accepted` in [Certificates](lemmas/Certificates.antt) |
 | The fields of Certificate and CertificateVerify, before they are judged | [Messages](lemmas/Messages.antt) |
+| What an accepted CertificateRequest must be: no context, no extension twice, `signature_algorithms`, and only extensions that may be there. One without `signature_algorithms` is never accepted | `request-accepted`, `request-needs_schemes` in [Requests](lemmas/Requests.antt) |
+| The fields of a CertificateRequest, before they are judged, and the bytes of the empty Certificate | `request-written`, `request-sound`, `empty_certificate-is` in [Requests](lemmas/Requests.antt) |
 | When a Finished is accepted, and exactly when it is `decode_error` or `decrypt_error` | `finished-accepted`, `finished-decode_error`, `finished-decrypt_error` in [Finished](lemmas/Finished.antt) |
 | NewSessionTicket | `ticket-written`, `ticket-sound`, `ticket-accepted` in [Tickets](lemmas/Tickets.antt) |
 | What `client_hello` writes, if the fields fit and the names of the protocols have at most 65149 bytes. And whatever it returns is that | `client_hello-written`, `first-client_hello` in [ClientHello](lemmas/ClientHello.antt) |
@@ -224,7 +236,7 @@ alone. It hands on the version and the size, whatever the version is.
 ## Checked
 
 - `bazel build //crates/tls13:all` exits 0 with no axioms.
-- `bazel test //crates/tls13:tls13_test` runs 186 tests. Each file in `src/tests/` says where its values come from.
+- `bazel test //crates/tls13:tls13_test` runs 195 tests. Each file in `src/tests/` says where its values come from.
   - RFC 8448, section 3, byte for byte: every secret, key, IV and `verify_data`, every record opened and made again,
     and every message of the server. `vectors/tls13/rfc8448.json` has them.
   - RFC 8448, section 5: the transcript hash and the secrets after a HelloRetryRequest. The request is
@@ -250,7 +262,8 @@ alone. It hands on the version and the size, whatever the version is.
 ## Not here
 
 - Pre-shared keys, session resumption and 0-RTT. Tickets are read and ignored.
-- Client certificates. A CertificateRequest has no decoder.
+- Client certificates. A CertificateRequest is checked and answered with an empty Certificate, and what it asks for is not
+  handed on.
 - The state machine: the order of messages, a change of keys only between messages, when `change_cipher_spec` may be
   ignored, and one key update for each request. The client's is in [handshake](../handshake).
 - Certificates: whether they are valid, for which name, and whether the signature is good.

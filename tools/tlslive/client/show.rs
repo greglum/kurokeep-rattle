@@ -19,6 +19,7 @@ fn fault(fault: StartFault) -> &'static str {
         StartFault::BadProtocol => "bad-protocol",
         StartFault::BadSessionId => "bad-session-id",
         StartFault::BadKey => "bad-key",
+        StartFault::BadLimits => "bad-limits",
     }
 }
 
@@ -34,6 +35,7 @@ pub fn failure(failure: Failure) -> String {
         Failure::Stalled => String::from("stalled"),
         Failure::ReadFailed => String::from("read-failed"),
         Failure::WriteFailed => String::from("write-failed"),
+        Failure::LeafUnread => String::from("leaf-unread"),
         Failure::Ended(how) => ending(how),
         Failure::Shut => String::from("shut"),
         Failure::AlreadyOver => String::from("already-over"),

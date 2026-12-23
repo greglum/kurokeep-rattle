@@ -1,0 +1,136 @@
+//! CertificateRequest and the empty Certificate: sections 4.2, 4.2.4, 4.3.2 and 4.4.2 of RFC 8446.
+//!
+//! The first message is from section 6 of RFC 8448. The others are handwritten.
+
+use super::{body_of, bytes, joined, zeros};
+use crate::*;
+
+const PUBLISHED: &[u8] = b"0d00002700002400 0d0020001e040305030603020308040805080604010501060102010402050206020202";
+
+fn problem(body: &[u8]) -> Option<AlertDescription> {
+    certificate_request_problem(&bytes(body))
+}
+
+/// A request with an empty context and these extensions.
+fn with(extensions: &[u8]) -> Option<AlertDescription> {
+    let list = bytes(extensions);
+    let size = ((list.len() % 65536) as u16).to_be_bytes();
+    certificate_request_problem(&joined(&[0, size[0], size[1]], &list))
+}
+
+#[test]
+fn published_request() {
+    let mut text = Vec::new();
+    for &digit in PUBLISHED.iter() {
+        if digit != b' ' {
+            text.push(digit);
+        }
+    }
+    let body = body_of(13, &text);
+    assert!(certificate_request_problem(&body) == None);
+    for size in 0..body.len() {
+        assert!(certificate_request_problem(&body[..size]) == Some(AlertDescription::DecodeError));
+    }
+    assert!(certificate_request_problem(&joined(&body, &[0])) == Some(AlertDescription::DecodeError));
+}
+
+// Section 4.3.2: signature_algorithms must be there. The list of extensions has at least 2 bytes.
+#[test]
+fn schemes_are_needed() {
+    assert!(with(b"000d000400020403") == None);
+    assert!(with(b"00050000") == Some(AlertDescription::MissingExtension));
+    assert!(with(b"0032000400020403") == Some(AlertDescription::MissingExtension));
+    assert!(with(b"fafa0000") == Some(AlertDescription::MissingExtension));
+    assert!(problem(b"000000") == Some(AlertDescription::DecodeError));
+    assert!(problem(b"00000100") == Some(AlertDescription::DecodeError));
+}
+
+// Section 4.3.2: the context is empty in the handshake.
+#[test]
+fn a_context() {
+    assert!(problem(b"01070008000d000400020403") == Some(AlertDescription::IllegalParameter));
+}
+
+// Section 4.2.3: a list of at least one scheme. None, half a one, one and a half, a byte after the list, and a list that is cut
+// short. The same for signature_algorithms_cert.
+#[test]
+fn lists_of_schemes() {
+    for &bad in [&b"00020000"[..], b"0003000104", b"00050003040305", b"00050002040300", b"000400040403", b"0000"].iter() {
+        assert!(with(&joined(b"000d", bad)) == Some(AlertDescription::DecodeError));
+        assert!(with(&joined(b"000d0004000204030032", bad)) == Some(AlertDescription::DecodeError));
+    }
+    assert!(with(b"000d0004000204030032000600040804ffff") == None);
+}
+
+// Section 4.2.4: at least one name, and none is empty.
+#[test]
+fn authorities() {
+    assert!(with(b"000d000400020403002f000500030001aa") == None);
+    assert!(with(b"000d000400020403002f000900070001aa0002bbcc") == None);
+    assert!(with(b"000d000400020403002f00020000") == Some(AlertDescription::DecodeError));
+    assert!(with(b"000d000400020403002f000400020000") == Some(AlertDescription::DecodeError));
+    assert!(with(b"000d000400020403002f000700050001aa0000") == Some(AlertDescription::DecodeError));
+    assert!(with(b"000d000400020403002f000600030001aa00") == Some(AlertDescription::DecodeError));
+    assert!(with(b"000d000400020403002f000500030002aa") == Some(AlertDescription::DecodeError));
+    assert!(with(b"000d000400020403002f0000") == Some(AlertDescription::DecodeError));
+}
+
+// Section 4.2: status_request, signed_certificate_timestamp and oid_filters may be there, whatever their data is. Every other
+// extension of the table may not.
+#[test]
+fn other_extensions() {
+    for &number in [5u16, 18, 48].iter() {
+        let extension = joined(&number.to_be_bytes(), &[0, 1, 9]);
+        let body = joined(&bytes(b"00000d000d000400020403"), &extension);
+        assert!(certificate_request_problem(&body) == None);
+    }
+    for &number in [0u16, 1, 10, 14, 15, 16, 19, 20, 21, 41, 42, 43, 44, 45, 49, 51].iter() {
+        let extension = joined(&number.to_be_bytes(), &[0, 0]);
+        let body = joined(&bytes(b"00000c000d000400020403"), &extension);
+        assert!(certificate_request_problem(&body) == Some(AlertDescription::IllegalParameter));
+    }
+}
+
+// Section 4.3.2: "Clients MUST ignore unrecognized extensions". But no extension comes twice, also if nobody knows it.
+#[test]
+fn unknown_extensions() {
+    assert!(with(b"000d000400020403001b0003020002") == None);
+    assert!(with(b"000d000400020403fafa0000") == None);
+    assert!(with(b"000d000400020403fafa0000fafa0000") == Some(AlertDescription::IllegalParameter));
+    assert!(with(b"000d000400020403000d000400020403") == Some(AlertDescription::IllegalParameter));
+}
+
+// The longest list of extensions, 2^16 - 1 bytes, with an unknown one that fills it. And as many names of one byte as fit: 21,840, with 3 bytes each.
+#[test]
+fn the_longest_requests() {
+    let filled = joined(&bytes(b"00ffff000d000400020403fafafff3"), &zeros(65523));
+    assert!(certificate_request_problem(&filled) == None);
+    let mut names = bytes(b"00ffff000d000400020403002ffff3fff1");
+    for _ in 0..21840 {
+        names.push(0);
+        names.push(1);
+        names.push(65);
+    }
+    // One name of a single byte is left: 65521 is 3 * 21840 + 1.
+    assert!(certificate_request_problem(&joined(&names, &[0])) == Some(AlertDescription::DecodeError));
+    let mut exact = bytes(b"00fffe000d000400020403002ffff2fff0");
+    for _ in 0..21840 {
+        exact.push(0);
+        exact.push(1);
+        exact.push(65);
+    }
+    assert!(certificate_request_problem(&exact) == None);
+}
+
+// Section 4.4.2: the type 11, 4 bytes, an empty context and an empty list. A server's Certificate may not be like that.
+#[test]
+fn the_empty_certificate() {
+    assert!(empty_certificate() == [11, 0, 0, 4, 0, 0, 0, 0].to_vec());
+    match next_message(&empty_certificate()) {
+        Ok(Some((message, rest))) => {
+            assert!(message.kind == 11 && rest.len() == 0);
+            assert!(super::is_alert(certificate(&[], message.body), AlertDescription::DecodeError));
+        }
+        _ => panic!(),
+    }
+}

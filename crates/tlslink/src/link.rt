@@ -7,13 +7,15 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
-use handshake::{Chain, Client, Opening, Step, Verdict};
+use handshake::{Chain, ChainFault, Client, Opening, Step, Verdict};
 
 use crate::bytes::{certificate, copied, front, leaf_of, past, piece_size, read_size};
-use crate::clock::{is_usable, time_left};
-use crate::endings::{connect_failure, is_fatal, read_hitch, start_failure, while_sending, write_failure};
-use crate::turns::{cut, heard, judged, outgoing};
-use crate::{Failure, Hello, Hitch, Next, Phase, Received, Session};
+use crate::clock::{is_usable, spent, time_left};
+use crate::endings::{connect_failure, read_hitch, start_failure, while_sending, write_failure};
+use crate::leaf::ruled;
+use crate::slot::{entered, settled};
+use crate::turns::{cut, heard, judged, outgoing, received};
+use crate::{Entry, Failure, Hello, Hitch, Next, Phase, Received, Session};
 
 /// A socket, the state of TLS on it, and the bytes that came and that `handshake` didn't take yet. They are dropped
 /// together, which closes the socket.
@@ -48,11 +50,13 @@ pub struct Link {
     leaf: Vec<u8>,
 }
 
-/// When a call began, and how long all of it may take.
-#[derive(Copy, Clone)]
+/// When a call began, how long all of it may take, and how much of that had gone by at the last look at the clock. There is one
+/// for each call, and it isn't copied.
+#[derive(Drop)]
 struct Deadline {
     start: Instant,
     allowed: Duration,
+    spent: Duration,
 }
 
 impl Deadline {
@@ -64,7 +68,7 @@ impl Deadline {
             return Err(Failure::ZeroTimeout);
         }
         match Instant::try_now() {
-            Ok(start) => return Ok(Deadline { start, allowed }),
+            Ok(start) => return Ok(Deadline { start, allowed, spent: Duration::ZERO }),
             Err(_) => return Err(Failure::NoClock),
         }
     }
@@ -73,11 +77,12 @@ impl Deadline {
     #[partial]
     #[never_panics]
     #[unconfined]
-    fn left(self) -> Result<Duration, Failure> {
+    fn left(&mut self) -> Result<Duration, Failure> {
         let Ok(now) = Instant::try_now() else {
             return Err(Failure::NoClock);
         };
-        time_left(self.allowed, now.saturating_duration_since(self.start))
+        self.spent = spent(self.spent, now.checked_duration_since(self.start))?;
+        time_left(self.allowed, self.spent)
     }
 }
 
@@ -85,7 +90,7 @@ impl Deadline {
 #[partial]
 #[never_panics]
 #[unconfined]
-fn transmit(stream: &mut TcpStream, bytes: &[u8], deadline: Deadline) -> Result<(), Failure> {
+fn transmit(stream: &mut TcpStream, bytes: &[u8], deadline: &mut Deadline) -> Result<(), Failure> {
     let mut rest = bytes;
     while rest.len() > 0 {
         let wait = match deadline.left() {
@@ -112,7 +117,7 @@ fn transmit(stream: &mut TcpStream, bytes: &[u8], deadline: Deadline) -> Result<
 #[partial]
 #[never_panics]
 #[unconfined]
-fn refill(stream: &mut TcpStream, deadline: Deadline) -> Result<Option<Vec<u8>>, Failure> {
+fn refill(stream: &mut TcpStream, deadline: &mut Deadline) -> Result<Option<Vec<u8>>, Failure> {
     let mut chunk = [0u8; 65536];
     loop {
         if stream.set_read_timeout(Some(deadline.left()?)).is_err() {
@@ -135,7 +140,7 @@ fn refill(stream: &mut TcpStream, deadline: Deadline) -> Result<Option<Vec<u8>>,
 #[partial]
 #[never_panics]
 #[unconfined]
-fn pump(wire: Wire, phase: Phase, first: Next, deadline: Deadline) -> (Wire, Next) {
+fn pump(wire: Wire, phase: Phase, first: Next, deadline: &mut Deadline) -> (Wire, Next) {
     let Wire { mut stream, client, mut waiting } = wire;
     let mut client = client;
     let mut todo = first;
@@ -187,16 +192,16 @@ fn prepare(hello: &Hello) -> Result<(Client, Vec<u8>), Failure> {
         let Ok(random) = random::array::<32>() else { return Err(Failure::NoRandomness) };
         let Ok(x25519) = random::array::<32>() else { return Err(Failure::NoRandomness) };
         let Ok(p256) = random::array::<32>() else { return Err(Failure::NoRandomness) };
-        let Ok(fresh) = random::array::<32>() else { return Err(Failure::NoRandomness) };
-        let session_id: &[u8] = match hello.session {
-            Session::Fresh => &fresh,
-            Session::Exactly(bytes) => bytes,
-        };
+        let mut session_id = Vec::new();
+        if let Session::Fresh = hello.session {
+            let Ok(fresh) = random::array::<32>() else { return Err(Failure::NoRandomness) };
+            session_id = copied(&fresh);
+        }
         let opening = Opening {
             server: hello.server,
             protocols: hello.protocols,
             random: &random,
-            session_id,
+            session_id: &session_id,
             x25519: &x25519,
             p256: &p256,
         };
@@ -216,7 +221,7 @@ fn prepare(hello: &Hello) -> Result<(Client, Vec<u8>), Failure> {
 #[partial]
 #[never_panics]
 #[unconfined]
-fn greet(stream: TcpStream, client: Client, hello: Vec<u8>, deadline: Deadline) -> Result<Pending, Failure> {
+fn greet(stream: TcpStream, client: Client, hello: Vec<u8>, deadline: &mut Deadline) -> Result<Pending, Failure> {
     // Without it, small messages may wait for each other. That is slow, and nothing worse.
     let _ = stream.set_nodelay(true);
     let wire = Wire { stream, client, waiting: Vec::new() };
@@ -233,24 +238,25 @@ fn greet(stream: TcpStream, client: Client, hello: Vec<u8>, deadline: Deadline) 
 #[never_panics]
 #[unconfined]
 pub fn connect(address: &SocketAddr, hello: &Hello, timeout: Duration) -> Result<Pending, Failure> {
-    let deadline = Deadline::new(timeout)?;
+    let mut deadline = Deadline::new(timeout)?;
     let (client, first) = prepare(hello)?;
     match TcpStream::connect_timeout(address, deadline.left()?) {
-        Ok(stream) => return greet(stream, client, first, deadline),
+        Ok(stream) => return greet(stream, client, first, &mut deadline),
         Err(error) => return Err(connect_failure(error.kind())),
     }
 }
 
 /// Begins TLS on a stream that is connected already, for protocols that say something in the clear first.
 ///
-/// The caller must not have read any byte that belongs to TLS, and must not have kept one that came before it.
+/// The caller must not have read any byte that belongs to TLS, and must not have kept one that came before it. The stream has to
+/// be a blocking one. Its two timeouts are set anew here.
 #[partial]
 #[never_panics]
 #[unconfined]
 pub fn begin(stream: TcpStream, hello: &Hello, timeout: Duration) -> Result<Pending, Failure> {
-    let deadline = Deadline::new(timeout)?;
+    let mut deadline = Deadline::new(timeout)?;
     let (client, first) = prepare(hello)?;
-    greet(stream, client, first, deadline)
+    greet(stream, client, first, &mut deadline)
 }
 
 impl Pending {
@@ -261,16 +267,44 @@ impl Pending {
         certificate(&self.chain, number)
     }
 
-    /// The caller's verdict about the certificates, and the rest of the handshake. `timeout` is for this call.
+    /// The rest of the handshake, once the caller knows whether the chain is good for this server and this time.
     ///
-    /// Accept only a chain that is good for this server and this time. A refusal ends in `Failure::Ended`, with the alert
-    /// that it stands for. After any failure the socket is closed.
+    /// `Ok(())` accepts it. The caller names no key: the one that the server has to sign with is read here, out of
+    /// `certificate(0)`, with `x509::parse_certificate`. If that can't be read, or its key is of an unknown kind, the server gets an
+    /// alert and this is `Failure::LeafUnread`. `Err` refuses the chain with the alert that it stands for, and ends in
+    /// `Failure::Ended`. After any failure the socket is closed. `timeout` is for this call.
+    ///
+    /// No chain is validated here. Whether it is good is for the caller to find out.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub fn answer(self, said: Result<(), ChainFault>, timeout: Duration) -> Result<Link, Failure> {
+        let mut deadline = Deadline::new(timeout)?;
+        let (verdict, instead) = ruled(&self.chain, said);
+        let came = self.conclude(verdict, &mut deadline);
+        match instead {
+            Some(failure) => return Err(failure),
+            None => return came,
+        }
+    }
+
+    /// The same for a caller who has the key already, in a `Verdict`. Take `answer` if there is no reason for this one.
+    ///
+    /// **Nothing here compares the key with the certificate.** The handshake succeeds if the server signs with that key, and
+    /// `Link::leaf` gives `certificate(0)` all the same. So the key has to be the one of `certificate(0)`, and of no other.
     #[partial]
     #[never_panics]
     #[unconfined]
     pub fn judge(self, verdict: Verdict, timeout: Duration) -> Result<Link, Failure> {
+        let mut deadline = Deadline::new(timeout)?;
+        self.conclude(verdict, &mut deadline)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn conclude(self, verdict: Verdict, deadline: &mut Deadline) -> Result<Link, Failure> {
         let Pending { wire, chain } = self;
-        let deadline = Deadline::new(timeout)?;
         let Wire { stream, client, waiting } = wire;
         let (client, first) = judged(client, verdict, waiting.len());
         match pump(Wire { stream, client, waiting }, Phase::Finishing, first, deadline) {
@@ -290,7 +324,7 @@ impl Pending {
 #[partial]
 #[never_panics]
 #[unconfined]
-fn say(stream: &mut TcpStream, step: Step, deadline: Deadline) -> Result<(), Failure> {
+fn say(stream: &mut TcpStream, step: Step, deadline: &mut Deadline) -> Result<(), Failure> {
     let (bytes, over) = outgoing(step);
     let sent = transmit(stream, &bytes, deadline);
     match over {
@@ -300,18 +334,29 @@ fn say(stream: &mut TcpStream, step: Step, deadline: Deadline) -> Result<(), Fai
 }
 
 impl Link {
-    /// Puts the wire back, unless this ending is fatal. Then it is dropped here.
+    /// How each call below begins. `entered` decides. A link that is over says so, and a fatal failure of the clock ends it.
     #[partial]
     #[never_panics]
     #[unconfined]
-    fn settle(&mut self, wire: Wire, came: Result<(), Failure>) -> Result<(), Failure> {
-        if let Err(failure) = came {
-            if is_fatal(failure) {
-                return came;
+    fn enter(&mut self, timeout: Duration) -> Result<(Wire, Deadline), Failure> {
+        let held = self.wire.take();
+        match entered(held, Deadline::new(timeout)) {
+            Entry::Go(wire, deadline) => return Ok((wire, deadline)),
+            Entry::Refused(now, _gone, failure) => {
+                self.wire = now;
+                return Err(failure);
             }
         }
-        self.wire = Some(wire);
-        came
+    }
+
+    /// How each of them ends. `settled` decides. What is gone is dropped here, which closes the socket.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn leave<T: Drop>(&mut self, wire: Wire, came: Result<T, Failure>) -> Result<T, Failure> {
+        let (now, _gone, answer) = settled(wire, came);
+        self.wire = now;
+        answer
     }
 
     /// Waits for application data, or for the server's close_notify. What the server says besides is dealt with here, and
@@ -322,45 +367,30 @@ impl Link {
     #[never_panics]
     #[unconfined]
     pub fn read(&mut self, timeout: Duration) -> Result<Received, Failure> {
-        let deadline = Deadline::new(timeout)?;
-        let Some(wire) = self.wire.take() else { return Err(Failure::AlreadyOver) };
+        let (wire, mut deadline) = self.enter(timeout)?;
         // What waits comes first: the socket is read only if `handshake` asks for more.
-        let (wire, next) = pump(wire, Phase::Talking, Next::Again, deadline);
-        match next {
-            Next::Deliver(content) => {
-                self.settle(wire, Ok(()))?;
-                return Ok(Received::Content(content));
-            }
-            Next::Finished => {
-                self.settle(wire, Ok(()))?;
-                return Ok(Received::Closed);
-            }
-            Next::Stop(failure, _) => {
-                self.settle(wire, Err(failure))?;
-                return Err(failure);
-            }
-            _ => return Err(Failure::Unexpected),
-        }
+        let (wire, last) = pump(wire, Phase::Talking, Next::Again, &mut deadline);
+        self.leave(wire, received(last))
     }
 
     /// Sends application data. It reads nothing, so if the server waits for its own data to be read, both wait until
-    /// the time is over.
+    /// the time is over. To send nothing sends no bytes, but after `close` it is `Failure::Shut` like any other write.
     #[partial]
     #[never_panics]
     #[unconfined]
     pub fn write(&mut self, content: &[u8], timeout: Duration) -> Result<(), Failure> {
-        let deadline = Deadline::new(timeout)?;
-        let Some(Wire { mut stream, client, waiting }) = self.wire.take() else { return Err(Failure::AlreadyOver) };
-        let mut client = client;
-        let mut came = Ok(());
-        let mut rest = content;
+        let (wire, mut deadline) = self.enter(timeout)?;
+        let Wire { mut stream, client, waiting } = wire;
+        let (mut client, step) = handshake::send(client, front(content, piece_size()));
+        let mut came = say(&mut stream, step, &mut deadline);
+        let mut rest = past(content, piece_size());
         while rest.len() > 0 && came.is_ok() {
             let (after, step) = handshake::send(client, front(rest, piece_size()));
             client = after;
-            came = say(&mut stream, step, deadline);
+            came = say(&mut stream, step, &mut deadline);
             rest = past(rest, piece_size());
         }
-        self.settle(Wire { stream, client, waiting }, came)
+        self.leave(Wire { stream, client, waiting }, came)
     }
 
     /// Changes the keys for sending. With `ask` the server is asked to change its own as well.
@@ -368,11 +398,11 @@ impl Link {
     #[never_panics]
     #[unconfined]
     pub fn update_keys(&mut self, ask: bool, timeout: Duration) -> Result<(), Failure> {
-        let deadline = Deadline::new(timeout)?;
-        let Some(Wire { mut stream, client, waiting }) = self.wire.take() else { return Err(Failure::AlreadyOver) };
+        let (wire, mut deadline) = self.enter(timeout)?;
+        let Wire { mut stream, client, waiting } = wire;
         let (client, step) = handshake::update_keys(client, ask);
-        let came = say(&mut stream, step, deadline);
-        self.settle(Wire { stream, client, waiting }, came)
+        let came = say(&mut stream, step, &mut deadline);
+        self.leave(Wire { stream, client, waiting }, came)
     }
 
     /// Says that nothing more will be sent (close_notify). What the server still sends can be read: go on with `read`
@@ -381,11 +411,11 @@ impl Link {
     #[never_panics]
     #[unconfined]
     pub fn close(&mut self, timeout: Duration) -> Result<(), Failure> {
-        let deadline = Deadline::new(timeout)?;
-        let Some(Wire { mut stream, client, waiting }) = self.wire.take() else { return Err(Failure::AlreadyOver) };
+        let (wire, mut deadline) = self.enter(timeout)?;
+        let Wire { mut stream, client, waiting } = wire;
         let (client, step) = handshake::close(client);
-        let came = say(&mut stream, step, deadline);
-        self.settle(Wire { stream, client, waiting }, came)
+        let came = say(&mut stream, step, &mut deadline);
+        self.leave(Wire { stream, client, waiting }, came)
     }
 
     /// The application protocol that the server chose, one of those that were offered, or `None` if it said nothing.
