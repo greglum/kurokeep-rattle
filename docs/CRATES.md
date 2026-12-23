@@ -55,7 +55,8 @@ counted under `p256` also exercise `der`. A refusal passes only when its reason 
 | --- | --- |
 | Reviewed, fixes applied | `hex`, `utf8`, `base64`, `sha256`, `chacha20poly1305`, `ct`, `kdf` (SHA-384/512 change reviewed, clean), `x25519`, `sha512`, `json` (second review clean), `p256`, `ed25519`, `random` (clean), `rsa`, `aes_gcm`, `der`, `http1` (two reviews; policy in DECISIONS D8), `vecrun` (test tool; fixes not yet re-read) |
 | Reviewed, fixes open | `pgwire`: a parameter count above 32,767 in ParameterDescription is refused, a frame length above 2^31-1 is not refused at the header when the caller raises the limits, and the extended-query machine accepts an empty-query answer after rows |
-| Not yet reviewed | `jwt` (review running), `p384` |
+| Reviewed, fixes open | `jwt`: no forgery or algorithm-confusion defect found; a JWK's `key_ops` is ignored, a key-set entry with a private member and an unknown `kty` is dropped instead of refusing the set, and two theorems are weaker than the README says |
+| Not yet reviewed | `p384` (review running) |
 
 No review is recorded for `m0_echo`. A review is a second reading of the contracts and code. It is
 not a security audit, and Rattle itself is a research preview that is not security audited.
