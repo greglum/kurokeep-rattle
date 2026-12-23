@@ -60,13 +60,16 @@ limb beside that of its type.
 ## Checked
 
 - `bazel build //crates/p256:all` passes and lists no axiom, so each contract above is proved.
-- `bazel test //crates/p256:p256_test` passes 127 tests. Those from published vectors name theirs:
+- `bazel test //crates/p256:p256_test` passes 157 tests. Those from published vectors name theirs:
   - NIST's vectors for key agreement (5) and signatures with SHA-256 (8).
   - Wycheproof's `ecdh_secp256r1_ecpoint_test`, for shared secrets at the edges and refused points, and
     `ecdsa_secp256r1_sha256_test` and `ecdsa_secp256r1_sha256_p1363_test`, for r and s that are 0, out of range or
     at the edges, and changed hashes. In the first of the two for signatures, r and s are DER, and were taken out
     by hand.
   - Our own: the multiples of G by 0 and by n are refused, and so is a signature when one bit of the digest changes.
+  - Built by hand: a coordinate that only the range check refuses (p for x = 0, and y + p for a small y),
+    `decode_point` on other forms and lengths, `verify` with refused keys, a hash above n, r = n, and a private
+    number of n + 1.
 - Broken bodies are refused by the build. Each of these leaves a goal open:
 
 | Function | Change | Open goal |
@@ -80,13 +83,24 @@ limb beside that of its type.
 | `verify` | n off by two in the range of r and s | `schemes-in_range-returns` |
 | `verify` | infinity tested on u1 * G, not on the sum | `schemes-accepts-returns` |
 | `verify_message` | r and s swapped | `schemes-verify_message-returns` |
+| `fold` (private to the crate) | the mask's complement | `montgomery-fold-returns` |
+| `unfold` (private) | the mask's complement | `field-unfold-returns` |
 
 ## Not proved
 
 - **Timing.** In `ecdh`, the scalar multiplication does 256 times a doubling, an addition and a choice by a mask,
-  whatever the private number is. No branch and no index depends on it. This is checked by reading, not by proof,
-  and the compiled code was not inspected. `ecdh` does branch on the public point of the peer, and on whether
-  the product is the point at infinity, which its result tells anyway.
+  whatever the private number is. No branch and no index in the source depends on it. `ecdh` does branch on the
+  public point of the peer, and on whether the product is the point at infinity, which its result tells anyway.
+  Every mask made from a secret bit (in `select`, and from the carry or borrow in `fold` and `unfold`) passes
+  through `std::hint::black_box`, which asks the compiler not to make a branch of it. This is not proved, and the
+  code is not claimed to run in constant time.
+  - **Inspected**, once, by `objdump` on x86-64: the functions of this crate in the test executable (default
+    optimizer level), and in a small program that calls `ecdh`, built with `o3`. In both, no conditional jump
+    depends on a mask, and there is no conditional move. The conditional jumps on the path of `ecdh` are stack
+    overflow checks, loop counters, checks of the peer's public bytes, the test for the point at infinity and, in the
+    default build, the check in `load64` that a slice has eight bytes, which looks at its length only.
+  - **Not inspected:** other build settings (such as `whole_program`), later compilers, how long each instruction
+    takes, and what the processor does beside the instructions.
 - **What branches on data.** `decode_point`, `verify` and `verify_message` return early, so their time depends on
   their inputs. All of these are public in TLS.
 - **Wiping.** The private number and intermediate values are not cleared from memory.
