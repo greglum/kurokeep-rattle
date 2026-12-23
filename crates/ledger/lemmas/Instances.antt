@@ -1,0 +1,239 @@
+-- Who may spend: an instance that was registered, until another one starts or it is reconciled.
+
+from Rattle.ledger.specs.Operations use
+    alive, empty, find, hold, is_known, listed, reconcile_all, register, restarted, retire, suspend
+from Rattle.ledger.specs.Rows use in_phase
+from Rattle.ledger.specs.Runs use
+    Applies, Holds, Op, Reconciles, ReconcilesAll, Registers, ReleasesStale, after_op, run
+from Rattle.ledger.specs.Sums use sum
+from Rattle.ledger.specs.Lemmas.Cases use Done, HoldDone, apply_cases, hold_alive, hold_cases
+from Rattle.ledger.specs.Lemmas.Expiry use Came, came
+from Rattle.ledger.specs.Lemmas.Failovers use row_in
+from Rattle.ledger.specs.Lemmas.Fences use closed_run, dead_gets_nothing, open_of, open_suspended
+from Rattle.ledger.specs.Lemmas.Sound use always_sound, sound_op
+from Rattle.ledger.specs.Lemmas.Starts use
+    alive_parts, listed_append, or_true, retired_all_is, signed_up, start_is, started, unregistered_not_alive
+from Rattle.ledger.specs.Lemmas.Sums use eqb_is, eqb_same, map_sum, sum_none
+from Rattle.ledger.types use
+    Entry, Event, InFlight, InstanceRetired, Ledger, Limits, Reason, Request, Window
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+neither : (a b : Bool) → a || b ≡ false → (a ≡ false) × (b ≡ false)
+neither false false _ = (refl, refl)
+neither false true h = absurd (cc only h)
+neither true _ h = absurd (cc only h)
+
+-- ---- Registering
+
+-- An instance that was never registered gets no hold, and nothing changes.
+pub unregistered_gets_nothing : (ledger : Ledger) (request : Request) (limits : Limits) (window : Window) (now : ℕ)
+    → listed request.instance ledger.registered ≡ false
+    → hold ledger request limits window now ≡ (ledger, Err InstanceRetired)
+unregistered_gets_nothing ledger request limits window now unknown =
+    dead_gets_nothing ledger request limits window now (unregistered_not_alive ledger request.instance unknown)
+
+-- A registration makes this instance alive, and changes nothing for the others.
+pub register_adds_one : (instance : ℕ) (ledger : Ledger) → is_known instance ledger ≡ false → (other : ℕ)
+    → alive (register instance ledger) other ≡ alive ledger other || eqb instance other
+register_adds_one instance ledger unused other =
+    ap (λ (t : Bool). alive (cond t ledger (record ledger { registered = ledger.registered ++ [ instance ] })) other)
+        unused
+      ∙ ap (λ (r : Bool). r && not (listed other ledger.retired)) (listed_append other instance ledger.registered)
+      ∙ go (eqb instance other) refl (listed other ledger.registered) (listed other ledger.retired) refl
+  where
+    free : (listed instance ledger.registered ≡ false) × (listed instance ledger.retired ≡ false)
+    free = neither (listed instance ledger.registered) (listed instance ledger.retired) unused
+    go : (s : Bool) → eqb instance other ≡ s → (r d : Bool) → listed other ledger.retired ≡ d
+        → (r || s) && not d ≡ r && not d || s
+    go true same r true gone =
+      absurd (cc only (sym (free.1) ∙ ap (λ (n : ℕ). listed n ledger.retired) (eqb_is instance other same) ∙ gone))
+    go true _ true false _ = refl
+    go true _ false false _ = refl
+    go false _ true true _ = refl
+    go false _ true false _ = refl
+    go false _ false true _ = refl
+    go false _ false false _ = refl
+
+-- An id that was used before, by an instance that is alive or retired, can neither be registered nor start.
+pub used_id_changes_nothing : (instance : ℕ) (reason : Reason) (ledger : Ledger) → is_known instance ledger ≡ true
+    → (register instance ledger ≡ ledger) × (reconcile_all instance reason ledger ≡ ledger)
+used_id_changes_nothing instance reason ledger used =
+    ( ap (λ (t : Bool). cond t ledger (record ledger { registered = ledger.registered ++ [ instance ] })) used
+    , ap (λ (t : Bool). cond t ledger (restarted instance reason ledger)) used )
+
+-- ---- Starting
+
+-- After a start that is accepted, the instance that started is alive, and no other one is. That holds in any ledger.
+pub only_starter_alive : (instance : ℕ) (reason : Reason) (ledger : Ledger) → is_known instance ledger ≡ false
+    → (other : ℕ) → alive (reconcile_all instance reason ledger) other ≡ eqb instance other
+only_starter_alive instance reason ledger unused other =
+    ap (λ (l : Ledger). alive l other) (start_is instance reason ledger unused)
+      ∙ ap (λ (r : Bool). r && not (listed other (restarted instance reason ledger).retired))
+          (listed_append other instance ledger.registered)
+      ∙ ap (λ (d : Bool). (listed other ledger.registered || eqb instance other) && not d)
+          (retired_all_is other ledger.registered ledger.retired)
+      ∙ go (eqb instance other) refl (listed other ledger.registered) refl (listed other ledger.retired) refl
+  where
+    free : (listed instance ledger.registered ≡ false) × (listed instance ledger.retired ≡ false)
+    free = neither (listed instance ledger.registered) (listed instance ledger.retired) unused
+    go : (s : Bool) → eqb instance other ≡ s → (r : Bool) → listed other ledger.registered ≡ r
+        → (d : Bool) → listed other ledger.retired ≡ d → (r || s) && not (d || r) ≡ s
+    go true same true is _ _ =
+      absurd (cc only (sym (free.0) ∙ ap (λ (n : ℕ). listed n ledger.registered) (eqb_is instance other same) ∙ is))
+    go true same false _ true gone =
+      absurd (cc only (sym (free.1) ∙ ap (λ (n : ℕ). listed n ledger.retired) (eqb_is instance other same) ∙ gone))
+    go true _ false _ false _ = refl
+    go false _ true _ true _ = refl
+    go false _ true _ false _ = refl
+    go false _ false _ true _ = refl
+    go false _ false _ false _ = refl
+
+-- What a start leaves unused.
+still_unused : (first_ second : ℕ) (reason : Reason) (ledger : Ledger) → is_known first_ ledger ≡ false
+    → is_known second ledger ≡ false → first_ ≢ second → is_known second (reconcile_all first_ reason ledger) ≡ false
+still_unused first_ second reason ledger unused_first unused_second differ =
+    ap (is_known second) (start_is first_ reason ledger unused_first)
+      ∙ ap (λ (r : Bool). r || listed second (restarted first_ reason ledger).retired)
+          (listed_append second first_ ledger.registered)
+      ∙ ap (λ (d : Bool). (listed second ledger.registered || eqb first_ second) || d)
+          (retired_all_is second ledger.registered ledger.retired)
+      ∙ go (listed second ledger.registered) (eqb first_ second) (listed second ledger.retired) (free.0) other (free.1)
+  where
+    free : (listed second ledger.registered ≡ false) × (listed second ledger.retired ≡ false)
+    free = neither (listed second ledger.registered) (listed second ledger.retired) unused_second
+    other : eqb first_ second ≡ false
+    other = grind only (differ)
+    go : (r s d : Bool) → r ≡ false → s ≡ false → d ≡ false → (r || s) || (d || r) ≡ false
+    go false false false _ _ _ = refl
+    go true _ _ k _ _ = absurd (cc only k)
+    go false true _ _ k _ = absurd (cc only k)
+    go false false true _ _ k = absurd (cc only k)
+
+-- Two instances start one after the other, with ids that were never used and that differ. In either order, exactly the
+-- later one is alive afterwards.
+pub two_starts : (one two : ℕ) (reason : Reason) (ledger : Ledger) → is_known one ledger ≡ false
+    → is_known two ledger ≡ false → one ≢ two → (other : ℕ)
+    → (alive (reconcile_all two reason (reconcile_all one reason ledger)) other ≡ eqb two other)
+      × (alive (reconcile_all one reason (reconcile_all two reason ledger)) other ≡ eqb one other)
+two_starts one two reason ledger unused_one unused_two differ other =
+    ( only_starter_alive two reason (reconcile_all one reason ledger)
+        (still_unused one two reason ledger unused_one unused_two differ) other
+    , only_starter_alive one reason (reconcile_all two reason ledger)
+        (still_unused two one reason ledger unused_two unused_one (λ same. differ (sym same))) other )
+
+-- The same with anything in between, if the later start is accepted.
+pub later_start_alone : (one two : ℕ) (first_ second : Reason) (ledger : Ledger) (between : List Op)
+    → is_known two (run (reconcile_all one first_ ledger) between) ≡ false → (other : ℕ)
+    → alive (reconcile_all two second (run (reconcile_all one first_ ledger) between)) other ≡ eqb two other
+later_start_alone one two first_ second ledger between =
+    only_starter_alive two second (run (reconcile_all one first_ ledger) between)
+
+-- ---- The instances of the rows
+
+-- No operation forgets that an instance was registered.
+stays_registered : (instance : ℕ) (ledger : Ledger) (op : Op) → listed instance ledger.registered ≡ true
+    → listed instance (after_op ledger op).registered ≡ true
+stays_registered instance ledger (Reconciles _ _) h = h
+stays_registered instance ledger (ReconcilesAll other reason) h =
+    started (λ l. listed instance l.registered ≡ true) other reason ledger h
+      (listed_append instance other ledger.registered ∙ ap (λ (b : Bool). b || eqb other instance) h)
+stays_registered instance ledger (Registers other) h =
+    signed_up (λ l. listed instance l.registered ≡ true) other ledger h
+      (listed_append instance other ledger.registered ∙ ap (λ (b : Bool). b || eqb other instance) h)
+stays_registered instance ledger (ReleasesStale now age) h = h
+stays_registered instance ledger (Holds request limits window now) h = go (hold_cases ledger request limits window now)
+  where
+    go : ((hold ledger request limits window now).0 ≡ ledger) ⊎ HoldDone ledger request limits window now
+        → listed instance (hold ledger request limits window now).0.registered ≡ true
+    go (inl same) = ap (λ (l : Ledger). listed instance l.registered) same ∙ h
+    go (inr (_, is, _)) = ap (λ (l : Ledger). listed instance l.registered) is ∙ h
+stays_registered instance ledger (Applies request event) h = go (apply_cases ledger request event)
+  where
+    go : ((after_op ledger (Applies request event)) ≡ ledger)
+          ⊎ Done ledger request event (after_op ledger (Applies request event))
+        → listed instance (after_op ledger (Applies request event)).registered ≡ true
+    go (inl same) = ap (λ (l : Ledger). listed instance l.registered) same ∙ h
+    go (inr (_, _, _, _, _, _, is)) = ap (λ (l : Ledger). listed instance l.registered) is ∙ h
+
+abbrev AllRegistered : Ledger → Type 0
+AllRegistered ledger =
+  (id : ℕ) (e : Entry) → find id ledger.entries ≡ Some e → listed e.instance ledger.registered ≡ true
+
+registered_op : (ledger : Ledger) (op : Op) → AllRegistered ledger → AllRegistered (after_op ledger op)
+registered_op ledger op all id e found = go (came ledger op id e found)
+  where
+    go : Came ledger op id e → listed e.instance (after_op ledger op).registered ≡ true
+    go (inl (a, there, (is, _, _))) =
+      ap (λ (r : Entry). listed r.instance (after_op ledger op).registered) is
+        ∙ stays_registered a.instance ledger op (all id a there)
+    go (inr (request, limits, window, now, _, is, given)) =
+      ap (λ (r : Entry). listed r.instance (after_op ledger op).registered) is
+        ∙ stays_registered request.instance ledger op
+            ((alive_parts ledger request.instance (hold_alive ledger request limits window now _ given)).0)
+
+registered_run : (ledger : Ledger) (ops : List Op) → AllRegistered ledger → AllRegistered (run ledger ops)
+registered_run ledger [] all = all
+registered_run ledger (op ∷ ops) all = registered_run (after_op ledger op) ops (registered_op ledger op all)
+
+-- After any sequence of operations, every row was made by an instance that was registered.
+pub rows_are_registered : (ops : List Op) (id : ℕ) (e : Entry) → find id (run empty ops).entries ≡ Some e
+    → listed e.instance (run empty ops).registered ≡ true
+rows_are_registered ops = registered_run empty ops (λ _ _ k. absurd (cc only k))
+
+-- So if the instance of a row is not alive, it was retired: that is what `InstanceRetired` means for a dispatch.
+pub row_fenced_by_retirement : (ops : List Op) (id : ℕ) (e : Entry) → find id (run empty ops).entries ≡ Some e
+    → alive (run empty ops) e.instance ≡ false → listed e.instance (run empty ops).retired ≡ true
+row_fenced_by_retirement ops id e found dead =
+    go (listed e.instance (run empty ops).registered) (listed e.instance (run empty ops).retired)
+      (rows_are_registered ops id e found) dead
+  where
+    go : (r d : Bool) → r ≡ true → r && not d ≡ false → d ≡ true
+    go true true _ _ = refl
+    go true false _ k = absurd (cc only k)
+    go false _ k _ = absurd (cc only k)
+
+-- ---- After a start
+
+-- A start retires every instance that was registered.
+pub all_now_retired : (instance : ℕ) (reason : Reason) (ledger : Ledger) → is_known instance ledger ≡ false
+    → (other : ℕ) → listed other ledger.registered ≡ true
+    → listed other (reconcile_all instance reason ledger).retired ≡ true
+all_now_retired instance reason ledger unused other there =
+    ap (λ (l : Ledger). listed other l.retired) (start_is instance reason ledger unused)
+      ∙ retired_all_is other ledger.registered ledger.retired
+      ∙ ap (λ (b : Bool). listed other ledger.retired || b) there ∙ or_true (listed other ledger.retired)
+
+-- Whatever comes after the start, no row of an instance that was registered before it is open.
+pub started_never_opens : (instance : ℕ) (reason : Reason) (before after_ : List Op) (other id : ℕ) (e : Entry)
+    → is_known instance (run empty before) ≡ false → listed other (run empty before).registered ≡ true
+    → find id (run (reconcile_all instance reason (run empty before)) after_).entries ≡ Some e → e.instance ≡ other
+    → in_phase InFlight e.status ≡ false
+started_never_opens instance reason before after_ other id e unused there found own =
+    go (in_phase InFlight e.status) refl
+  where
+    ledger : Ledger
+    ledger = run empty before
+    start : Ledger
+    start = reconcile_all instance reason ledger
+    none_left : sum (open_of other) start.entries ≡ 0
+    none_left =
+      ap (λ (l : Ledger). sum (open_of other) l.entries) (start_is instance reason ledger unused)
+        ∙ map_sum (open_of other) (suspend reason) ledger.entries
+        ∙ sum_none (λ e. open_of other (suspend reason e)) (open_suspended other reason) ledger.entries
+    nothing : sum (open_of other) (run start after_).entries ≡ 0
+    nothing =
+      omega only (none_left, closed_run other start after_
+        (sound_op ledger (ReconcilesAll instance reason) (always_sound before))
+        (all_now_retired instance reason ledger unused other there))
+    go : (t : Bool) → in_phase InFlight e.status ≡ t → t ≡ false
+    go false _ = refl
+    go true open_ =
+      absurd (omega only (nothing, row_in (open_of other) id (run start after_).entries e found
+        , ap (λ (t : Bool). cond t (cond {A = ℕ} (in_phase InFlight e.status) 1 0) 0)
+            (ap (λ (n : ℕ). eqb n other) own ∙ eqb_same other)
+        , ap (λ (t : Bool). cond {A = ℕ} t 1 0) open_))

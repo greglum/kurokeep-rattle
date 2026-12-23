@@ -3,10 +3,11 @@
 from Rattle.ledger.specs.Admission use entry_of
 from Rattle.ledger.specs.Calendar use month
 from Rattle.ledger.specs.Operations use
-    apply, drop_stale, empty, hold, is_stale, reconcile, reconcile_all, release_stale, stepped
+    apply, drop_stale, empty, expires_in, hold, is_stale, new_entry, reconcile, reconcile_all, register,
+    release_stale, stepped
 from Rattle.ledger.specs.Rows use amount_of, counted, held, in_account, settled
 from Rattle.ledger.specs.Runs use
-    Applies, Capped, Caps, Holds, Op, Reconciles, ReconcilesAll, ReleasesStale, asks, charge, limit_of, overruns,
+    Applies, Capped, Caps, Holds, Op, Reconciles, ReconcilesAll, Registers, ReleasesStale, asks, charge, limit_of, overruns,
     raised, run, spend
 from Rattle.ledger.specs.Sums use sum
 from Rattle.ledger.specs.Lemmas.Cases use Done, Granted, HoldDone, apply_cases, hold_cases
@@ -14,6 +15,7 @@ from Rattle.ledger.specs.Lemmas.Granted use granted_fits
 from Rattle.ledger.specs.Lemmas.Overruns use raised_is
 from Rattle.ledger.specs.Lemmas.Sound use Sound, done_sum, drop_settled, sound_empty, sound_op, within
 from Rattle.ledger.specs.Lemmas.Sums use eqb_is, map_sum, sum-append, sum_less
+from Rattle.ledger.specs.Lemmas.Starts use same_rows
 from Rattle.ledger.types use
     Account, AnyHeld, ApiKey, App, Entry, Event, Keep, Ledger, Limits, Measure, Principal, Released, Request, Window
 from Prim.Native.Nat use suc, zero
@@ -65,19 +67,20 @@ charge_dropped now age account measure q e =
 
 -- ---- The charge of a new hold
 
-pub asks_same : (account : Account) (request : Request) (now : ℕ) → in_account account (entry_of request now) ≡ asks account request
-asks_same (App _) request now = refl
-asks_same (Principal _ _) request now = refl
-asks_same (ApiKey _) request now = refl
-asks_same Keep request now = refl
+pub asks_same : (account : Account) (request : Request) (now expires : ℕ)
+    → in_account account (entry_of request now expires) ≡ asks account request
+asks_same (App _) request now expires = refl
+asks_same (Principal _ _) request now expires = refl
+asks_same (ApiKey _) request now expires = refl
+asks_same Keep request now expires = refl
 
-pub new_charge : (account : Account) (measure : Measure) (q : ℕ) (request : Request) (now : ℕ)
-    → charge account measure q (entry_of request now)
+pub new_charge : (account : Account) (measure : Measure) (q : ℕ) (request : Request) (now expires : ℕ)
+    → charge account measure q (entry_of request now expires)
       ≡ cond (asks account request) (cond (eqb (month now) q) (amount_of measure request.amount) 0) 0
-new_charge account measure q request now =
-    go (in_account account (entry_of request now)) (eqb (month now) q)
+new_charge account measure q request now expires =
+    go (in_account account (entry_of request now expires)) (eqb (month now) q)
       ∙ ap (λ (s : Bool). cond s (cond (eqb (month now) q) (amount_of measure request.amount) 0) 0)
-          (asks_same account request now)
+          (asks_same account request now expires)
   where
     go : (s m : Bool)
         → cond s (cond m 0 0) 0 + cond m (cond s (amount_of measure request.amount) 0) 0
@@ -120,7 +123,7 @@ hold_spend account measure q most_allowed ledger request limits window now sound
         → spend account measure q ledger + cond asked (cond this amount 0) 0 ≤ most_allowed + k
     grows false _ _ _ _ = omega only (before)
     grows true false _ _ _ = omega only (before)
-    grows true true asked this (granted, _, answer) = with_limit (capped (entry_of request now, answer) asked)
+    grows true true asked this (granted, _, answer) = with_limit (capped (new_entry ledger request window now, answer) asked)
       where
         with_limit : (limit : ℕ) × (limit_of account measure limits ≡ Some limit) × (limit ≤ most_allowed)
             → spend account measure q ledger + amount ≤ most_allowed + k
@@ -131,8 +134,8 @@ hold_spend account measure q most_allowed ledger request limits window now sound
     go (inl same) = omega only (ap (spend account measure q) same, before)
     go (inr (granted, is, answer)) =
       omega only (ap (spend account measure q) is
-        , sum-append (charge account measure q) ledger.entries [ entry_of request now ]
-        , new_charge account measure q request now
+        , sum-append (charge account measure q) ledger.entries [ new_entry ledger request window now ]
+        , new_charge account measure q request now (expires_in ledger request window)
         , grows (asks account request) (eqb (month now) q) refl refl (granted, is, answer))
 
 -- An event raises the spend by no more than its overrun.
@@ -178,10 +181,14 @@ bounded account measure q most_allowed ledger (Reconciles instance reason ∷ op
     omega only (bounded account measure q most_allowed (reconcile instance reason ledger) ops
       (sound_op ledger (Reconciles instance reason) sound) capped
       (k + raised (charge account measure q) ledger (Reconciles instance reason)) (omega only (before)))
-bounded account measure q most_allowed ledger (ReconcilesAll reason ∷ ops) sound (_, capped) k before =
-    omega only (bounded account measure q most_allowed (reconcile_all reason ledger) ops
-      (sound_op ledger (ReconcilesAll reason) sound) capped
-      (k + raised (charge account measure q) ledger (ReconcilesAll reason)) (omega only (before)))
+bounded account measure q most_allowed ledger (ReconcilesAll instance reason ∷ ops) sound (_, capped) k before =
+    omega only (bounded account measure q most_allowed (reconcile_all instance reason ledger) ops
+      (sound_op ledger (ReconcilesAll instance reason) sound) capped
+      (k + raised (charge account measure q) ledger (ReconcilesAll instance reason)) (omega only (before)))
+bounded account measure q most_allowed ledger (Registers instance ∷ ops) sound (_, capped) k before =
+    omega only (bounded account measure q most_allowed (register instance ledger) ops
+      (sound_op ledger (Registers instance) sound) capped k
+      (omega only (before, ap (sum (charge account measure q)) (same_rows instance ledger))))
 bounded account measure q most_allowed ledger (ReleasesStale now age ∷ ops) sound (_, capped) k before =
     omega only (bounded account measure q most_allowed (release_stale now age ledger) ops
       (sound_op ledger (ReleasesStale now age) sound) capped k

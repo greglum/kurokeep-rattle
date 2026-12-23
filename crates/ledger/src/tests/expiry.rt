@@ -1,0 +1,61 @@
+//! When an idempotency key expires: that is fixed at its first use.
+
+use super::*;
+
+/// A day back and an hour ahead.
+const WIDE: Window = Window { past: 86400, future: 3600 };
+
+fn at(id: u128, issued: u64) -> Request {
+    let mut call = request(id, 50);
+    call.key = digest(500);
+    call.issued = issued;
+    call
+}
+
+#[test]
+fn a_replay_is_judged_by_the_expiry_of_its_row() {
+    // The hold comes at 1000 with a key from 4600, which is good until 4600 + 86400 = 91000. The operator lowers the
+    // future to 60 at 2000. A row that was deleted at 88061, as too old for its `held_at`, let the replay at 88100
+    // through as a new call.
+    let mut ledger = running();
+    assert!(fresh(ledger.hold(at(1, 4600), ample(), WIDE, 1000)));
+    let Some(row) = ledger.entry(1) else { panic!() };
+    assert!(row.expires_at == 91000);
+    assert!(serve(&mut ledger, 1, 2, 3));
+    assert!(duplicate_of(ledger.hold(at(2, 4600), ample(), WINDOW, 2000)) == Some(1));
+    assert!(duplicate_of(ledger.hold(at(2, 4600), ample(), WINDOW, 88100)) == Some(1));
+    assert!(duplicate_of(ledger.hold(at(2, 4600), ample(), WINDOW, 91000)) == Some(1));
+    assert!(refusal(ledger.hold(at(2, 4600), ample(), WINDOW, 91001)) == Some(HoldError::IdempotencyTooOld));
+}
+
+#[test]
+fn a_window_that_changes_later_does_not_move_a_known_key() {
+    let mut ledger = running();
+    assert!(fresh(ledger.hold(at(1, 1000), ample(), WINDOW, 1000)));
+    // A shorter window does not make a live key look dead.
+    let short = Window { past: 10, future: 0 };
+    assert!(duplicate_of(ledger.hold(at(2, 1000), ample(), short, 5000)) == Some(1));
+    // A longer one does not make a dead key look alive, and never new.
+    let long = Window { past: 1000000, future: 0 };
+    assert!(refusal(ledger.hold(at(2, 1000), ample(), long, 87401)) == Some(HoldError::IdempotencyTooOld));
+    // For a key without a row, the window of today counts.
+    let mut other = at(3, 1000);
+    other.key = digest(501);
+    assert!(refusal(ledger.hold(other, ample(), short, 5000)) == Some(HoldError::IdempotencyTooOld));
+    assert!(fresh(ledger.hold(other, ample(), long, 87401)));
+}
+
+#[test]
+fn a_failover_inherits_the_expiry() {
+    let mut ledger = running();
+    assert!(fresh(ledger.hold(at(1, 1000), ample(), WINDOW, 1000)));
+    assert!(ledger.apply(1, Event::Release).is_ok());
+    let mut second = at(2, 1000);
+    second.failover_from = Some(1);
+    // It comes after the key expired, and while a longer window is set.
+    let long = Window { past: 1000000, future: 0 };
+    assert!(fresh(ledger.hold(second, ample(), long, 90000)));
+    let Some(row) = ledger.entry(2) else { panic!() };
+    assert!(row.expires_at == 87400 && row.held_at == 90000);
+    assert!(refusal(ledger.hold(at(3, 1000), ample(), long, 90000)) == Some(HoldError::IdempotencyTooOld));
+}

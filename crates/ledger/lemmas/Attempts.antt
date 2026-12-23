@@ -1,12 +1,11 @@
 -- How often a call is dispatched under one idempotency key: once, and once more only after a failover.
 
-from Rattle.ledger.specs.Admission use entry_of
 from Rattle.ledger.specs.Operations use
-    apply, drop_stale, empty, find, hold, is_reserved, is_some, latest, map_rows, or_else, put, suspend, suspend_own,
-    totals_after
+    apply, drop_stale, empty, find, hold, is_reserved, is_some, latest, map_rows, new_entry, or_else, put, suspend,
+    suspend_own, totals_after
 from Rattle.ledger.specs.Rows use same_key
 from Rattle.ledger.specs.Runs use
-    Always, Applies, Became, Failed_over, Holds, Op, Reconciles, ReconcilesAll, ReleasesStale, Replaces, Unnamed,
+    Always, Applies, Became, Failed_over, Holds, Op, Reconciles, ReconcilesAll, Registers, ReleasesStale, Replaces, Unnamed,
     after_op, all_dispatches, is_final, run
 from Rattle.ledger.specs.Steps use after, allows, fits, step
 from Rattle.ledger.specs.Sums use sum
@@ -22,6 +21,7 @@ from Rattle.ledger.specs.Lemmas.Sound use
     Sound, always_sound, drop_keeps, own_keeps, sound_empty, sound_op, sound_run, suspend_keeps
 from Rattle.ledger.specs.Lemmas.Sums use
     KeepsRequest, eqb_is, find-append-none, find-map, in_some, put_keeps, sum-append, sum_both, sum_less, test
+from Rattle.ledger.specs.Lemmas.Starts use signed_up, started
 from Rattle.ledger.types use
     Dispatch, Dispatched, Entry, Event, Fresh, Ledger, Limits, Released, Request, Reserved, Settled, Status, Total,
     Unresolved, Window
@@ -63,7 +63,7 @@ no_rows key (e ∷ es) h = go (latest key es) refl (same_key key e) h (no_rows k
 abbrev pub Added : (key : Request) → Ledger → Op → Type 0
 Added key ledger op =
   (request : Request) × (limits : Limits) × (window : Window) × (now : ℕ) × (op ≡ Holds request limits window now)
-    × Granted ledger request limits window now × (same_key key (entry_of request now) ≡ true)
+    × Granted ledger request limits window now × (same_key key (new_entry ledger request window now) ≡ true)
     × (rows key (after_op ledger op).entries ≡ rows key ledger.entries + 1)
 
 pub rows_op : (key : Request) (ledger : Ledger) (op : Op) → Sound ledger
@@ -76,16 +76,16 @@ rows_op key ledger op sound = go (op_rows ledger op sound)
     go : Became_all ledger.entries (after_op ledger op).entries ⊎ NewRow ledger op
         → (rows key (after_op ledger op).entries ≡ rows key ledger.entries) ⊎ Added key ledger op
     go (inl all) = inl (all_rows key ledger.entries (after_op ledger op).entries all)
-    go (inr (request, limits, window, now, op_is, granted, is)) = which (test (same_key key (entry_of request now)))
+    go (inr (request, limits, window, now, op_is, granted, is)) = which (test (same_key key (new_entry ledger request window now)))
       where
-        which : (same_key key (entry_of request now) ≡ true) ⊎ (same_key key (entry_of request now) ≡ false)
+        which : (same_key key (new_entry ledger request window now) ≡ true) ⊎ (same_key key (new_entry ledger request window now) ≡ false)
             → (rows key (after_op ledger op).entries ≡ rows key ledger.entries) ⊎ Added key ledger op
         which (inl mine) =
           inr (request, limits, window, now, op_is, granted, mine
-              , more (entry_of request now) is
+              , more (new_entry ledger request window now) is
                 ∙ ap (λ (t : Bool). rows key ledger.entries + cond {A = ℕ} t 1 0) mine)
         which (inr other) =
-          inl (omega only (more (entry_of request now) is, ap (λ (t : Bool). cond {A = ℕ} t 1 0) other))
+          inl (omega only (more (new_entry ledger request window now) is, ap (λ (t : Bool). cond {A = ℕ} t 1 0) other))
 
 -- ---- Without a failover, one dispatch
 
@@ -148,22 +148,31 @@ abbrev pub Made : Ledger → List Op → (id : ℕ) → Type 0
 Made ledger ops id =
   (first_ : List Op) × (rest : List Op) × (request : Request) × (limits : Limits) × (window : Window) × (now : ℕ)
     × (ops ≡ first_ ++ (Holds request limits window now ∷ rest)) × (request.request ≡ id)
-    × ((hold (run ledger first_) request limits window now).1 ≡ Ok (Fresh (entry_of request now)))
+    × ((hold (run ledger first_) request limits window now).1
+      ≡ Ok (Fresh (new_entry (run ledger first_) request window now)))
 
 abbrev pub MadeNow : Ledger → Op → (id : ℕ) → Type 0
 MadeNow ledger op id =
   (request : Request) × (limits : Limits) × (window : Window) × (now : ℕ) × (op ≡ Holds request limits window now)
-    × (request.request ≡ id) × ((hold ledger request limits window now).1 ≡ Ok (Fresh (entry_of request now)))
+    × (request.request ≡ id) × ((hold ledger request limits window now).1 ≡ Ok (Fresh (new_entry ledger request window now)))
 
-made_now : (ledger : Ledger) (op : Op) (id : ℕ) (e : Entry) → find id ledger.entries ≡ None
+pub made_now : (ledger : Ledger) (op : Op) (id : ℕ) (e : Entry) → find id ledger.entries ≡ None
     → find id (after_op ledger op).entries ≡ Some e → MadeNow ledger op id
 made_now ledger op id e none found = go op found
   where
     unmapped : (f : Entry → Entry) → KeepsRequest f → find id (map_rows f ledger.entries) ≡ Some e → ⊥
     unmapped f keeps k = absurd (cc only (sym k ∙ find-map f keeps id ledger.entries ∙ ap (in_some f) none))
+    absent : (o : Op) → find id ledger.entries ≡ Some e → MadeNow ledger o id
+    absent o j = absurd (cc only (sym j ∙ none))
     go : (o : Op) → find id (after_op ledger o).entries ≡ Some e → MadeNow ledger o id
     go (Reconciles instance reason) k = absurd (unmapped (suspend_own instance reason) (own_keeps instance reason) k)
-    go (ReconcilesAll reason) k = absurd (unmapped (suspend reason) (suspend_keeps reason) k)
+    go (ReconcilesAll instance reason) k =
+      started (λ l. find id l.entries ≡ Some e → MadeNow ledger (ReconcilesAll instance reason) id) instance reason ledger
+        (absent (ReconcilesAll instance reason))
+        (λ j. absurd (unmapped (suspend reason) (suspend_keeps reason) j)) k
+    go (Registers instance) k =
+      signed_up (λ l. find id l.entries ≡ Some e → MadeNow ledger (Registers instance) id) instance ledger
+        (absent (Registers instance)) (absent (Registers instance)) k
     go (ReleasesStale now age) k = absurd (unmapped (drop_stale now age) (drop_keeps now age) k)
     go (Applies request event) k = absurd (applied (apply_cases ledger request event))
       where
@@ -185,7 +194,7 @@ made_now ledger op id e none found = go op found
             which (inl same) = (request, limits, window, now, refl, eqb_is request.request id same, given)
             which (inr other) =
               absurd (cc only (sym k ∙ ap (λ (l : Ledger). find id l.entries) is
-                ∙ find-append-none id ledger.entries (entry_of request now) none other))
+                ∙ find-append-none id ledger.entries (new_entry ledger request window now) none other))
 
 pub made : (ledger : Ledger) (ops : List Op) (id : ℕ) (e : Entry) → find id ledger.entries ≡ None
     → find id (run ledger ops).entries ≡ Some e → Made ledger ops id

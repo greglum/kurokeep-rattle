@@ -1,11 +1,11 @@
 -- Every error has its cause: what must be true of the ledger and the request when it is given.
 
 from Rattle.ledger.specs.Admission use
-    Answer, Check, age_checks, app_checks, checks, decide, entry_of, first, goes_on, keep_checks, key_checks,
+    Answer, Check, age_checks, app_checks, checks, decide, first, keep_checks, key_checks,
     key_limit, limit_checks, or_answer, over_cost, principal_checks, principal_too_high, recall, row_checks,
-    takes_over, too_large, unless, unpriced, window_checks, with_app
+    same_pricing, takes_over, too_large, unless, unpriced, with_app
 from Rattle.ledger.specs.Calendar use month
-from Rattle.ledger.specs.Operations use find, hold, is_retired, is_some, latest
+from Rattle.ledger.specs.Operations use alive, find, hold, is_some, latest, new_entry
 from Rattle.ledger.specs.Pricing use most, or
 from Rattle.ledger.specs.Rows use amount_of, counted, held, is_id, same_digest
 from Rattle.ledger.specs.Runs use app_limit_of, asks, limit_of, principal_limit_of
@@ -17,7 +17,7 @@ from Rattle.ledger.types use
     Account, Amount, ApiKey, App, AppCallsFull, AppCostSpent, AppLimit, AppTokensSpent, AppUnpriced, Calls,
     CallsLimitZero, Cost, Duplicate, Entry, Fresh, HoldError, HoldTooLarge, IdempotencyFromFuture,
     IdempotencyReused, IdempotencyTooOld, InFlight, InstanceRetired, Keep, KeepCostSpent, KeyCostSpent, KeyUnpriced,
-    Ledger, LimitTooLarge, Limits, Measure, NoAppLimit, Principal, PrincipalCostSpent, PrincipalLimit,
+    Ledger, LimitTooLarge, Limits, Measure, NoAppLimit, PriceMismatch, Principal, PrincipalCostSpent, PrincipalLimit,
     PrincipalTokensSpent, PrincipalUnpriced, Request, RequestIdTaken, Tokens, Used, Window
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
@@ -42,11 +42,12 @@ NoPrice request limits account =
   (request.amount.cost ≡ None) × (limit : ℕ) × (limit_of account Cost limits ≡ Some limit)
 
 abbrev pub HoldCause : Ledger → Request → Limits → Window → (now : ℕ) → HoldError → Type 0
-HoldCause ledger request limits window now InstanceRetired = is_retired request.instance ledger.retired ≡ true
+HoldCause ledger request limits window now InstanceRetired = alive ledger request.instance ≡ false
 HoldCause ledger request limits window now IdempotencyTooOld =
-  (goes_on request (latest request ledger.entries) ≡ false) × (request.issued + window.past < now)
+  ((latest request ledger.entries ≡ None) × (request.issued + window.past < now))
+    ⊎ ((e : Entry) × (latest request ledger.entries ≡ Some e) × (takes_over request e ≡ false) × (e.expires_at < now))
 HoldCause ledger request limits window now IdempotencyFromFuture =
-  (goes_on request (latest request ledger.entries) ≡ false) × (now + window.future < request.issued)
+  (latest request ledger.entries ≡ None) × (now + window.future < request.issued)
 HoldCause ledger request limits window now NoAppLimit = limits.app ≡ None
 HoldCause ledger request limits window now IdempotencyReused =
   (e : Entry) × (latest request ledger.entries ≡ Some e) × (same_digest e.fingerprint request.fingerprint ≡ false)
@@ -55,6 +56,7 @@ HoldCause ledger request limits window now RequestIdTaken =
 HoldCause ledger request limits window now HoldTooLarge =
   ((most < request.amount.tokens) ⊎ (most < or request.amount.cost 0))
     ⊎ ((most < request.bound.tokens) ⊎ (most < or request.bound.cost 0))
+HoldCause ledger request limits window now PriceMismatch = same_pricing request.amount request.bound ≡ false
 HoldCause ledger request limits window now LimitTooLarge =
   (account : Account) × (measure : Measure) × (limit : ℕ) × (asks account request ≡ true)
     × (limit_of account measure limits ≡ Some limit) × (most < limit)
@@ -172,7 +174,12 @@ all_caused ledger request limits window now sound app app_is =
     rows : AllCaused Cause (row_checks request.amount request.bound taken)
     rows =
       ( there (find request.request ledger.entries) refl
-      , ( λ k. larger (either_is (too_large request.amount) (too_large request.bound) k), tt ) )
+      , ( λ k. larger (either_is (too_large request.amount) (too_large request.bound) k)
+        , ( λ k. mismatch (same_pricing request.amount request.bound) k, tt ) ) )
+      where
+        mismatch : (t : Bool) → not t ≡ true → t ≡ false
+        mismatch true k = absurd (cc only k)
+        mismatch false _ = refl
     Height : Type 0
     Height = (account : Account) × (measure : Measure) × (limit : ℕ) × (asks account request ≡ true)
       × (limit_of account measure limits ≡ Some limit) × (most < limit)
@@ -276,7 +283,7 @@ pub hold_refused : (ledger : Ledger) (request : Request) (limits : Limits) (wind
     (error : HoldError) → Sound ledger → (hold ledger request limits window now).1 ≡ Err error
     → HoldCause ledger request limits window now error
 hold_refused ledger request limits window now error sound h =
-    fence (is_retired request.instance ledger.retired) refl h
+    fence (alive ledger request.instance) refl h
   where
     Cause : HoldError → Type 0
     Cause = HoldCause ledger request limits window now
@@ -288,7 +295,7 @@ hold_refused ledger request limits window now error sound h =
     now_used = all_used request (month now) ledger.entries ledger.totals
     check : (app : AppLimit) → limits.app ≡ Some app → (r : Option HoldError)
         → first (checks request limits app taken now_used) ≡ r
-        → unless r (Ok (Fresh (entry_of request now))) ≡ Err error → Cause error
+        → unless r (Ok (Fresh (new_entry ledger request window now))) ≡ Err error → Cause error
     check app limited None _ k = absurd (cc only k)
     check app limited (Some e) is k =
       caused Cause (checks request limits app taken now_used) error
@@ -306,31 +313,35 @@ hold_refused ledger request limits window now error sound h =
           let same : IdempotencyReused ≡ error = cc only j in
           subst Cause same (e, is, other)
     look : (app : AppLimit) → limits.app ≡ Some app → (r : Option Answer) → recall request newest ≡ r
-        → or_answer r (unless (first (checks request limits app taken now_used)) (Ok (Fresh (entry_of request now))))
+        → or_answer r (unless (first (checks request limits app taken now_used)) (Ok (Fresh (new_entry ledger request window now))))
           ≡ Err error
         → Cause error
     look app limited None _ k = check app limited (first (checks request limits app taken now_used)) refl k
     look app limited (Some answer) is k = reused newest refl (is ∙ ap Some k)
-    limit : (r : Option AppLimit) → limits.app ≡ r → with_app request limits now newest taken now_used r ≡ Err error
+    limit : (r : Option AppLimit) → limits.app ≡ r → with_app request limits window now newest taken now_used r ≡ Err error
         → Cause error
     limit None is k =
       let same : NoAppLimit ≡ error = cc only k in
       subst Cause same is
     limit (Some app) is k = look app is (recall request newest) refl k
-    windowed : (t : Bool) → goes_on request newest ≡ t
-        → AllCaused Cause (cond t [] (window_checks request.issued window now))
-    windowed true _ = tt
-    windowed false is = (λ k. (is, grind only (k)), (λ k. (is, grind only (k)), tt))
+    windowed : (n : Option Entry) → newest ≡ n → AllCaused Cause (age_checks request window now n)
+    windowed None is = (λ k. inl (is, grind only (k)), (λ k. (is, grind only (k)), tt))
+    windowed (Some e) is = go (takes_over request e) refl
+      where
+        go : (t : Bool) → takes_over request e ≡ t
+            → AllCaused Cause (cond t [] ((ltb e.expires_at now, IdempotencyTooOld) ∷ []))
+        go true _ = tt
+        go false stays = (λ k. inr (e, is, stays, grind only (k)), tt)
     windows : (r : Option HoldError) → first (age_checks request window now newest) ≡ r
-        → unless r (with_app request limits now newest taken now_used limits.app) ≡ Err error → Cause error
+        → unless r (with_app request limits window now newest taken now_used limits.app) ≡ Err error → Cause error
     windows None _ k = limit limits.app refl k
     windows (Some e) is k =
-      caused Cause (age_checks request window now newest) error (windowed (goes_on request newest) refl)
+      caused Cause (age_checks request window now newest) error (windowed newest refl)
         (is ∙ ap Some (cc only k))
-    fence : (r : Bool) → is_retired request.instance ledger.retired ≡ r
-        → cond (not r) (decide request limits window now newest taken now_used) (Err InstanceRetired) ≡ Err error
+    fence : (r : Bool) → alive ledger request.instance ≡ r
+        → cond r (decide request limits window now newest taken now_used) (Err InstanceRetired) ≡ Err error
         → Cause error
-    fence true is k =
+    fence false is k =
       let same : InstanceRetired ≡ error = cc only k in
       subst Cause same is
-    fence false _ k = windows (first (age_checks request window now newest)) refl k
+    fence true _ k = windows (first (age_checks request window now newest)) refl k

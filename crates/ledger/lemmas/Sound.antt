@@ -1,17 +1,17 @@
 -- What is true of every ledger: each request id has one row, and the running totals are the sums of the settled rows.
 
-from Rattle.ledger.specs.Admission use entry_of
 from Rattle.ledger.specs.Operations use
-    apply, drop_stale, empty, find, hold, is_reserved, is_some, is_stale, map_rows, put, retire, retire_all, secured,
-    suspend, suspend_own, suspended, totals_after
+    apply, drop_stale, empty, find, hold, is_reserved, is_some, is_stale, map_rows, new_entry, put, retire,
+    retire_all, secured, suspend, suspend_own, suspended, totals_after
 from Rattle.ledger.specs.Rows use held, in_account, settled, status_spent
-from Rattle.ledger.specs.Runs use Applies, Holds, Op, Reconciles, ReconcilesAll, ReleasesStale, after_op, run
+from Rattle.ledger.specs.Runs use Applies, Holds, Op, Reconciles, ReconcilesAll, Registers, ReleasesStale, after_op, run
 from Rattle.ledger.specs.Steps use allows, step
 from Rattle.ledger.specs.Sums use booked, sum, totals_in
 from Rattle.ledger.specs.Lemmas.Booked use post_adds
 from Rattle.ledger.specs.Lemmas.Cases use Done, Granted, HoldDone, apply_cases, hold_cases, step_ok
 from Rattle.ledger.specs.Lemmas.Sums use
     KeepsRequest, Unique, find_is, map_sum, put_keeps, sum-append, sum-put, sum_same, unique-append, unique-map
+from Rattle.ledger.specs.Lemmas.Starts use signed_up, started
 from Rattle.ledger.types use
     Account, Amount, ApiKey, App, Dispatch, Dispatched, Entry, Event, HoldError, Keep, Ledger, Limits, MarkUnresolved,
     Measure, OperatorRelease, OperatorReleased, OperatorSettle, Principal, Reason, Release, Released, Request,
@@ -204,9 +204,10 @@ sound_done ledger request event next (unique, balanced) (old, new, totals, found
       omega only (moved, nothing, same, balanced account totaled measure month
         , totals_follow account measure month new new.status ledger.totals totals after_is)
 
--- Which instances are retired does not matter here.
-fenced_sound : (ledger : Ledger) (retired : List ℕ) → Sound ledger → Sound (record ledger { retired = retired })
-fenced_sound ledger retired (unique, balanced) = (unique, λ account totaled measure month. balanced account totaled measure month)
+-- Which instances are registered and which are retired does not matter here.
+fenced_sound : (ledger : Ledger) (registered retired : List ℕ) → Sound ledger
+    → Sound (record ledger { registered = registered; retired = retired })
+fenced_sound ledger registered retired (unique, balanced) = (unique, λ account totaled measure month. balanced account totaled measure month)
 
 -- ---- Every operation keeps it
 
@@ -250,26 +251,30 @@ sound_hold ledger request limits window now (unique, balanced) = go (hold_cases 
     go (inl same) = subst (λ (l : Ledger). Sound l) (sym same) (unique, balanced)
     go (inr (granted, is, _)) =
       subst (λ (l : Ledger). Sound l) (sym is)
-        ( unique-append ledger.entries (entry_of request now) unique
+        ( unique-append ledger.entries (new_entry ledger request window now) unique
             (not_taken ledger request limits window now granted)
         , λ account totaled measure month.
             omega only (balanced account totaled measure month
-              , sum-append (settled account measure month) ledger.entries [ entry_of request now ]
-              , settled_none account measure month (entry_of request now) refl) )
+              , sum-append (settled account measure month) ledger.entries [ new_entry ledger request window now ]
+              , settled_none account measure month (new_entry ledger request window now) refl) )
 
 pub sound_op : (ledger : Ledger) (op : Op) → Sound ledger → Sound (after_op ledger op)
 sound_op ledger (Holds request limits window now) sound = sound_hold ledger request limits window now sound
 sound_op ledger (Applies request event) sound = sound_apply ledger request event sound
 sound_op ledger (Reconciles instance reason) sound =
     fenced_sound (record ledger { entries = map_rows (suspend_own instance reason) ledger.entries })
-      (retire instance ledger.retired) (sound_map (suspend_own instance reason) (own_keeps instance reason)
+      ledger.registered (retire instance ledger.retired) (sound_map (suspend_own instance reason) (own_keeps instance reason)
       (λ account measure month e.
         own_same instance reason (settled account measure month) e (suspend_settled reason account measure month e))
       ledger sound)
-sound_op ledger (ReconcilesAll reason) sound =
-    fenced_sound (record ledger { entries = map_rows (suspend reason) ledger.entries })
-      (retire_all ledger.entries ledger.retired)
-      (sound_map (suspend reason) (suspend_keeps reason) (suspend_settled reason) ledger sound)
+sound_op ledger (ReconcilesAll instance reason) sound =
+    started Sound instance reason ledger sound
+      (fenced_sound (record ledger { entries = map_rows (suspend reason) ledger.entries })
+        (ledger.registered ++ [ instance ]) (retire_all ledger.registered ledger.retired)
+        (sound_map (suspend reason) (suspend_keeps reason) (suspend_settled reason) ledger sound))
+sound_op ledger (Registers instance) sound =
+    signed_up Sound instance ledger sound
+      (fenced_sound ledger (ledger.registered ++ [ instance ]) ledger.retired sound)
 sound_op ledger (ReleasesStale now age) sound =
     sound_map (drop_stale now age) (drop_keeps now age) (drop_settled now age) ledger sound
 

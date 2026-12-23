@@ -1,0 +1,197 @@
+-- When an idempotency key expires: that is fixed at its first use, and no later window and no failover changes it.
+
+from Rattle.ledger.specs.Admission use
+    Answer, admit, age_checks, expiry, first, takes_over, unless, with_app
+from Rattle.ledger.specs.Calendar use month
+from Rattle.ledger.specs.Operations use alive, empty, find, hold, is_some, keep_answer, latest, new_entry
+from Rattle.ledger.specs.Rows use same_key
+from Rattle.ledger.specs.Runs use Became, Holds, Op, after_op, run
+from Rattle.ledger.specs.Sums use all_used
+from Rattle.ledger.specs.Lemmas.Attempts use MadeNow, made_now
+from Rattle.ledger.specs.Lemmas.Cases use fresh_is
+from Rattle.ledger.specs.Lemmas.History use StillThere, there_after, there_after_op
+from Rattle.ledger.specs.Lemmas.Keys use key_same, same_owner
+from Rattle.ledger.specs.Lemmas.Newest use latest_exists, latest_is
+from Rattle.ledger.specs.Lemmas.Once use fresh_row
+from Rattle.ledger.specs.Lemmas.Sound use Sound, always_sound, sound_empty, sound_op
+from Rattle.ledger.specs.Lemmas.Sums use Unique
+from Rattle.ledger.types use
+    AppLimit, Entry, Fresh, HoldError, IdempotencyTooOld, InstanceRetired, Ledger, Limits, Request, Used, Window
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Where a row comes from
+
+-- A row was there before an operation, or the operation is the hold that made it.
+abbrev pub Came : Ledger → Op → (id : ℕ) → Entry → Type 0
+Came ledger op id b =
+  ((a : Entry) × (find id ledger.entries ≡ Some a) × Became a b)
+    ⊎ ((request : Request) × (limits : Limits) × (window : Window) × (now : ℕ)
+      × (op ≡ Holds request limits window now) × (b ≡ new_entry ledger request window now)
+      × ((hold ledger request limits window now).1 ≡ Ok (Fresh (new_entry ledger request window now))))
+
+pub came : (ledger : Ledger) (op : Op) (id : ℕ) (b : Entry) → find id (after_op ledger op).entries ≡ Some b
+    → Came ledger op id b
+came ledger op id b found = go (find id ledger.entries) refl
+  where
+    go : (r : Option Entry) → find id ledger.entries ≡ r → Came ledger op id b
+    go (Some a) is = inl (before (there_after_op ledger op id a is))
+      where
+        before : StillThere id a (after_op ledger op) → (a : Entry) × (find id ledger.entries ≡ Some a) × Became a b
+        before (z, there, became) =
+          let same : z ≡ b = cc only (sym there ∙ found) in
+          (a, is, subst (Became a) same became)
+    go None is = inr (new (made_now ledger op id b is found))
+      where
+        new : MadeNow ledger op id
+            → (request : Request) × (limits : Limits) × (window : Window) × (now : ℕ)
+              × (op ≡ Holds request limits window now) × (b ≡ new_entry ledger request window now)
+              × ((hold ledger request limits window now).1 ≡ Ok (Fresh (new_entry ledger request window now)))
+        new (request, limits, window, now, op_is, id_is_, given) =
+          (request, limits, window, now, op_is, cc only (sym found ∙ row), given)
+          where
+            row : find id (after_op ledger op).entries ≡ Some (new_entry ledger request window now)
+            row =
+              ap (λ (o : Op). find id (after_op ledger o).entries) op_is
+                ∙ ap (λ (n : ℕ). find n (hold ledger request limits window now).0.entries) (sym id_is_)
+                ∙ fresh_row ledger request limits window now (new_entry ledger request window now) given
+
+-- ---- One expiry for each key
+
+-- All rows under one key expire at the same time.
+abbrev pub OneExpiry : Ledger → Type 0
+OneExpiry ledger =
+  (key : Request) (left right : ℕ) (a b : Entry) → find left ledger.entries ≡ Some a
+    → find right ledger.entries ≡ Some b → same_key key a ≡ true → same_key key b ≡ true
+    → a.expires_at ≡ b.expires_at
+
+-- What a new row under a key that has a row gets.
+new_expiry : (ledger : Ledger) → Unique ledger.entries → OneExpiry ledger → (request : Request) (window : Window)
+    (id : ℕ) (a : Entry) → find id ledger.entries ≡ Some a → same_key request a ≡ true
+    → expiry request window (latest request ledger.entries) ≡ a.expires_at
+new_expiry ledger unique one request window id a found mine =
+    go (latest request ledger.entries) refl (latest_exists request id ledger.entries a found mine)
+  where
+    go : (r : Option Entry) → latest request ledger.entries ≡ r → is_some r ≡ true
+        → expiry request window r ≡ a.expires_at
+    go None _ k = absurd (cc only k)
+    go (Some x) newest _ =
+      let (there, owned) = latest_is request ledger.entries x unique newest in
+      one request x.request id x a there found owned mine
+
+pub one_expiry_op : (ledger : Ledger) (op : Op) → Sound ledger → OneExpiry ledger → OneExpiry (after_op ledger op)
+one_expiry_op ledger op (unique, _) one key left right a b find_a find_b key_a key_b =
+    go (came ledger op left a find_a) (came ledger op right b find_b)
+  where
+    -- A row that was there, and a new one.
+    joined : (id : ℕ) (x y z : Entry) → find id ledger.entries ≡ Some x → Became x y → same_key key y ≡ true
+        → (request : Request) (window : Window) (now : ℕ) → z ≡ new_entry ledger request window now
+        → same_key key z ≡ true → y.expires_at ≡ z.expires_at
+    joined id x y z found became key_y request window now is key_z =
+      ap (λ (r : Entry). r.expires_at) (became.0)
+        ∙ sym (new_expiry ledger unique one request window id x found
+            (sym (same_owner key request now (sym (ap (same_key key) is) ∙ key_z) x) ∙ sym (key_same key x y became)
+              ∙ key_y))
+        ∙ sym (ap (λ (r : Entry). r.expires_at) is)
+    go : Came ledger op left a → Came ledger op right b → a.expires_at ≡ b.expires_at
+    go (inl (x, found_x, became_x)) (inl (y, found_y, became_y)) =
+      ap (λ (r : Entry). r.expires_at) (became_x.0)
+        ∙ one key left right x y found_x found_y (sym (key_same key x a became_x) ∙ key_a)
+            (sym (key_same key y b became_y) ∙ key_b)
+        ∙ sym (ap (λ (r : Entry). r.expires_at) (became_y.0))
+    go (inl (x, found_x, became_x)) (inr (request, _, window, now, _, is, _)) =
+      joined left x a b found_x became_x key_a request window now is key_b
+    go (inr (request, _, window, now, _, is, _)) (inl (y, found_y, became_y)) =
+      sym (joined right y b a found_y became_y key_b request window now is key_a)
+    go (inr (_, _, _, _, op_a, is_a, _)) (inr (_, _, _, _, op_b, is_b, _)) = cc only (op_a, is_a, op_b, is_b)
+
+pub one_expiry_run : (ledger : Ledger) (ops : List Op) → Sound ledger → OneExpiry ledger → OneExpiry (run ledger ops)
+one_expiry_run ledger [] _ one = one
+one_expiry_run ledger (op ∷ ops) sound one =
+    one_expiry_run (after_op ledger op) ops (sound_op ledger op sound) (one_expiry_op ledger op sound one)
+
+-- After any sequence of operations, whatever windows its holds came with, two rows under one key have the same expiry.
+-- So a failover has the expiry of every attempt before it.
+pub one_expiry_per_key : (ops : List Op) (key : Request) (left right : ℕ) (a b : Entry)
+    → find left (run empty ops).entries ≡ Some a → find right (run empty ops).entries ≡ Some b
+    → same_key key a ≡ true → same_key key b ≡ true → a.expires_at ≡ b.expires_at
+one_expiry_per_key ops = one_expiry_run empty ops sound_empty (λ _ _ _ _ _ k. absurd (cc only k))
+
+-- The expiry of a row never changes.
+pub expiry_never_changes : (ledger : Ledger) (ops : List Op) (id : ℕ) (a b : Entry) → find id ledger.entries ≡ Some a
+    → find id (run ledger ops).entries ≡ Some b → b.expires_at ≡ a.expires_at
+expiry_never_changes ledger ops id a b found later = go (there_after ledger ops id a found)
+  where
+    go : StillThere id a (run ledger ops) → b.expires_at ≡ a.expires_at
+    go (z, there, (is, _, _)) =
+      let same : b ≡ z = cc only (sym later ∙ there) in
+      ap (λ (r : Entry). r.expires_at) (same ∙ is)
+
+-- ---- Where the expiry comes from
+
+-- At the first use of a key, the window of that moment gives it.
+pub first_use_sets_expiry : (ledger : Ledger) (request : Request) (limits : Limits) (window : Window) (now : ℕ)
+    (entry : Entry) → (hold ledger request limits window now).1 ≡ Ok (Fresh entry)
+    → latest request ledger.entries ≡ None → entry.expires_at ≡ request.issued + window.past
+first_use_sets_expiry ledger request limits window now entry given nothing =
+    ap (λ (r : Entry). r.expires_at) ((fresh_is ledger request limits window now entry given).1)
+      ∙ ap (expiry request window) nothing
+
+-- A failover gets that of the row that it takes over, whatever the window is.
+pub failover_inherits_expiry : (ledger : Ledger) (request : Request) (limits : Limits) (window : Window) (now : ℕ)
+    (entry old : Entry) → (hold ledger request limits window now).1 ≡ Ok (Fresh entry)
+    → latest request ledger.entries ≡ Some old → entry.expires_at ≡ old.expires_at
+failover_inherits_expiry ledger request limits window now entry old given newest =
+    ap (λ (r : Entry). r.expires_at) ((fresh_is ledger request limits window now entry given).1)
+      ∙ ap (expiry request window) newest
+
+-- ---- What a later window does to a key that is known
+
+-- Nothing: the answer and the ledger are the same with every window.
+pub known_key_ignores_window : (ledger : Ledger) (request : Request) (limits : Limits) (one other : Window) (now : ℕ)
+    (e : Entry) → latest request ledger.entries ≡ Some e
+    → hold ledger request limits one now ≡ hold ledger request limits other now
+known_key_ignores_window ledger request limits one other now e newest =
+    ap (λ (a : Answer). (keep_answer ledger a, a))
+      (ap (answer one) newest ∙ ap (λ (a : Answer). cond lives (unless (first (age_checks request other now (Some e))) a)
+          (Err InstanceRetired)) (blind limits.app) ∙ sym (ap (answer other) newest))
+  where
+    lives : Bool
+    lives = alive ledger request.instance
+    taken : Bool
+    taken = is_some (find request.request ledger.entries)
+    now_used : Used
+    now_used = all_used request (month now) ledger.entries ledger.totals
+    answer : Window → Option Entry → Answer
+    answer window n = admit request limits window now lives n taken now_used
+    blind : (app : Option AppLimit)
+        → with_app request limits one now (Some e) taken now_used app
+          ≡ with_app request limits other now (Some e) taken now_used app
+    blind None = refl
+    blind (Some _) = refl
+
+-- Once the stored expiry has passed, a request under the key gets no hold and no answer for its row, unless it takes
+-- the row over. No window makes the key look new.
+pub expired_key_is_refused : (ledger : Ledger) (request : Request) (limits : Limits) (window : Window) (now : ℕ)
+    (e : Entry) → alive ledger request.instance ≡ true → latest request ledger.entries ≡ Some e
+    → e.expires_at < now → takes_over request e ≡ false
+    → hold ledger request limits window now ≡ (ledger, Err IdempotencyTooOld)
+expired_key_is_refused ledger request limits window now e alive_ newest over stays =
+    ap (λ (a : Answer). (keep_answer ledger a, a))
+      (ap (λ (r : Bool). admit request limits window now r (latest request ledger.entries) taken now_used) alive_
+        ∙ ap (λ (n : Option Entry). admit request limits window now true n taken now_used) newest
+        ∙ ap (λ (t : Bool). unless (first (cond t [] ((ltb e.expires_at now, IdempotencyTooOld) ∷ []))) rest) stays
+        ∙ ap (λ (t : Bool). unless (cond t (Some IdempotencyTooOld) None) rest) late)
+  where
+    taken : Bool
+    taken = is_some (find request.request ledger.entries)
+    now_used : Used
+    now_used = all_used request (month now) ledger.entries ledger.totals
+    rest : Answer
+    rest = with_app request limits window now (Some e) taken now_used limits.app
+    late : ltb e.expires_at now ≡ true
+    late = grind only (over)

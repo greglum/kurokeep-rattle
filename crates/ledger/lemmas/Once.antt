@@ -1,10 +1,10 @@
 -- A request is held once, and an idempotency key has one hold at a time.
 
-from Rattle.ledger.specs.Admission use Answer, entry_of, is_released, recall
+from Rattle.ledger.specs.Admission use Answer, is_released, recall
 from Rattle.ledger.specs.Operations use
-    apply, drop_stale, empty, find, hold, hold_answer, keep_answer, latest, suspend, suspend_own
+    apply, drop_stale, empty, find, hold, hold_answer, keep_answer, latest, new_entry, suspend, suspend_own
 from Rattle.ledger.specs.Rows use held, same_key
-from Rattle.ledger.specs.Runs use Applies, Holds, Op, Reconciles, ReconcilesAll, ReleasesStale, after_op, run
+from Rattle.ledger.specs.Runs use Applies, Holds, Op, Reconciles, ReconcilesAll, Registers, ReleasesStale, after_op, run
 from Rattle.ledger.specs.Lemmas.Cases use Done, Granted, HoldDone, apply_cases, fresh_is, hold_cases
 from Rattle.ledger.specs.Lemmas.History use
     StillThere, became_dropped, became_own, became_step, became_suspended, there_after
@@ -13,6 +13,7 @@ from Rattle.ledger.specs.Lemmas.Keys use
 from Rattle.ledger.specs.Lemmas.Newest use live_is_newest
 from Rattle.ledger.specs.Lemmas.Sound use Sound, new_found, not_taken, sound_empty, sound_op
 from Rattle.ledger.specs.Lemmas.Sums use eqb_same
+from Rattle.ledger.specs.Lemmas.Starts use signed_up, started
 from Rattle.ledger.types use Duplicate, Entry, Fresh, Ledger, Limits, Released, Request, Window
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
@@ -30,14 +31,20 @@ abbrev pub NewRow : Ledger → Op → Type 0
 NewRow ledger op =
   (request : Request) × (limits : Limits) × (window : Window) × (now : ℕ) × (op ≡ Holds request limits window now)
     × Granted ledger request limits window now
-    × ((after_op ledger op).entries ≡ ledger.entries ++ [ entry_of request now ])
+    × ((after_op ledger op).entries ≡ ledger.entries ++ [ new_entry ledger request window now ])
 
 -- Or each of them goes on, one for one.
 pub op_rows : (ledger : Ledger) (op : Op) → Sound ledger
     → Became_all ledger.entries (after_op ledger op).entries ⊎ NewRow ledger op
 op_rows ledger (Reconciles instance reason) _ =
     inl (all_map (suspend_own instance reason) (became_own instance reason) ledger.entries)
-op_rows ledger (ReconcilesAll reason) _ = inl (all_map (suspend reason) (became_suspended reason) ledger.entries)
+op_rows ledger (ReconcilesAll instance reason) _ =
+    started (λ l. Became_all ledger.entries l.entries ⊎ NewRow ledger (ReconcilesAll instance reason)) instance reason
+      ledger (inl (all_same ledger.entries))
+      (inl (all_map (suspend reason) (became_suspended reason) ledger.entries))
+op_rows ledger (Registers instance) _ =
+    signed_up (λ l. Became_all ledger.entries l.entries ⊎ NewRow ledger (Registers instance)) instance ledger
+      (inl (all_same ledger.entries)) (inl (all_same ledger.entries))
 op_rows ledger (ReleasesStale now age) _ = inl (all_map (drop_stale now age) (became_dropped now age) ledger.entries)
 op_rows ledger (Applies request event) (unique, _) = go (apply_cases ledger request event)
   where
@@ -68,7 +75,7 @@ live_op key ledger op sound live = go (op_rows ledger op sound)
     go (inl all) = one_live_all key ledger.entries (after_op ledger op).entries all live
     go (inr (request, limits, window, now, _, (_, _, _, nothing, _), is)) =
       subst (OneLive key) (sym is)
-        (one_live_append key ledger.entries (entry_of request now) live
+        (one_live_append key ledger.entries (new_entry ledger request window now) live
           (λ shares x newest.
             ap is_released
               ((recall_none request x
@@ -124,22 +131,22 @@ same_again ledger request limits window now not_fresh = go (hold_answer ledger r
 -- The row of a hold that was given.
 pub fresh_row : (ledger : Ledger) (request : Request) (limits : Limits) (window : Window) (now : ℕ) (entry : Entry)
     → (hold ledger request limits window now).1 ≡ Ok (Fresh entry)
-    → find request.request (hold ledger request limits window now).0.entries ≡ Some (entry_of request now)
+    → find request.request (hold ledger request limits window now).0.entries ≡ Some (new_entry ledger request window now)
 fresh_row ledger request limits window now entry h = go (fresh_is ledger request limits window now entry h)
   where
     last : (es : List Entry) → find request.request es ≡ None
-        → find request.request (es ++ [ entry_of request now ]) ≡ Some (entry_of request now)
-    last [] _ = ap (λ (t : Bool). cond t (Some (entry_of request now)) None) (eqb_same request.request)
+        → find request.request (es ++ [ new_entry ledger request window now ]) ≡ Some (new_entry ledger request window now)
+    last [] _ = ap (λ (t : Bool). cond t (Some (new_entry ledger request window now)) None) (eqb_same request.request)
     last (x ∷ es) none = there (λ k. last es k) (eqb x.request request.request) none
       where
         there : (find request.request es ≡ None
-              → find request.request (es ++ [ entry_of request now ]) ≡ Some (entry_of request now))
+              → find request.request (es ++ [ new_entry ledger request window now ]) ≡ Some (new_entry ledger request window now))
             → (t : Bool) → cond t (Some x) (find request.request es) ≡ None
-            → cond t (Some x) (find request.request (es ++ [ entry_of request now ])) ≡ Some (entry_of request now)
+            → cond t (Some x) (find request.request (es ++ [ new_entry ledger request window now ])) ≡ Some (new_entry ledger request window now)
         there _ true k = absurd (cc only k)
         there rest false k = rest k
-    go : Granted ledger request limits window now × (entry ≡ entry_of request now)
-        → find request.request (hold ledger request limits window now).0.entries ≡ Some (entry_of request now)
+    go : Granted ledger request limits window now × (entry ≡ new_entry ledger request window now)
+        → find request.request (hold ledger request limits window now).0.entries ≡ Some (new_entry ledger request window now)
     go (granted, is) =
       ap (λ (a : Answer). find request.request (keep_answer ledger a).entries) (h ∙ ap (λ (e : Entry). Ok (Fresh e)) is)
         ∙ last ledger.entries (not_taken ledger request limits window now granted)
@@ -152,10 +159,10 @@ pub held_once : (ledger : Ledger) (request : Request) (limits : Limits) (window 
     → (hold (run (hold ledger request limits window now).0 ops) request new_limits new_window later).0
       ≡ run (hold ledger request limits window now).0 ops
 held_once ledger request limits window now entry given ops new_limits new_window later =
-    go (there_after (hold ledger request limits window now).0 ops request.request (entry_of request now)
+    go (there_after (hold ledger request limits window now).0 ops request.request (new_entry ledger request window now)
       (fresh_row ledger request limits window now entry given))
   where
-    go : StillThere request.request (entry_of request now) (run (hold ledger request limits window now).0 ops)
+    go : StillThere request.request (new_entry ledger request window now) (run (hold ledger request limits window now).0 ops)
         → (hold (run (hold ledger request limits window now).0 ops) request new_limits new_window later).0
           ≡ run (hold ledger request limits window now).0 ops
     go (e, found, _) =

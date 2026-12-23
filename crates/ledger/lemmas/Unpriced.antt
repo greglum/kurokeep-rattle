@@ -1,0 +1,147 @@
+-- A call without a price stays without one, whatever happens to its row.
+
+from Rattle.ledger.specs.Admission use same_pricing
+from Rattle.ledger.specs.Operations use empty, find, hold, is_some, secured, suspend
+from Rattle.ledger.specs.Rows use has_cost, same_flag, some_cost, spent_of
+from Rattle.ledger.specs.Runs use
+    Applies, Holds, Op, Reconciles, ReconcilesAll, Registers, ReleasesStale, run
+from Rattle.ledger.specs.Steps use after, complete, greater_cost, priced, step
+from Rattle.ledger.specs.Lemmas.Attempts use run-append
+from Rattle.ledger.specs.Lemmas.Cases use Granted, fresh_is, step_ok
+from Rattle.ledger.specs.Lemmas.History use StillThere, there_after
+from Rattle.ledger.specs.Lemmas.Rooms use Adds, Lasts, none_run, row_none
+from Rattle.ledger.specs.Lemmas.Sound use sound_empty
+from Rattle.ledger.types use
+    Amount, Cost, Dispatch, Dispatched, Entry, Event, Fresh, HoldError, HoldTooLarge, Ledger, Limits, MarkUnresolved,
+    OperatorRelease, OperatorReleased, OperatorSettle, PriceMismatch, Reason, Release, Released, Request,
+    RequestIdTaken, Reserved, Settle, Settled, Spent, Status, Unresolved, Window
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The check
+
+same_flags : (a b : Bool) → same_flag a b ≡ true → a ≡ b
+same_flags true true _ = refl
+same_flags false false _ = refl
+same_flags true false h = absurd (cc only h)
+same_flags false true h = absurd (cc only h)
+
+granted_pricing : (ledger : Ledger) (request : Request) (limits : Limits) (window : Window) (now : ℕ)
+    → Granted ledger request limits window now → same_pricing request.amount request.bound ≡ true
+granted_pricing ledger request limits window now (_, _, _, _, passed) =
+    go (is_some (find request.request ledger.entries)) _ (same_pricing request.amount request.bound) passed
+  where
+    go : (taken large same : Bool) {rest : Option HoldError}
+        → cond taken (Some RequestIdTaken)
+            (cond large (Some HoldTooLarge) (cond (not same) (Some PriceMismatch) rest)) ≡ None
+        → same ≡ true
+    go false false true _ = refl
+    go false false false k = absurd (cc only k)
+    go false true _ k = absurd (cc only k)
+    go true _ _ k = absurd (cc only k)
+
+-- A hold is given only if its amount and its bound both have a cost, or neither has one.
+pub hold_prices_agree : (ledger : Ledger) (request : Request) (limits : Limits) (window : Window) (now : ℕ)
+    (entry : Entry) → (hold ledger request limits window now).1 ≡ Ok (Fresh entry)
+    → has_cost request.amount ≡ has_cost request.bound
+hold_prices_agree ledger request limits window now entry given =
+    same_flags (has_cost request.amount) (has_cost request.bound)
+      (granted_pricing ledger request limits window now ((fresh_is ledger request limits window now entry given).0))
+
+-- ---- Every row
+
+-- 1 if only one of the two amounts of a row has a cost.
+abbrev mixed : Entry → ℕ
+mixed e = cond (same_pricing e.held e.bound) 0 1
+
+mixed_none : (left right : Option ℕ) → cond {A = ℕ} (same_flag (some_cost left) (some_cost right)) 0 1 ≡ 0
+    → same_flag (some_cost (greater_cost left right)) (some_cost right) ≡ true
+mixed_none None None _ = refl
+mixed_none None (Some _) h = absurd (cc only h)
+mixed_none (Some _) None h = absurd (cc only h)
+mixed_none (Some _) (Some _) _ = refl
+
+mixed_marked : (left right stated : Option ℕ) → cond {A = ℕ} (same_flag (some_cost left) (some_cost right)) 0 1 ≡ 0
+    → same_flag (some_cost (greater_cost (greater_cost left right) (cond (some_cost left) stated None)))
+        (some_cost right) ≡ true
+mixed_marked None None _ _ = refl
+mixed_marked None (Some _) _ h = absurd (cc only h)
+mixed_marked (Some _) None _ h = absurd (cc only h)
+mixed_marked (Some _) (Some _) None _ = refl
+mixed_marked (Some _) (Some _) (Some _) _ = refl
+
+none_mixed : {t : Bool} → t ≡ true → cond {A = ℕ} t 0 1 ≡ 0
+none_mixed h = ap (λ (t : Bool). cond {A = ℕ} t 0 1) h
+
+mixed_lasts : Lasts mixed
+mixed_lasts = (steps, suspends, λ _ k. k)
+  where
+    steps : (old : Entry) (event : Event) (new : Entry) → step old event ≡ Ok new → mixed old ≡ 0 → mixed new ≡ 0
+    steps old event new h k = ap mixed ((step_ok old event new h).2) ∙ go event
+      where
+        go : (ev : Event) → mixed (after old ev) ≡ 0
+        go Dispatch = k
+        go (Settle _) = k
+        go Release = k
+        go (OperatorSettle _) = k
+        go OperatorRelease = k
+        go (MarkUnresolved _ amount) = none_mixed (mixed_marked old.held.cost old.bound.cost amount.cost k)
+    suspends : (reason : Reason) (x : Entry) → mixed x ≡ 0 → mixed (suspend reason x) ≡ 0
+    suspends reason x k = go x.status
+      where
+        go : (status : Status) → cond {A = ℕ} (same_pricing (secured status x.held x.bound) x.bound) 0 1 ≡ 0
+        go Reserved = none_mixed (mixed_none x.held.cost x.bound.cost k)
+        go Dispatched = none_mixed (mixed_none x.held.cost x.bound.cost k)
+        go (Unresolved _) = k
+        go (Settled _) = k
+        go Released = k
+        go OperatorReleased = k
+
+mixed_adds : (ledger : Ledger) (op : Op) → Adds mixed ledger op
+mixed_adds ledger (Holds request limits window now) =
+    λ done. none_mixed (granted_pricing ledger request limits window now (done.0))
+mixed_adds ledger (Applies _ _) = tt
+mixed_adds ledger (Reconciles _ _) = tt
+mixed_adds ledger (ReconcilesAll _ _) = tt
+mixed_adds ledger (Registers _) = tt
+mixed_adds ledger (ReleasesStale _ _) = tt
+
+-- After any sequence of operations, what a row holds has a cost if and only if its bound has one.
+pub priced_as_bound : (ops : List Op) (id : ℕ) (e : Entry) → find id (run empty ops).entries ≡ Some e
+    → has_cost e.held ≡ has_cost e.bound
+priced_as_bound ops id e found =
+    go (same_pricing e.held e.bound) refl
+      (row_none mixed id (run empty ops).entries e (none_run mixed mixed_lasts mixed_adds empty ops sound_empty refl) found)
+  where
+    go : (t : Bool) → same_pricing e.held e.bound ≡ t → cond {A = ℕ} t 0 1 ≡ 0 → has_cost e.held ≡ has_cost e.bound
+    go true is _ = same_flags (has_cost e.held) (has_cost e.bound) is
+    go false _ k = absurd (cc only k)
+
+-- A row that has no price at one time has none at any later time, whatever happens to it in between.
+pub unpriced_stays : (before after_ : List Op) (id : ℕ) (a b : Entry) → find id (run empty before).entries ≡ Some a
+    → find id (run empty (before ++ after_)).entries ≡ Some b → a.held.cost ≡ None → b.held.cost ≡ None
+unpriced_stays before after_ id a b find_a find_b none =
+    no_cost b.held.cost
+      (priced_as_bound (before ++ after_) id b find_b ∙ go (there_after (run empty before) after_ id a find_a)
+        ∙ sym (priced_as_bound before id a find_a) ∙ ap some_cost none)
+  where
+    no_cost : (c : Option ℕ) → some_cost c ≡ false → c ≡ None
+    no_cost None _ = refl
+    no_cost (Some _) k = absurd (cc only k)
+    go : StillThere id a (run (run empty before) after_) → has_cost b.bound ≡ has_cost a.bound
+    go (z, there, (is, _, _)) =
+      let same : b ≡ z =
+          cc only (sym find_b ∙ ap (λ (l : Ledger). find id l.entries) (run-append empty before after_) ∙ there) in
+      ap (λ (r : Entry). has_cost r.bound) (same ∙ is)
+
+-- So an operator can always settle such a row without a cost, and then it charges none.
+pub unpriced_settles_free : (held : Amount) (spent : Spent) → held.cost ≡ None → spent.cost ≡ None
+    → (complete held (OperatorSettle spent) ≡ true) × (spent_of Cost (priced spent held) ≡ 0)
+unpriced_settles_free held spent no_price no_cost =
+    ( ap (λ (c : Option ℕ). complete (record held { cost = c }) (OperatorSettle spent)) no_price
+    , ap (λ (c : Option ℕ). spent_of Cost (priced (record spent { cost = c }) held)) no_cost
+        ∙ ap (λ (c : Option ℕ). spent_of Cost (priced (record spent { cost = None }) (record held { cost = c }))) no_price )

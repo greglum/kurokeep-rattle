@@ -1,13 +1,13 @@
 -- What is true of the amounts in every row: an unresolved row holds its bound, and a bound can be stored.
 
-from Rattle.ledger.specs.Admission use entry_of
 from Rattle.ledger.specs.Operations use
-    apply, drop_stale, empty, find, hold, is_stale, map_rows, secured, stepped, suspend, suspend_own, suspended
+    apply, drop_stale, empty, find, hold, is_stale, map_rows, new_entry, secured, stepped, suspend, suspend_own,
+    suspended
 from Rattle.ledger.specs.Pricing use most, or
 from Rattle.ledger.specs.Rows use amount_of, in_account, in_phase
 from Rattle.ledger.specs.Runs use
-    Applies, Holds, Op, Reconciles, ReconcilesAll, ReleasesStale, after_op, charge, grown, margin, raised, run
-from Rattle.ledger.specs.Steps use after, step
+    Applies, Holds, Op, Reconciles, ReconcilesAll, Registers, ReleasesStale, after_op, charge, grown, margin, raised, run
+from Rattle.ledger.specs.Steps use after, priced_like, step
 from Rattle.ledger.specs.Sums use sum
 from Rattle.ledger.specs.Lemmas.Cases use Done, Granted, HoldDone, apply_cases, hold_cases, step_ok
 from Rattle.ledger.specs.Lemmas.Failovers use row_in
@@ -15,6 +15,7 @@ from Rattle.ledger.specs.Lemmas.Granted use bound_small
 from Rattle.ledger.specs.Lemmas.Overruns use covered, greater_is, grown_none, raised_by_row, raised_is
 from Rattle.ledger.specs.Lemmas.Sound use Sound, done_sum, sound_empty, sound_op
 from Rattle.ledger.specs.Lemmas.Sums use sum-append
+from Rattle.ledger.specs.Lemmas.Starts use signed_up, started
 from Rattle.ledger.types use
     Account, AnyHeld, Calls, Cost, Dispatch, Dispatched, Entry, Event, Ledger, MarkUnresolved, Measure,
     OperatorRelease, OperatorReleased, OperatorSettle, Reason, Release, Released, Reserved, Settle, Settled, Status,
@@ -33,10 +34,11 @@ from std.Path use ap, subst, sym, ◌∙◌
 -- A weight that is 0 for every row of a ledger stays 0, if no operation gives a row with more.
 abbrev pub Adds : (Entry → ℕ) → Ledger → Op → Type 0
 Adds w ledger (Holds request limits window now) =
-  HoldDone ledger request limits window now → w (entry_of request now) ≡ 0
+  HoldDone ledger request limits window now → w (new_entry ledger request window now) ≡ 0
 Adds _ _ (Applies _ _) = ⊤
 Adds _ _ (Reconciles _ _) = ⊤
-Adds _ _ (ReconcilesAll _) = ⊤
+Adds _ _ (ReconcilesAll _ _) = ⊤
+Adds _ _ (Registers _) = ⊤
 Adds _ _ (ReleasesStale _ _) = ⊤
 
 abbrev pub Lasts : (Entry → ℕ) → Type 0
@@ -45,7 +47,7 @@ Lasts w =
     × ((reason : Reason) (e : Entry) → w e ≡ 0 → w (suspend reason e) ≡ 0)
     × ((e : Entry) → w e ≡ 0 → w (record e { status = Released }) ≡ 0)
 
-row_none : (w : Entry → ℕ) (id : ℕ) (es : List Entry) (e : Entry) → sum w es ≡ 0 → find id es ≡ Some e → w e ≡ 0
+pub row_none : (w : Entry → ℕ) (id : ℕ) (es : List Entry) (e : Entry) → sum w es ≡ 0 → find id es ≡ Some e → w e ≡ 0
 row_none w id es e none found = omega only (none, row_in w id es e found)
 
 map_none : (w : Entry → ℕ) (f : Entry → Entry) → ((e : Entry) → w e ≡ 0 → w (f e) ≡ 0) → (es : List Entry)
@@ -62,8 +64,10 @@ none_op w (_, suspends, _) ledger (Reconciles instance reason) _ _ none =
     go : (e : Entry) → w e ≡ 0 → (t : Bool) → w (cond t (suspend reason e) e) ≡ 0
     go e k true = suspends reason e k
     go e k false = k
-none_op w (_, suspends, _) ledger (ReconcilesAll reason) _ _ none =
-    map_none w (suspend reason) (suspends reason) ledger.entries none
+none_op w (_, suspends, _) ledger (ReconcilesAll instance reason) _ _ none =
+    started (λ l. sum w l.entries ≡ 0) instance reason ledger none
+      (map_none w (suspend reason) (suspends reason) ledger.entries none)
+none_op w _ ledger (Registers instance) _ _ none = signed_up (λ l. sum w l.entries ≡ 0) instance ledger none none
 none_op w (_, _, drops) ledger (ReleasesStale now age) _ _ none =
     map_none w (drop_stale now age) (λ e k. go e k (is_stale now age e)) ledger.entries none
   where
@@ -86,9 +90,9 @@ none_op w _ ledger (Holds request limits window now) _ adds none = go (hold_case
     go (inl same) = ap (λ (l : Ledger). sum w l.entries) same ∙ none
     go (inr (granted, is, given)) =
       omega only (none, adds (granted, is, given), ap (λ (l : Ledger). sum w l.entries) is
-        , sum-append w ledger.entries [ entry_of request now ])
+        , sum-append w ledger.entries [ new_entry ledger request window now ])
 
-none_run : (w : Entry → ℕ) → Lasts w → ((ledger : Ledger) (op : Op) → Adds w ledger op) → (ledger : Ledger)
+pub none_run : (w : Entry → ℕ) → Lasts w → ((ledger : Ledger) (op : Op) → Adds w ledger op) → (ledger : Ledger)
     (ops : List Op) → Sound ledger → sum w ledger.entries ≡ 0 → sum w (run ledger ops).entries ≡ 0
 none_run w lasts adds ledger [] _ none = none
 none_run w lasts adds ledger (op ∷ ops) sound none =
@@ -104,7 +108,8 @@ pub short_adds : (measure : Measure) (ledger : Ledger) (op : Op) → Adds (short
 short_adds measure ledger (Holds _ _ _ _) = λ _. refl
 short_adds measure ledger (Applies _ _) = tt
 short_adds measure ledger (Reconciles _ _) = tt
-short_adds measure ledger (ReconcilesAll _) = tt
+short_adds measure ledger (ReconcilesAll _ _) = tt
+short_adds measure ledger (Registers _) = tt
 short_adds measure ledger (ReleasesStale _ _) = tt
 
 pub short_lasts : (measure : Measure) → Lasts (short measure)
@@ -120,7 +125,7 @@ short_lasts measure = (steps, suspends, λ _ _. refl)
         go Release = refl
         go (OperatorSettle _) = refl
         go OperatorRelease = refl
-        go (MarkUnresolved _ amount) = omega only (covered measure old.held old.bound amount)
+        go (MarkUnresolved _ amount) = omega only (covered measure old.held old.bound (priced_like old.held amount))
     suspends : (reason : Reason) (x : Entry) → short measure x ≡ 0 → short measure (suspend reason x) ≡ 0
     suspends reason x k = go x.status k
       where
@@ -174,7 +179,8 @@ bound_fits ops id e measure found =
     adds : (ledger : Ledger) (op : Op) → Adds w ledger op
     adds ledger (Applies _ _) = tt
     adds ledger (Reconciles _ _) = tt
-    adds ledger (ReconcilesAll _) = tt
+    adds ledger (ReconcilesAll _ _) = tt
+    adds ledger (Registers _) = tt
     adds ledger (ReleasesStale _ _) = tt
     adds ledger (Holds request limits window now) = λ done. small (done.0)
       where

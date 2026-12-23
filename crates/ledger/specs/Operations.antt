@@ -1,6 +1,6 @@
 -- The operations on a whole ledger. Each gives the ledger after it, and its answer.
 
-from Rattle.ledger.specs.Admission use Answer, admit
+from Rattle.ledger.specs.Admission use Answer, admit, entry_of, expiry
 from Rattle.ledger.specs.Books use post
 from Rattle.ledger.specs.Calendar use month
 from Rattle.ledger.specs.Rows use same_key
@@ -10,10 +10,10 @@ from Rattle.ledger.types use
     Amount, Dispatched, Duplicate, Entry, Event, Fresh, Ledger, Limits, OperatorReleased, Reason, Released, Request,
     Reserved, Settled, Status, StepError, Total, TotalTooLarge, UnknownRequest, Unresolved, Window
 from RattleGenerated.Prelude use
-    Bool, Err, List, None, Ok, Option, Result, Some, cond, eqb, false, ltb, not, true, ℕ, [], ◌++◌, ◌+◌, ◌∷◌
+    Bool, Err, List, None, Ok, Option, Result, Some, cond, eqb, false, ltb, not, true, ℕ, [], ◌&&◌, ◌++◌, ◌+◌, ◌||◌, ◌∷◌
 
 abbrev pub empty : Ledger
-empty = record { entries = []; totals = []; retired = [] }
+empty = record { entries = []; totals = []; registered = []; retired = [] }
 
 abbrev pub is_some : Option Entry → Bool
 is_some None = false
@@ -42,23 +42,42 @@ put new = map_rows (λ entry. cond (eqb entry.request new.request) new entry)
 
 -- ---- Instances
 
--- An instance that is retired gets no hold and dispatches nothing.
-abbrev pub is_retired : (instance : ℕ) → (retired : List ℕ) → Bool
-is_retired _ [] = false
-is_retired instance (other ∷ rest) = cond (eqb other instance) true (is_retired instance rest)
+-- Whether an instance is in a list of them.
+abbrev pub listed : (instance : ℕ) → List ℕ → Bool
+listed _ [] = false
+listed instance (other ∷ rest) = cond (eqb other instance) true (listed instance rest)
 
 abbrev pub retire : (instance : ℕ) → (retired : List ℕ) → List ℕ
-retire instance retired = cond (is_retired instance retired) retired (retired ++ [ instance ])
+retire instance retired = cond (listed instance retired) retired (retired ++ [ instance ])
 
--- Every instance that made a row.
-abbrev pub retire_all : List Entry → (retired : List ℕ) → List ℕ
+-- All of some instances.
+abbrev pub retire_all : (instances retired : List ℕ) → List ℕ
 retire_all [] retired = retired
-retire_all (entry ∷ rest) retired = retire_all rest (retire entry.instance retired)
+retire_all (instance ∷ rest) retired = retire_all rest (retire instance retired)
 
+-- An instance is alive from when it is registered until it is retired. Only then it gets holds and dispatches.
 abbrev pub alive : Ledger → (instance : ℕ) → Bool
-alive ledger instance = not (is_retired instance ledger.retired)
+alive ledger instance = listed instance ledger.registered && not (listed instance ledger.retired)
+
+-- The id was used before.
+abbrev pub is_known : (instance : ℕ) → Ledger → Bool
+is_known instance ledger = listed instance ledger.registered || listed instance ledger.retired
+
+abbrev pub enrolled : (instance : ℕ) → Ledger → Ledger
+enrolled instance ledger = record ledger { registered = ledger.registered ++ [ instance ] }
+
+-- Only an id that was never used before can be registered. Otherwise nothing changes.
+abbrev pub register : (instance : ℕ) → Ledger → Ledger
+register instance ledger = cond (is_known instance ledger) ledger (enrolled instance ledger)
 
 -- ---- hold
+
+-- When the key of a request expires if it gets its hold now, and the row that it gets.
+abbrev pub expires_in : Ledger → Request → Window → ℕ
+expires_in ledger request window = expiry request window (latest request ledger.entries)
+
+abbrev pub new_entry : Ledger → Request → Window → (now : ℕ) → Entry
+new_entry ledger request window now = entry_of request now (expires_in ledger request window)
 
 abbrev pub keep_answer : Ledger → Answer → Ledger
 keep_answer ledger (Ok (Fresh entry)) = record ledger { entries = ledger.entries ++ [ entry ] }
@@ -128,13 +147,19 @@ abbrev pub suspend : Reason → Entry → Entry
 suspend reason entry =
   record entry { held = secured entry.status entry.held entry.bound; status = suspended reason entry.status }
 
--- Every open hold, whoever made it. Every instance that made a row is retired.
-abbrev pub reconcile_all : Reason → Ledger → Ledger
-reconcile_all reason ledger =
+-- One instance starts, and is the only one from then on: every open hold is suspended, whoever made it, every instance
+-- that was registered is retired, and the one that starts is registered.
+abbrev pub restarted : (instance : ℕ) → Reason → Ledger → Ledger
+restarted instance reason ledger =
   record ledger {
     entries = map_rows (suspend reason) ledger.entries;
-    retired = retire_all ledger.entries ledger.retired
+    registered = ledger.registered ++ [ instance ];
+    retired = retire_all ledger.registered ledger.retired
   }
+
+-- Only an id that was never used before can start. Otherwise nothing changes.
+abbrev pub reconcile_all : (instance : ℕ) → Reason → Ledger → Ledger
+reconcile_all instance reason ledger = cond (is_known instance ledger) ledger (restarted instance reason ledger)
 
 -- Only the open holds that one instance made, and only that instance is retired.
 abbrev pub suspend_own : (instance : ℕ) → Reason → Entry → Entry

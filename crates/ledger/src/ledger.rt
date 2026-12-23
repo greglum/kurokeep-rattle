@@ -71,12 +71,24 @@ fn suspend(entry: Entry, reason: Reason) -> Entry
     next
 }
 
-/// Whether an instance was retired.
+/// Every row, as `suspend` leaves it.
 #[total]
-fn is_retired(retired: &Vec<u128>, instance: u128) -> bool
-    ensures { result ≡ specs.is_retired instance retired.now }
+fn suspend_all(entries: &Vec<Entry>, reason: Reason) -> Vec<Entry>
+    ensures { result ≡ specs.map_rows (specs.suspend reason) entries.now }
 {
-    for &other in retired {
+    let mut out = Vec::new();
+    for &entry in entries {
+        out.push(suspend(entry, reason));
+    }
+    out
+}
+
+/// Whether an instance is in a list of them.
+#[total]
+fn listed(instances: &Vec<u128>, instance: u128) -> bool
+    ensures { result ≡ specs.listed instance instances.now }
+{
+    for &other in instances {
         if other == instance {
             return true;
         }
@@ -89,9 +101,35 @@ fn is_retired(retired: &Vec<u128>, instance: u128) -> bool
 fn retire(retired: &mut Vec<u128>, instance: u128)
     ensures { retired.new ≡ specs.retire instance retired.old }
 {
-    if !is_retired(retired, instance) {
+    if !listed(retired, instance) {
         retired.push(instance);
     }
+}
+
+/// Adds instances to the retired ones, each once.
+#[total]
+fn retire_all(instances: &Vec<u128>, retired: &mut Vec<u128>)
+    ensures { retired.new ≡ specs.retire_all instances.now retired.old }
+{
+    for &instance in instances {
+        retire(retired, instance);
+    }
+}
+
+/// Whether an instance may spend: it was registered, and not retired.
+#[total]
+fn alive(registered: &Vec<u128>, retired: &Vec<u128>, instance: u128) -> bool
+    ensures { result ≡ (specs.listed instance registered.now && not (specs.listed instance retired.now)) }
+{
+    listed(registered, instance) && !listed(retired, instance)
+}
+
+/// Whether the id of an instance was used before.
+#[total]
+fn known(registered: &Vec<u128>, retired: &Vec<u128>, instance: u128) -> bool
+    ensures { result ≡ (specs.listed instance registered.now || specs.listed instance retired.now) }
+{
+    listed(registered, instance) || listed(retired, instance)
 }
 
 /// Whether nothing was sent for a row, and its hold is more than `age` seconds old.
@@ -110,7 +148,7 @@ impl Ledger {
     pub fn new() -> Ledger
         ensures { result ≡ specs.empty }
     {
-        Ledger { entries: Vec::new(), totals: Vec::new(), retired: Vec::new() }
+        Ledger { entries: Vec::new(), totals: Vec::new(), registered: Vec::new(), retired: Vec::new() }
     }
 
     /// Holds the amount of a request, unless something speaks against it. See `admit`.
@@ -128,7 +166,7 @@ impl Ledger {
         let used = all_used(&self.entries, &self.totals, request, month(now));
         let newest = latest(&self.entries, request);
         let taken = find(&self.entries, request.request).is_some();
-        let alive = !is_retired(&self.retired, request.instance);
+        let alive = alive(&self.registered, &self.retired, request.instance);
         let answer = admit(request, limits, window, now, alive, newest, taken, used);
         if let Ok(Admitted::Fresh(entry)) = answer {
             self.entries.push(entry);
@@ -144,7 +182,7 @@ impl Ledger {
         ensures answer { result ≡ (specs.apply self.old request event).1 }
     {
         let Some(entry) = find(&self.entries, request) else { return Err(StepError::UnknownRequest) };
-        let alive = !is_retired(&self.retired, entry.instance);
+        let alive = alive(&self.registered, &self.retired, entry.instance);
         let next = match step(entry, alive, event) {
             Ok(next) => next,
             Err(error) => return Err(error),
@@ -156,6 +194,21 @@ impl Ledger {
         }
         self.entries = put(&self.entries, next);
         Ok(next)
+    }
+
+    /// Registers an instance, so that it may spend. Each start of a gateway draws a new id and does this before its
+    /// first hold. Returns false and changes nothing if the id was used before, by an instance that is alive or
+    /// retired: then draw another id. A single gateway uses `reconcile_all` instead.
+    #[total]
+    pub fn register(&mut self, instance: u128) -> bool
+        ensures state { self.new ≡ specs.register instance self.old }
+        ensures answer { result ≡ not (specs.is_known instance self.old) }
+    {
+        if known(&self.registered, &self.retired, instance) {
+            return false;
+        }
+        self.registered.push(instance);
+        true
     }
 
     /// Retires an instance, and marks the open holds that it made unresolved. All other rows stay as they are. From
@@ -178,19 +231,22 @@ impl Ledger {
         retire(&mut self.retired, instance);
     }
 
-    /// The same for every instance that made a row: retires them all, and marks every open hold unresolved. Only for
-    /// the start of a single gateway, before its first request. An instance that made no row yet is not known here,
-    /// and is not retired. With more than one gateway, use `reconcile`.
+    /// The start of a single gateway, before its first request: marks every open hold unresolved, retires every other
+    /// instance that was ever registered, and registers this one. After that it is the only one alive. Returns false
+    /// and changes nothing if the id was used before: then draw another id and try again, and do not serve. With more
+    /// than one gateway, use `register` and `reconcile`.
     #[total]
-    pub fn reconcile_all(&mut self, reason: Reason)
-        ensures { self.new ≡ specs.reconcile_all reason self.old }
+    pub fn reconcile_all(&mut self, instance: u128, reason: Reason) -> bool
+        ensures state { self.new ≡ specs.reconcile_all instance reason self.old }
+        ensures answer { result ≡ not (specs.is_known instance self.old) }
     {
-        let mut out = Vec::new();
-        for &entry in &self.entries {
-            out.push(suspend(entry, reason));
-            retire(&mut self.retired, entry.instance);
+        if known(&self.registered, &self.retired, instance) {
+            return false;
         }
-        self.entries = out;
+        self.entries = suspend_all(&self.entries, reason);
+        retire_all(&self.registered, &mut self.retired);
+        self.registered.push(instance);
+        true
     }
 
     /// Releases every hold that is more than `age` seconds old and was never dispatched. `age` has to be more than

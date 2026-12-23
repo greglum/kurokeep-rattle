@@ -1,12 +1,11 @@
 -- Every dispatch under an idempotency key leaves one more row under it that says so.
 
-from Rattle.ledger.specs.Admission use entry_of
 from Rattle.ledger.specs.Operations use
-    apply, drop_stale, find, hold, is_reserved, is_stale, map_rows, put, suspend, suspend_own, suspended,
+    apply, drop_stale, find, hold, is_reserved, is_stale, map_rows, new_entry, put, suspend, suspend_own, suspended,
     totals_after
 from Rattle.ledger.specs.Rows use same_key
 from Rattle.ledger.specs.Runs use
-    Applies, Holds, Op, Reconciles, ReconcilesAll, ReleasesStale, after_op, all_dispatches, dispatches, run, sent_in
+    Applies, Holds, Op, Reconciles, ReconcilesAll, Registers, ReleasesStale, after_op, all_dispatches, dispatches, run, sent_in
 from Rattle.ledger.specs.Steps use after, allows, fits, sent_after, status_after, step
 from Rattle.ledger.specs.Sums use sum
 from Rattle.ledger.specs.Lemmas.Balance use apply_ok
@@ -14,6 +13,7 @@ from Rattle.ledger.specs.Lemmas.Cases use Done, HoldDone, apply_cases, hold_case
 from Rattle.ledger.specs.Lemmas.Overruns use refused_keeps
 from Rattle.ledger.specs.Lemmas.Sound use Sound, done_sum, own_same, sound_op
 from Rattle.ledger.specs.Lemmas.Sums use map_sum, sum-append, sum_same
+from Rattle.ledger.specs.Lemmas.Starts use signed_up, started
 from Rattle.ledger.types use
     Amount, Dispatch, Dispatched, Entry, Event, Ledger, MarkUnresolved, OperatorRelease, OperatorReleased,
     OperatorSettle, Reason, Release, Released, Request, Reserved, Settle, Settled, Status, StepError, Total,
@@ -98,8 +98,10 @@ unsent_dropped now age e one = go (is_stale now age e)
 pub unsent_op : (ledger : Ledger) (op : Op) → AllUnsent ledger.entries → AllUnsent (after_op ledger op).entries
 unsent_op ledger (Reconciles instance reason) all =
     unsent_map (suspend_own instance reason) (unsent_own instance reason) ledger.entries all
-unsent_op ledger (ReconcilesAll reason) all =
-    unsent_map (suspend reason) (λ e _. unsent_suspended reason e) ledger.entries all
+unsent_op ledger (ReconcilesAll instance reason) all =
+    started (λ l. AllUnsent l.entries) instance reason ledger all
+      (unsent_map (suspend reason) (λ e _. unsent_suspended reason e) ledger.entries all)
+unsent_op ledger (Registers instance) all = signed_up (λ l. AllUnsent l.entries) instance ledger all all
 unsent_op ledger (ReleasesStale now age) all =
     unsent_map (drop_stale now age) (unsent_dropped now age) ledger.entries all
 unsent_op ledger (Holds request limits window now) all = go (hold_cases ledger request limits window now)
@@ -109,7 +111,7 @@ unsent_op ledger (Holds request limits window now) all = go (hold_cases ledger r
     go (inl same) = subst (λ (l : Ledger). AllUnsent l.entries) (sym same) all
     go (inr (_, is, _)) =
       subst (λ (l : Ledger). AllUnsent l.entries) (sym is)
-        (unsent_append ledger.entries (entry_of request now) all (λ _. refl))
+        (unsent_append ledger.entries (new_entry ledger request window now) all (λ _. refl))
 unsent_op ledger (Applies request event) all = go (apply_cases ledger request event)
   where
     go : ((apply ledger request event).0 ≡ ledger) ⊎ Done ledger request event (apply ledger request event).0
@@ -219,9 +221,12 @@ op_sent key ledger (Reconciles instance reason) _ _ =
     omega only (map_sum (sent_row key) (suspend_own instance reason) ledger.entries
       , sum_same (λ e. sent_row key (suspend_own instance reason e)) (sent_row key)
           (λ e. own_same instance reason (sent_row key) e refl) ledger.entries)
-op_sent key ledger (ReconcilesAll reason) _ _ =
-    omega only (map_sum (sent_row key) (suspend reason) ledger.entries
-      , sum_same (λ e. sent_row key (suspend reason e)) (sent_row key) (λ e. refl) ledger.entries)
+op_sent key ledger (ReconcilesAll instance reason) _ _ =
+    started (λ l. sum (sent_row key) l.entries ≡ sum (sent_row key) ledger.entries + 0) instance reason ledger omega
+      (omega only (map_sum (sent_row key) (suspend reason) ledger.entries
+        , sum_same (λ e. sent_row key (suspend reason e)) (sent_row key) (λ e. refl) ledger.entries))
+op_sent key ledger (Registers instance) _ _ =
+    signed_up (λ l. sum (sent_row key) l.entries ≡ sum (sent_row key) ledger.entries + 0) instance ledger omega omega
 op_sent key ledger (ReleasesStale now age) _ _ =
     omega only (map_sum (sent_row key) (drop_stale now age) ledger.entries
       , sum_same (λ e. sent_row key (drop_stale now age e)) (sent_row key) (λ e. go e (is_stale now age e)) ledger.entries)
@@ -236,7 +241,7 @@ op_sent key ledger (Holds request limits window now) _ _ = go (hold_cases ledger
     go (inl same) = omega only (ap (λ (l : Ledger). sum (sent_row key) l.entries) same)
     go (inr (_, is, _)) =
       omega only (ap (λ (l : Ledger). sum (sent_row key) l.entries) is
-        , sum-append (sent_row key) ledger.entries [ entry_of request now ], unsent_none key (entry_of request now) refl)
+        , sum-append (sent_row key) ledger.entries [ new_entry ledger request window now ], unsent_none key (new_entry ledger request window now) refl)
 
 pub run_sent : (key : Request) (ledger : Ledger) (ops : List Op) → Sound ledger → AllUnsent ledger.entries
     → sum (sent_row key) (run ledger ops).entries

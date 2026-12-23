@@ -27,14 +27,19 @@ and nobody knows yet how much: it holds the most that the call can cost until a 
 A row has two amounts. `held` is what counts against the limits. `bound` is the most that the call can use and cost.
 The request names both, and `bound` never changes. A row that becomes `Unresolved` holds its bound from then on.
 
-A row also remembers in `dispatched` whether it ever took `Dispatch`, and in `instance` which running gateway made it.
-Neither changes back. A ledger knows which instances are **retired**: such an instance gets no hold and dispatches
-nothing.
+Either both amounts have a cost, or neither has one.
+
+A row also remembers in `dispatched` whether it ever took `Dispatch`, in `instance` which running gateway made it, and
+in `expires_at` until when its idempotency key is good. That time is fixed when the key is first used.
+
+An instance has to be **registered** before it can hold, and it can be **retired**. It is **alive** in between. An
+instance that is not alive gets no hold and dispatches nothing, and no id can be registered twice.
 
 ## Use
 
 ```rust
 let mut ledger = Ledger::new();
+ledger.reconcile_all(instance, Reason::ProcessRestart); // one gateway. With many, each calls register(instance)
 match ledger.hold(request, limits, window, now) {
     Ok(Admitted::Fresh(_)) => {}             // the only answer that allows a dispatch
     Ok(Admitted::Duplicate(id, status)) => {} // answer with that request, send nothing
@@ -48,8 +53,9 @@ ledger.apply(id, Event::Settle(spent));       // or Release, or MarkUnresolved
 | --- | --- |
 | `Ledger::hold` | Holds an amount for a request, or says why not |
 | `Ledger::apply` | Applies one event to one row |
+| `Ledger::register` | Registers a new instance, if there are many gateways. False if the id was used before |
 | `Ledger::reconcile` | Retires one instance and marks its open holds unresolved, at their bound: at the end of its shutdown, or once it seems to be gone |
-| `Ledger::reconcile_all` | The same for every instance that made a row: only at the start of a single gateway |
+| `Ledger::reconcile_all` | The start of a single gateway: retires every other instance, marks all open holds unresolved, at their bound, and registers the one that starts. False, and nothing changes, if its id was used before |
 | `Ledger::release_stale` | Releases holds that are older than an age and were never dispatched |
 | `Ledger::entry`, `Ledger::report` | Reads one row, or an app's settled totals of one month with all that it holds now |
 | `admit`, `step`, `add_settled`, `month` | The same decisions for one row, for a store that keeps the rows itself |
@@ -69,8 +75,8 @@ different months have the same holds, and must not be added up.
 
 Every function is `#[total]`: it ends, and it cannot panic or overflow. Every contract says that the result equals a
 definition in `specs/`, with nothing left open. The theorems below are about these definitions. They are in `lemmas/`,
-and "always" means after any sequence of `hold`, `apply`, `reconcile`, `reconcile_all` and `release_stale` on an empty
-ledger, with any arguments (`run empty ops`).
+and "always" means after any sequence of `hold`, `apply`, `register`, `reconcile`, `reconcile_all` and `release_stale`
+on an empty ledger, with any arguments (`run empty ops`).
 
 **No overspend** (`Limits`, `Overruns`, `Margins`, `OpenCalls`, `Granted`)
 
@@ -103,12 +109,21 @@ ledger, with any arguments (`run empty ops`).
 The limit in these theorems is the highest one that a hold in the account was given under, because an operator may
 change it. If a hold was given without that limit, the theorems say nothing about the account. Requests that were
 refused do not matter. For an API key and for the keep, only the form with `peak` holds: no limit is on the number of
-their open calls, so nothing bounds the sum of their margins except the limits of the apps together.
+their open calls, so nothing bounds the sum of their margins except the limits of the apps together. If each API key
+belongs to one app, as in the Rust gateway (`migrations/0004_api_keys.sql:10-11`), that app's limit of open calls bounds
+the key's too. That is not proved here.
 
 **Prices** (`Prices`): `unpriced_hold_is` and `unpriced_settlement_is` say that a call without a price has an input
 rate of 0, or an output rate of 0 and a model that gives output. `priced_is` is the other way: an input rate above 0,
 with an output rate above 0 or a model that gives no output, is a price. `large_hold_is` and `large_settlement_is` say
 that a price that is too large has too much input, too much output or too high a cost.
+
+**No price stays no price** (`Unpriced`)
+
+- `hold_prices_agree`: a hold is given only if its amount and its bound both have a cost, or both have none.
+- `priced_as_bound`: so the same is always true of what a row holds and its bound.
+- `unpriced_stays`: a row that holds no cost never holds one later, whatever happens to it. A cost in `MarkUnresolved`
+  is left out. `unpriced_settles_free`: an operator may settle such a row without a cost, and that charges none.
 
 **Months** (`Months`): the month of a time takes a fixed number of steps. The contract of `month` says that it is the
 same as in the simple definition, which counts months off one by one. `month_is`: it is the only month that started by
@@ -141,22 +156,28 @@ One client request may be tried on several targets under one idempotency key. Ea
   is ever applied under it, whatever anyone does, including the operator. `unnamed_changes_nothing`: once a key has a
   row, each request that names no released row of it gets no hold, and changes nothing.
 - `failover_gets_hold`: if the newest row under the key is `Released`, the request names it and has its fingerprint,
-  and the instance is not retired, then only an app without limits and the checks from `RequestIdTaken` on can refuse
-  the hold. The window can't. `released_call_fails_over`: every open row, dispatched or not, can be released, and then
-  its key goes on in this way.
+  and the instance is alive, then only an app without limits and the checks from `RequestIdTaken` on can refuse
+  the hold. Neither the window nor `expires_at` can. `released_call_fails_over`: every open row, dispatched or not, can
+  be released, and then its key goes on in this way.
 - `operator_release_keeps_key`: under the key of a row that an operator released, no request ever gets a hold.
 - `first_use_in_window`: a hold that takes over no row is given only within the window. So the first use of a key is,
   and only a failover may come later. Nothing in the ledger bounds how old such a chain can get: only the time that
   the caller gives to a client request does.
+- `first_use_sets_expiry` (`Expiry`, like the next four): the first hold under a key fixes its `expires_at`: the key's
+  time plus the `window.past` of that moment. `failover_inherits_expiry`: a failover gets the one of the row that it
+  takes over.
+- `one_expiry_per_key`, `expiry_never_changes`: so all rows under a key always have the same, and it never changes.
+- `known_key_ignores_window`: once a key has a row, every window gives the same answer to a request under it.
+- `expired_key_is_refused`: after `expires_at`, a request that takes over no row gets `IdempotencyTooOld`.
 - `held_once`: after a request got its hold, the same request changes nothing, whatever happened in between and
   whatever the limits and the time are.
 - `same_again`: a request that was refused or was a duplicate, asked again at once, gets the same answer, and the
   ledger is the same.
 - `retry_answers`: until that hold is released, every request with its idempotency key and its fingerprint is answered
   with `Duplicate`, the first request's id and its status, and changes nothing, whatever it names in `failover_from`.
-  The retry may have a request id of its own. Its instance may not be retired, its idempotency key has to be within
-  the window still, and the app has to have limits: those checks come first, and refuse otherwise. `replay_answers` is
-  the same for the identical request.
+  The retry may have a request id of its own. Its instance has to be alive, the row's `expires_at` may not have passed,
+  and the app has to have limits: those checks come first, and refuse otherwise. The window does not matter.
+  `replay_answers` is the same for the identical request.
 - `retry_names_newest`: after the release too, the answer is `Duplicate` with the id and the status of the newest row
   under the key, and nothing changes, unless that row is released and the request names it.
 - `answers_reused`: under the same three conditions, a key that was used for something else is refused with
@@ -166,7 +187,7 @@ So a retry stops getting the first request's id at exactly one moment: when a fa
 gets its hold. From then on it gets the id and the status of the new row. A release alone changes only the status in
 the answer, to `Released`. A settled row never gives its key away, so its answer stays for as long as the row does.
 
-- `there_after`: a row is never lost. Its id, owner, key, month, time and instance never change, and once it was
+- `there_after`: a row is never lost. Its id, owner, key, month, times and instance never change, and once it was
   dispatched it says so for ever.
 - `final_stays`, `final_refuses`: a final row stays exactly as it is, and every event on it is refused.
 
@@ -176,17 +197,29 @@ the answer, to `Released`. A settled row never gives its key away, so its answer
 - `closer`: each event brings a row closer to its end. No row takes more than three.
 - `holds_on`: no event lowers the amount in a row, so an unresolved call holds at least what it held before.
 
-**After a crash** (`Recovery`, `Fences`)
+**Instances** (`Instances`, `Fences`)
+
+- `unregistered_gets_nothing`: an instance that was never registered gets no hold, and nothing changes.
+  `register_adds_one`: to register a new id makes that instance alive, and changes no other one.
+  `used_id_changes_nothing`: with an id that was used before, `register` and `reconcile_all` change nothing.
+- `only_starter_alive`: after `reconcile_all`, the instance that started is alive, and no other one is.
+- `two_starts`, `later_start_alone`: after two starts, in either order and whatever happened in between, exactly the
+  later one is alive.
+- `retired_gets_nothing`, `retired_sends_nothing`: a retired instance gets `InstanceRetired` for a hold and for a
+  `Dispatch`, and nothing changes. `dead_gets_nothing`, `dead_sends_nothing`: the same for every instance that is not
+  alive. `rows_are_registered`, `row_fenced_by_retirement`: the instance of a row was always registered, so if it is not
+  alive it was retired.
+- `now_retired`, `stays_out`: `reconcile` retires its instance, and that stays so. `all_now_retired`: `reconcile_all`
+  retires every instance that was registered.
+
+**After a crash** (`Recovery`, `Fences`, `Instances`)
 
 - `none_of_its_own_open`, `own_suspended`: after `reconcile`, no hold of that instance is open, of any age. Those that
   were open are unresolved. `others_unchanged`: the row of any other instance is exactly what it was.
 - `none_open`, `all_suspended`: after `reconcile_all`, no hold is open, whoever made it.
 - `retired_never_opens`: after `reconcile` of an instance, whatever comes later, no row of that instance is open. So a
-  hold or a `Dispatch` that comes late can't be missed. `now_retired`, `stays_out`: the instance is retired, and stays
-  so. `all_now_retired`: `reconcile_all` retires every instance that made a row.
-- `retired_gets_nothing`, `retired_sends_nothing`: a retired instance gets `InstanceRetired` for a hold and for a
-  `Dispatch`, and nothing changes. The second is not needed for `retired_never_opens`, because `reconcile` has
-  suspended the row already. It gives the refusal its name.
+  hold or a `Dispatch` that comes late can't be missed. `started_never_opens`: after `reconcile_all`, the same is true
+  of every instance that was registered before.
 - `reconcile_secures`, `reconcile_all_secures`: what is settled stays the same. What is held grows by exactly what the
   open rows lacked to their bounds. That can pass a limit, and then it counts against the next hold.
 - `none_stale`, `stale_ends`, `others_stay`: after `release_stale`, no reserved hold is older than the age, the ones
@@ -195,9 +228,12 @@ the answer, to `Released`. A settled row never gives its key away, so its answer
 
 **Deleting a row** (`Forgets`)
 
-- `forgotten_goes_on`, `forgotten_is_not_missed`: if a final row is deleted, and no later hold has its id or its
-  month, and every later request under its key is too old and is no failover, then every later hold gets the same
-  answer as if the row was still there. [STORE.md](STORE.md) has the rule for a store.
+- `forgotten_goes_on`, `forgotten_is_not_missed`: if a final row is deleted, then every later hold gets the same answer
+  as if the row was still there. The conditions: no later hold has its id or its month, and every later request under
+  its key is no failover, comes after the row's `expires_at`, and is too old for the window of that moment. The last one
+  follows from the one before it unless `window.past` has become longer. Then it is needed: take a
+  key from 30 January and a window of one day. Its row may go in February. If the window is ten days by then, a replay
+  on 3 February is `Fresh`, and with the row it was `IdempotencyTooOld`. [STORE.md](STORE.md) has the rule for a store.
 
 **The operator** (`History`): `operator_states_cost`: if a cost is held for a call, an operator who settles it has
 named a cost, and exactly that is charged.
@@ -209,22 +245,23 @@ of `hold` also fixes the order: the first of these that applies is the answer.
 
 | Order | Error | Cause |
 | --- | --- | --- |
-| 1 | `InstanceRetired` | The instance of the request is retired |
-| 2 | `IdempotencyTooOld` | The key's time plus `window.past` is before now, and the request takes over no row |
-| 3 | `IdempotencyFromFuture` | The key's time is after now plus `window.future`, and the request takes over no row |
+| 1 | `InstanceRetired` | The instance of the request is not alive: it was retired, or never registered |
+| 2 | `IdempotencyTooOld` | The key has a row, the `expires_at` of its newest one is before now, and the request does not take it over. Or it has no row, and its time plus `window.past` is before now |
+| 3 | `IdempotencyFromFuture` | The key has no row, and its time is after now plus `window.future` |
 | 4 | `NoAppLimit` | The app has no limits |
 | 5 | `IdempotencyReused` | The newest row under the key has another fingerprint |
 | 6 | (`Duplicate`) | The newest row under the key answers, unless it is `Released` and `failover_from` names it |
 | 7 | `RequestIdTaken` | The request id has a row |
 | 8 | `HoldTooLarge` | The tokens or the cost of the amount or of the bound are over `MAX_AMOUNT` |
-| 9 | `LimitTooLarge` | One of the limits for tokens or for cost is over `MAX_AMOUNT`. The API key's counts if there is a key |
-| 10 | `CallsLimitZero` | The app may have no open call at all |
-| 11 | `AppUnpriced` | The app has a cost limit, and the call has no price |
-| 12 | `AppCallsFull` | The app has at least as many open calls as it may have |
-| 13 | `AppTokensSpent`, `AppCostSpent` | What counts against the limit and the new amount are over it |
-| 14 | `PrincipalUnpriced`, `PrincipalTokensSpent`, `PrincipalCostSpent` | The same for the principal in the app |
-| 15 | `KeepCostSpent` | The same for the cost of the whole keep. A call without a price counts 0 |
-| 16 | `KeyUnpriced`, `KeyCostSpent` | The same for the API key, if there is one |
+| 9 | `PriceMismatch` | The amount has a cost and the bound has none, or the other way round |
+| 10 | `LimitTooLarge` | One of the limits for tokens or for cost is over `MAX_AMOUNT`. The API key's counts if there is a key |
+| 11 | `CallsLimitZero` | The app may have no open call at all |
+| 12 | `AppUnpriced` | The app has a cost limit, and the call has no price |
+| 13 | `AppCallsFull` | The app has at least as many open calls as it may have |
+| 14 | `AppTokensSpent`, `AppCostSpent` | What counts against the limit and the new amount are over it |
+| 15 | `PrincipalUnpriced`, `PrincipalTokensSpent`, `PrincipalCostSpent` | The same for the principal in the app |
+| 16 | `KeepCostSpent` | The same for the cost of the whole keep. A call without a price counts 0 |
+| 17 | `KeyUnpriced`, `KeyCostSpent` | The same for the API key, if there is one |
 
 | Error of `apply` | Cause |
 | --- | --- |
@@ -273,8 +310,15 @@ order of commit and send, what happens after a crash, and when a row may be dele
 - **An operator's release never allows a second send.** The vendor may have completed the call, so the key stays with
   the row, and a request that names it gets `Duplicate` with `OperatorReleased`. A client that wants the work done
   again needs a new key.
-- **The time in a key is checked once.** A failover belongs to a request that was let in already, so it is not refused
-  because the window closed in the meantime.
+- **The window counts once.** It says whether a new key is taken, and until when the key is good. Both are fixed then.
+  So as long as the row is there, another window makes no old key new, and ends no key that is still good. A failover
+  belongs to a request that was let in already, so it is not refused because its key ended in the meantime.
+- **One price list, or none.** The amount and the bound of a request come from the same rates, so only one of them with
+  a cost is a mistake of the caller: `PriceMismatch`. If the bound alone had one, an unpriced call would hold a cost
+  after a crash that no limit was asked for. If the amount alone had one, an unresolved call would hold less than it can
+  cost, and nobody would know.
+- **An instance has to be registered.** Otherwise the start of a single gateway could not retire an instance that has no
+  row yet, and two gateways that start together could both spend.
 - **A retired instance stays retired.** An instance that only seems to be gone is cut off, instead of trusted. So
   nobody has to know that it is really gone. Only `release_stale` has an age, and it leaves dispatched holds alone,
   because they may have cost something. A hold that was made at the greatest time a `u64` can have is never older than
@@ -296,9 +340,12 @@ order of commit and send, what happens after a crash, and when a row may be dele
 | A cost over 2^63 - 1 | An error of its own | Cut to 2^63 - 1 (`accounting/pricing.rs:281-286`) |
 | Order of the checks | Request id and size of the amount come before all limits | The request id is only checked by the insert, after the limits |
 | Limits over 2^63 - 1, or 0 calls | Refused with each hold, by name | 0 calls are refused when a limit is written. Sums stop at 2^63 - 1, so a limit of just that is never passed |
-| Recovery | For one instance, or for all, and a retired one is refused | For all. One process serves a database at a time |
+| When a key that has a row is too old | By the time that its row stores, whatever the window is now | By the window of now (`accounting/mod.rs:76-81`). It stores a time too (`accounting/mod.rs:181-193`), but only its cleanup reads it (`retention.rs:52-55`) |
+| `NoAppLimit` and duplicates | `NoAppLimit` comes first | Its HTTP paths look for a duplicate first (`gateway_dispatch.rs:453-459`), and find a missing allowance later (`accounting/mod.rs:173-179`). [STORE.md](STORE.md) says how to keep that |
+| A call without a price that becomes unresolved | Holds no cost, whatever `MarkUnresolved` names | The statement takes the cost that it is given (`ledger.rs:216`). Its caller works out both costs from the same prices (`accounting/mod.rs:254-259`, `ledger.rs:67`) |
+| Recovery | For one instance, or for all, and one that is not alive is refused | For all. One process serves a database at a time (`crates/server/src/instance_lock.rs:29`) |
 
-Paths are in `crates/resources/src/` of the Rust gateway.
+Paths are in `crates/resources/src/` of the Rust gateway, unless they begin with `crates/`.
 
 The same in both:
 
@@ -307,8 +354,10 @@ The same in both:
   or the model neither generates nor decides.
 - **When a key moves** (`accounting/mod.rs:218`): `failover_from` names the row that has the key, and that row was
   released. Whether it was dispatched does not matter.
-- **When the time in a key is checked**: once, when the request comes in (`gateway_dispatch.rs:436-441`,
+- **When the time in a key is checked**: for each request that comes in (`gateway_dispatch.rs:436-441`,
   `accounting/mod.rs:55-85`). The hold of a failover does not check it (`accounting/mod.rs:166-243`).
+- **What time is stored for a key**: its own time plus the window at its first use (`accounting/mod.rs:181-193`). A
+  failover keeps it, because only the request id is changed (`accounting/mod.rs:219-222`).
 - **The price of many tokens** (`accounting/pricing.rs:269-286`): input and output are bounded one by one. Only their
   cost has to fit, and not their sum.
 - **What counts as not sent** (`model/http.rs:49-69`): a request that could not be built, or a connection that was not
@@ -327,7 +376,8 @@ stores the rates.
 
 - Nothing here is about SQL, locks, isolation or crashes in the middle of a transaction. [STORE.md](STORE.md) says
   what a store has to do, and nobody has checked a store against it.
-- That an instance id is new for each start.
+- That an instance id is new for each start, and that a gateway stops when it is told that its instance is not alive.
+- That the time in a key is the same in each request that has the key. The digest has to cover it.
 - That a bound covers its call. It is worked out elsewhere. If it is too low, there is an overrun, and it is counted
   as one.
 - That a hold does end. `can_end` says that it can: somebody has to send the event. An unresolved call waits for the
@@ -339,7 +389,7 @@ stores the rates.
 
 ## Tests
 
-`bazel test //crates/ledger:ledger_test` runs 76 tests. The names of the replays start with the id of the conformance
+`bazel test //crates/ledger:ledger_test` runs 83 tests. The names of the replays start with the id of the conformance
 case. Their expected numbers were worked out from the case texts, apart from this code.
 
 | Area | Replayed here | Needs the server |

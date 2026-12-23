@@ -132,6 +132,10 @@ pub struct Entry {
     pub month: u64,
     /// When the hold was made, in seconds since 1970.
     pub held_at: u64,
+    /// The last second in which the idempotency key is good, worked out at its first use from the window of that
+    /// moment: `issued + past`, with room for every sum. A failover has the one of the row that it took over. It never
+    /// changes.
+    pub expires_at: u128,
     pub held: Amount,
     /// The most that the call can use and cost. An unresolved row holds at least this. It never changes.
     pub bound: Amount,
@@ -156,12 +160,12 @@ pub struct Request {
     /// What to hold: what the call is expected to use at most.
     pub amount: Amount,
     /// The most that the call can use and cost, such as one token for each byte of input. If it is less than `amount`,
-    /// that is the bound.
+    /// that is the bound. It has a cost if and only if `amount` has one: both come from the same rates.
     pub bound: Amount,
     /// The attempt that this one replaces. If it is the newest under the idempotency key, and is `Released`, the key
     /// moves to this request. It does not matter whether it was dispatched. An operator's release never moves the key.
     pub failover_from: Option<u128>,
-    /// The running gateway that asks. Every start of a gateway needs an id of its own, that was never used before.
+    /// The running gateway that asks. It has to be registered. See `Ledger::register`.
     pub instance: u128,
 }
 
@@ -191,7 +195,8 @@ pub struct Limits {
     pub keep_cost: Option<u64>,
 }
 
-/// Which idempotency keys are taken, in seconds before and after now. A failover is not checked again.
+/// Which idempotency keys are taken when they are first used, in seconds before and after now. A key that has a row is
+/// good until `Entry::expires_at`, whatever the window is by then.
 #[derive(Copy, Clone)]
 pub struct Window {
     pub past: u64,
@@ -220,14 +225,15 @@ pub struct Total {
     pub cost: u64,
 }
 
-/// The rows, oldest first, the running totals of what was settled, and the gateway instances that may not spend any
-/// more.
+/// The rows, oldest first, the running totals of what was settled, the gateway instances that were registered, and
+/// those that may not spend any more.
 ///
 /// The fields are private, so every ledger comes from `new` and the operations below.
 #[derive(Drop)]
 pub struct Ledger {
     entries: Vec<Entry>,
     totals: Vec<Total>,
+    registered: Vec<u128>,
     retired: Vec<u128>,
 }
 
@@ -251,7 +257,8 @@ pub enum Event {
     /// It is proved that nothing reached the vendor, so nothing is charged. A vendor that answered with an error was
     /// reached: that is `MarkUnresolved`. After this event a failover may send the request once more.
     Release,
-    /// The call ended without a final usage. The row holds its bound from now on, or this amount if that is more.
+    /// The call ended without a final usage. The row holds its bound from now on, or this amount if that is more. If
+    /// the row has no price, a cost in the amount is left out.
     MarkUnresolved(Reason, Amount),
     /// The operator says what an unresolved call used and cost. If a cost is held for it, the operator has to give one.
     OperatorSettle(Spent),
@@ -303,11 +310,12 @@ pub struct Report {
 /// Why a hold was refused. The ledger is unchanged.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum HoldError {
-    /// The instance that asks was retired by `Ledger::reconcile`.
+    /// The instance that asks was retired, or was never registered.
     InstanceRetired,
-    /// The idempotency key is older than `Window::past`, and this is not a failover.
+    /// This is not a failover, and the idempotency key is over: `Entry::expires_at` of its newest row has passed, or it
+    /// has no row and is older than `Window::past`.
     IdempotencyTooOld,
-    /// The idempotency key is from more than `Window::future` after now, and this is not a failover.
+    /// The idempotency key has no row, and is from more than `Window::future` after now.
     IdempotencyFromFuture,
     /// The app has no limits, so it can't spend.
     NoAppLimit,
@@ -317,6 +325,9 @@ pub enum HoldError {
     RequestIdTaken,
     /// The tokens or the cost of the amount, or of the bound, are over `MAX_AMOUNT`.
     HoldTooLarge,
+    /// The amount has a cost and the bound has none, or the other way round. One price list makes both, so one of them
+    /// was worked out wrongly.
+    PriceMismatch,
     /// A limit for tokens or for cost is over `MAX_AMOUNT`.
     LimitTooLarge,
     /// The app may have no open call at all. A limit has to allow at least one.

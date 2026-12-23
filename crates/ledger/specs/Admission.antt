@@ -2,15 +2,15 @@
 
 from Rattle.ledger.specs.Calendar use month
 from Rattle.ledger.specs.Pricing use most, or
-from Rattle.ledger.specs.Rows use is_id, same_digest
+from Rattle.ledger.specs.Rows use has_cost, is_id, same_digest, same_flag
 from Rattle.ledger.types use
     Admitted, Amount, AppCallsFull, AppCostSpent, AppLimit, AppTokensSpent, AppUnpriced, CallsLimitZero, Dispatched,
     Duplicate, Entry, Fresh, HoldError, HoldTooLarge, IdempotencyFromFuture, IdempotencyReused, IdempotencyTooOld,
     InstanceRetired, KeepCostSpent, KeyCostSpent, KeyUnpriced, LimitTooLarge, Limits, NoAppLimit, OperatorReleased,
-    PrincipalCostSpent, PrincipalLimit, PrincipalTokensSpent, PrincipalUnpriced, Released, Request, RequestIdTaken,
+    PriceMismatch, PrincipalCostSpent, PrincipalLimit, PrincipalTokensSpent, PrincipalUnpriced, Released, Request, RequestIdTaken,
     Reserved, Settled, Status, Unresolved, Used, Window
 from RattleGenerated.Prelude use
-    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, leb, ltb, true, ℕ, ◌&&◌, ◌++◌,
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, leb, ltb, not, true, ℕ, ◌&&◌, ◌++◌,
     ◌+◌, ◌||◌, ◌∷◌
 
 abbrev pub Check : Type 0
@@ -30,8 +30,14 @@ window_checks issued window now =
 abbrev pub too_large : Amount → Bool
 too_large amount = ltb most amount.tokens || ltb most (or amount.cost 0)
 
+-- Both amounts have a cost, or neither has one. One price list makes both, so anything else is a mistake of the caller.
+abbrev pub same_pricing : (left right : Amount) → Bool
+same_pricing left right = same_flag (has_cost left) (has_cost right)
+
 abbrev pub row_checks : (amount bound : Amount) → (taken : Bool) → List Check
-row_checks amount bound taken = (taken, RequestIdTaken) ∷ (too_large amount || too_large bound, HoldTooLarge) ∷ []
+row_checks amount bound taken =
+  (taken, RequestIdTaken) ∷ (too_large amount || too_large bound, HoldTooLarge)
+    ∷ (not (same_pricing amount bound), PriceMismatch) ∷ []
 
 -- Whether a limit for tokens or for cost is more than an amount can be.
 abbrev pub principal_too_high : Option PrincipalLimit → Bool
@@ -110,14 +116,18 @@ is_released OperatorReleased = false
 abbrev pub takes_over : Request → Entry → Bool
 takes_over request entry = cond (is_released entry.status) (is_id request.failover_from entry.request) false
 
--- Whether a request takes over the newest row under its idempotency key.
-abbrev pub goes_on : Request → (newest : Option Entry) → Bool
-goes_on _ None = false
-goes_on request (Some entry) = takes_over request entry
-
--- The time in an idempotency key is checked when the key is first used, and not again for a failover.
+-- The window counts only when an idempotency key is first used. After that the key is good until the expiry that is
+-- stored in its newest row, whatever the window is by then. A failover is not checked again.
 abbrev pub age_checks : Request → Window → (now : ℕ) → (newest : Option Entry) → List Check
-age_checks request window now newest = cond (goes_on request newest) [] (window_checks request.issued window now)
+age_checks request window now None = window_checks request.issued window now
+age_checks request _ now (Some entry) =
+  cond (takes_over request entry) [] ((ltb entry.expires_at now, IdempotencyTooOld) ∷ [])
+
+-- When the key of a new row expires. At first use the window says so. A failover inherits the expiry of the row that
+-- it takes over.
+abbrev pub expiry : Request → Window → (newest : Option Entry) → ℕ
+expiry request window None = request.issued + window.past
+expiry _ _ (Some entry) = entry.expires_at
 
 abbrev pub Answer : Type 0
 Answer = Result Admitted HoldError
@@ -133,8 +143,8 @@ recall request (Some entry) =
 
 -- ---- The decision
 
-abbrev pub entry_of : Request → (now : ℕ) → Entry
-entry_of request now = record {
+abbrev pub entry_of : Request → (now expires : ℕ) → Entry
+entry_of request now expires = record {
   request = request.request;
   app = request.app;
   principal = request.principal;
@@ -143,6 +153,7 @@ entry_of request now = record {
   fingerprint = request.fingerprint;
   month = month now;
   held_at = now;
+  expires_at = expires;
   held = request.amount;
   bound = request.bound;
   status = Reserved;
@@ -158,19 +169,21 @@ abbrev pub or_answer : Option Answer → Answer → Answer
 or_answer (Some answer) _ = answer
 or_answer None answer = answer
 
-abbrev pub with_app : Request → Limits → (now : ℕ) → (newest : Option Entry) → (taken : Bool) → Used
+abbrev pub with_app : Request → Limits → Window → (now : ℕ) → (newest : Option Entry) → (taken : Bool) → Used
     → Option AppLimit → Answer
-with_app _ _ _ _ _ _ None = Err NoAppLimit
-with_app request limits now newest taken used (Some app) =
+with_app _ _ _ _ _ _ _ None = Err NoAppLimit
+with_app request limits window now newest taken used (Some app) =
   or_answer (recall request newest)
-    (unless (first (checks request limits app taken used)) (Ok (Fresh (entry_of request now))))
+    (unless (first (checks request limits app taken used))
+      (Ok (Fresh (entry_of request now (expiry request window newest)))))
 
 -- What an instance gets that may still spend.
 abbrev pub decide : Request → Limits → Window → (now : ℕ) → (newest : Option Entry) → (taken : Bool) → Used → Answer
 decide request limits window now newest taken used =
-  unless (first (age_checks request window now newest)) (with_app request limits now newest taken used limits.app)
+  unless (first (age_checks request window now newest))
+    (with_app request limits window now newest taken used limits.app)
 
--- An instance that was retired gets nothing.
+-- An instance that is not alive gets nothing: it was retired, or it was never registered.
 abbrev pub admit : Request → Limits → Window → (now : ℕ) → (alive : Bool) → (newest : Option Entry) → (taken : Bool)
     → Used → Answer
 admit request limits window now alive newest taken used =

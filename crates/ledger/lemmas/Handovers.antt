@@ -1,13 +1,13 @@
 -- When an idempotency key moves from one row to another.
 
 from Rattle.ledger.specs.Admission use
-    Answer, checks, decide, entry_of, first, goes_on, is_released, or_answer, recall, takes_over, unless,
-    window_checks, with_app
+    Answer, age_checks, checks, decide, entry_of, first, is_released, or_answer, recall, takes_over, unless,
+    with_app
 from Rattle.ledger.specs.Calendar use month
 from Rattle.ledger.specs.Operations use
-    Applied, apply, apply_to, empty, find, hold, is_retired, is_some, latest, put, stepped
+    Applied, alive, apply, apply_to, empty, find, hold, is_some, latest, new_entry, put, stepped
 from Rattle.ledger.specs.Rows use in_phase, is_id, same_digest, same_key
-from Rattle.ledger.specs.Runs use Became, Op, Replaces, is_final, run
+from Rattle.ledger.specs.Runs use Became, Op, Replaces, goes_on, is_final, run
 from Rattle.ledger.specs.Steps use allows, because
 from Rattle.ledger.specs.Sums use all_used
 from Rattle.ledger.specs.Lemmas.Cases use Granted, HoldDone, fresh_is, hold_cases
@@ -112,18 +112,18 @@ operator_release_keeps_key ops request limits window now id e found mine by_oper
 -- ---- And always from such a row
 
 -- If the newest row under the key is released and the request names it, then only the other checks can refuse it. The
--- window is none of them: the time in the key was checked when the key was first used.
+-- time is none of them: it was checked when the key was first used. The new row expires when the old one does.
 pub failover_gets_hold : (ledger : Ledger) (request : Request) (limits : Limits) (window : Window) (now : ℕ)
-    (app : AppLimit) (old : Entry) → is_retired request.instance ledger.retired ≡ false
+    (app : AppLimit) (old : Entry) → alive ledger request.instance ≡ true
     → latest request ledger.entries ≡ Some old → same_digest old.fingerprint request.fingerprint ≡ true
     → old.status ≡ Released → request.failover_from ≡ Some old.request → limits.app ≡ Some app
     → first (checks request limits app (is_some (find request.request ledger.entries))
         (all_used request (month now) ledger.entries ledger.totals)) ≡ None
-    → (hold ledger request limits window now).1 ≡ Ok (Fresh (entry_of request now))
+    → (hold ledger request limits window now).1 ≡ Ok (Fresh (entry_of request now old.expires_at))
 failover_gets_hold ledger request limits window now app old alive_ newest same gone named limited passed =
-    ap (λ (r : Bool). cond (not r) (decided (latest request ledger.entries)) (Err InstanceRetired)) alive_
+    ap (λ (r : Bool). cond r (decided (latest request ledger.entries)) (Err InstanceRetired)) alive_
       ∙ ap decided newest
-      ∙ ap (λ (t : Bool). unless (first (cond t [] (window_checks request.issued window now)))
+      ∙ ap (λ (t : Bool). unless (first (cond t [] ((ltb old.expires_at now, IdempotencyTooOld) ∷ [])))
               (other (Some old) limits.app)) takes
       ∙ ap (other (Some old)) limited
       ∙ ap (λ (s : Bool).
@@ -132,17 +132,17 @@ failover_gets_hold ledger request limits window now app old alive_ newest same g
               rest)
           same
       ∙ ap (λ (t : Bool). or_answer (cond t None (Some (Ok (Duplicate old.request old.status)))) rest) takes
-      ∙ ap (λ (r : Option HoldError). unless r (Ok (Fresh (entry_of request now)))) passed
+      ∙ ap (λ (r : Option HoldError). unless r (Ok (Fresh (entry_of request now old.expires_at)))) passed
   where
     decided : Option Entry → Answer
     decided n = decide request limits window now n (is_some (find request.request ledger.entries))
       (all_used request (month now) ledger.entries ledger.totals)
     other : Option Entry → Option AppLimit → Answer
-    other n a = with_app request limits now n (is_some (find request.request ledger.entries))
+    other n a = with_app request limits window now n (is_some (find request.request ledger.entries))
       (all_used request (month now) ledger.entries ledger.totals) a
     rest : Answer
     rest = unless (first (checks request limits app (is_some (find request.request ledger.entries))
-      (all_used request (month now) ledger.entries ledger.totals))) (Ok (Fresh (entry_of request now)))
+      (all_used request (month now) ledger.entries ledger.totals))) (Ok (Fresh (entry_of request now old.expires_at)))
     takes : takes_over request old ≡ true
     takes =
       ap (λ (s : Status). cond (is_released s) (is_id request.failover_from old.request) false) gone
@@ -170,11 +170,11 @@ release_ends ledger id e found open_ =
     go false h = absurd (cc only h)
 
 -- An open call, dispatched or not, can be released because nothing was sent, and then its key goes to the next request
--- that names it. That request may come after the time in the key is out of the window.
+-- that names it. That request may come after the key expired, and the new row has the expiry of the old one.
 pub released_call_fails_over : (ops : List Op) (id : ℕ) (e : Entry) → find id (run empty ops).entries ≡ Some e
     → in_phase InFlight e.status ≡ true
     → (request : Request) (limits : Limits) (window : Window) (now : ℕ) (app : AppLimit)
-    → is_retired request.instance (run empty ops).retired ≡ false
+    → alive (run empty ops) request.instance ≡ true
     → same_key request e ≡ true → same_digest e.fingerprint request.fingerprint ≡ true
     → request.failover_from ≡ Some e.request → limits.app ≡ Some app
     → first (checks request limits app
@@ -182,10 +182,10 @@ pub released_call_fails_over : (ops : List Op) (id : ℕ) (e : Entry) → find i
         (all_used request (month now) (apply (run empty ops) id Release).0.entries
           (apply (run empty ops) id Release).0.totals)) ≡ None
     → (hold (apply (run empty ops) id Release).0 request limits window now).1
-      ≡ Ok (Fresh (entry_of request now))
+      ≡ Ok (Fresh (entry_of request now e.expires_at))
 released_call_fails_over ops id e found open_ request limits window now app alive_ mine same named limited passed =
     failover_gets_hold (apply ledger id Release).0 request limits window now app new
-      (ap (λ (l : Ledger). is_retired request.instance l.retired) ended_ ∙ alive_)
+      (ap (λ (l : Ledger). alive l request.instance) ended_ ∙ alive_)
       (ap (λ (l : Ledger). latest request l.entries) ended_ ∙ newest) same refl named limited passed
   where
     ledger : Ledger
@@ -227,17 +227,17 @@ released_call_fails_over ops id e found open_ request limits window now app aliv
 
 -- ---- The time in a key
 
--- A hold that does not take over a row comes when the time in its key is within the window. So the first use of a key
--- does, and only a failover may come later. Nothing here bounds how much later.
+-- A hold that does not take over a row is the first use of its key, and comes when the time in the key is within the
+-- window. Only a failover may come later. Nothing here bounds how much later.
 pub first_use_in_window : (ledger : Ledger) (request : Request) (limits : Limits) (window : Window) (now : ℕ)
     (entry : Entry) → (hold ledger request limits window now).1 ≡ Ok (Fresh entry)
     → goes_on request (latest request ledger.entries) ≡ false
     → (now ≤ request.issued + window.past) × (request.issued ≤ now + window.future)
 first_use_in_window ledger request limits window now entry given starts =
-    go (ltb (request.issued + window.past) now) refl (ltb (now + window.future) request.issued) refl
-      (sym (ap (λ (t : Bool). first (cond t [] (window_checks request.issued window now))) starts)
-        ∙ ((fresh_is ledger request limits window now entry given).0.2))
+    look (latest request ledger.entries) (granted.2) (granted.3) starts
   where
+    granted : Granted ledger request limits window now
+    granted = (fresh_is ledger request limits window now entry given).0
     go : (late : Bool) → ltb (request.issued + window.past) now ≡ late
         → (early : Bool) → ltb (now + window.future) request.issued ≡ early
         → cond late (Some IdempotencyTooOld) (cond early (Some IdempotencyFromFuture) None) ≡ None
@@ -245,3 +245,13 @@ first_use_in_window ledger request limits window now entry given starts =
     go true _ _ _ k = absurd (cc only k)
     go false _ true _ k = absurd (cc only k)
     go false old false new _ = (grind only (old), grind only (new))
+    look : (newest : Option Entry) → first (age_checks request window now newest) ≡ None
+        → recall request newest ≡ None → goes_on request newest ≡ false
+        → (now ≤ request.issued + window.past) × (request.issued ≤ now + window.future)
+    look None passed _ _ =
+      go (ltb (request.issued + window.past) now) refl (ltb (now + window.future) request.issued) refl passed
+    look (Some old) _ nothing stays =
+      let (gone, named, _) = recall_none request old nothing in
+      absurd (cc only (sym stays
+        ∙ ap (λ (s : Status). cond (is_released s) (is_id request.failover_from old.request) false) gone
+        ∙ ap (λ (f : Option ℕ). is_id f old.request) named ∙ eqb_same old.request))

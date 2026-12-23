@@ -1,7 +1,7 @@
 //! Whether a request gets its hold.
 
 use crate::calendar::month;
-use crate::rows::{is_id, or_zero, same_digest};
+use crate::rows::{has_cost, is_id, or_zero, same_digest};
 use crate::{
     Admitted, Amount, AppLimit, Entry, HoldError, Limits, PrincipalLimit, Request, Status, Used, Window, MAX_AMOUNT,
 };
@@ -70,6 +70,17 @@ fn too_large(amount: Amount) -> bool
     amount.tokens > MAX_AMOUNT || or_zero(amount.cost) > MAX_AMOUNT
 }
 
+/// Whether both amounts have a cost, or neither has one.
+#[total]
+fn same_pricing(left: Amount, right: Amount) -> bool
+    ensures { result ≡ specs.same_pricing left right }
+{
+    if has_cost(left) {
+        return has_cost(right);
+    }
+    !has_cost(right)
+}
+
 #[total]
 fn row_refusal(amount: Amount, bound: Amount, taken: bool) -> Option<HoldError>
     ensures { result ≡ specs.first (specs.row_checks amount bound taken) }
@@ -79,6 +90,9 @@ fn row_refusal(amount: Amount, bound: Amount, taken: bool) -> Option<HoldError>
     }
     if too_large(amount) || too_large(bound) {
         return Some(HoldError::HoldTooLarge);
+    }
+    if !same_pricing(amount, bound) {
+        return Some(HoldError::PriceMismatch);
     }
     None
 }
@@ -212,26 +226,39 @@ fn takes_over(request: Request, entry: Entry) -> bool
     }
 }
 
-/// Whether a request goes on with an idempotency key that was checked before: it takes over the newest row under it.
+/// Whether the key of a row is over. The row says when, and not the window of today.
 #[total]
-fn goes_on(request: Request, newest: Option<Entry>) -> bool
-    ensures { result ≡ specs.goes_on request newest }
+fn is_expired(entry: Entry, now: u64) -> bool
+    ensures { result ≡ ltb entry.expires_at now }
+{
+    entry.expires_at < now as u128
+}
+
+/// When the key of a new row expires. The window says so at first use. A failover inherits it.
+#[total]
+fn expiry(request: Request, window: Window, newest: Option<Entry>) -> u128
+    ensures { result ≡ specs.expiry request window newest }
 {
     match newest {
-        Some(entry) => return takes_over(request, entry),
-        None => return false,
+        Some(entry) => return entry.expires_at,
+        None => return request.issued as u128 + window.past as u128,
     }
 }
 
-/// The time of an idempotency key is checked when the key is first used, and not again for a failover.
+/// The time of an idempotency key is checked against the window when the key is first used. Later its row says when it
+/// is over. A failover is not checked again.
 #[total]
 fn age_refusal(request: Request, window: Window, now: u64, newest: Option<Entry>) -> Option<HoldError>
     ensures { result ≡ specs.first (specs.age_checks request window now newest) }
 {
-    if goes_on(request, newest) {
+    let Some(entry) = newest else { return window_refusal(request.issued, window, now) };
+    if takes_over(request, entry) {
         return None;
     }
-    window_refusal(request.issued, window, now)
+    if is_expired(entry, now) {
+        return Some(HoldError::IdempotencyTooOld);
+    }
+    None
 }
 
 /// The answer that an idempotency key gives because of the newest row that was made under it, if it gives one.
@@ -251,8 +278,9 @@ fn recall(request: Request, newest: Option<Entry>) -> Option<Result<Admitted, Ho
 
 /// Decides on a hold.
 ///
-/// - `alive` says that the instance of the request was not retired.
-/// - `newest` is the newest row under the request's idempotency key, for its app and principal.
+/// - `alive` says that the instance of the request is registered and was not retired.
+/// - `newest` is the newest row under the request's idempotency key, for its app and principal. It is always needed,
+///   also for an app without limits.
 /// - `taken` says whether the request id has a row.
 /// - `used` is what counts against each limit in the month of `now`.
 ///
@@ -292,6 +320,7 @@ pub fn admit(
         fingerprint: request.fingerprint,
         month: month(now),
         held_at: now,
+        expires_at: expiry(request, window, newest),
         held: request.amount,
         bound: request.bound,
         status: Status::Reserved,

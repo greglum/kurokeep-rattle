@@ -1,0 +1,49 @@
+//! A call without a price has none for good.
+
+use super::*;
+
+/// A call without a price, that the keep limits to 100 microdollars.
+fn free_call(id: u128) -> Request {
+    let mut call = request(id, 50);
+    call.amount.cost = None;
+    call.bound = Amount { tokens: 90, cost: None };
+    call
+}
+
+fn small_keep() -> Limits {
+    let app = AppLimit { tokens: 10000000, cost: None, calls: 100 };
+    Limits { app: Some(app), principal: None, key_cost: None, keep_cost: Some(100) }
+}
+
+#[test]
+fn a_bound_with_a_cost_needs_an_amount_with_one() {
+    let mut ledger = running();
+    // Such a row held no cost at first, and 500 once it was reconciled: five times the limit of the keep.
+    let mut call = free_call(1);
+    call.bound.cost = Some(500);
+    assert!(refusal(ledger.hold(call, small_keep(), WINDOW, NOW)) == Some(HoldError::PriceMismatch));
+    assert!(ledger.entry(1).is_none());
+    // The other way round it would hold less than the call can cost.
+    let mut other = request(2, 50);
+    other.bound = Amount { tokens: 90, cost: None };
+    assert!(refusal(ledger.hold(other, ample(), WINDOW, NOW)) == Some(HoldError::PriceMismatch));
+}
+
+#[test]
+fn an_unpriced_call_holds_no_cost_whatever_happens() {
+    let mut ledger = running();
+    for id in 1..3 {
+        assert!(fresh(ledger.hold(free_call(id), small_keep(), WINDOW, NOW)));
+    }
+    assert!(ledger.apply(1, Event::Dispatch).is_ok());
+    let reported = Amount { tokens: 95, cost: Some(500) };
+    assert!(ledger.apply(1, Event::MarkUnresolved(Reason::NoUsage, reported)).is_ok());
+    assert!(ledger.reconcile_all(9, Reason::ProcessRestart));
+    // Both hold their tokens, and neither a cost.
+    assert!(usage_is(&ledger, (0, 0), 0, (185, 2), 0));
+    // The operator settles them without one, and nothing is charged.
+    let tokens_only = Event::OperatorSettle(Spent { input: 2, output: 3, cost: None });
+    assert!(ledger.apply(1, tokens_only).is_ok());
+    assert!(ledger.apply(2, tokens_only).is_ok());
+    assert!(usage_is(&ledger, (10, 0), 0, (0, 0), 0));
+}
