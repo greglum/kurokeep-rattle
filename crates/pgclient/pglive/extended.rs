@@ -41,11 +41,6 @@ pub const SCENARIOS: &[Scenario] = &[
         "what a server says about a statement is about no row that follows",
         describe_one_run_another,
     ),
-    (
-        "describe_a_portal_and_run_two",
-        "the first stops at its limit, and the second has other columns",
-        describe_one_run_two,
-    ),
     ("portal_limit_met_exactly", "a limit that is just the number of rows suspends too", limit_met_exactly),
 ];
 
@@ -342,26 +337,6 @@ fn describe_one_run_another(server: &Server) -> Verdict {
         &connection,
         &answer,
         "parsed / takes / columns a:23 b:23 / parsed / bound / row 3 / done SELECT 1 / ready I",
-    )?;
-    still_works(&mut connection)
-}
-
-/// The portal `p1` has two columns and stops after one row. Then `p2` runs, and has one.
-fn describe_one_run_two(server: &Server) -> Verdict {
-    let mut connection = server.open()?;
-    let mut batch = Draft::new();
-    batch.parse("one", "select n as a, -n as b from generate_series(1, 3) as n", &[])?;
-    batch.parse("two", "select 3 as c", &[])?;
-    batch.bind("p1", "one", &[])?;
-    batch.bind("p2", "two", &[])?;
-    batch.describe_portal("p1")?;
-    batch.execute("p1", 1)?;
-    batch.execute("p2", 0)?;
-    let answer = run(&mut connection, &batch.sync());
-    expect(
-        &connection,
-        &answer,
-        "parsed / parsed / bound / bound / columns a:23 b:23 / row 1|-1 / suspended / row 3 / done SELECT 1 / ready I",
     )?;
     still_works(&mut connection)
 }

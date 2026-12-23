@@ -1,15 +1,20 @@
 -- One message of an exchange: what it costs, whether its row fits, and what the caller gets.
 
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, drop, eqb, ltb, true, ℕ, ◌++◌, ◌-◌, ◌||◌, ◌∷◌
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, ltb, min, true, ℕ, ◌++◌, ◌-◌, ◌<◌, ◌||◌, ◌∷◌,
+    ◌≡◌, ◌⊎◌
 from Rattle.pgclient.specs.Tracing use line, noted
+from Rattle.pgclient.specs.Turns use Next
 from Rattle.pgclient.specs.Views use event_of
-from Rattle.pgclient.specs.Widths use width_after
+from Rattle.pgclient.specs.Widths use unknown, widths_after
 from Rattle.pgclient.types use
-    Advance, Broke, Budget, End, Event, Finished, GoOn, KeepOn, Line, Machine, Misplaced, More, Outcome, Over,
-    OverBudget, ReadMore, ReadyAgain, Refused, SessionOver, Stopped, Took, Track, Turn, Undecodable, Unexpected,
-    Width, WrongWidth
-from Rattle.pgwire.types use Limits, Message
+    Advance, AnyWidth, Broke, Budget, End, Event, Failure, Finished, GoOn, KeepOn, Line, Machine, Misplaced, More,
+    Outcome, Over, OverBudget, ReadMore, ReadyAgain, Refused, SessionOver, Stopped, Took, Track, Turn, Undecodable,
+    Unexpected, Width, WrongWidth
+from Rattle.pgwire.specs.Framing use frame_of
+from Rattle.pgwire.types use Error, Frame, Limits, Message, Refused as Bad, Request, TooLarge
+
+-- ---- The budget
 
 -- 64 MiB for a DataRow, and 1 MiB for every other message.
 abbrev pub query_limits : Limits
@@ -20,38 +25,85 @@ spend left size =
   cond (eqb left.messages 0 || ltb left.bytes size) None
     (Some (record { messages = left.messages - 1; bytes = left.bytes - size }))
 
-abbrev pub go_on : Track → Machine → Budget → Option Width → Track × Advance
-go_on track _ _ None = (track, Stopped (Broke WrongWidth))
-go_on _ after left (Some width) = (record { machine = after; width = width; left = left }, KeepOn)
+-- No message may be longer than what is left. A limit is for the length field, which doesn't count the type byte.
+abbrev pub capped : Limits → Budget → Limits
+capped limits left = record {
+  data_row = min limits.data_row (left.bytes - 1);
+  other = min limits.other (left.bytes - 1)
+}
 
-abbrev pub judged : (described : List Bool) → Track → Event → (after : Machine) → Outcome → Budget → Track × Advance
+-- What the header says without a budget.
+abbrev pub too_large : Frame → Failure
+too_large (Bad TooLarge) = Undecodable TooLarge
+too_large _ = OverBudget
+
+-- Why the decoder refused a message under capped limits.
+abbrev pub refusal : Limits → (input : List ℕ) → Error → Failure
+refusal limits input TooLarge = too_large (frame_of limits input)
+refusal _ _ error = Undecodable error
+
+-- ---- The verdict on a message
+
+abbrev pub beginning : Machine → List Request → Budget → Track
+beginning machine requests left =
+  record { machine = machine; known = unknown requests; width = AnyWidth; left = left }
+
+abbrev pub go_on : Track → Machine → Budget → List Width × Option Width → Track × Advance
+go_on track _ _ (_, None) = (track, Stopped (Broke WrongWidth))
+go_on _ after left (known, Some width) =
+  (record { machine = after; known = known; width = width; left = left }, KeepOn)
+
+abbrev pub judged :
+    (sources : List (Option ℕ)) → Track → Message → (after : Machine) → Outcome → Budget → Track × Advance
 judged _ track _ _ Finished _ = (track, Stopped ReadyAgain)
 judged _ track _ _ SessionOver _ = (track, Stopped Over)
 judged _ track _ _ Misplaced _ = (track, Stopped (Broke Unexpected))
-judged described track event after GoOn left =
-  go_on track after left (width_after described track.machine track.width event)
+judged sources track message after GoOn left =
+  go_on track after left (widths_after sources track.known track.machine track.width message)
 
--- A message that breaks the exchange is no event.
-abbrev pub joined : List Event → Event → Advance → List Event
-joined events _ (Stopped (Broke _)) = events
-joined events event _ = events ++ [ event ]
+abbrev pub verdict :
+    (sources : List (Option ℕ)) → Track → Message → (after : Machine) → Outcome → Option Budget → Track × Advance
+verdict _ track _ _ _ None = (track, Stopped (Broke OverBudget))
+verdict sources track message after outcome (Some left) = judged sources track message after outcome left
+
+-- ---- What the caller gets
+
+abbrev pub is_refused : Advance → Bool
+is_refused (Stopped (Broke _)) = true
+is_refused _ = false
+
+-- The bytes that wait, and the events.
+abbrev pub kept : (waiting : List ℕ) → List Event → Message → (size : ℕ) → List ℕ × List Event
+kept waiting events message size = (drop size waiting, events ++ [ event_of waiting message ])
 
 -- The place and what to do, then the bytes that wait, the events and the trace.
 abbrev pub State : Type 0
 State = (Track × Advance) × List ℕ × List Event × (Bool × List Line)
 
-abbrev pub kept : List Bool → Track → List ℕ → List Event → Bool × List Line → Message → ℕ → Machine → Outcome
-    → Option Budget → State
-kept _ track waiting events trace _ _ _ _ None = ((track, Stopped (Broke OverBudget)), waiting, events, trace)
-kept described track waiting events trace message size after outcome (Some left) =
-  let event = event_of waiting message in
-  let verdict = judged described track event after outcome left in
-  (verdict, drop size waiting, joined events event verdict.1, trace)
+abbrev pub settle : (is_bad : Bool) → Track × Advance → List ℕ → List Event → Bool × List Line → Message → ℕ → State
+settle true reached waiting events trace _ _ = (reached, waiting, events, trace)
+settle false reached waiting events trace message size =
+  let (rest, more) = kept waiting events message size in
+  (reached, rest, more, trace)
 
-abbrev pub absorbed : List Bool → Track → List ℕ → List Event → Bool × List Line → Turn → State
+abbrev pub taken : Track × Advance → List ℕ → List Event → Bool × List Line → Message → ℕ → State
+taken reached waiting events trace message size =
+  settle (is_refused reached.1) reached waiting events trace message size
+
+abbrev pub absorbed : (sources : List (Option ℕ)) → Track → List ℕ → List Event → Bool × List Line → Turn → State
 absorbed _ track waiting events trace More = ((track, ReadMore), waiting, events, trace)
 absorbed _ track waiting events trace (Refused error) =
-  ((track, Stopped (Broke (Undecodable error))), waiting, events, noted trace (line true waiting 0))
-absorbed described track waiting events trace (Took message size after outcome) =
-  kept described track waiting events (noted trace (line true waiting size)) message size after outcome
-    (spend track.left size)
+  ((track, Stopped (Broke (refusal query_limits waiting error))), waiting, events, noted trace (line true waiting 0))
+absorbed sources track waiting events trace (Took message size after outcome) =
+  taken (verdict sources track message after outcome (spend track.left size)) waiting events
+    (noted trace (line true waiting size)) message size
+
+-- With no message left, it stops, whatever waits. Otherwise the decoder looks for a message that the budget allows.
+abbrev pub Pursued : List Request → (sources : List (Option ℕ)) → Track → List ℕ → List Event → Bool × List Line
+    → State → Type 0
+Pursued requests sources track waiting events trace after =
+  ((track.left.messages ≡ 0) × (after ≡ ((track, Stopped (Broke OverBudget)), waiting, events, trace)))
+  ⊎ ((0 < track.left.messages)
+      × (turn : Turn)
+      × Next (capped query_limits track.left) requests track.machine waiting turn
+      × (after ≡ absorbed sources track waiting events trace turn))

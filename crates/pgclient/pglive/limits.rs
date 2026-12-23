@@ -2,14 +2,23 @@
 
 use crate::Scenario;
 use crate::faults::is_poisoned;
-use crate::server::{Server, Verdict, ensure, expect, expect_end, still_works};
-use pgclient::Event;
+use crate::relay::{LATER, Plan, open_through};
+use crate::server::{QUIET, Server, Verdict, ensure, expect, expect_end, prepare, query, still_works};
+use pgclient::{Budget, Event};
+use std::time::Instant;
 
 pub const SCENARIOS: &[Scenario] = &[
     ("limit_largest_row", "a DataRow of exactly the largest length, 64 MiB", largest_row),
     ("limit_row_one_byte_over", "refused on its header", row_over),
     ("limit_long_notice", "a notice of 1,000,000 characters", long_notice),
     ("limit_notice_over", "one of 1,048,576 characters ends the connection", notice_over),
+    (
+        "budget_refuses_a_row_on_its_header",
+        "of a row of 64 MiB the client reads the header, answers before more comes, and takes no more",
+        header_is_enough,
+    ),
+    ("budget_refuses_a_large_row", "a row of 32 MiB, with 1 MiB to spend", large_row),
+    ("budget_is_for_idle_too", "a notification that is longer than what is left", idle_over_budget),
 ];
 
 /// The length of a DataRow with one value counts itself (4), the count of values (2) and the value's length (4).
@@ -62,5 +71,41 @@ fn notice_over(server: &Server) -> Verdict {
     let mut connection = server.open()?;
     let answer = connection.query(notice_of(1048576).as_bytes());
     expect_end(&connection, &answer, "", "undecodable: too large")?;
+    is_poisoned(&mut connection)
+}
+
+/// The relay sends the header, waits, and then sends as much of the row as the client takes.
+fn header_is_enough(server: &Server) -> Verdict {
+    let (relay, mut connection) = open_through(server, Plan::HugeRow)?;
+    connection.set_budget(Budget { messages: 100, bytes: 4096 });
+    let start = Instant::now();
+    let answer = connection.query(b"select 7 as seven");
+    let took = start.elapsed();
+    expect_end(&connection, &answer, "", "over budget")?;
+    ensure(took < LATER, &format!("it took {took:?}, so it waited for more than the header"))?;
+    is_poisoned(&mut connection)?;
+    drop(connection);
+    let taken = relay.finish();
+    // The first write can still go through, before the kernel hears that nobody is there.
+    ensure(taken < 1 << 20, &format!("{taken} bytes of the row were taken"))
+}
+
+fn large_row(server: &Server) -> Verdict {
+    let mut connection = server.open()?;
+    connection.set_budget(Budget { messages: 100, bytes: 1 << 20 });
+    let answer = connection.query(format!("select repeat('x', {}) as big", 32 << 20).as_bytes());
+    expect_end(&connection, &answer, "columns big:25", "over budget")?;
+    is_poisoned(&mut connection)
+}
+
+fn idle_over_budget(server: &Server) -> Verdict {
+    let mut connection = server.open()?;
+    query(&mut connection, "listen news", "done LISTEN / ready I")?;
+    let mut other = server.open()?;
+    query(&mut other, "notify news, 'short'", "done NOTIFY / ready I")?;
+    prepare(&mut other, "select pg_notify('news', repeat('x', 5000))")?;
+    connection.set_budget(Budget { messages: 100, bytes: 1000 });
+    let answer = connection.idle(QUIET);
+    expect_end(&connection, &answer, "notified news short", "over budget")?;
     is_poisoned(&mut connection)
 }

@@ -132,7 +132,8 @@ fn idle_timeout(server: &Server) -> Verdict {
     let mut connection = server.open()?;
     prepare(&mut connection, "set idle_session_timeout = '200ms'")?;
     let answer = connection.idle(Duration::from_secs(5));
-    expect_end(&connection, &answer, "error FATAL 57P05", "session over")
+    expect_end(&connection, &answer, "error FATAL 57P05", "session over")?;
+    is_poisoned(&mut connection)
 }
 
 fn terminate_closes(server: &Server) -> Verdict {

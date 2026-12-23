@@ -3,17 +3,22 @@
 use crate::Scenario;
 use crate::batch::{Draft, whole};
 use crate::extended::run;
-use crate::relay::{Plan, open_through};
+use crate::relay::{LATER, Plan, Relay, open_through};
 use crate::server::{QUIET, Server, TIMEOUT, Verdict, ensure, expect, expect_end, query, still_works};
 use crate::show;
 use pgclient::{Budget, Connection, Event, Failure};
-use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 pub const SCENARIOS: &[Scenario] = &[
     ("timeout_closes_the_connection", "a query takes too long, and then the connection takes no other", timeout),
     ("timeout_of_nothing_is_refused", "for a login, for a session and for `idle`", timeout_of_nothing),
     ("timeout_while_connecting", "a listener that accepts nobody", connecting),
+    (
+        "next_address_gets_its_time",
+        "a name with two addresses: nobody accepts at the first, and the second still has half of the time",
+        next_address,
+    ),
     ("nobody_listens", "the port is closed", nobody_listens),
     ("deadline_is_for_the_whole_answer", "a byte now and then doesn't keep a query going", slow_answer),
     ("write_times_out", "a server that reads nothing", write_times_out),
@@ -24,7 +29,17 @@ pub const SCENARIOS: &[Scenario] = &[
         closed_within(server, Plan::CloseInBody, "")
     }),
     ("one_byte_at_a_time", "a login, both protocols and a notice", one_byte),
-    ("setting_while_idle", "a ParameterStatus while no query is running", setting_while_idle),
+    ("setting_while_idle", "a ParameterStatus that comes while `idle` waits", setting_while_idle),
+    (
+        "setting_before_idle",
+        "one that came with the ReadyForQuery. `idle` finds it among the bytes that it has",
+        setting_before_idle,
+    ),
+    (
+        "silence_within_a_message",
+        "while idle, a message that has begun and doesn't end is no silence. It closes the connection",
+        silence_within,
+    ),
     ("many_rows", "25,000 rows in one answer, each looked at", many_rows),
     ("query_over_budget", "more messages than the caller allows close the connection", over_budget),
     ("query_over_budget_in_bytes", "and so do more bytes", over_budget_in_bytes),
@@ -41,6 +56,14 @@ pub fn is_poisoned(connection: &mut Connection) -> Verdict {
     expect_end(connection, &answer, "", "already closed")?;
     let answer = connection.idle(QUIET);
     expect_end(connection, &answer, "", "already closed")?;
+    // Closed comes first, before what else is wrong with a call.
+    let answer = connection.query(b"a\0b");
+    expect_end(connection, &answer, "", "already closed")?;
+    let answer = connection.idle(Duration::ZERO);
+    expect_end(connection, &answer, "", "already closed")?;
+    for timeout in [TIMEOUT, Duration::ZERO] {
+        ensure(connection.set_timeout(timeout) == Err(Failure::AlreadyClosed), "a timeout is taken")?;
+    }
     let answer = connection.terminate();
     expect_end(connection, &answer, "", "already closed")?;
     ensure(start.elapsed() < Duration::from_millis(100), "it took a while")
@@ -73,16 +96,21 @@ fn timeout_of_nothing(server: &Server) -> Verdict {
     still_works(&mut connection)
 }
 
-/// Fills the queue of a listener that never accepts, so that the kernel leaves the next one waiting.
-fn connecting(server: &Server) -> Verdict {
-    let failed = |_| String::from("no listener");
-    let listener = TcpListener::bind("127.0.0.1:0").map_err(failed)?;
-    let address = listener.local_addr().map_err(failed)?;
+/// Fills the queue of a listener that never accepts, so that the kernel leaves the next one waiting. The streams have
+/// to be kept.
+fn fill(listener: &TcpListener) -> Result<(SocketAddr, Vec<TcpStream>), String> {
+    let address = listener.local_addr().map_err(|_| String::from("no listener"))?;
     let mut waiting = Vec::new();
     while let Ok(stream) = TcpStream::connect_timeout(&address, Duration::from_millis(200)) {
         waiting.push(stream);
         ensure(waiting.len() < 10000, "the queue is never full")?;
     }
+    Ok((address, waiting))
+}
+
+fn connecting(server: &Server) -> Verdict {
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|_| String::from("no listener"))?;
+    let (address, _waiting) = fill(&listener)?;
     let start = Instant::now();
     let (none, answer) =
         pgclient::login(&address.to_string(), b"a", b"b", b"pglive", &server.password, Duration::from_millis(500));
@@ -90,6 +118,37 @@ fn connecting(server: &Server) -> Verdict {
     let ended = show::end(answer.end);
     ensure(none.is_none() && ended == "timed out", &format!("got {ended}"))?;
     ensure(took < Duration::from_secs(3), &format!("it took {took:?}"))
+}
+
+/// `localhost` has an address of each kind. The relay is at the second one, and the same port of the first is full.
+fn next_address(server: &Server) -> Verdict {
+    let found = ("localhost", 0).to_socket_addrs().map_err(|_| String::from("no localhost"))?;
+    let mut places: Vec<SocketAddr> = found.collect();
+    places.dedup();
+    let [first, second] = places[..] else {
+        return Err(format!("localhost has {} addresses, and not 2", places.len()));
+    };
+    let relay = Relay::start_at(&second.to_string(), server, Plan::Keep)?;
+    let port = relay.address.rsplit(':').next().unwrap_or_default().to_string();
+    let own = first.to_string().replace(":0", &format!(":{port}"));
+    let listener = TcpListener::bind(&own).map_err(|_| format!("no listener at {own}"))?;
+    let (_, _waiting) = fill(&listener)?;
+    let start = Instant::now();
+    let (connection, answer) = pgclient::login(
+        &format!("localhost:{port}"),
+        server.user.as_bytes(),
+        server.database.as_bytes(),
+        b"pglive",
+        &server.password,
+        Duration::from_secs(4),
+    );
+    let took = start.elapsed();
+    let mut connection = connection.ok_or(format!("no session: {} after {took:?}", show::end(answer.end)))?;
+    ensure(took >= Duration::from_secs(2), &format!("it took {took:?}, so the first address didn't hang"))?;
+    still_works(&mut connection)?;
+    drop(connection);
+    relay.finish();
+    Ok(())
 }
 
 fn nobody_listens(server: &Server) -> Verdict {
@@ -122,8 +181,12 @@ fn write_times_out(server: &Server) -> Verdict {
     ensure(connection.set_timeout(Duration::from_millis(500)).is_ok(), "the timeout is refused")?;
     let mut text = b"select 1 -- ".to_vec();
     text.resize(32 << 20, b'x');
+    let start = Instant::now();
     let answer = connection.query(&text);
+    let took = start.elapsed();
     expect_end(&connection, &answer, "", "timed out")?;
+    let is_near = took >= Duration::from_millis(500) && took < Duration::from_millis(1000);
+    ensure(is_near, &format!("the timeout is 500 ms, and it took {took:?}"))?;
     is_poisoned(&mut connection)?;
     drop(connection);
     relay.finish();
@@ -155,8 +218,48 @@ fn one_byte(server: &Server) -> Verdict {
     Ok(())
 }
 
-/// Since version 14 a server sends these only just before a ReadyForQuery. So the relay adds one after it.
+/// Since version 14 a server sends these only just before a ReadyForQuery. So the relay makes one up, and sends it when
+/// `idle` waits already. Then `idle` takes that long, and the silence after it.
 fn setting_while_idle(server: &Server) -> Verdict {
+    let (relay, mut connection) = open_through(server, Plan::NewsLater)?;
+    for _ in 0..2 {
+        relay.release();
+        let start = Instant::now();
+        let answer = connection.idle(QUIET);
+        let took = start.elapsed();
+        expect_end(&connection, &answer, "set pglive.news=yes", "quiet")?;
+        ensure(took >= LATER + QUIET, &format!("it took {took:?}, so the message was there before"))?;
+        query(&mut connection, "select 7 as seven", "columns seven:23 / row 7 / done SELECT 1 / ready I")?;
+    }
+    // The relay waits for the next one.
+    relay.release();
+    drop(connection);
+    relay.finish();
+    Ok(())
+}
+
+/// The message has begun, so `idle` waits for all of the timeout, and not only for the silence.
+fn silence_within(server: &Server) -> Verdict {
+    for plan in [Plan::SilenceInHeader, Plan::SilenceInBody] {
+        let (relay, mut connection) = open_through(server, plan)?;
+        ensure(connection.set_timeout(Duration::from_millis(600)).is_ok(), "the timeout is refused")?;
+        // So that the bytes are there when `idle` looks.
+        std::thread::sleep(Duration::from_millis(50));
+        let start = Instant::now();
+        let answer = connection.idle(Duration::from_millis(100));
+        let took = start.elapsed();
+        expect_end(&connection, &answer, "", "timed out")?;
+        let is_near = took >= Duration::from_millis(600) && took < Duration::from_millis(1100);
+        ensure(is_near, &format!("the timeout is 600 ms, and it took {took:?}"))?;
+        is_poisoned(&mut connection)?;
+        drop(connection);
+        relay.finish();
+    }
+    Ok(())
+}
+
+/// Here the relay adds it to the ReadyForQuery, in one write.
+fn setting_before_idle(server: &Server) -> Verdict {
     let (relay, mut connection) = open_through(server, Plan::NewsAfterReady)?;
     let answer = connection.idle(QUIET);
     expect_end(&connection, &answer, "set pglive.news=yes", "quiet")?;

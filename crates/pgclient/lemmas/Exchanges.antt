@@ -1,0 +1,163 @@
+-- Rows over a whole exchange. It starts with nothing known, and the server sends any messages, of any size. If a
+-- portal was described, then each row of each of its Executes has as many values as the RowDescription has columns,
+-- and after a NoData there is none. It doesn't matter what came in between: rows, a PortalSuspended, other portals.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, length, refl, true, ℕ, ⊤, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌,
+    ◌≤◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_same
+from Rattle.pgclient.specs.Exchanges use beginning
+from Rattle.pgclient.specs.Lemmas.Rows use
+    IsAt, Past, Went, due_is, keeps_length, keeps_what_is_known, one_went, past_stays, unknown_length
+from Rattle.pgclient.specs.Runs use History, one, onward, run
+from Rattle.pgclient.specs.Turns use step
+from Rattle.pgclient.specs.Widths use due, row_width, unknown, widths_after
+from Rattle.pgclient.types use
+    Advance, AnyWidth, Budget, Exactly, Extended, GoOn, KeepOn, Machine, NoRowsDue, ReadMore, Stopped, Track, Width
+from Rattle.pgwire.specs.Startup use kind_of
+from Rattle.pgwire.types use
+    Awaiting, Column, Columns, DataRow, Kind, Message, NoData, NoRows, Request, RowDescription, Span
+from native.List use get_elem?, get_elem?-eq-none, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Runs
+
+run_next : (requests : List Request) (sources : List (Option ℕ)) (rest : History) (reached : Track × Advance)
+    (after : Track) → onward reached (run requests sources rest) ≡ (after, KeepOn)
+    → (next : Track) × (reached ≡ (next, KeepOn)) × (run requests sources rest next ≡ (after, KeepOn))
+run_next requests sources rest (next, KeepOn) after h = (next, refl, h)
+run_next requests sources rest (next, ReadMore) after h = absurd (cc only h)
+run_next requests sources rest (next, Stopped end) after h = absurd (cc only h)
+
+run_first : (requests : List Request) (sources : List (Option ℕ)) (rest : History) (message : Message) (size : ℕ)
+    (track after : Track) → run requests sources ((message, size) ∷ rest) track ≡ (after, KeepOn)
+    → (next : Track) × (one requests sources track message size ≡ (next, KeepOn))
+      × (run requests sources rest next ≡ (after, KeepOn))
+run_first requests sources rest message size track after h =
+  run_next requests sources rest (one requests sources track message size) after h
+
+-- There is a place for each request, from the start on.
+run_length : (requests : List Request) (sources : List (Option ℕ)) (history : History) (track after : Track)
+    → run requests sources history track ≡ (after, KeepOn) → length after.known ≡ length track.known
+run_length requests sources [] track after h = ap (λ r. length r.0.known) (sym h)
+run_length requests sources ((message, size) ∷ rest) track after h =
+  let (next, first, others) = run_first requests sources rest message size track after h in
+  let (_, widths) = one_went requests sources track next message size first in
+  run_length requests sources rest next after others
+    ∙ ap (λ r. length r.0) (sym widths) ∙ keeps_length sources track.known track.machine track.width message
+
+-- What was said about the request `d` stays, once the machine is past it.
+run_keeps : (requests : List Request) (sources : List (Option ℕ)) (history : History) (track after : Track) (d : ℕ)
+    → Past d track.machine → run requests sources history track ≡ (after, KeepOn)
+    → get_elem? after.known d ≡ get_elem? track.known d
+run_keeps requests sources [] track after d past h = ap (λ r. get_elem? r.0.known d) (sym h)
+run_keeps requests sources ((message, size) ∷ rest) track after d past h =
+  let (next, first, others) = run_first requests sources rest message size track after h in
+  let (moved, widths) = one_went requests sources track next message size first in
+  let further = past_stays requests d track.machine next.machine (kind_of message) past moved in
+  run_keeps requests sources rest next after d further others
+    ∙ keeps_what_is_known sources track.known next.known track.machine track.width next.width message d past widths
+
+-- ---- The answer to a Describe
+
+-- The machine takes a RowDescription or a NoData for the request `d` only if there is one, and then goes on to the
+-- next.
+answered : (requests : List Request) (d : ℕ) (after : Machine) (kind : Kind) → (kind ≡ Columns) ⊎ (kind ≡ NoRows)
+    → step requests (Extended (Awaiting d)) kind ≡ (after, GoOn)
+    → (after ≡ Extended (Awaiting (d + 1))) × ((request : Request) × (get_elem? requests d ≡ Some request))
+answered requests d after kind is h = go (get_elem? requests d) refl
+  where
+    go : (found : Option Request) → get_elem? requests d ≡ found
+        → (after ≡ Extended (Awaiting (d + 1))) × ((request : Request) × (get_elem? requests d ≡ Some request))
+    go None none = absurd grind_qf
+    go (Some request) some = (grind_qf, (request, some))
+
+below : {A : Type 0} (list : List A) (i : ℕ) (one : A) → get_elem? list i ≡ Some one → i < length list
+below list i one h =
+  let cases : (i < length list) ⊎ (length list ≤ i) = omega in
+  elim cases [ | inl less ↦ less | inr more ↦ absurd (cc only (h, get_elem?-eq-none list more)) ]
+
+-- From the start of the exchange to a later message: what the answer to the Describe `d` said is still known.
+abbrev pub Told : (kind : Kind) (told : Width) → (sources : List (Option ℕ)) → Message → Type 0
+Told kind told sources message =
+  (kind_of message ≡ kind)
+  × ((known : List Width) (d : ℕ) (width : Width)
+      → widths_after sources known (Extended (Awaiting d)) width message ≡ (set known d told, Some width))
+
+still_known : (requests : List Request) (sources : List (Option ℕ)) (budget : Budget) (before between : History)
+    (message : Message) (size d : ℕ) (asks goes : Track) (kind : Kind) (told : Width)
+    → (kind ≡ Columns) ⊎ (kind ≡ NoRows) → Told kind told sources message
+    → run requests sources before (beginning (Extended (Awaiting 0)) requests budget) ≡ (asks, KeepOn)
+    → asks.machine ≡ Extended (Awaiting d)
+    → run requests sources ((message, size) ∷ between) asks ≡ (goes, KeepOn)
+    → get_elem? goes.known d ≡ Some told
+still_known requests sources budget before between message size d asks goes kind told is (kind_is, tells) start at h =
+  let (next, first, others) = run_first requests sources between message size asks goes h in
+  let (moved, widths) = one_went requests sources asks next message size first in
+  let step_is : step requests (Extended (Awaiting d)) kind ≡ (next.machine, GoOn) =
+    ap (λ m. step requests m kind) (sym at) ∙ ap (step requests asks.machine) (sym kind_is) ∙ moved in
+  let (goes_on, (request, some)) = answered requests d next.machine kind is step_is in
+  let past : Past d next.machine = subst (Past d) (sym goes_on) omega in
+  let known_is : set asks.known d told ≡ next.known =
+    ap (λ r. r.0) (sym (tells asks.known d asks.width)
+      ∙ ap (λ m. widths_after sources asks.known m asks.width message) (sym at) ∙ widths) in
+  let count : length asks.known ≡ length requests =
+    run_length requests sources before (beginning (Extended (Awaiting 0)) requests budget) asks start
+      ∙ unknown_length requests in
+  let inside : d < length asks.known = omega only (count, below requests d request some) in
+  run_keeps requests sources between next goes d past others
+    ∙ ap (λ all. get_elem? all d) (sym known_is) ∙ at_set_same asks.known d told inside
+
+row_told : (sources : List (Option ℕ)) (goes ends : Track) (stepped : Machine × _) (values : List (Option Span))
+    (i d : ℕ) (told : Width) → IsAt i goes.machine → get_elem? sources i ≡ Some (Some d)
+    → get_elem? goes.known d ≡ Some told → told ≢ AnyWidth
+    → Went sources goes (DataRow values) stepped ends → row_width told (length values) ≡ Some ends.width
+row_told sources goes ends stepped values i d told at source answer some (_, widths) =
+  ap (λ w. row_width w (length values))
+      (sym (due_is sources goes.known goes.machine goes.width told i d at source answer some))
+    ∙ ap (λ r. r.1) widths
+
+-- ---- The theorems
+
+-- The server answers the Describe `d` with a RowDescription. Later a row is accepted, and it belongs to an Execute that
+-- goes with that Describe. Then it has as many values as the RowDescription has columns.
+pub rows_fit_the_description :
+    (requests : List Request) (sources : List (Option ℕ)) (budget : Budget) (before between : History)
+    (columns : List Column) (values : List (Option Span)) (size last d i : ℕ) (asks goes ends : Track)
+    → run requests sources before (beginning (Extended (Awaiting 0)) requests budget) ≡ (asks, KeepOn)
+    → asks.machine ≡ Extended (Awaiting d)
+    → run requests sources ((RowDescription columns, size) ∷ between) asks ≡ (goes, KeepOn)
+    → IsAt i goes.machine → get_elem? sources i ≡ Some (Some d)
+    → one requests sources goes (DataRow values) last ≡ (ends, KeepOn)
+    → length values ≡ length columns
+rows_fit_the_description requests sources budget before between columns values size last d i asks goes ends start at h
+    row source accepted =
+  let answer = still_known requests sources budget before between (RowDescription columns) size d asks goes Columns
+      (Exactly (length columns)) (inl refl) (refl, λ known d width. refl) start at h in
+  let fits = row_told sources goes ends (step requests goes.machine (kind_of (DataRow values))) values i d
+      (Exactly (length columns)) row source answer (λ is. absurd (cc only is))
+      (one_went requests sources goes ends (DataRow values) last accepted) in
+  exact (length values) (length columns) ends.width fits
+  where
+    exact : (count wanted : ℕ) (after : Width) → row_width (Exactly wanted) count ≡ Some after → count ≡ wanted
+    exact count wanted after h = grind
+
+-- The server answers the Describe `d` with a NoData. Then no row of an Execute that goes with that Describe is
+-- accepted, neither in the first one nor in any later one.
+pub no_row_after_no_data :
+    (requests : List Request) (sources : List (Option ℕ)) (budget : Budget) (before between : History)
+    (values : List (Option Span)) (size last d i : ℕ) (asks goes ends : Track)
+    → run requests sources before (beginning (Extended (Awaiting 0)) requests budget) ≡ (asks, KeepOn)
+    → asks.machine ≡ Extended (Awaiting d)
+    → run requests sources ((NoData, size) ∷ between) asks ≡ (goes, KeepOn)
+    → IsAt i goes.machine → get_elem? sources i ≡ Some (Some d)
+    → one requests sources goes (DataRow values) last ≢ (ends, KeepOn)
+no_row_after_no_data requests sources budget before between values size last d i asks goes ends start at h row source =
+  λ accepted.
+  let answer = still_known requests sources budget before between NoData size d asks goes NoRows NoRowsDue (inr refl)
+      (refl, λ known d width. refl) start at h in
+  let fits = row_told sources goes ends (step requests goes.machine (kind_of (DataRow values))) values i d NoRowsDue row
+      source answer (λ is. absurd (cc only is))
+      (one_went requests sources goes ends (DataRow values) last accepted) in
+  absurd (cc only fits)

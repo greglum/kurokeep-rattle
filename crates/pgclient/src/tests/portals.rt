@@ -1,0 +1,147 @@
+//! Batches with portals, and the rows that go with them.
+
+use pgwire::{EncodeError, Request, Target};
+
+use super::answers::*;
+use super::exchanges::follow;
+use crate::*;
+
+/// One more message of a batch.
+#[derive(Copy, Clone)]
+pub enum Step<'a> {
+    Bind(&'a [u8]),
+    Describe(&'a [u8]),
+    Run(&'a [u8], u32),
+}
+
+/// A batch of these messages.
+#[total]
+pub fn described(steps: &[Step<'_>]) -> Result<Batch, EncodeError> {
+    let mut batch = BatchBuilder::new();
+    for &step in steps {
+        match step {
+            Step::Bind(portal) => batch.bind(portal, b"s", &[], &[], &[])?,
+            Step::Describe(portal) => batch.describe_portal(portal)?,
+            Step::Run(portal, rows) => batch.execute(portal, rows)?,
+        }
+    }
+    Ok(batch.sync())
+}
+
+const WRONG: Option<End> = Some(End::Broke(Failure::WrongWidth));
+const GOOD: Option<End> = Some(End::ReadyAgain);
+
+/// The portal `p1` is described and stops after a row. Then `p2` runs, which has other columns.
+#[test]
+fn a_portal_that_stops_says_nothing_of_the_next_one() {
+    let steps = [Step::Bind(b"p1"), Step::Bind(b"p2"), Step::Describe(b"p1"), Step::Run(b"p1", 1), Step::Run(b"p2", 0)];
+    let batch = described(&steps).unwrap();
+    assert!(batch.sources() == &[None, None, None, Some(2), None, None]);
+    let start = joined(&[&BOUND, &BOUND, &columns(2)]);
+    let good = joined(&[&start, &row(2), &SUSPENDED, &row(1), &DONE, &READY]);
+    assert!(follow(&batch, DEFAULT_BUDGET, &good) == (GOOD, 8));
+    let bad = joined(&[&start, &row(1), &SUSPENDED, &row(1), &DONE, &READY]);
+    assert!(follow(&batch, DEFAULT_BUDGET, &bad) == (WRONG, 3));
+}
+
+#[test]
+fn a_description_is_for_its_own_portal() {
+    let input = joined(&[&columns(2), &row(1), &DONE, &READY]);
+    let other = described(&[Step::Describe(b"p1"), Step::Run(b"p2", 0)]).unwrap();
+    assert!(other.sources() == &[None, None, None]);
+    assert!(follow(&other, DEFAULT_BUDGET, &input) == (GOOD, 4));
+    let same = described(&[Step::Describe(b"p1"), Step::Run(b"p1", 0)]).unwrap();
+    assert!(same.sources() == &[None, Some(0), None]);
+    assert!(follow(&same, DEFAULT_BUDGET, &input) == (WRONG, 1));
+}
+
+#[test]
+fn no_row_comes_after_no_data() {
+    let batch = described(&[Step::Describe(b""), Step::Run(b"", 0)]).unwrap();
+    let none = joined(&[&NO_DATA, &DONE, &READY]);
+    assert!(follow(&batch, DEFAULT_BUDGET, &none) == (GOOD, 3));
+    // Not even one without a value.
+    let one = joined(&[&NO_DATA, &row(0), &DONE, &READY]);
+    assert!(follow(&batch, DEFAULT_BUDGET, &one) == (WRONG, 1));
+}
+
+/// One portal, described once, and executed in portions.
+#[test]
+fn a_description_is_for_every_portion() {
+    let batch = described(&[Step::Bind(b"p"), Step::Describe(b"p"), Step::Run(b"p", 1), Step::Run(b"p", 0)]).unwrap();
+    assert!(batch.sources() == &[None, None, Some(1), Some(1), None]);
+    let start = joined(&[&BOUND, &columns(2), &row(2), &SUSPENDED]);
+    let good = joined(&[&start, &row(2), &row(2), &DONE, &READY]);
+    assert!(follow(&batch, DEFAULT_BUDGET, &good) == (GOOD, 8));
+    let bad = joined(&[&start, &row(5), &DONE, &READY]);
+    assert!(follow(&batch, DEFAULT_BUDGET, &bad) == (WRONG, 4));
+    let later = joined(&[&start, &row(2), &row(5), &DONE, &READY]);
+    assert!(follow(&batch, DEFAULT_BUDGET, &later) == (WRONG, 5));
+    // The same after a NoData, though nothing should be left to come.
+    let none = joined(&[&BOUND, &NO_DATA, &SUSPENDED, &row(5)]);
+    assert!(follow(&batch, DEFAULT_BUDGET, &none) == (WRONG, 3));
+}
+
+/// A Bind makes a new portal of its own name, and of no other.
+#[test]
+fn a_bind_forgets_only_its_own_portal() {
+    let steps = [Step::Bind(b"p1"), Step::Describe(b"p1"), Step::Bind(b"p2"), Step::Run(b"p1", 0)];
+    let batch = described(&steps).unwrap();
+    assert!(batch.sources() == &[None, None, None, Some(1), None]);
+    let start = joined(&[&BOUND, &columns(2), &BOUND]);
+    assert!(follow(&batch, DEFAULT_BUDGET, &joined(&[&start, &row(2), &DONE, &READY])) == (GOOD, 6));
+    assert!(follow(&batch, DEFAULT_BUDGET, &joined(&[&start, &row(5)])) == (WRONG, 3));
+    assert!(follow(&batch, DEFAULT_BUDGET, &joined(&[&BOUND, &NO_DATA, &BOUND, &row(5)])) == (WRONG, 3));
+    let again = [Step::Bind(b"p1"), Step::Describe(b"p1"), Step::Bind(b"p1"), Step::Run(b"p1", 0)];
+    let batch = described(&again).unwrap();
+    assert!(batch.sources() == &[None, None, None, None, None]);
+    assert!(follow(&batch, DEFAULT_BUDGET, &joined(&[&start, &row(5), &DONE, &READY])) == (GOOD, 6));
+}
+
+/// Two portals are described first, and then both run.
+#[test]
+fn two_descriptions_don_t_mix() {
+    let steps = [Step::Describe(b"p1"), Step::Describe(b"p2"), Step::Run(b"p1", 0), Step::Run(b"p2", 0)];
+    let batch = described(&steps).unwrap();
+    assert!(batch.sources() == &[None, None, Some(0), Some(1), None]);
+    let start = joined(&[&columns(2), &columns(1)]);
+    let good = joined(&[&start, &row(2), &DONE, &row(1), &DONE, &READY]);
+    assert!(follow(&batch, DEFAULT_BUDGET, &good) == (GOOD, 7));
+    assert!(follow(&batch, DEFAULT_BUDGET, &joined(&[&start, &row(1)])) == (WRONG, 2));
+    assert!(follow(&batch, DEFAULT_BUDGET, &joined(&[&start, &row(2), &DONE, &row(2)])) == (WRONG, 4));
+}
+
+/// A message that can't be written changes nothing: neither the bytes nor what is known of a portal.
+#[test]
+fn a_message_that_fails_adds_nothing() {
+    let mut batch = BatchBuilder::new();
+    assert!(batch.describe_portal(b"p1") == Ok(()));
+    let bad = Err(EncodeError::NulInString);
+    assert!(batch.parse(b"a\0b", b"", &[]) == bad);
+    assert!(batch.bind(b"p1", b"a\0b", &[], &[], &[]) == bad);
+    assert!(batch.bind(b"p2", b"a\0b", &[], &[], &[]) == bad);
+    assert!(batch.describe_portal(b"a\0b") == bad);
+    assert!(batch.describe_statement(b"a\0b") == bad);
+    assert!(batch.close(Target::Portal, b"a\0b") == bad);
+    assert!(batch.execute(b"p1", 2147483648) == Err(EncodeError::TooMany));
+    assert!(batch.execute(b"p1", 0) == Ok(()));
+    let batch = batch.sync();
+    assert!(batch.requests() == &[Request::DescribePortal, Request::Execute, Request::Sync]);
+    assert!(batch.sources() == &[None, Some(0), None]);
+    let wanted = joined(&[
+        &[68, 0, 0, 0, 8, 80, 112, 49, 0],
+        &[69, 0, 0, 0, 11, 112, 49, 0, 0, 0, 0, 0],
+        &[83, 0, 0, 0, 4],
+    ]);
+    assert!(batch.bytes() == &wanted[..]);
+}
+
+/// A Flush is no request, so it moves no index.
+#[test]
+fn a_flush_is_only_bytes() {
+    let mut batch = BatchBuilder::new();
+    batch.flush();
+    let batch = batch.sync();
+    assert!(batch.requests() == &[Request::Sync]);
+    assert!(batch.bytes() == &[72, 0, 0, 0, 4, 83, 0, 0, 0, 4]);
+}

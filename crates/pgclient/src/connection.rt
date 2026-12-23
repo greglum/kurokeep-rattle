@@ -4,18 +4,18 @@
 //! reading.
 
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 use pgwire::{ExtendedState, IdleState, Request, SimpleState};
 
-use crate::clock::{is_usable, time_left, wait_for};
+use crate::clock::{is_usable, share, time_left, wait_for};
 use crate::endings::{is_fatal, read_failure, settled, write_failure};
 use crate::inbox::{front, past};
 use crate::trace::line;
 use crate::{
     Admission, Advance, Answer, Batch, Budget, DEFAULT_BUDGET, End, Event, Failure, Inbox, LOGIN_BUDGET, Line, Login,
-    Machine, Trace, Track, Width, admit, nonce_text, pursue,
+    Machine, Trace, Track, admit, nonce_text, pursue,
 };
 
 /// A socket, and what came from it and was not used yet. The two are dropped together.
@@ -73,17 +73,25 @@ impl Deadline {
     }
 }
 
-/// Tries each address that the name stands for. To look up the name takes its own time, which the deadline doesn't cut
+/// Tries the addresses that the name stands for, in the order of the system. Each gets an equal share of the time that
+/// is left when its turn comes: see `share`. To look up the name takes its own time, which the deadline doesn't cut
 /// short.
 #[partial]
 #[never_panics]
 #[unconfined]
 fn connect(address: &str, deadline: Deadline) -> Result<TcpStream, Failure> {
-    let Ok(places) = address.to_socket_addrs() else {
+    let Ok(found) = address.to_socket_addrs() else {
         return Err(Failure::NotConnected);
     };
+    let mut places: Vec<SocketAddr> = Vec::new();
+    for place in found {
+        places.push(place);
+    }
+    let mut untried = places.len();
     for place in places {
-        if let Ok(stream) = TcpStream::connect_timeout(&place, deadline.left()?) {
+        let wait = share(deadline.left()?, untried);
+        untried = untried.saturating_sub(1);
+        if let Ok(stream) = TcpStream::connect_timeout(&place, wait) {
             // Without it, small messages may wait for each other. That is slow, and nothing worse.
             let _ = stream.set_nodelay(true);
             return Ok(stream);
@@ -183,6 +191,8 @@ fn log_in(
             Admission::Reply(after, rest, bytes) => {
                 now = after;
                 left = rest;
+                // `send` looks at the clock only if there is something to send.
+                deadline.left()?;
                 send(&mut link, &bytes, deadline)?;
             }
             Admission::Admitted => return Ok(link),
@@ -224,8 +234,9 @@ fn converse(
     link: &mut Link,
     bytes: &[u8],
     requests: &[Request],
-    described: &[bool],
-    start: Track,
+    sources: &[Option<usize>],
+    machine: Machine,
+    budget: Budget,
     quiet: Option<Duration>,
     timeout: Duration,
     events: &mut Vec<Event>,
@@ -233,16 +244,23 @@ fn converse(
 ) -> Result<End, Failure> {
     let deadline = Deadline::new(timeout)?;
     send(link, bytes, deadline)?;
-    let mut track = start;
+    let mut track = Track::new(machine, requests, budget);
     loop {
-        let (after, advance) = pursue(requests, described, track, &mut link.inbox, events, trace);
-        track = after;
-        match advance {
+        match pursue(requests, sources, &mut track, &mut link.inbox, events, trace) {
             Advance::ReadMore => refill(link, deadline, quiet)?,
-            Advance::KeepOn => {}
+            // The next message may be here already, and that is no reason to go on for ever.
+            Advance::KeepOn => {
+                deadline.left()?;
+            }
             Advance::Stopped(end) => return Ok(end),
         }
     }
+}
+
+/// The answer of a call that did nothing.
+#[total]
+fn unsent(failure: Failure) -> Answer {
+    Answer { events: Vec::new(), end: End::Broke(failure) }
 }
 
 impl Connection {
@@ -254,20 +272,28 @@ impl Connection {
         &mut self,
         bytes: &[u8],
         requests: &[Request],
-        described: &[bool],
+        sources: &[Option<usize>],
         machine: Machine,
         quiet: Option<Duration>,
     ) -> Answer {
-        let mut events = Vec::new();
         let Some(mut link) = self.link.take() else {
-            return Answer { events, end: End::Broke(Failure::AlreadyClosed) };
+            return unsent(Failure::AlreadyClosed);
         };
+        let mut events = Vec::new();
         if bytes.len() > 0 {
             self.trace.note(line(false, bytes, bytes.len()));
         }
-        let start = Track { machine, width: Width::AnyWidth, left: self.budget };
         let came = converse(
-            &mut link, bytes, requests, described, start, quiet, self.timeout, &mut events, &mut self.trace,
+            &mut link,
+            bytes,
+            requests,
+            sources,
+            machine,
+            self.budget,
+            quiet,
+            self.timeout,
+            &mut events,
+            &mut self.trace,
         );
         let broke = match came {
             Ok(end) => end,
@@ -285,8 +311,11 @@ impl Connection {
     #[never_panics]
     #[unconfined]
     pub fn query(&mut self, text: &[u8]) -> Answer {
+        if self.is_closed() {
+            return unsent(Failure::AlreadyClosed);
+        }
         match pgwire::query(text) {
-            Err(why) => return Answer { events: Vec::new(), end: End::Broke(Failure::Unwritable(why)) },
+            Err(why) => return unsent(Failure::Unwritable(why)),
             Ok(bytes) => return self.exchange(&bytes, &[], &[], Machine::Simple(SimpleState::Sent), None),
         }
     }
@@ -297,7 +326,7 @@ impl Connection {
     #[unconfined]
     pub fn extended(&mut self, batch: &Batch) -> Answer {
         let machine = Machine::Extended(ExtendedState::Awaiting(0));
-        self.exchange(batch.bytes(), batch.requests(), batch.described(), machine, None)
+        self.exchange(batch.bytes(), batch.requests(), batch.sources(), machine, None)
     }
 
     /// Takes what comes while no query is running, until nothing came for the time `quiet`, or until the time for a
@@ -306,8 +335,11 @@ impl Connection {
     #[never_panics]
     #[unconfined]
     pub fn idle(&mut self, quiet: Duration) -> Answer {
+        if self.is_closed() {
+            return unsent(Failure::AlreadyClosed);
+        }
         if !is_usable(quiet) {
-            return Answer { events: Vec::new(), end: End::Broke(Failure::ZeroTimeout) };
+            return unsent(Failure::ZeroTimeout);
         }
         self.exchange(&[], &[], &[], Machine::Idle(IdleState::IdleReady), Some(quiet))
     }
@@ -329,9 +361,13 @@ impl Connection {
         self.link.is_none()
     }
 
-    /// The time for each whole call from now on. A timeout of nothing is refused, and changes nothing.
+    /// The time for each whole call from now on. A timeout of nothing is refused, and changes nothing. So is any on a
+    /// closed connection.
     #[total]
     pub fn set_timeout(&mut self, timeout: Duration) -> Result<(), Failure> {
+        if self.is_closed() {
+            return Err(Failure::AlreadyClosed);
+        }
         if !is_usable(timeout) {
             return Err(Failure::ZeroTimeout);
         }

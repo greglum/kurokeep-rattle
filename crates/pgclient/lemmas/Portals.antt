@@ -1,0 +1,260 @@
+-- Which Describe an Execute goes with: the table of a batch finds the right one, and what "the right one" means.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, inl, inr, length, not, refl, true, ℕ, ◌&&◌, ◌++◌, ◌+◌, ◌∷◌, ◌≡◌,
+    ◌⊎◌
+from Rattle.pgclient.specs.Portals use
+    Asked, Keeps, Table, described_by, forget, last_describe, look_up, requests_of, source_in, source_of,
+    sources_from, table_after
+from Rattle.pgwire.types use
+    Bind, Close, DescribePortal, DescribeStatement, Execute, Parse, Request, Sync
+from Rattle.scram.specs.Lemmas.Pieces use same_iff
+from Rattle.scram.specs.Syntax use same
+from native.List use get_elem?
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Names
+
+same_first : (a b c : List ℕ) → same a b ≡ true → same a c ≡ same b c
+same_first a b c h = ap (λ x. same x c) ((same_iff a b).0 h)
+
+other_name : (a b c : List ℕ) → same a b ≡ false → same a c ≡ true → same b c ≡ false
+other_name a b c differ h = go (same b c) refl
+  where
+    go : (test : Bool) → same b c ≡ test → same b c ≡ false
+    go false is = is
+    go true is =
+      let ac : a ≡ c = (same_iff a c).0 h in
+      let bc : b ≡ c = (same_iff b c).0 is in
+      let ab : same a b ≡ true = (same_iff a b).1 (ac ∙ sym bc) in
+      absurd (cc only (ab, differ))
+
+-- ---- One more request
+
+pub last_append : (at : ℕ) (before : Option ℕ) (name : List ℕ) (xs ys : List Asked)
+    → last_describe at before name (xs ++ ys)
+      ≡ last_describe (at + length xs) (last_describe at before name xs) name ys
+last_append at before name [] ys = ap (λ n. last_describe n before name ys) omega
+last_append at before name (x ∷ xs) ys =
+  let next : suc at + length xs ≡ at + suc (length xs) = omega in
+  last_append (suc at) (described_by at before name x) name xs ys
+    ∙ ap (λ n. last_describe n (last_describe (suc at) (described_by at before name x) name xs) name ys) next
+
+pub sources_more : (before asked : List Asked) (one : Asked)
+    → sources_from before (asked ++ [ one ]) ≡ sources_from before asked ++ [ source_of (before ++ asked) one ]
+sources_more before [] one = ap (λ all. [ source_of all one ]) (sym (append-nil before))
+sources_more before (first ∷ rest) one =
+  ap (λ all. source_of before first ∷ all)
+    (sources_more (before ++ [ first ]) rest one
+      ∙ ap (λ all. sources_from (before ++ [ first ]) rest ++ [ source_of all one ])
+          (append_assoc before [ first ] rest))
+
+pub requests_more : (asked : List Asked) (request : Request) (name : List ℕ)
+    → requests_of (asked ++ [ (request, name) ]) ≡ requests_of asked ++ [ request ]
+requests_more [] request name = refl
+requests_more ((first, portal) ∷ rest) request name = ap (λ all. first ∷ all) (requests_more rest request name)
+
+pub requests_length : (asked : List Asked) → length (requests_of asked) ≡ length asked
+requests_length [] = refl
+requests_length ((_, _) ∷ rest) = ap suc (requests_length rest)
+
+-- ---- The table
+
+forget_step : (portal gone name : List ℕ) (at : ℕ) (rest : Table) (is_gone is_name : Bool)
+    → same portal gone ≡ is_gone → same portal name ≡ is_name
+    → look_up (forget rest gone) name ≡ cond (same gone name) None (look_up rest name)
+    → look_up (cond is_gone (forget rest gone) ((portal, at) ∷ forget rest gone)) name
+      ≡ cond (same gone name) None (cond is_name (Some at) (look_up rest name))
+forget_step portal gone name at rest true true g n ih =
+  let is : same gone name ≡ true = sym (same_first portal gone name g) ∙ n in
+  ih ∙ ap (λ t. cond t None (look_up rest name)) is ∙ sym (ap (λ t. cond t None (Some at)) is)
+forget_step portal gone name at rest true false g n ih = ih
+forget_step portal gone name at rest false true g n ih =
+  let is : same gone name ≡ false = other_name portal gone name g n in
+  ap (λ t. cond t (Some at) (look_up (forget rest gone) name)) n ∙ sym (ap (λ t. cond t None (Some at)) is)
+forget_step portal gone name at rest false false g n ih =
+  ap (λ t. cond t (Some at) (look_up (forget rest gone) name)) n ∙ ih
+
+pub look_forget : (table : Table) (gone name : List ℕ)
+    → look_up (forget table gone) name ≡ cond (same gone name) None (look_up table name)
+look_forget [] gone name = go (same gone name)
+  where
+    go : (test : Bool) → None ≡ cond {A = Option ℕ} test None None
+    go true = refl
+    go false = refl
+look_forget ((portal, at) ∷ rest) gone name =
+  forget_step portal gone name at rest (same portal gone) (same portal name) refl refl (look_forget rest gone name)
+
+abbrev or_last : Option ℕ → Option ℕ → Option ℕ
+or_last None last = last
+or_last (Some at) _ = Some at
+
+look_append : (table : Table) (portal name : List ℕ) (at : ℕ)
+    → look_up (table ++ [ (portal, at) ]) name ≡ or_last (look_up table name) (cond (same portal name) (Some at) None)
+look_append [] portal name at = refl
+look_append ((first, i) ∷ rest) portal name at = go (same first name) (look_append rest portal name at)
+  where
+    go : (test : Bool)
+        → look_up (rest ++ [ (portal, at) ]) name
+          ≡ or_last (look_up rest name) (cond (same portal name) (Some at) None)
+        → cond test (Some i) (look_up (rest ++ [ (portal, at) ]) name)
+          ≡ or_last (cond test (Some i) (look_up rest name)) (cond (same portal name) (Some at) None)
+    go true more = refl
+    go false more = more
+
+look_remembered : (table : Table) (portal name : List ℕ) (at : ℕ)
+    → look_up (forget table portal ++ [ (portal, at) ]) name ≡ cond (same portal name) (Some at) (look_up table name)
+look_remembered table portal name at =
+  look_append (forget table portal) portal name at
+    ∙ ap (λ found. or_last found (cond (same portal name) (Some at) None)) (look_forget table portal name)
+    ∙ go (same portal name) (look_up table name)
+  where
+    go : (test : Bool) (found : Option ℕ)
+        → or_last (cond test None found) (cond test (Some at) None) ≡ cond test (Some at) found
+    go true found = refl
+    go false None = refl
+    go false (Some i) = refl
+
+-- The table after a request finds what that request leaves of what it found before.
+look_after : (table : Table) (at : ℕ) (one : Asked) (name : List ℕ)
+    → look_up (table_after table at one) name ≡ described_by at (look_up table name) name one
+look_after table at (DescribePortal, portal) name = look_remembered table portal name at
+look_after table at (Bind, portal) name = look_forget table portal name
+look_after table at (Parse, _) name = refl
+look_after table at (DescribeStatement, _) name = refl
+look_after table at (Execute, _) name = refl
+look_after table at (Close, _) name = refl
+look_after table at (Sync, _) name = refl
+
+pub keeps_more : (table : Table) (asked : List Asked) (one : Asked) → Keeps table asked
+    → Keeps (table_after table (length asked) one) (asked ++ [ one ])
+keeps_more table asked one keeps name =
+  let start : 0 + length asked ≡ length asked = omega in
+  look_after table (length asked) one name
+    ∙ ap (λ found. described_by (length asked) found name one) (keeps name)
+    ∙ sym (last_append 0 None name asked [ one ]
+        ∙ ap (λ n. described_by n (last_describe 0 None name asked) name one) start)
+
+pub source_found : (table : Table) (asked : List Asked) (one : Asked) → Keeps table asked
+    → source_in table one ≡ source_of asked one
+source_found table asked (Execute, portal) keeps = keeps portal
+source_found table asked (Parse, _) keeps = refl
+source_found table asked (Bind, _) keeps = refl
+source_found table asked (DescribeStatement, _) keeps = refl
+source_found table asked (DescribePortal, _) keeps = refl
+source_found table asked (Close, _) keeps = refl
+source_found table asked (Sync, _) keeps = refl
+
+-- ---- What it means
+
+-- Whether a request is a Describe or a Bind of this portal.
+abbrev pub is_about : (name : List ℕ) → Asked → Bool
+is_about name (DescribePortal, portal) = same portal name
+is_about name (Bind, portal) = same portal name
+is_about _ _ = false
+
+abbrev pub none_about : (name : List ℕ) → List Asked → Bool
+none_about _ [] = true
+none_about name (one ∷ rest) = not (is_about name one) && none_about name rest
+
+nothing_new : (at : ℕ) (before : Option ℕ) (name : List ℕ) (one : Asked) → is_about name one ≡ false
+    → described_by at before name one ≡ before
+nothing_new at before name (DescribePortal, portal) h = ap (λ t. cond t (Some at) before) h
+nothing_new at before name (Bind, portal) h = ap (λ t. cond t None before) h
+nothing_new at before name (Parse, _) h = refl
+nothing_new at before name (DescribeStatement, _) h = refl
+nothing_new at before name (Execute, _) h = refl
+nothing_new at before name (Close, _) h = refl
+nothing_new at before name (Sync, _) h = refl
+
+both_true : (a b : Bool) → not a && b ≡ true → (a ≡ false) × (b ≡ true)
+both_true false b h = (refl, h)
+both_true true b h = absurd (cc only h)
+
+pub last_stays : (at : ℕ) (before : Option ℕ) (name : List ℕ) (asked : List Asked) → none_about name asked ≡ true
+    → last_describe at before name asked ≡ before
+last_stays at before name [] h = refl
+last_stays at before name (one ∷ rest) h =
+  let (first, others) = both_true (is_about name one) (none_about name rest) h in
+  last_stays (suc at) (described_by at before name one) name rest others ∙ nothing_new at before name one first
+
+source_at : (before xs : List Asked) (one : Asked) (rest : List Asked)
+    → get_elem? (sources_from before (xs ++ one ∷ rest)) (length xs) ≡ Some (source_of (before ++ xs) one)
+source_at before [] one rest = ap (λ all. Some (source_of all one)) (sym (append-nil before))
+source_at before (x ∷ xs) one rest =
+  source_at (before ++ [ x ]) xs one rest ∙ ap (λ all. Some (source_of all one)) (append_assoc before [ x ] xs)
+
+-- A portal is described, and executed some requests later. If no Describe and no Bind of the same name is in between,
+-- then the Execute goes with that Describe, whatever else is there, such as other portals or an earlier Execute.
+pub goes_with : (front middle rest : List Asked) (name : List ℕ) → none_about name middle ≡ true
+    → get_elem? (sources_from [] ((front ++ (DescribePortal, name) ∷ middle) ++ (Execute, name) ∷ rest))
+        (length (front ++ (DescribePortal, name) ∷ middle))
+      ≡ Some (Some (length front))
+goes_with front middle rest name quiet =
+  let itself : same name name ≡ true = (same_iff name name).1 refl in
+  let before = last_describe 0 None name front in
+  let here : last_describe 0 None name (front ++ (DescribePortal, name) ∷ middle) ≡ Some (0 + length front) =
+    last_append 0 None name front ((DescribePortal, name) ∷ middle)
+      ∙ last_stays (suc (0 + length front)) (cond (same name name) (Some (0 + length front)) before) name middle quiet
+      ∙ ap (λ t. cond t (Some (0 + length front)) before) itself in
+  let start : 0 + length front ≡ length front = omega in
+  source_at [] (front ++ (DescribePortal, name) ∷ middle) (Execute, name) rest
+    ∙ ap Some (here ∙ ap Some start)
+
+-- These requests have a Describe of the portal with the index `d`, and no Describe and no Bind of it after that.
+abbrev pub LastIs : (name : List ℕ) (asked : List Asked) (d : ℕ) → Type 0
+LastIs name asked d =
+  (front middle : List Asked) × (asked ≡ front ++ (DescribePortal, name) ∷ middle) × (length front ≡ d)
+    × (none_about name middle ≡ true)
+
+abbrev Found : (at : ℕ) (before : Option ℕ) (name : List ℕ) (asked : List Asked) (d : ℕ) → Type 0
+Found at before name asked d =
+  ((before ≡ Some d) × (none_about name asked ≡ true))
+  ⊎ ((front middle : List Asked) × (asked ≡ front ++ (DescribePortal, name) ∷ middle) × (at + length front ≡ d)
+      × (none_about name middle ≡ true))
+
+quiet_more : (name : List ℕ) (one : Asked) (rest : List Asked) → is_about name one ≡ false
+    → none_about name rest ≡ true → none_about name (one ∷ rest) ≡ true
+quiet_more name one rest first others = ap (λ t. not t && none_about name rest) first ∙ others
+
+found_here : (at d : ℕ) (before : Option ℕ) (name : List ℕ) (one : Asked) (rest : List Asked) (test : Bool)
+    → is_about name one ≡ test → described_by at before name one ≡ Some d → none_about name rest ≡ true
+    → Found at before name (one ∷ rest) d
+found_here at d before name one rest false about h quiet =
+  inl (sym (nothing_new at before name one about) ∙ h, quiet_more name one rest about quiet)
+found_here at d before name (DescribePortal, portal) rest true about h quiet =
+  let is : portal ≡ name = (same_iff portal name).0 about in
+  let at_is : Some at ≡ Some d = sym (ap (λ t. cond t (Some at) before) about) ∙ h in
+  let at_d : at ≡ d = cc only at_is in
+  inr ([], rest, ap (λ p. (DescribePortal, p) ∷ rest) is, omega only at_d, quiet)
+found_here at d before name (Bind, portal) rest true about h quiet =
+  let none : None ≡ Some d = sym (ap (λ t. cond t None before) about) ∙ h in
+  absurd (cc only none)
+found_here at d before name (Parse, _) rest true about h quiet = absurd (cc only about)
+found_here at d before name (DescribeStatement, _) rest true about h quiet = absurd (cc only about)
+found_here at d before name (Execute, _) rest true about h quiet = absurd (cc only about)
+found_here at d before name (Close, _) rest true about h quiet = absurd (cc only about)
+found_here at d before name (Sync, _) rest true about h quiet = absurd (cc only about)
+
+last_found : (at d : ℕ) (before : Option ℕ) (name : List ℕ) (asked : List Asked)
+    → last_describe at before name asked ≡ Some d → Found at before name asked d
+last_found at d before name [] h = inl (h, refl)
+last_found at d before name (one ∷ rest) h =
+  elim (last_found (suc at) d (described_by at before name one) name rest h) [
+    | inl (is, quiet) ↦ found_here at d before name one rest (is_about name one) refl is quiet
+    | inr (front, middle, is, size, quiet) ↦
+      let longer : at + suc (length front) ≡ d = omega only size in
+      inr (one ∷ front, middle, ap (λ all. one ∷ all) is, longer, quiet)
+  ]
+
+-- And the other way round: an Execute goes with a Describe only if that is the last one of its portal before it, with
+-- no Bind of the same name in between.
+pub last_is : (name : List ℕ) (asked : List Asked) (d : ℕ) → source_of asked (Execute, name) ≡ Some d
+    → LastIs name asked d
+last_is name asked d h =
+  elim (last_found 0 d None name asked h) [
+    | inl (none, _) ↦ absurd (cc only none)
+    | inr (front, middle, is, size, quiet) ↦ (front, middle, is, omega only size, quiet)
+  ]

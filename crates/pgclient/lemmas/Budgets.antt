@@ -1,0 +1,275 @@
+-- What a budget means for the bytes that a server sends: no message that is over it is taken, and the bytes that wait
+-- are never many more than it allows.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, inl, inr, length, ltb, max, min, refl, true, ℕ, ⊤, ◌*◌,
+    ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.pgclient.specs.Admissions use Admits, carried, login_limits, scram_limits, weighed
+from Rattle.pgclient.specs.Exchanges use
+    Pursued, State, absorbed, capped, go_on, is_refused, judged, kept, query_limits, refusal, settle, spend, taken,
+    too_large, verdict
+from Rattle.pgclient.specs.Login use login_step
+from Rattle.pgclient.specs.Turns use Next
+from Rattle.pgclient.specs.Widths use widths_after
+from Rattle.pgclient.types use
+    Advance, Await, Broke, Budget, Event, Failure, Finished, GoOn, Idle, KeepOn, Line, Login, LoginStep, Machine,
+    Misplaced, More, Open, Outcome, OverBudget, Proceed, ReadMore, Refused, SessionOver, Stop, Stopped, Took, Track,
+    Turn, Width
+from Rattle.pgwire.specs.Decoding use Decodes
+from Rattle.pgwire.specs.Framing use
+    after_length, after_type, fixed_length, frame_of, is_backend_type, is_unsupported, is_wrong, limit_for
+from Rattle.pgwire.specs.Lemmas.Frames use after_length_is
+from Rattle.pgwire.specs.Lemmas.Promises use waits_for_little
+from Rattle.pgwire.specs.Lemmas.Steps use choose, past
+from Rattle.pgwire.types use
+    Complete, Error, Frame, IdleReady, Incomplete, Invalid, Limits, Message, More as Wants, Refused as Bad, Request,
+    TooLarge, UnknownType, Unsupported, Whole
+from native.List use length-append, length-drop
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- One message
+
+capped_limit : (limits : Limits) (left : Budget) (kind : ℕ)
+    → (limit_for (capped limits left) kind ≤ left.bytes - 1)
+      × (limit_for (capped limits left) kind ≤ max limits.data_row limits.other)
+capped_limit limits left kind = go (eqb kind 68)
+  where
+    go : (test : Bool)
+        → (min (cond test (min limits.data_row (left.bytes - 1)) (min limits.other (left.bytes - 1))) 2147483647
+            ≤ left.bytes - 1)
+          × (min (cond test (min limits.data_row (left.bytes - 1)) (min limits.other (left.bytes - 1))) 2147483647
+            ≤ max limits.data_row limits.other)
+    go true = (omega, omega)
+    go false = (omega, omega)
+
+type_size : (limits : Limits) (kind : ℕ) (rest : List ℕ) (size : ℕ) → after_type limits kind rest ≡ Whole size
+    → (5 ≤ size) × (size ≤ 1 + limit_for limits kind)
+type_size limits kind (a ∷ b ∷ c ∷ d ∷ after) size h =
+  let (least, most, _, is) = after_length_is (fixed_length kind) (limit_for limits kind)
+      (16777216 * a + 65536 * b + 256 * c + d) size after h in
+  (omega only (least, is), omega only (most, is))
+type_size limits kind _ size h = absurd (cc only h)
+
+frame_size : (limits : Limits) (input : List ℕ) (size : ℕ) → frame_of limits input ≡ Whole size
+    → (kind : ℕ) × (5 ≤ size) × (size ≤ 1 + limit_for limits kind)
+frame_size limits [] size h = absurd (cc only h)
+frame_size limits (kind ∷ rest) size h =
+  let (_, h1) = past (is_unsupported kind) (Bad (Unsupported kind))
+      (cond (is_backend_type kind) (after_type limits kind rest) (Bad (UnknownType kind))) (Whole size)
+      (λ e. cc only e) h in
+  elim (choose (is_backend_type kind) (after_type limits kind rest) (Bad (UnknownType kind)) (Whole size) h1) [
+    | inl (_, is) ↦
+      let (least, most) = type_size limits kind rest size is in
+      (kind, least, most)
+    | inr (_, bad) ↦ absurd (cc only bad)
+  ]
+
+-- A message is complete only if its bytes, with the header, are within what the budget has left. And they are all
+-- there.
+pub complete_within : (limits : Limits) (left : Budget) (input : List ℕ) (message : Message) (size : ℕ)
+    → Decodes (capped limits left) input (Complete message size) → (size ≤ left.bytes) × (size ≤ length input)
+complete_within limits left input message size (frame, there, _, _, _) =
+  let (kind, least, most) = frame_size (capped limits left) input size frame in
+  let (cap, _) = capped_limit limits left kind in
+  (omega only (least, most, cap), there)
+
+-- So a query takes no other message.
+pub taken_within : (limits : Limits) (left : Budget) (requests : List Request) (now after : Machine) (input : List ℕ)
+    (message : Message) (size : ℕ) (outcome : Outcome)
+    → Next (capped limits left) requests now input (Took message size after outcome)
+    → (size ≤ left.bytes) × (size ≤ length input)
+taken_within limits left requests now after input message size outcome (decoded, _) =
+  complete_within limits left input message size decoded
+
+-- So the budget can always pay for a message that was taken.
+pub always_paid : (left : Budget) (size : ℕ) → 0 < left.messages → size ≤ left.bytes
+    → spend left size ≡ Some (record { messages = left.messages - 1; bytes = left.bytes - size })
+always_paid left size some within = grind
+
+-- A message with more bytes than are left is refused as soon as its header is there, whatever comes after that, even
+-- nothing. Its size is the length field and the type byte.
+pub header_is_enough : (limits : Limits) (left : Budget) (kind a b c d : ℕ) (after : List ℕ)
+    → is_unsupported kind ≡ false → is_backend_type kind ≡ true
+    → 4 ≤ 16777216 * a + 65536 * b + 256 * c + d
+    → left.bytes < 1 + (16777216 * a + 65536 * b + 256 * c + d)
+    → frame_of (capped limits left) (kind ∷ a ∷ b ∷ c ∷ d ∷ after) ≡ Bad TooLarge
+header_is_enough limits left kind a b c d after supported known least over =
+  let size = 16777216 * a + 65536 * b + 256 * c + d in
+  let limit = limit_for (capped limits left) kind in
+  let (cap, _) = capped_limit limits left kind in
+  let enough : ltb size 4 ≡ false = grind only (least) in
+  let above : ltb limit size ≡ true = grind only (cap, over, least) in
+  let rest = after_type (capped limits left) kind (a ∷ b ∷ c ∷ d ∷ after) in
+  ap (λ t. cond t (Bad (Unsupported kind)) (cond (is_backend_type kind) rest (Bad (UnknownType kind)))) supported
+    ∙ ap (λ t. cond t rest (Bad (UnknownType kind))) known
+    ∙ too_long (fixed_length kind) limit size after enough above
+  where
+    too_long : (fixed : Option ℕ) (limit size : ℕ) (after : List ℕ) → ltb size 4 ≡ false → ltb limit size ≡ true
+        → after_length fixed limit size after ≡ Bad TooLarge
+    too_long fixed limit size after enough above = grind_qf
+
+-- And the caller is told that it was the budget, unless the limit alone refuses the length too.
+pub budget_is_named : (limits : Limits) (input : List ℕ) → frame_of limits input ≢ Bad TooLarge
+    → refusal limits input TooLarge ≡ OverBudget
+budget_is_named limits input h = go (frame_of limits input) h
+  where
+    go : (frame : Frame) → frame ≢ Bad TooLarge → too_large frame ≡ OverBudget
+    go frame h = grind_qf
+
+-- ---- The bytes that wait
+
+-- How many bytes may wait while more are asked for: a header without its last byte, or a message without its last one.
+abbrev pub room : Limits → (bytes : ℕ) → ℕ
+room limits bytes = max 4 (min (max limits.data_row limits.other) (bytes - 1))
+
+-- More is read only while no more than that are there.
+pub asks_for_little : (limits : Limits) (left : Budget) (requests : List Request) (now : Machine) (input : List ℕ)
+    → Next (capped limits left) requests now input More → length input ≤ room limits left.bytes
+asks_for_little limits left requests now input h =
+  elim (waits_for_little (capped limits left) input h) [
+    | inl short ↦ omega only short
+    | inr (kind, _, within, _) ↦
+      let (cap, all) = capped_limit limits left kind in
+      omega only (within, cap, all)
+  ]
+
+settled_to : (is_bad : Bool) (reached : Track × Advance) (waiting : List ℕ) (events : List Event)
+    (trace : Bool × List Line) (message : Message) (size : ℕ)
+    → ((settle is_bad reached waiting events trace message size).0 ≡ reached)
+      × (length (settle is_bad reached waiting events trace message size).1 ≤ length waiting)
+settled_to true reached waiting events trace message size = (refl, omega)
+settled_to false reached waiting events trace message size =
+  let less : length (drop size waiting) ≡ length waiting - size = length-drop size waiting in
+  (refl, omega only less)
+
+-- After a message, no more is left than before, and nothing is read before the next look.
+abbrev Less : Track → Track × Advance → Type 0
+Less track reached = (reached.0.left.bytes ≤ track.left.bytes) × (reached.1 ≢ ReadMore)
+
+gone_on : (track : Track) (after : Machine) (left : Budget) (widths : List Width × Option Width)
+    → left.bytes ≤ track.left.bytes → Less track (go_on track after left widths)
+gone_on track after left (known, None) less = (omega, λ is. cc only is)
+gone_on track after left (known, Some width) less = (less, λ is. cc only is)
+
+judged_less : (sources : List (Option ℕ)) (track : Track) (message : Message) (after : Machine) (outcome : Outcome)
+    (left : Budget) → left.bytes ≤ track.left.bytes → Less track (judged sources track message after outcome left)
+judged_less sources track message after Finished left less = (omega, λ is. cc only is)
+judged_less sources track message after SessionOver left less = (omega, λ is. cc only is)
+judged_less sources track message after Misplaced left less = (omega, λ is. cc only is)
+judged_less sources track message after GoOn left less =
+  gone_on track after left (widths_after sources track.known track.machine track.width message) less
+
+verdict_less : (sources : List (Option ℕ)) (track : Track) (message : Message) (after : Machine) (outcome : Outcome)
+    (size : ℕ) (left : Option Budget) → spend track.left size ≡ left
+    → Less track (verdict sources track message after outcome left)
+verdict_less sources track message after outcome size None is = (omega, λ e. cc only e)
+verdict_less sources track message after outcome size (Some left) is =
+  let less : left.bytes ≤ track.left.bytes = grind only (is) in
+  judged_less sources track message after outcome left less
+
+-- The most that a read gives: `connection` reads into a buffer of 65536 bytes.
+abbrev pub Bounded : (total : ℕ) → List ℕ → Type 0
+Bounded total waiting = length waiting ≤ room query_limits total + 65536
+
+-- One round of an exchange with a budget of `total` bytes: `pursue`, and then a read if it asks for one. If no more
+-- than the bound wait before, then no more wait after, also with what was read. So it holds in every round.
+pub every_round_is_bounded :
+    (total : ℕ) (requests : List Request) (sources : List (Option ℕ)) (track next : Track) (waiting rest : List ℕ)
+    (events more : List Event) (trace noted : Bool × List Line) (advance : Advance)
+    → track.left.bytes ≤ total → Bounded total waiting
+    → Pursued requests sources track waiting events trace ((next, advance), rest, more, noted)
+    → (next.left.bytes ≤ total) × Bounded total rest
+      × (advance ≡ ReadMore → (chunk : List ℕ) → length chunk ≤ 65536 → Bounded total (rest ++ chunk))
+every_round_is_bounded total requests sources track next waiting rest events more trace noted advance budget holds
+    (inl (none, is)) =
+  let reached : (next, advance) ≡ (track, Stopped (Broke OverBudget)) = ap (λ s. s.0) is in
+  let same : rest ≡ waiting = ap (λ s. s.1) is in
+  ( subst (λ r. r.0.left.bytes ≤ total) (sym reached) budget, subst (Bounded total) (sym same) holds
+  , λ reads. absurd (cc only (ap (λ r. r.1) reached, reads)) )
+every_round_is_bounded total requests sources track next waiting rest events more trace noted advance budget holds
+    (inr (some, More, looked, is)) =
+  let reached : (next, advance) ≡ (track, ReadMore) = ap (λ s. s.0) is in
+  let same : rest ≡ waiting = ap (λ s. s.1) is in
+  let little = asks_for_little query_limits track.left requests track.machine waiting looked in
+  ( subst (λ r. r.0.left.bytes ≤ total) (sym reached) budget, subst (Bounded total) (sym same) holds
+  , λ _ chunk size.
+      let both : length (waiting ++ chunk) ≡ length waiting + length chunk = length-append waiting chunk in
+      subst (λ l. Bounded total (l ++ chunk)) (sym same) (omega only (little, budget, size, both)) )
+every_round_is_bounded total requests sources track next waiting rest events more trace noted advance budget holds
+    (inr (some, Refused error, looked, is)) =
+  let reached : (next, advance) ≡ (track, Stopped (Broke (refusal query_limits waiting error))) = ap (λ s. s.0) is in
+  let same : rest ≡ waiting = ap (λ s. s.1) is in
+  ( subst (λ r. r.0.left.bytes ≤ total) (sym reached) budget, subst (Bounded total) (sym same) holds
+  , λ reads. absurd (cc only (ap (λ r. r.1) reached, reads)) )
+every_round_is_bounded total requests sources track next waiting rest events more trace noted advance budget holds
+    (inr (some, Took message size after outcome, looked, is)) =
+  let judgement = verdict sources track message after outcome (spend track.left size) in
+  let (less, quiet) = verdict_less sources track message after outcome size (spend track.left size) refl in
+  let (to, shorter) = settled_to (is_refused judgement.1) judgement waiting events _ message size in
+  let reached : (next, advance) ≡ judgement = ap (λ s. s.0) is ∙ to in
+  let fewer : length rest ≤ length waiting = subst (λ l. length l ≤ length waiting) (sym (ap (λ s. s.1) is)) shorter in
+  ( subst (λ r. r.0.left.bytes ≤ total) (sym reached) (omega only (less, budget)), omega only (fewer, holds)
+  , λ reads. absurd (quiet (sym (ap (λ r. r.1) reached) ∙ reads)) )
+
+-- ---- The same at login
+
+carried_on : (left : Budget) (step : LoginStep) (same : Login) → carried left step ≢ Await same
+carried_on left Open same = λ is. cc only is
+carried_on left (Stop fault) same = λ is. cc only is
+carried_on left (Proceed after bytes) same = λ is. cc only is
+
+no_await : (now same : Login) (nonce password waiting rest : List ℕ) (events more : List Event) (message : Message)
+    (size : ℕ) (left : Option Budget)
+    → (Await same, rest, more) ≢ weighed now nonce password waiting events message size left
+no_await now same nonce password waiting rest events more message size None = λ is. cc only (ap (λ s. s.0) is)
+no_await now same nonce password waiting rest events more message size (Some left) =
+  λ is. carried_on left (login_step now scram_limits nonce password waiting message) same (sym (ap (λ s. s.0) is))
+
+-- A login asks for more only while a message of at most 64 KiB is not complete.
+pub login_asks_for_little : (now same : Login) (left : Budget) (nonce password waiting rest : List ℕ)
+    (events more : List Event) → Admits now left nonce password waiting events (Await same, rest, more)
+    → (length waiting ≤ room login_limits left.bytes) × (rest ≡ waiting)
+login_asks_for_little now same left nonce password waiting rest events more (inl (none, is)) =
+  absurd (cc only (ap (λ s. s.0) is))
+login_asks_for_little now same left nonce password waiting rest events more (inr (some, Incomplete, looked, is)) =
+  (asks_for_little login_limits left [] (Idle IdleReady) waiting looked, ap (λ s. s.1) is)
+login_asks_for_little now same left nonce password waiting rest events more (inr (some, Invalid error, looked, is)) =
+  absurd (cc only (ap (λ s. s.0) is))
+login_asks_for_little now same left nonce password waiting rest events more
+    (inr (some, Complete message size, looked, is)) =
+  absurd (no_await now same nonce password waiting rest events more message size (spend left size) is)
+
+-- ---- A message that is refused
+
+refused_stays : (reached : Track × Advance) (next : Track) (waiting rest : List ℕ) (events more : List Event)
+    (trace noted : Bool × List Line) (message : Message) (size : ℕ) (why : Failure)
+    → ((next, Stopped (Broke why)), rest, more, noted) ≡ taken reached waiting events trace message size
+    → (rest ≡ waiting) × (more ≡ events)
+refused_stays reached next waiting rest events more trace noted message size why is =
+  go (is_refused reached.1) refl is
+  where
+    go : (is_bad : Bool) → is_refused reached.1 ≡ is_bad
+        → ((next, Stopped (Broke why)), rest, more, noted) ≡ settle is_bad reached waiting events trace message size
+        → (rest ≡ waiting) × (more ≡ events)
+    go true bad is = (ap (λ s. s.1) is, ap (λ s. s.2) is)
+    go false good is =
+      let bad : true ≡ is_refused reached.1 = ap (λ s. is_refused s.0.1) is in
+      absurd (cc only (bad, good))
+
+-- It stays where it was, and isn't among the events.
+pub refused_is_no_event :
+    (requests : List Request) (sources : List (Option ℕ)) (track next : Track) (waiting rest : List ℕ)
+    (events more : List Event) (trace noted : Bool × List Line) (why : Failure)
+    → Pursued requests sources track waiting events trace ((next, Stopped (Broke why)), rest, more, noted)
+    → (rest ≡ waiting) × (more ≡ events)
+refused_is_no_event requests sources track next waiting rest events more trace noted why (inl (none, is)) =
+  (ap (λ s. s.1) is, ap (λ s. s.2) is)
+refused_is_no_event requests sources track next waiting rest events more trace noted why
+    (inr (some, More, looked, is)) = absurd (cc only (ap (λ s. s.0.1) is))
+refused_is_no_event requests sources track next waiting rest events more trace noted why
+    (inr (some, Refused error, looked, is)) = (ap (λ s. s.1) is, ap (λ s. s.2) is)
+refused_is_no_event requests sources track next waiting rest events more trace noted why
+    (inr (some, Took message size after outcome, looked, is)) =
+  refused_stays (verdict sources track message after outcome (spend track.left size)) next waiting rest events more
+    _ noted message size why is

@@ -7,7 +7,7 @@ use pgclient::{Answer, Connection};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -39,8 +39,18 @@ pub enum Plan {
     SlowAnswer,
     /// Every byte is sent alone.
     OneByte,
-    /// A ParameterStatus follows each ReadyForQuery.
+    /// A ParameterStatus follows each ReadyForQuery, in the same write.
     NewsAfterReady,
+    /// The same, but in a write of its own, a while after the scenario called `release`.
+    NewsLater,
+    /// The first ReadyForQuery is followed by 3 bytes of a message, and then nothing more comes.
+    SilenceInHeader,
+    /// The same, with all but the last byte of the message.
+    SilenceInBody,
+    /// The first message after the login is the header of a DataRow of 64 MiB. The rest of it comes after a while.
+    HugeRow,
+    /// A row that comes after a PortalSuspended has one value and no more.
+    NarrowAfterSuspended,
     /// The first message after the login ends within its header, and the connection with it.
     CloseInHeader,
     /// The same, one byte before the end of the message.
@@ -59,6 +69,12 @@ struct Shared {
     is_done: AtomicBool,
     /// It passed before the client's Sync was let through.
     was_early: AtomicBool,
+    /// A PortalSuspended has passed.
+    is_suspended: AtomicBool,
+    /// The scenario called `release`.
+    is_released: AtomicBool,
+    /// How many bytes of the large row the client's side took.
+    taken: AtomicUsize,
 }
 
 /// One direction, cut into messages.
@@ -114,6 +130,9 @@ fn request(code: u32, rest: &[u8]) -> Vec<u8> {
     message(b'R', &body)
 }
 
+/// The length field of the largest DataRow that `pgwire::DEFAULT_LIMITS` allows. It counts itself.
+const HUGE: u32 = 64 << 20;
+
 const SASL: &[u8] = b"SCRAM-SHA-256\0\0";
 
 /// The code of an authentication request: 10, 11 and 12 are the three steps of SASL, and 0 is the end.
@@ -130,8 +149,16 @@ fn changed(mut frame: Vec<u8>, at: usize) -> Vec<u8> {
     frame
 }
 
+/// The ParameterStatus that the relay makes up.
+fn news() -> Vec<u8> {
+    message(b'S', b"pglive.news\0yes\0")
+}
+
+/// How long the relay waits before it goes on with something that the client should not have to wait for.
+pub const LATER: Duration = Duration::from_millis(250);
+
 /// What goes to the client in place of one message, and whether the connection ends there.
-fn edited(plan: Plan, is_first: bool, is_ready: bool, frame: Vec<u8>) -> (Vec<u8>, bool) {
+fn edited(plan: Plan, is_first: bool, is_ready: bool, is_suspended: bool, frame: Vec<u8>) -> (Vec<u8>, bool) {
     let code = code_of(&frame);
     let kind = frame[0];
     let out = match plan {
@@ -145,7 +172,11 @@ fn edited(plan: Plan, is_first: bool, is_ready: bool, frame: Vec<u8>) -> (Vec<u8
         Plan::Flood if is_first => message(b'N', b"SNOTICE\0Mhello\0\0").repeat(300),
         Plan::RowFirst if is_first => vec![b'D', 0, 0, 0, 6],
         Plan::ReadyInTransaction if kind == b'Z' && !is_ready => message(b'Z', b"T"),
-        Plan::NewsAfterReady if kind == b'Z' => [frame, message(b'S', b"pglive.news\0yes\0")].concat(),
+        Plan::NewsAfterReady if kind == b'Z' => [frame, news()].concat(),
+        Plan::SilenceInHeader if kind == b'Z' => [&frame[..], &news()[..3]].concat(),
+        Plan::SilenceInBody if kind == b'Z' => [&frame[..], &news()[..news().len() - 1]].concat(),
+        // One value of one byte.
+        Plan::NarrowAfterSuspended if kind == b'D' && is_suspended => message(b'D', &[0, 1, 0, 0, 0, 1, b'5']),
         Plan::CloseInHeader if is_ready => return (frame[..3].to_vec(), true),
         Plan::CloseInBody if is_ready => return (frame[..frame.len() - 1].to_vec(), true),
         _ => frame,
@@ -176,6 +207,36 @@ fn pause_of(plan: Plan, is_ready: bool) -> Option<Duration> {
     }
 }
 
+/// The header of the largest row that the limits allow, and after a while the row itself, for as long as it is taken.
+fn send_huge_row(to: &mut TcpStream, shared: &Shared) {
+    let mut header = vec![b'D'];
+    header.extend_from_slice(&HUGE.to_be_bytes());
+    if !send(to, &header, None) {
+        return;
+    }
+    thread::sleep(LATER);
+    let chunk = [b'x'; 65536];
+    while shared.taken.load(Ordering::SeqCst) < HUGE as usize - 4 {
+        let Ok(count) = to.write(&chunk) else {
+            return;
+        };
+        shared.taken.fetch_add(count, Ordering::SeqCst);
+    }
+}
+
+/// Waits for the scenario, but not for ever, and then a while longer, so that the client is waiting by then.
+fn send_later(to: &mut TcpStream, shared: &Shared) -> bool {
+    let start = Instant::now();
+    while !shared.is_released.swap(false, Ordering::SeqCst) {
+        if start.elapsed() > TIMEOUT {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    thread::sleep(LATER);
+    send(to, &news(), None)
+}
+
 fn from_server(plan: Plan, from: TcpStream, mut to: TcpStream, shared: &Shared) {
     let _ = to.set_nodelay(true);
     let mut frames = Frames::new(from, true);
@@ -183,15 +244,26 @@ fn from_server(plan: Plan, from: TcpStream, mut to: TcpStream, shared: &Shared) 
     while let Some(frame) = frames.next(|| false) {
         let is_ready = shared.is_ready.load(Ordering::SeqCst);
         let kind = frame[0];
-        let (out, is_over) = edited(plan, is_first, is_ready, frame);
+        if plan == Plan::HugeRow && is_ready {
+            send_huge_row(&mut to, shared);
+            break;
+        }
+        let is_suspended = shared.is_suspended.load(Ordering::SeqCst);
+        let (out, is_over) = edited(plan, is_first, is_ready, is_suspended, frame);
         if kind == b'Z' {
             shared.is_ready.store(true, Ordering::SeqCst);
         }
         if !send(&mut to, &out, pause_of(plan, is_ready)) || is_over {
             break;
         }
+        if plan == Plan::NewsLater && kind == b'Z' && !send_later(&mut to, shared) {
+            break;
+        }
         if kind == b'C' {
             shared.is_done.store(true, Ordering::SeqCst);
+        }
+        if kind == b's' {
+            shared.is_suspended.store(true, Ordering::SeqCst);
         }
         is_first = false;
     }
@@ -239,8 +311,12 @@ pub struct Relay {
 impl Relay {
     /// Listens for one client, and passes its bytes on to the server.
     pub fn start(server: &Server, plan: Plan) -> Result<Relay, String> {
+        Relay::start_at("127.0.0.1:0", server, plan)
+    }
+
+    pub fn start_at(own: &str, server: &Server, plan: Plan) -> Result<Relay, String> {
         let failed = |_| String::from("no relay");
-        let listener = TcpListener::bind("127.0.0.1:0").map_err(failed)?;
+        let listener = TcpListener::bind(own).map_err(failed)?;
         let address = listener.local_addr().map_err(failed)?.to_string();
         let upstream = TcpStream::connect(&server.address).map_err(failed)?;
         let back = upstream.try_clone().map_err(failed)?;
@@ -248,6 +324,9 @@ impl Relay {
             is_ready: AtomicBool::new(false),
             is_done: AtomicBool::new(false),
             was_early: AtomicBool::new(false),
+            is_suspended: AtomicBool::new(false),
+            is_released: AtomicBool::new(false),
+            taken: AtomicUsize::new(0),
         });
         let (one, two) = (shared.clone(), shared.clone());
         let work = thread::spawn(move || {
@@ -260,6 +339,11 @@ impl Relay {
             }
         });
         Ok(Relay { address, shared, work })
+    }
+
+    /// Lets the next message of `NewsLater` go.
+    pub fn release(&self) {
+        self.shared.is_released.store(true, Ordering::SeqCst);
     }
 
     pub fn login(&self, server: &Server, timeout: Duration) -> (Option<Connection>, Answer) {
@@ -282,9 +366,10 @@ impl Relay {
         self.shared.was_early.load(Ordering::SeqCst)
     }
 
-    /// Waits for the relay to end, which it does when the client is gone.
-    pub fn finish(self) {
+    /// Waits for the relay to end, which it does when the client is gone. Gives how much of a large row was taken.
+    pub fn finish(self) -> usize {
         let _ = self.work.join();
+        self.shared.taken.load(Ordering::SeqCst)
     }
 }
 

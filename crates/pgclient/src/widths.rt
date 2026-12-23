@@ -1,39 +1,79 @@
-//! How many values the next row has to have.
+//! How many values the next row has to have. This looks at how many columns or values a message has, and never at them.
 
-use pgwire::ExtendedState;
+use pgwire::{ExtendedState, Message, Request};
 
-use crate::{Event, Machine, Width};
+use crate::{Machine, Width};
 
-/// Whether the machine waits for the second answer to a Describe of a statement. What that says of columns is about no
-/// execution.
+/// The widths at the start of an exchange: nothing is known of any request.
 #[total]
-fn describes_statement(machine: Machine) -> bool
-    ensures { result ≡ specs.describes_statement machine }
+pub fn unknown(requests: &[Request]) -> Vec<Width>
+    ensures { result ≡ specs.unknown requests.now }
 {
-    match machine {
-        Machine::Extended(state) => match state {
-            ExtendedState::Described(_) => return true,
-            _ => return false,
-        },
-        _ => return false,
+    let mut out = Vec::new();
+    for _request in requests {
+        out.push(Width::AnyWidth);
     }
+    out
 }
 
-/// The width for a row that comes now. The first row of an Execute only has to fit a description of its own portal.
+/// Keeps what a RowDescription or a NoData says. The answer to a Describe of a portal is kept under the index of that
+/// request, and what is said about a statement isn't kept.
 #[total]
-fn due(described: &[bool], machine: Machine, width: Width) -> Width
-    ensures { result ≡ specs.due described.now machine width }
+fn learn(known: &mut Vec<Width>, machine: Machine, width: Width, told: Width) -> Option<Width>
+    ensures { (known.new, result) ≡ specs.learned known.old machine width told }
 {
     match machine {
         Machine::Extended(state) => match state {
             ExtendedState::Awaiting(i) => {
-                if i < described.len() {
-                    if described[i] {
-                        return width;
-                    }
+                if i < known.len() {
+                    known[i] = told;
                 }
+                return Some(width);
+            }
+            _ => return Some(width),
+        },
+        _ => return Some(told),
+    }
+}
+
+/// What was said about the portal of the Execute with the index `i`.
+#[total]
+fn told_of(sources: &[Option<usize>], known: &[Width], i: usize) -> Width
+    ensures { result ≡ specs.told_at sources.now known.now i }
+{
+    if i >= sources.len() {
+        return Width::AnyWidth;
+    }
+    match sources[i] {
+        None => return Width::AnyWidth,
+        Some(describe) => {
+            if describe >= known.len() {
                 return Width::AnyWidth;
             }
+            return known[describe];
+        }
+    }
+}
+
+#[total]
+fn or_else(width: Width, other: Width) -> Width
+    ensures { result ≡ specs.or_else width other }
+{
+    match width {
+        Width::AnyWidth => return other,
+        _ => return width,
+    }
+}
+
+/// The width for a row that comes now.
+#[total]
+fn due(sources: &[Option<usize>], known: &[Width], machine: Machine, width: Width) -> Width
+    ensures { result ≡ specs.due sources.now known.now machine width }
+{
+    match machine {
+        Machine::Extended(state) => match state {
+            ExtendedState::Awaiting(i) => return told_of(sources, known, i),
+            ExtendedState::RowsSeen(i) => return or_else(told_of(sources, known, i), width),
             _ => return width,
         },
         _ => return width,
@@ -59,29 +99,26 @@ fn row_width(width: Width, count: usize) -> Option<Width>
 
 /// The width after a message that came while the machine was at `machine`, or `None` if it is a row that doesn't fit.
 ///
-/// `described` says of each request whether it is an Execute of the portal that was described last.
+/// `sources` says of each request, if it is an Execute, which Describe is about its portal. `known` has the answers to
+/// those, and gets a new one here.
 #[total]
-pub fn width_after(described: &[bool], machine: Machine, width: Width, event: &Event) -> Option<Width>
-    ensures { result ≡ specs.width_after described.now machine width event.now }
+pub fn widths_after(
+    sources: &[Option<usize>],
+    known: &mut Vec<Width>,
+    machine: Machine,
+    width: Width,
+    message: &Message,
+) -> Option<Width>
+    ensures { (known.new, result) ≡ specs.widths_after sources.now known.old machine width message.now }
 {
-    match event {
-        Event::Columns(columns) => {
-            if describes_statement(machine) {
-                return Some(width);
-            }
-            return Some(Width::Exactly(columns.len()));
-        }
-        Event::NoColumns => {
-            if describes_statement(machine) {
-                return Some(width);
-            }
-            return Some(Width::NoRowsDue);
-        }
-        Event::Row(values) => return row_width(due(described, machine, width), values.len()),
-        Event::Completed(_) => return Some(Width::AnyWidth),
-        Event::Suspended => return Some(Width::AnyWidth),
-        Event::EmptyQuery => return Some(Width::AnyWidth),
-        Event::Failed(_) => return Some(Width::AnyWidth),
+    match message {
+        Message::RowDescription(columns) => return learn(known, machine, width, Width::Exactly(columns.len())),
+        Message::NoData => return learn(known, machine, width, Width::NoRowsDue),
+        Message::DataRow(values) => return row_width(due(sources, known, machine, width), values.len()),
+        Message::CommandComplete(_) => return Some(Width::AnyWidth),
+        Message::PortalSuspended => return Some(Width::AnyWidth),
+        Message::EmptyQueryResponse => return Some(Width::AnyWidth),
+        Message::ErrorResponse(_) => return Some(Width::AnyWidth),
         _ => return Some(width),
     }
 }

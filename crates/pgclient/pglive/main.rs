@@ -10,6 +10,7 @@ mod extended;
 mod faults;
 mod limits;
 mod logins;
+mod portals;
 mod raw;
 mod relay;
 mod server;
@@ -63,6 +64,7 @@ fn main() {
             raw::SCENARIOS,
             simple::SCENARIOS,
             extended::SCENARIOS,
+            portals::SCENARIOS,
             transactions::SCENARIOS,
             sessions::SCENARIOS,
             limits::SCENARIOS,

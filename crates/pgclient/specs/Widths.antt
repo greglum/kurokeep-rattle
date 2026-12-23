@@ -1,41 +1,64 @@
 -- How many values a row has to have.
 
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, cond, eqb, false, length, true, ℕ
-from Rattle.pgclient.types use
-    AnyWidth, Columns, Completed, EmptyQuery, Event, Exactly, Extended, Failed, Machine, NoColumns, NoRowsDue,
-    Row, Suspended, Width
-from Rattle.pgwire.types use Awaiting, Described
-from native.List use get_elem?
+from RattleGenerated.Prelude use List, None, Option, Some, [], cond, eqb, length, ℕ, ◌∷◌
+from Rattle.pgclient.types use AnyWidth, Exactly, Extended, Machine, NoRowsDue, Width
+from Rattle.pgwire.types use
+    Awaiting, CommandComplete, DataRow, EmptyQueryResponse, ErrorResponse, Message, NoData, PortalSuspended, Request,
+    RowDescription, RowsSeen
+from native.List use get_elem?, set
 
--- A Describe of a statement is answered in two messages, and the machine is here for the second.
-abbrev pub describes_statement : Machine → Bool
-describes_statement (Extended (Described _)) = true
-describes_statement _ = false
+-- What the server said about each request, if that is a Describe of a portal. At first it said nothing.
+abbrev pub unknown : List Request → List Width
+unknown [] = []
+unknown (_ ∷ rest) = AnyWidth ∷ unknown rest
 
-abbrev pub is_marked : Option Bool → Bool
-is_marked None = false
-is_marked (Some mark) = mark
+-- A RowDescription or a NoData says something of the rows. In a batch it is the answer to a Describe. If that was about
+-- a portal, the machine waits for the first answer to the request `i`, and what was said is kept under that index. If
+-- it was about a statement, the machine is at the second answer, and what was said is about no rows of this batch. In a
+-- simple query it is about the rows that come next.
+abbrev pub learned : (known : List Width) → Machine → (width told : Width) → List Width × Option Width
+learned known (Extended (Awaiting i)) width told = (set known i told, Some width)
+learned known (Extended _) width _ = (known, Some width)
+learned known _ _ told = (known, Some told)
 
--- A description counts for the first row of the Execute with the index i only if it is about the same portal.
-abbrev pub due : (described : List Bool) → Machine → Width → Width
-due described (Extended (Awaiting i)) width = cond (is_marked (get_elem? described i)) width AnyWidth
-due _ _ width = width
+abbrev pub or_any : Option Width → Width
+or_any None = AnyWidth
+or_any (Some width) = width
 
--- Rows with an unknown width take that of the first one.
+-- What was said about the portal of an Execute. `source` is the index of the Describe, if there is one.
+abbrev pub told_of : (known : List Width) → (source : Option (Option ℕ)) → Width
+told_of known (Some (Some describe)) = or_any (get_elem? known describe)
+told_of _ _ = AnyWidth
+
+abbrev pub told_at : (sources : List (Option ℕ)) (known : List Width) → (execute : ℕ) → Width
+told_at sources known i = told_of known (get_elem? sources i)
+
+abbrev pub or_else : Width → Width → Width
+or_else AnyWidth other = other
+or_else width _ = width
+
+-- The width for a row that comes now. Each row of an Execute has to fit what was said about its portal. If nothing was,
+-- the first one says it for the others.
+abbrev pub due : (sources : List (Option ℕ)) (known : List Width) → Machine → Width → Width
+due sources known (Extended (Awaiting i)) _ = told_at sources known i
+due sources known (Extended (RowsSeen i)) width = or_else (told_at sources known i) width
+due _ _ _ width = width
+
 abbrev pub row_width : Width → (count : ℕ) → Option Width
 row_width AnyWidth count = Some (Exactly count)
 row_width NoRowsDue _ = None
 row_width (Exactly width) count = cond (eqb count width) (Some (Exactly width)) None
 
--- RowDescription and NoData say what the next rows are, unless they are about a statement. The end of an execution,
--- in whichever way, makes the width unknown again. `None` refuses the row.
-abbrev pub width_after : (described : List Bool) → Machine → Width → Event → Option Width
-width_after _ machine width (Columns columns) =
-  Some (cond (describes_statement machine) width (Exactly (length columns)))
-width_after _ machine width NoColumns = Some (cond (describes_statement machine) width NoRowsDue)
-width_after described machine width (Row values) = row_width (due described machine width) (length values)
-width_after _ _ _ (Completed _) = Some AnyWidth
-width_after _ _ _ Suspended = Some AnyWidth
-width_after _ _ _ EmptyQuery = Some AnyWidth
-width_after _ _ _ (Failed _) = Some AnyWidth
-width_after _ _ width _ = Some width
+-- What is known of the portals after a message, and the width for the next row. `None` refuses the message, which is a
+-- row that doesn't fit. Of a message this needs only its type and how many columns or values it has.
+abbrev pub widths_after :
+    (sources : List (Option ℕ)) (known : List Width) → Machine → Width → Message → List Width × Option Width
+widths_after _ known machine width (RowDescription columns) = learned known machine width (Exactly (length columns))
+widths_after _ known machine width NoData = learned known machine width NoRowsDue
+widths_after sources known machine width (DataRow values) =
+  (known, row_width (due sources known machine width) (length values))
+widths_after _ known _ _ (CommandComplete _) = (known, Some AnyWidth)
+widths_after _ known _ _ PortalSuspended = (known, Some AnyWidth)
+widths_after _ known _ _ EmptyQueryResponse = (known, Some AnyWidth)
+widths_after _ known _ _ (ErrorResponse _) = (known, Some AnyWidth)
+widths_after _ known _ width _ = (known, Some width)

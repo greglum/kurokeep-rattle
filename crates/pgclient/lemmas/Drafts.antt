@@ -1,13 +1,16 @@
--- One more message leaves the bytes and the requests of a batch in agreement.
+-- One more message leaves the parts of a batch in agreement.
 
 from RattleGenerated.Prelude use
-    Bool, List, [], false, refl, true, ℕ, ◌++◌, ◌||◌, ◌∷◌, ◌≡◌
+    Bool, List, None, Option, Some, [], false, length, refl, true, ℕ, ⊤, ◌++◌, ◌||◌, ◌∷◌, ◌≡◌
 from Rattle.pgclient.specs.Batches use
-    Agree, AreParts, EndsWithItsOnlySync, IsPart, Part, all_bytes, all_requests, has_sync, is_sync, part_bytes,
-    part_requests
+    Agree, AgreeSoFar, AreParts, IsPart, Part, Writes, all_asked, all_bytes, asks, flush_message, flushes, has_sync,
+    is_sync, part_asked, part_bytes, sync_message
+from Rattle.pgclient.specs.Lemmas.Portals use
+    keeps_more, requests_length, requests_more, source_found, sources_more
+from Rattle.pgclient.specs.Portals use Asked, Keeps, Table, requests_of, source_in, source_of, sources_from, table_after
 from Rattle.pgwire.types use Request, Sync
 from std.List use append-nil, append_assoc
-from std.Path use ap, sym, ◌∙◌
+from std.Path use ap, subst, sym, ◌∙◌
 
 pub all_parts : (parts : List Part) (one : Part) → AreParts parts → IsPart one → AreParts (parts ++ [ one ])
 all_parts [] one _ is = (is, tt)
@@ -19,19 +22,54 @@ bytes_more (part ∷ rest) one =
   ap (λ all. part_bytes part ++ all) (bytes_more rest one)
     ∙ sym (append_assoc (part_bytes part) (all_bytes rest) (part_bytes one))
 
-pub requests_more :
-    (parts : List Part) (one : Part) → all_requests (parts ++ [ one ]) ≡ all_requests parts ++ part_requests one
-requests_more [] one = append-nil (part_requests one)
-requests_more (part ∷ rest) one =
-  ap (λ all. part_requests part ++ all) (requests_more rest one)
-    ∙ sym (append_assoc (part_requests part) (all_requests rest) (part_requests one))
+pub asked_more : (parts : List Part) (one : Part) → all_asked (parts ++ [ one ]) ≡ all_asked parts ++ part_asked one
+asked_more [] one = append-nil (part_asked one)
+asked_more (part ∷ rest) one =
+  ap (λ all. part_asked part ++ all) (asked_more rest one)
+    ∙ sym (append_assoc (part_asked part) (all_asked rest) (part_asked one))
 
-pub agree_more : (requests : List Request) (bytes : List ℕ) (one : Part) → Agree requests bytes → IsPart one
-    → Agree (requests ++ part_requests one) (bytes ++ part_bytes one)
-agree_more requests bytes one (parts, are, these, those) is =
-  ( parts ++ [ one ], all_parts parts one are is
-  , ap (λ all. all ++ part_requests one) these ∙ sym (requests_more parts one)
-  , ap (λ all. all ++ part_bytes one) those ∙ sym (bytes_more parts one) )
+-- One more request.
+pub agree_more : (requests : List Request) (sources : List (Option ℕ)) (bytes : List ℕ) (table : Table)
+    (request : Request) (name message : List ℕ)
+    → AgreeSoFar requests sources bytes table → Writes request name message
+    → AgreeSoFar (requests ++ [ request ]) (sources ++ [ source_in table (request, name) ]) (bytes ++ message)
+        (table_after table (length requests) (request, name))
+agree_more requests sources bytes table request name message (parts, (are, these, whose, those), keeps) writes =
+  let part = asks request name message in
+  let asked = all_asked parts in
+  let more : all_asked (parts ++ [ part ]) ≡ asked ++ [ (request, name) ] = asked_more parts part in
+  let count : length asked ≡ length requests = sym (ap length these ∙ requests_length asked) in
+  ( parts ++ [ part ]
+  , ( all_parts parts part are writes
+    , ap (λ all. all ++ [ request ]) these ∙ sym (ap requests_of more ∙ requests_more asked request name)
+    , ap (λ all. all ++ [ source_in table (request, name) ]) whose
+        ∙ ap (λ source. sources_from [] asked ++ [ source ]) (source_found table asked (request, name) keeps)
+        ∙ sym (ap (sources_from []) more ∙ sources_more [] asked (request, name))
+    , ap (λ all. all ++ message) those ∙ sym (bytes_more parts part) )
+  , subst (Keeps (table_after table (length requests) (request, name))) (sym more)
+      (subst (λ n. Keeps (table_after table n (request, name)) (asked ++ [ (request, name) ])) count
+        (keeps_more table asked (request, name) keeps)) )
+
+-- A Flush is no request, and changes only the bytes.
+pub agree_flushed : (requests : List Request) (sources : List (Option ℕ)) (bytes : List ℕ) (table : Table)
+    → AgreeSoFar requests sources bytes table → AgreeSoFar requests sources (bytes ++ flush_message) table
+agree_flushed requests sources bytes table (parts, (are, these, whose, those), keeps) =
+  let more : all_asked (parts ++ [ flushes ]) ≡ all_asked parts =
+    asked_more parts flushes ∙ append-nil (all_asked parts) in
+  ( parts ++ [ flushes ]
+  , ( all_parts parts flushes are tt
+    , these ∙ sym (ap requests_of more)
+    , whose ∙ sym (ap (sources_from []) more)
+    , ap (λ all. all ++ flush_message) those ∙ sym (bytes_more parts flushes) )
+  , subst (Keeps table) (sym more) keeps )
+
+-- The Sync ends it, and the table isn't needed any more.
+pub agree_ended : (requests : List Request) (sources : List (Option ℕ)) (bytes : List ℕ) (table : Table)
+    → AgreeSoFar requests sources bytes table
+    → Agree (requests ++ [ Sync ]) (sources ++ [ None ]) (bytes ++ sync_message)
+agree_ended requests sources bytes table so_far =
+  let (parts, say, _) = agree_more requests sources bytes table Sync [] sync_message so_far (refl, refl) in
+  (parts, say)
 
 pub no_sync_more : (requests : List Request) (one : Request) → has_sync requests ≡ false → is_sync one ≡ false
     → has_sync (requests ++ [ one ]) ≡ false

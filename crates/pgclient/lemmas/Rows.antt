@@ -1,41 +1,175 @@
--- What a caller can rely on when it reads rows by their column.
+-- What a caller can rely on when it reads rows by their columns. The theorems at the end are about a whole exchange:
+-- it starts with nothing known, and the server sends any messages.
 
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, eqb, false, length, refl, true, ℕ, ◌≡◌
-from Rattle.pgclient.specs.Widths use describes_statement, due, is_marked, row_width, width_after
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, length, ltb, refl, true, ℕ, ⊤, ◌+◌, ◌-◌, ◌<◌, ◌||◌,
+    ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same
+from Rattle.pgclient.specs.Exchanges use beginning, go_on, judged, spend, verdict
+from Rattle.pgclient.specs.Runs use History, one, onward, run, weighed
+from Rattle.pgclient.specs.Turns use step
+from Rattle.pgclient.specs.Widths use
+    due, learned, or_any, or_else, row_width, told_at, told_of, unknown, widths_after
 from Rattle.pgclient.types use
-    AnyWidth, Columns, Completed, EmptyQuery, Event, Exactly, Extended, Failed, Machine, NoColumns, NoRowsDue,
-    Row, Suspended, Width
-from Rattle.pgwire.types use Awaiting, Described, RowsSeen
-from native.List use get_elem?
+    Advance, AnyWidth, Broke, Budget, Exactly, Extended, Finished, GoOn, Idle, KeepOn, Machine, Misplaced, NoRowsDue,
+    Outcome, ReadMore, SessionOver, Simple, Stopped, Track, Width
+from Rattle.pgwire.specs.Startup use kind_of
+from Rattle.pgwire.types use
+    Awaiting, Columns, DataRow, DescribePortal, Described, ExtendedEnding, ExtendedFailed, ExtendedReady, ExtendedState,
+    Kind, Message, NoData, NoRows, Request, RowDescription, RowsSeen
+from native.List use get_elem?, length-set, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- One message
 
 -- What the server says about a statement changes nothing for the rows.
-pub statement_no_columns : (described : List Bool) (i : ℕ) (width : Width)
-    → width_after described (Extended (Described i)) width NoColumns ≡ Some width
-statement_no_columns described i width = refl
+pub statement_says_nothing : (sources : List (Option ℕ)) (known : List Width) (i : ℕ) (width : Width)
+    (message : Message) → (kind_of message ≡ Columns) ⊎ (kind_of message ≡ NoRows)
+    → widths_after sources known (Extended (Described i)) width message ≡ (known, Some width)
+statement_says_nothing sources known i width message h = grind_qf
 
--- After a NoData about a portal, a row of its execution is refused, and so is one that comes later in the same rows.
-pub no_first_row : (described : List Bool) (i : ℕ) (values : List (Option (List ℕ)))
-    → get_elem? described i ≡ Some true
-    → width_after described (Extended (Awaiting i)) NoRowsDue (Row values) ≡ None
-no_first_row described i values h = grind_qf
+-- The machine waits for a row of the Execute with the index `i`: its first, or a later one.
+abbrev pub IsAt : (i : ℕ) → Machine → Type 0
+IsAt i machine = (machine ≡ Extended (Awaiting i)) ⊎ (machine ≡ Extended (RowsSeen i))
 
-pub no_later_row : (described : List Bool) (i : ℕ) (values : List (Option (List ℕ)))
-    → width_after described (Extended (RowsSeen i)) NoRowsDue (Row values) ≡ None
-no_later_row described i values = refl
+-- If nobody described the portal, the first row of an Execute can have any number of values.
+pub any_first_row : (sources : List (Option ℕ)) (known : List Width) (i : ℕ) (width : Width)
+    (values : _) → get_elem? sources i ≡ Some None
+    → widths_after sources known (Extended (Awaiting i)) width (DataRow values)
+      ≡ (known, Some (Exactly (length values)))
+any_first_row sources known i width values h = grind_qf
 
--- An Execute of another portal, or of one that was not described, starts with nothing known.
-pub other_portal : (described : List Bool) (i : ℕ) (width : Width) (values : List (Option (List ℕ)))
-    → get_elem? described i ≡ Some false
-    → width_after described (Extended (Awaiting i)) width (Row values) ≡ Some (Exactly (length values))
-other_portal described i width values h = grind_qf
+-- And each later one has as many as the first, since the width stays the same.
+pub same_width : (sources : List (Option ℕ)) (known : List Width) (i : ℕ) (width left right : Width)
+    (first next : _) → get_elem? sources i ≡ Some None
+    → widths_after sources known (Extended (Awaiting i)) width (DataRow first) ≡ (known, Some left)
+    → widths_after sources known (Extended (RowsSeen i)) left (DataRow next) ≡ (known, Some right)
+    → (length next ≡ length first) × (right ≡ left)
+same_width sources known i width left right first next h one two = grind_qf
 
--- Whatever the first row had to fit, the next one of the same execution has as many values, and so on, since the width
--- stays the same.
-pub same_width : (described : List Bool) (machine : Machine) (i : ℕ) (width one two : Width)
-    (first next : List (Option (List ℕ)))
-    → width_after described machine width (Row first) ≡ Some one
-    → width_after described (Extended (RowsSeen i)) one (Row next) ≡ Some two
-    → (length next ≡ length first) × (two ≡ one)
-same_width described machine i width one two first next h k = grind_qf
+width_of_row : (told : Width) (known : List Width) (describe : ℕ) → get_elem? known describe ≡ Some told
+    → told_of known (Some (Some describe)) ≡ told
+width_of_row told known describe h = ap or_any h
+
+pub due_is : (sources : List (Option ℕ)) (known : List Width) (machine : Machine) (width told : Width) (i describe : ℕ)
+    → IsAt i machine → get_elem? sources i ≡ Some (Some describe) → get_elem? known describe ≡ Some told
+    → told ≢ AnyWidth → due sources known machine width ≡ told
+due_is sources known machine width told i describe at source answer some =
+  let is : told_at sources known i ≡ told = ap (told_of known) source ∙ width_of_row told known describe answer in
+  elim at [
+    | inl first ↦ ap (λ m. due sources known m width) first ∙ is
+    | inr later ↦ ap (λ m. due sources known m width) later ∙ ap (λ w. or_else w width) is ∙ known_wins told width some
+  ]
+  where
+    known_wins : (told width : Width) → told ≢ AnyWidth → or_else told width ≡ told
+    known_wins AnyWidth width some = absurd (some refl)
+    known_wins NoRowsDue width some = refl
+    known_wins (Exactly n) width some = refl
+
+-- ---- What a message leaves
+
+-- A message that is accepted, and lets the exchange go on, was allowed by the machine, and its width by the rules.
+abbrev pub Went : (sources : List (Option ℕ)) → Track → Message → Machine × Outcome → Track → Type 0
+Went sources track message stepped next =
+  (stepped ≡ (next.machine, GoOn))
+  × (widths_after sources track.known track.machine track.width message ≡ (next.known, Some next.width))
+
+went_on : (sources : List (Option ℕ)) (track next : Track) (message : Message) (after : Machine) (left : Budget)
+    (widths : List Width × Option Width)
+    → widths_after sources track.known track.machine track.width message ≡ widths
+    → go_on track after left widths ≡ (next, KeepOn)
+    → (after ≡ next.machine) × (widths ≡ (next.known, Some next.width))
+went_on sources track next message after left (known, None) is h = absurd (cc only h)
+went_on sources track next message after left (known, Some width) is h =
+  let same : record { machine = after; known = known; width = width; left = left } ≡ next = ap (λ r. r.0) h in
+  (ap (λ t. t.machine) same, ap (λ t. (t.known, Some t.width)) same)
+
+went : (sources : List (Option ℕ)) (track next : Track) (message : Message) (stepped : Machine × Outcome)
+    (left : Option Budget) → weighed sources track message stepped left ≡ (next, KeepOn)
+    → Went sources track message stepped next
+went sources track next message (after, outcome) None h = absurd (cc only h)
+went sources track next message (after, Finished) (Some left) h = absurd (cc only h)
+went sources track next message (after, SessionOver) (Some left) h = absurd (cc only h)
+went sources track next message (after, Misplaced) (Some left) h = absurd (cc only h)
+went sources track next message (after, GoOn) (Some left) h =
+  let (moved, widths) = went_on sources track next message after left
+      (widths_after sources track.known track.machine track.width message) refl h in
+  (ap (λ m. (m, GoOn)) moved, widths)
+
+pub one_went : (requests : List Request) (sources : List (Option ℕ)) (track next : Track) (message : Message) (size : ℕ)
+    → one requests sources track message size ≡ (next, KeepOn)
+    → Went sources track message (step requests track.machine (kind_of message)) next
+one_went requests sources track next message size h =
+  went sources track next message (step requests track.machine (kind_of message)) (spend track.left size) h
+
+-- ---- What stays
+
+-- The machine is past the request `d`, and never comes back to it.
+abbrev pub Past : (d : ℕ) → Machine → Type 0
+Past d (Extended (Awaiting i)) = d < i
+Past d (Extended (Described i)) = d < i
+Past d (Extended (RowsSeen i)) = d < i
+Past d (Extended _) = ⊤
+Past _ _ = ⊥
+
+pub past_stays : (requests : List Request) (d : ℕ) (now after : Machine) (kind : Kind) → Past d now
+    → step requests now kind ≡ (after, GoOn) → Past d after
+past_stays requests d now after kind past h = grind_qf
+
+-- Only an answer to the request `d` itself changes what is known of it.
+learned_other : (known next : List Width) (machine : Machine) (width told after : Width) (d : ℕ) → Past d machine
+    → learned known machine width told ≡ (next, Some after) → get_elem? next d ≡ get_elem? known d
+learned_other known next (Extended (Awaiting i)) width told after d past h =
+  ap (λ r. get_elem? r.0 d) (sym h) ∙ at_set_other known i d told (λ same. absurd (omega only (past, same)))
+learned_other known next (Extended (Described i)) width told after d past h = ap (λ r. get_elem? r.0 d) (sym h)
+learned_other known next (Extended (RowsSeen i)) width told after d past h = ap (λ r. get_elem? r.0 d) (sym h)
+learned_other known next (Extended ExtendedEnding) width told after d past h = ap (λ r. get_elem? r.0 d) (sym h)
+learned_other known next (Extended ExtendedReady) width told after d past h = ap (λ r. get_elem? r.0 d) (sym h)
+learned_other known next (Extended ExtendedFailed) width told after d past h = ap (λ r. get_elem? r.0 d) (sym h)
+learned_other known next (Simple _) width told after d past h = absurd past
+learned_other known next (Idle _) width told after d past h = absurd past
+
+learned_length : (known : List Width) (machine : Machine) (width told : Width)
+    → length (learned known machine width told).0 ≡ length known
+learned_length known (Extended (Awaiting i)) width told = length-set known i told
+learned_length known (Extended (Described i)) width told = refl
+learned_length known (Extended (RowsSeen i)) width told = refl
+learned_length known (Extended ExtendedEnding) width told = refl
+learned_length known (Extended ExtendedReady) width told = refl
+learned_length known (Extended ExtendedFailed) width told = refl
+learned_length known (Simple _) width told = refl
+learned_length known (Idle _) width told = refl
+
+-- Either the message says something of the rows, or it leaves what is known.
+abbrev Says : (sources : List (Option ℕ)) → List Width → Machine → Width → Message → Type 0
+Says sources known machine width message =
+  ((told : Width) × (widths_after sources known machine width message ≡ learned known machine width told))
+  ⊎ ((widths_after sources known machine width message).0 ≡ known)
+
+says : (sources : List (Option ℕ)) (known : List Width) (machine : Machine) (width : Width) (message : Message)
+    → Says sources known machine width message
+says sources known machine width (RowDescription columns) = inl (Exactly (length columns), refl)
+says sources known machine width NoData = inl (NoRowsDue, refl)
+says sources known machine width message = inr grind_qf
+
+pub keeps_what_is_known : (sources : List (Option ℕ)) (known next : List Width) (machine : Machine)
+    (width after : Width) (message : Message) (d : ℕ) → Past d machine
+    → widths_after sources known machine width message ≡ (next, Some after) → get_elem? next d ≡ get_elem? known d
+keeps_what_is_known sources known next machine width after message d past h =
+  elim (says sources known machine width message) [
+    | inl (told, is) ↦ learned_other known next machine width told after d past (sym is ∙ h)
+    | inr same ↦ ap (λ r. get_elem? r.0 d) (sym h) ∙ ap (λ all. get_elem? all d) same
+  ]
+
+pub keeps_length : (sources : List (Option ℕ)) (known : List Width) (machine : Machine) (width : Width)
+    (message : Message) → length (widths_after sources known machine width message).0 ≡ length known
+keeps_length sources known machine width message =
+  elim (says sources known machine width message) [
+    | inl (told, is) ↦ ap (λ r. length r.0) is ∙ learned_length known machine width told
+    | inr same ↦ ap length same
+  ]
+
+pub unknown_length : (requests : List Request) → length (unknown requests) ≡ length requests
+unknown_length [] = refl
+unknown_length (_ ∷ rest) = ap suc (unknown_length rest)

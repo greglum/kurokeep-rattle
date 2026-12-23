@@ -29,12 +29,22 @@ failed query is an `Event::Failed` in an answer that ends with `ReadyAgain`.
 
 It stays open after `ReadyAgain` and `Quiet`, and after the two failures that send nothing: `Unwritable` and
 `ZeroTimeout`. Any other ending closes it. The socket and the unread bytes are dropped, and each later call gives
-`AlreadyClosed` at once. Without that, a late answer to one query could be taken for the answer to the next.
+`AlreadyClosed` at once, whatever else is wrong with it. Without that, a late answer to one query could be taken for
+the answer to the next.
 
 ### How long a call may take
 
 `timeout` is one deadline for a whole call, on a clock that never goes back. It covers connecting, each read and each
-write. A timeout of nothing is refused, since the system would take it to mean no timeout.
+write, and it is looked at between messages too, also when the next one is here already. A timeout of nothing is
+refused, since the system would take it to mean no timeout.
+
+If a name stands for several addresses, `login` tries them in the order of the system. **Each gets an equal share of
+the time that is left when its turn comes**: with two addresses the first gets a half, and with three a third. What an
+attempt doesn't use goes to the ones after it, and the last one gets all that is left. So an address that doesn't
+answer leaves time for the next one.
+
+`idle` is over after `timeout` too. If a message is still waiting then, whole or in part, the call gives `TimedOut`, and
+the connection is closed.
 
 ### How much a server can send
 
@@ -45,17 +55,45 @@ write. A timeout of nothing is refused, since the system would take it to mean n
 | messages in one call | 256 | 1,000,000 |
 | bytes in one call | 1 MiB | 128 MiB |
 
-More than that ends the call, and closes the connection. The bytes are those on the wire. **An answer can take many
-times as much memory.** A NULL has 4 bytes on the wire and takes 24 here, and a list that grows may hold twice what it
+More than that ends the call with `OverBudget`, and closes the connection. The bytes are those on the wire, with the
+type byte and the length of each message.
+
+**A message that is over the budget is refused on its header.** The limit for the next message is the smaller of the
+one in the table and what the budget has left. So with 4096 bytes left, a row of 64 MiB is refused after 5 bytes, and
+the rest of it is not read. If the limit in the table refuses a message too, the failure is `Undecodable(TooLarge)`.
+
+**With no message left, nothing more is read.** A query never needs one more, since it ends with its last message. But
+`idle` ends with a silence, so its budget needs one message more than it is to take. With a budget of 5, `idle` ends
+with `OverBudget` after the fifth.
+
+How many bytes wait at a time, for a budget of `B` bytes:
+
+- **Proved, in each round of a query:** no more than `max(4, min(64 MiB, B - 1)) + 65,536`. The first part is a message
+  without its last byte, and the second is one read. With the default budget that is 64 MiB and 64 KiB, and with 4096
+  bytes it is 69,631. The proof takes for granted that no more waited when the call began. That is so because what an
+  earlier call leaves came with its last read, and so is less than 65,536 bytes. A login asks for more only while at
+  most 65,536 bytes wait, so it has at most 131,072.
+- **Worked out, and not proved:** the list of these bytes doubles when it is full. So it can take twice as much memory,
+  and three times while it moves. The buffer for a read has 65,536 bytes more. By that count the most is about 192 MiB
+  with the default budget, and about 270 KiB with 4096 bytes.
+
+That is for the bytes that wait, and not for the answer. **An answer can take many times as much memory as it has bytes
+on the wire.** A NULL has 4 bytes on the wire and takes 24 here, and a list that grows may hold twice what it
 needs. By that count the worst rows take about 25 times their size on the wire, and the 128 MiB can become more than
 1.5 GB. That was worked out and not measured. Set a smaller budget for a server that you don't trust with your memory.
 
 ### How many values a row has
 
-A caller can read a row by its columns. A RowDescription about a portal fixes the number of values for the next Execute
-of that portal. What a server says about a statement fixes nothing. If nothing is known, the first row of an execution
-fixes the number for the others. After a NoData about the portal, no row fits. A row that doesn't fit closes the
-connection, and is not among the events.
+A caller can read a row by its columns. A RowDescription about a portal fixes the number of values for **every** later
+Execute of that portal in the batch, also after a PortalSuspended, and whatever other portals do in between. After a
+NoData about the portal, no row fits. Only a Bind of the same name ends that, since it makes a new portal, or another
+Describe. A Close doesn't, but there is nothing to execute after it.
+
+What a server says about a statement fixes nothing. If a portal was not described, the first row of each Execute fixes
+the number for the others of that Execute, and not for the next one. A description counts for one batch: to fetch the
+rest of a portal in a later batch, describe it again.
+
+A row that doesn't fit closes the connection, and is not among the events.
 
 ## What is proved
 
@@ -66,12 +104,13 @@ exactly the definition with their name in `specs/`:
 | --- | --- |
 | [login.rt](src/login.rt) | what to answer to each message of the start-up, whether the server is verified, and when the session is open: verified, and with no transaction open. `pgwire::startup_step` with `Policy::RequireSasl`, joined to the three steps of `scram` |
 | [admission.rt](src/admission.rt) | one message of a login, from the bytes that wait to those to send, with its limits and its budget |
-| [exchange.rt](src/exchange.rt) | the same for a query and for the time between queries. What a message costs, whether to go on, and whether a caller gets to see it |
+| [exchange.rt](src/exchange.rt) | the same for a query and for the time between queries. How long the next message may be, what a message costs, whether to go on, and whether a caller gets to see it. The verdict is made from the message's kind and its number of values. Only `keep` copies what a message says, and it can be called only with a proof that the message wasn't refused |
 | [turns.rt](src/turns.rt) | what a message means for the query: `pgwire::decode_backend`, and then `simple_step`, `extended_step` or `idle_step` |
 | [widths.rt](src/widths.rt) | how many values a row has to have |
-| [batch.rt](src/batch.rt) | the bytes and the requests of a batch. Its type holds two proofs: the bytes are the messages that `pgwire` writes for the requests, in the same order, with nothing but Flushes in between. And there is one Sync, at the end |
+| [batch.rt](src/batch.rt) | the bytes and the requests of a batch, and for each Execute the Describe that it goes with. Its type holds two proofs. The bytes are the messages that `pgwire` writes for the requests, in the same order, with nothing but Flushes in between, and the Describe is the last one of the same portal, with no Bind of that name after it. And there is one Sync, at the end. **After an error, a builder is as it was**: each function that can fail has that in its contract |
+| [portals.rt](src/portals.rt) | which portals are described while a batch is written |
 | [endings.rt](src/endings.rt) | whether an ending closes the connection, whether silence was all there was, and what an error of a read or a write means. An interrupted one is done again |
-| [clock.rt](src/clock.rt) | whether a timeout can be used, how much time is left, and how long the next read may take |
+| [clock.rt](src/clock.rt) | whether a timeout can be used, how much time is left, how long the next read may take, and the share of each address |
 | [inbox.rt](src/inbox.rt) | the bytes that wait. While none wait it holds none, so a large message is not kept |
 | [views.rt](src/views.rt) | the copies of names, values and error fields that a caller gets |
 | [trace.rt](src/trace.rt) | what a trace keeps: at most 16 lines |
@@ -91,36 +130,51 @@ These theorems are about the definitions:
 | [`Bounds.spent_all`](lemmas/Bounds.antt) | the messages that were taken and what is left make up the budget, in number and in bytes |
 | `Bounds.no_rows_at_login` | in a login, the header of a DataRow is enough to refuse it |
 | `Bounds.wait_is_bounded` | a wait is longer than nothing, and no longer than what is left |
-| [`Rows.same_width`](lemmas/Rows.antt) | two rows of one execution that are both accepted have as many values |
-| `Rows.no_first_row`, `no_later_row` | after a NoData about the portal, no row is accepted |
-| `Rows.statement_no_columns`, `other_portal` | what is said about a statement or another portal has no effect |
+| `Bounds.share_is_bounded`, `last_gets_all`, `share_never_shrinks` | the share of an address is longer than nothing and no longer than what is left. The last one gets everything. If an attempt keeps to its share, the next address gets no shorter one |
+| [`Budgets.taken_within`](lemmas/Budgets.antt) | a message is taken only if its size is at most what the budget has left, and only if all of it is there. `complete_within` says the same for a login |
+| `Budgets.header_is_enough` | if the header gives a known type and more bytes than are left, it is refused, whatever comes after it, even nothing |
+| `Budgets.asks_for_little`, `login_asks_for_little` | more is read only while no more bytes wait than the budget allows for one message |
+| `Budgets.every_round_is_bounded` | the bound for the bytes that wait, from one round to the next |
+| `Budgets.refused_is_no_event` | when a query or `idle` breaks, the bytes that wait and the events are as they were. A login is different: the message that ends it is its last event, since it says why |
+| [`Portals.goes_with`](lemmas/Portals.antt), `last_is` | an Execute goes with a Describe exactly if that is the last one of its portal, with no Bind of the same name in between |
+| [`Exchanges.rows_fit_the_description`](lemmas/Exchanges.antt) | take any messages from the start of a batch on. If the Describe of a portal was answered with a RowDescription, then each row that is accepted in any Execute that goes with it has as many values as that has columns |
+| `Exchanges.no_row_after_no_data` | and if it was answered with a NoData, no row is accepted in any of them |
+| [`Steps.goes_on_by_one`](lemmas/Steps.antt), `a_row_is_of_an_execute` | each time that `pursue` goes on, it made one step of such a run. And a row is accepted only while the machine waits for the rows of an Execute |
+| [`Rows.any_first_row`](lemmas/Rows.antt), `same_width` | if the portal was not described, the first row of an Execute can have any number of values, and a later one has to have as many |
+| `Rows.statement_says_nothing` | what is said about a statement has no effect |
 
 The proofs use no axioms and take nothing as given but what the crates below this one promise.
 
 ## What is not proved
 
-**[connection.rt](src/connection.rt) is unproved shell, in lines 21 to 324.** The checker shows only that it has no
+**[connection.rt](src/connection.rt) is unproved shell, in lines 23 to 356.** The checker shows only that it has no
 undefined behavior and doesn't panic. It does not show that it ends, or that it uses the proved functions well. The
 theorems are about the definitions, so that `login` obeys them is something to read, not something proved.
 
 | Lines | Function | What to check by reading |
 | --- | --- | --- |
-| 21 to 41 | `Link`, `Connection` | a `Link` is dropped as a whole, which closes the socket. Nothing gives it away |
-| 51 to 73 | `Deadline::new`, `left` | the clock is read once at the start, and then for each wait. `time_left` gets the time since the start |
-| 78 to 95 | `connect` | each attempt gets the time that is left |
-| 98 to 121 | `refill` | it waits as long as `wait_for` says, and checks that the system took the timeout. It puts exactly the bytes that were read into the inbox. No bytes mean the end. It reads again only if `read_failure` gives `None` |
-| 124 to 144 | `send` | it writes all the bytes in order, and no others. It checks each timeout, and goes on only if `write_failure` gives `None` |
-| 147 to 192 | `log_in` | the nonce is fresh and used once. It begins with `Login::new()` and `LOGIN_BUDGET`. The next state and budget are the ones that `admit` gave. Only its bytes are sent. It gives a link only for `Admitted` |
-| 198 to 217 | `login` | there is a `Connection` only with that link |
-| 220 to 246 | `converse` | one deadline for the sending and all reads. The next state is the one that `pursue` gave |
-| 250 to 281 | `Connection::exchange` | no other function touches the socket of an open session. The link is taken out first, and put back only if `is_fatal` says no. Without a link nothing is sent |
-| 284 to 292 | `Connection::query` | it starts in `SimpleState::Sent` |
-| 295 to 301 | `Connection::extended` | it starts in `ExtendedState::Awaiting(0)`, with the bytes and the requests of the same batch |
-| 305 to 313 | `Connection::idle` | it starts in `IdleState::IdleReady`, and sends nothing |
-| 317 to 324 | `Connection::terminate` | the same, with a Terminate. The link is gone afterwards |
+| 23 to 48 | `Link`, `Connection`, `Deadline` | a `Link` is dropped as a whole, which closes the socket. Nothing gives it away |
+| 50 to 74 | `Deadline::new`, `left` | the clock is read once at the start, and then for each wait. `time_left` gets the time since the start |
+| 76 to 103 | `connect` | all addresses are counted first. Each attempt gets `share` of the time that is left and of the number of addresses that were not tried yet, itself included |
+| 105 to 129 | `refill` | it waits as long as `wait_for` says, and checks that the system took the timeout. It puts exactly the bytes that were read into the inbox, at most 65,536. No bytes mean the end. It reads again only if `read_failure` gives `None` |
+| 131 to 152 | `send` | it writes all the bytes in order, and no others. It checks each timeout, and goes on only if `write_failure` gives `None` |
+| 154 to 202 | `log_in` | the nonce is fresh and used once. It begins with `Login::new()` and `LOGIN_BUDGET`. The next state and budget are the ones that `admit` gave. Only its bytes are sent. It reads only for `Await`, and looks at the deadline after each message. It gives a link only for `Admitted` |
+| 204 to 227 | `login` | there is a `Connection` only with that link |
+| 229 to 258 | `converse` | one deadline for the sending and all reads. The same `Track` goes through all rounds. It reads only for `ReadMore`, and looks at the deadline for each `KeepOn` |
+| 266 to 307 | `Connection::exchange` | no other function touches the socket of an open session. The link is taken out first, and put back only if `is_fatal` says no. Without a link nothing is sent |
+| 309 to 321 | `Connection::query` | a closed connection comes first. It starts in `SimpleState::Sent` |
+| 323 to 330 | `Connection::extended` | it starts in `ExtendedState::Awaiting(0)`, with the bytes, the requests and the sources of the same batch |
+| 332 to 345 | `Connection::idle` | a closed connection comes first. It starts in `IdleState::IdleReady`, and sends nothing |
+| 347 to 356 | `Connection::terminate` | the same, with a Terminate. The link is gone afterwards |
 
-Lines 327 to 357 are total functions without a contract. They read or set one field. `set_timeout` refuses what
-`is_usable` refuses.
+Lines 260 to 264 and 358 to 394 are total functions without a contract. The first gives the answer of a call that did
+nothing, and the others read or set one field. `set_timeout` refuses a closed connection, and then what `is_usable`
+refuses.
+
+Two more things are not in any theorem. That a refused message is not copied is a matter of the types: `keep` asks for a
+proof, and `judge` gives back nothing but a verdict. The model of the language doesn't know allocations, so no theorem
+speaks of them. And the bound for the bytes that wait goes from round to round. That `converse` makes only such rounds
+is something to read.
 
 The program `pglive` is unproved too: all of `pglive/`, and `tools/pglive/run.sh`. So is everything below: `std`, the
 operating system's clock, random bytes and sockets.
@@ -152,6 +206,7 @@ What the crates below do, and what a user of them will notice with a real server
 
 ### Not here
 
+- TLS, and with it channel binding.
 - COPY in either direction.
 - CancelRequest. After a timeout the connection is closed, and the server may still finish the query.
 - GSSAPI, SSPI, replication and function calls.
@@ -174,5 +229,5 @@ PGLIVE_PASSWORD=... bazel-bin/crates/pgclient/pglive HOST PORT USER DATABASE
 their own sessions and end sessions, so the user has to be a superuser. Some put the password on the network in the
 clear: they set it for other roles, and one sends a PasswordMessage.
 
-To check the proofs, 22 copies of this crate were made, each with one decision changed, and in some the
-specification too. The build refused every one.
+To check the proofs, 31 copies of this crate were made, each with one decision changed, and in some the
+specification too. The build refused every one. It refused one more, in which a theorem said something false.

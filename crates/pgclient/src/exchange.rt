@@ -1,13 +1,13 @@
 //! One message of an exchange, from the bytes that wait to what the caller gets. `connection` only reads, and calls
 //! `pursue` again.
 
-use pgwire::{DEFAULT_LIMITS, Request};
+use pgwire::{DEFAULT_LIMITS, Error, Frame, Limits, Message, Request, read_frame};
 
 use crate::trace::line;
 use crate::turns::next;
 use crate::views::event_of;
-use crate::widths::width_after;
-use crate::{Advance, Budget, End, Event, Failure, Inbox, Machine, Outcome, Trace, Track, Turn};
+use crate::widths::{unknown, widths_after};
+use crate::{Advance, Budget, End, Event, Failure, Inbox, Machine, Outcome, Trace, Track, Turn, Width};
 
 /// Takes a message of `size` bytes from what may still come, or `None` if that is too much.
 #[total]
@@ -20,98 +20,161 @@ pub fn spend(left: Budget, size: usize) -> Option<Budget>
     Some(Budget { messages: left.messages - 1, bytes: left.bytes - size })
 }
 
-/// Where the exchange is after a message, and whether it goes on.
 #[total]
-fn judged(
-    described: &[bool],
-    track: Track,
-    event: &Event,
+fn lesser(one: usize, other: usize) -> usize
+    ensures { result ≡ min one other }
+{
+    if one < other { one } else { other }
+}
+
+/// The limits for the next message: `limits`, or what the budget has left if that is less. A length doesn't count the
+/// type byte.
+#[total]
+pub fn capped(limits: Limits, left: Budget) -> Limits
+    ensures { result ≡ specs.capped limits left }
+{
+    let most = left.bytes.saturating_sub(1);
+    Limits { data_row: lesser(limits.data_row, most), other: lesser(limits.other, most) }
+}
+
+/// Why the decoder refused a message under capped limits. A length that `limits` alone would allow is over the budget.
+#[total]
+pub fn refusal(limits: Limits, input: &[u8], error: Error) -> Failure
+    ensures { result ≡ specs.refusal limits input.now error }
+{
+    match error {
+        Error::TooLarge => match read_frame(input, limits) {
+            Frame::Refused(alone) => match alone {
+                Error::TooLarge => return Failure::Undecodable(Error::TooLarge),
+                _ => return Failure::OverBudget,
+            },
+            _ => return Failure::OverBudget,
+        },
+        _ => return Failure::Undecodable(error),
+    }
+}
+
+impl Track {
+    /// The start of an exchange, where nothing is known of any row.
+    #[total]
+    pub fn new(machine: Machine, requests: &[Request], left: Budget) -> Track
+        ensures { result ≡ specs.beginning machine requests.now left }
+    {
+        Track { machine, known: unknown(requests), width: Width::AnyWidth, left }
+    }
+}
+
+/// Whether the exchange goes on after a message, and if so, where it is. This looks at the kind of the message and at
+/// how many values it has, and copies nothing.
+#[total]
+fn judge(
+    sources: &[Option<usize>],
+    track: &mut Track,
+    message: &Message,
     after: Machine,
     outcome: Outcome,
     left: Budget,
-) -> (Track, Advance)
-    ensures { result ≡ specs.judged described.now track event.now after outcome left }
+) -> Advance
+    ensures { (track.new, result) ≡ specs.judged sources.now track.old message.now after outcome left }
 {
     match outcome {
-        Outcome::Finished => return (track, Advance::Stopped(End::ReadyAgain)),
-        Outcome::SessionOver => return (track, Advance::Stopped(End::Over)),
-        Outcome::Misplaced => return (track, Advance::Stopped(End::Broke(Failure::Unexpected))),
-        Outcome::GoOn => match width_after(described, track.machine, track.width, event) {
-            None => return (track, Advance::Stopped(End::Broke(Failure::WrongWidth))),
-            Some(width) => return (Track { machine: after, width, left }, Advance::KeepOn),
-        },
+        Outcome::Finished => return Advance::Stopped(End::ReadyAgain),
+        Outcome::SessionOver => return Advance::Stopped(End::Over),
+        Outcome::Misplaced => return Advance::Stopped(End::Broke(Failure::Unexpected)),
+        Outcome::GoOn => {
+            let Some(width) = widths_after(sources, &mut track.known, track.machine, track.width, message) else {
+                return Advance::Stopped(End::Broke(Failure::WrongWidth));
+            };
+            track.machine = after;
+            track.width = width;
+            track.left = left;
+            return Advance::KeepOn;
+        }
     }
 }
 
-/// A message that ends the exchange as broken is no event, so a caller never sees a row that doesn't fit.
 #[total]
-fn join(events: &mut Vec<Event>, event: Event, advance: Advance)
-    ensures { events.new ≡ specs.joined events.old event advance }
+fn is_refused(advance: Advance) -> bool
+    ensures { result ≡ specs.is_refused advance }
 {
     match advance {
-        Advance::ReadMore => events.push(event),
-        Advance::KeepOn => events.push(event),
         Advance::Stopped(end) => match end {
-            End::Broke(_) => {}
-            _ => events.push(event),
+            End::Broke(_) => return true,
+            _ => return false,
         },
+        _ => return false,
     }
 }
 
-/// Does what a turn says: the message leaves the bytes that wait, and joins the events if it is good.
+/// Copies a message into the events, and drops its bytes. Nothing else in an exchange copies what a message says, and
+/// whoever calls this has to prove that the message wasn't refused.
+#[total]
+fn keep(advance: Advance, inbox: &mut Inbox, events: &mut Vec<Event>, message: &Message, size: usize)
+    requires good { specs.is_refused advance ≡ false }
+    ensures { (inbox.new, events.new) ≡ specs.kept inbox.old events.old message.now size }
+{
+    let event = event_of(inbox.waiting(), message);
+    inbox.take(size);
+    events.push(event);
+}
+
+/// Does what a turn says. A message that is refused stays among the bytes that wait, and is no event, so a caller never
+/// sees a row that doesn't fit.
 #[total]
 fn absorb(
-    described: &[bool],
-    track: Track,
+    sources: &[Option<usize>],
+    track: &mut Track,
     inbox: &mut Inbox,
     events: &mut Vec<Event>,
     trace: &mut Trace,
     turn: Turn,
-) -> (Track, Advance)
+) -> Advance
     ensures {
-        (result, inbox.new, events.new, trace.new)
-            ≡ specs.absorbed described.now track inbox.old events.old trace.old turn
+        ((track.new, result), inbox.new, events.new, trace.new)
+            ≡ specs.absorbed sources.now track.old inbox.old events.old trace.old turn
     }
 {
     match turn {
-        Turn::More => return (track, Advance::ReadMore),
+        Turn::More => return Advance::ReadMore,
         Turn::Refused(error) => {
             trace.note(line(true, inbox.waiting(), 0));
-            return (track, Advance::Stopped(End::Broke(Failure::Undecodable(error))));
+            return Advance::Stopped(End::Broke(refusal(DEFAULT_LIMITS, inbox.waiting(), error)));
         }
         Turn::Took(message, size, after, outcome) => {
             trace.note(line(true, inbox.waiting(), size));
             let Some(left) = spend(track.left, size) else {
-                return (track, Advance::Stopped(End::Broke(Failure::OverBudget)));
+                return Advance::Stopped(End::Broke(Failure::OverBudget));
             };
-            let event = event_of(inbox.waiting(), &message);
-            let (next, advance) = judged(described, track, &event, after, outcome, left);
-            inbox.take(size);
-            join(events, event, advance);
-            return (next, advance);
+            let advance = judge(sources, track, &message, after, outcome, left);
+            if !is_refused(advance) {
+                keep(advance, inbox, events, &message, size);
+            }
+            return advance;
         }
     }
 }
 
 /// Looks at the message that the waiting bytes start with, and does all that it asks for but to read more.
 ///
-/// `requests` and `described` are those of the batch, or empty.
+/// `requests` and `sources` are those of the batch, or empty. If no message may come any more, it stops at once, so
+/// nothing more is read. A message with more bytes than the budget has left is refused as soon as its length is there.
 #[total]
 pub fn pursue(
     requests: &[Request],
-    described: &[bool],
-    track: Track,
+    sources: &[Option<usize>],
+    track: &mut Track,
     inbox: &mut Inbox,
     events: &mut Vec<Event>,
     trace: &mut Trace,
-) -> (Track, Advance)
+) -> Advance
     ensures {
-        (turn : types.Turn)
-            × specs.Next specs.query_limits requests.now track.machine inbox.old turn
-            × ((result, inbox.new, events.new, trace.new)
-                ≡ specs.absorbed described.now track inbox.old events.old trace.old turn)
+        specs.Pursued requests.now sources.now track.old inbox.old events.old trace.old
+            ((track.new, result), inbox.new, events.new, trace.new)
     }
 {
-    let turn = next(DEFAULT_LIMITS, requests, track.machine, inbox.waiting());
-    absorb(described, track, inbox, events, trace, turn)
+    if track.left.messages == 0 {
+        return Advance::Stopped(End::Broke(Failure::OverBudget));
+    }
+    let turn = next(capped(DEFAULT_LIMITS, track.left), requests, track.machine, inbox.waiting());
+    absorb(sources, track, inbox, events, trace, turn)
 }

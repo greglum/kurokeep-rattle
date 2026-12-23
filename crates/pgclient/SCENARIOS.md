@@ -1,6 +1,6 @@
 # What pglive found
 
-All 93 scenarios passed on each version. Each compares the whole sequence of messages with the expected one, or says
+All 103 scenarios passed on each version. Each compares the whole sequence of messages with the expected one, or says
 what it looks at. The servers were the official images for arm64, which `tools/pglive/run.sh` pins by their digests.
 
 | Scenario | What it shows | 16.16 | 17.12 | 18.7 |
@@ -62,8 +62,12 @@ what it looks at. The servers were the official images for arm64, which `tools/p
 | `extended_flush` | Flush has no answer of its own | pass | pass | pass |
 | `portal_limit_in_one_batch` | PortalSuspended, and the same portal goes on | pass | pass | pass |
 | `describe_a_statement_and_run_another` | what a server says about a statement is about no row that follows | pass | pass | pass |
-| `describe_a_portal_and_run_two` | the first stops at its limit, and the second has other columns | pass | pass | pass |
 | `portal_limit_met_exactly` | a limit that is just the number of rows suspends too | pass | pass | pass |
+| `describe_a_portal_and_run_two` | the first stops at its limit, and the second has other columns | pass | pass | pass |
+| `describe_a_portal_and_fetch_in_portions` | one description, and three Executes of the portal | pass | pass | pass |
+| `describe_two_portals_and_run_both` | both descriptions come first, and then the rows of each, in turns | pass | pass | pass |
+| `describe_a_portal_and_bind_another` | the second Bind takes nothing from the first portal | pass | pass | pass |
+| `relay_narrows_a_later_portion` | after a PortalSuspended, a row with one value too few closes the connection | pass | pass | pass |
 | `transaction_commit` | the statuses `T` and `I`, and another session sees the row only after the COMMIT | pass | pass | pass |
 | `transaction_rollback` | and here the row is gone | pass | pass | pass |
 | `transaction_error_gives_status_e` | the status `E`, until the transaction is ended | pass | pass | pass |
@@ -84,16 +88,22 @@ what it looks at. The servers were the official images for arm64, which `tools/p
 | `limit_row_one_byte_over` | refused on its header | pass | pass | pass |
 | `limit_long_notice` | a notice of 1,000,000 characters | pass | pass | pass |
 | `limit_notice_over` | one of 1,048,576 characters ends the connection | pass | pass | pass |
+| `budget_refuses_a_row_on_its_header` | of a row of 64 MiB the client reads the header, answers before more comes, and takes no more | pass | pass | pass |
+| `budget_refuses_a_large_row` | a row of 32 MiB, with 1 MiB to spend | pass | pass | pass |
+| `budget_is_for_idle_too` | a notification that is longer than what is left | pass | pass | pass |
 | `timeout_closes_the_connection` | a query takes too long, and then the connection takes no other | pass | pass | pass |
 | `timeout_of_nothing_is_refused` | for a login, for a session and for `idle` | pass | pass | pass |
 | `timeout_while_connecting` | a listener that accepts nobody | pass | pass | pass |
+| `next_address_gets_its_time` | a name with two addresses: nobody accepts at the first, and the second still has half of the time | pass | pass | pass |
 | `nobody_listens` | the port is closed | pass | pass | pass |
 | `deadline_is_for_the_whole_answer` | a byte now and then doesn't keep a query going | pass | pass | pass |
 | `write_times_out` | a server that reads nothing | pass | pass | pass |
 | `closed_within_a_header` | the stream ends after 3 bytes of a message | pass | pass | pass |
 | `closed_within_a_body` | the stream ends one byte before the end of a message | pass | pass | pass |
 | `one_byte_at_a_time` | a login, both protocols and a notice | pass | pass | pass |
-| `setting_while_idle` | a ParameterStatus while no query is running | pass | pass | pass |
+| `setting_while_idle` | a ParameterStatus that comes while `idle` waits | pass | pass | pass |
+| `setting_before_idle` | one that came with the ReadyForQuery. `idle` finds it among the bytes that it has | pass | pass | pass |
+| `silence_within_a_message` | while idle, a message that has begun and doesn't end is no silence. It closes the connection | pass | pass | pass |
 | `many_rows` | 25,000 rows in one answer, each looked at | pass | pass | pass |
 | `query_over_budget` | more messages than the caller allows close the connection | pass | pass | pass |
 | `query_over_budget_in_bytes` | and so do more bytes | pass | pass | pass |
@@ -102,10 +112,22 @@ what it looks at. The servers were the official images for arm64, which `tools/p
 `idle_step`, the start-up and both query machines followed every message of the three servers, and no disagreement with
 the specifications of `pgwire` or `scram` was found. That is evidence for these exchanges and no others.
 
-A real server doesn't misbehave when asked to. So a relay between the client and the server changes, delays or ends what
-the server says, in the scenarios of `strangers.rs` and in some of `faults.rs`. It cuts both directions into messages
-first. In `setting_while_idle` the message comes from the relay too, since a server of these versions sends a
-ParameterStatus only just before a ReadyForQuery.
+A real server doesn't misbehave when asked to. So a relay between the client and the server changes, delays or ends
+what the server says, in the scenarios of `strangers.rs` and in some of `faults.rs`, `limits.rs` and `portals.rs`. It
+cuts both directions into messages first. In `setting_while_idle` and `setting_before_idle` the message comes from the
+relay too, since a server of these versions sends a ParameterStatus only just before a ReadyForQuery.
+
+Some scenarios measure time or bytes:
+
+- `setting_while_idle`: the message is sent 250 ms after `idle` was called, and `idle` has to take that long and the
+  400 ms of silence after it.
+- `budget_refuses_a_row_on_its_header`: the relay sends the header of a row of 64 MiB, waits for 250 ms, and then sends
+  the row. The client has to answer before the row comes, and then to take less than 1 MiB of it. Some of it goes
+  through before the kernel hears that the socket is closed.
+- `write_times_out` and `silence_within_a_message`: the call may take no less than its timeout, and no more than half a
+  second longer.
+- `next_address_gets_its_time`: `localhost` has two addresses. The first has a listener that accepts nobody. With a
+  timeout of 4 seconds, the login has to take at least 2, and succeed.
 
 ## Does the check notice a mistake?
 

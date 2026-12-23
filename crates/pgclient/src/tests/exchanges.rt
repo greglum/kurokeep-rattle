@@ -3,18 +3,19 @@
 use pgwire::{EncodeError, ExtendedState, IdleState, Kind, Request, SimpleState, Status};
 
 use super::answers::*;
+use super::portals::{Step, described};
 use crate::*;
 
 /// How it ended, and how many events there were. `None` if it wants more bytes.
 #[total]
-fn follow(batch: &Batch, budget: Budget, input: &[u8]) -> (Option<End>, usize) {
-    follow_from(batch.requests(), batch.described(), Machine::Extended(ExtendedState::Awaiting(0)), budget, input)
+pub fn follow(batch: &Batch, budget: Budget, input: &[u8]) -> (Option<End>, usize) {
+    follow_from(batch.requests(), batch.sources(), Machine::Extended(ExtendedState::Awaiting(0)), budget, input)
 }
 
 #[total]
 fn follow_from(
     requests: &[Request],
-    described: &[bool],
+    sources: &[Option<usize>],
     machine: Machine,
     budget: Budget,
     input: &[u8],
@@ -23,11 +24,9 @@ fn follow_from(
     inbox.put(input);
     let mut events = Vec::new();
     let mut trace = Trace::new();
-    let mut track = Track { machine, width: Width::AnyWidth, left: budget };
+    let mut track = Track::new(machine, requests, budget);
     for _ in 0..100 {
-        let (after, advance) = pursue(requests, described, track, &mut inbox, &mut events, &mut trace);
-        track = after;
-        match advance {
+        match pursue(requests, sources, &mut track, &mut inbox, &mut events, &mut trace) {
             Advance::KeepOn => {}
             Advance::ReadMore => return (None, events.len()),
             Advance::Stopped(end) => return (Some(end), events.len()),
@@ -59,77 +58,43 @@ fn a_statement_described_says_nothing_of_the_next_rows() {
     assert!(follow(&batch, DEFAULT_BUDGET, &bad) == (Some(End::Broke(Failure::WrongWidth)), 6));
 }
 
-/// The portal `p1` is described and stops after a row. Then `p2` runs, which has other columns.
-#[total]
-fn two_portals() -> Result<Batch, EncodeError> {
-    let mut batch = BatchBuilder::new();
-    batch.bind(b"p1", b"a", &[], &[], &[])?;
-    batch.bind(b"p2", b"b", &[], &[], &[])?;
-    batch.describe_portal(b"p1")?;
-    batch.execute(b"p1", 1)?;
-    batch.execute(b"p2", 0)?;
-    Ok(batch.sync())
-}
-
-#[test]
-fn a_portal_that_stops_says_nothing_of_the_next_one() {
-    let batch = two_portals().unwrap();
-    let start = joined(&[&BOUND, &BOUND, &columns(2)]);
-    let good = joined(&[&start, &row(2), &SUSPENDED, &row(1), &DONE, &READY]);
-    assert!(follow(&batch, DEFAULT_BUDGET, &good) == (Some(End::ReadyAgain), 8));
-    let bad = joined(&[&start, &row(1), &SUSPENDED, &row(1), &DONE, &READY]);
-    assert!(follow(&batch, DEFAULT_BUDGET, &bad) == (Some(End::Broke(Failure::WrongWidth)), 3));
-}
-
-/// One portal is described, and another one runs.
-#[total]
-fn describe_and_run(described: &[u8], runs: &[u8]) -> Result<Batch, EncodeError> {
-    let mut batch = BatchBuilder::new();
-    batch.describe_portal(described)?;
-    batch.execute(runs, 0)?;
-    Ok(batch.sync())
-}
-
-#[test]
-fn a_description_is_for_its_own_portal() {
-    let input = joined(&[&columns(2), &row(1), &DONE, &READY]);
-    let other = describe_and_run(b"p1", b"p2").unwrap();
-    assert!(other.described() == &[false, false, false]);
-    assert!(follow(&other, DEFAULT_BUDGET, &input) == (Some(End::ReadyAgain), 4));
-    let same = describe_and_run(b"p1", b"p1").unwrap();
-    assert!(same.described() == &[false, true, false]);
-    assert!(follow(&same, DEFAULT_BUDGET, &input) == (Some(End::Broke(Failure::WrongWidth)), 1));
-}
-
-#[test]
-fn no_row_comes_after_no_data() {
-    let batch = describe_and_run(b"", b"").unwrap();
-    let none = joined(&[&NO_DATA, &DONE, &READY]);
-    assert!(follow(&batch, DEFAULT_BUDGET, &none) == (Some(End::ReadyAgain), 3));
-    // Not even one without a value.
-    let one = joined(&[&NO_DATA, &row(0), &DONE, &READY]);
-    assert!(follow(&batch, DEFAULT_BUDGET, &one) == (Some(End::Broke(Failure::WrongWidth)), 1));
-}
-
-#[test]
-fn a_message_that_fails_adds_nothing() {
-    let mut batch = BatchBuilder::new();
-    assert!(batch.parse(b"a\0b", b"", &[]) == Err(EncodeError::NulInString));
-    batch.flush();
-    let batch = batch.sync();
-    assert!(batch.requests() == &[Request::Sync]);
-    assert!(batch.bytes() == &[72, 0, 0, 0, 4, 83, 0, 0, 0, 4]);
-}
-
 #[test]
 fn a_budget_ends_an_exchange() {
-    let batch = describe_and_run(b"", b"").unwrap();
+    let batch = described(&[Step::Describe(b""), Step::Run(b"", 0)]).unwrap();
     let input = joined(&[&columns(1), &row(1), &row(1), &DONE, &READY]);
     let over = Some(End::Broke(Failure::OverBudget));
     assert!(follow(&batch, Budget { messages: 5, bytes: 1000 }, &input) == (Some(End::ReadyAgain), 5));
     assert!(follow(&batch, Budget { messages: 2, bytes: 1000 }, &input) == (over, 2));
     assert!(follow(&batch, Budget { messages: 5, bytes: input.len() }, &input) == (Some(End::ReadyAgain), 5));
     assert!(follow(&batch, Budget { messages: 5, bytes: input.len().saturating_sub(1) }, &input) == (over, 4));
+}
+
+/// The header is enough: the body never has to be there. With no message left, not even the header is looked at.
+#[test]
+fn a_budget_ends_before_the_message_is_there() {
+    let sent = Machine::Simple(SimpleState::InRows);
+    let small = Budget { messages: 5, bytes: 4096 };
+    let over = Some(End::Broke(Failure::OverBudget));
+    // A row of 64 MiB, which the limits alone allow, and one of 4097 bytes with its type.
+    assert!(follow_from(&[], &[], sent, small, &[68, 4, 0, 0, 0]) == (over, 0));
+    assert!(follow_from(&[], &[], sent, small, &[68, 0, 0, 16, 0]) == (over, 0));
+    assert!(follow_from(&[], &[], sent, small, &[68, 0, 0, 15, 255]) == (None, 0));
+    assert!(follow_from(&[], &[], sent, small, &[68, 4, 0, 0]) == (None, 0));
+    assert!(follow_from(&[], &[], sent, DEFAULT_BUDGET, &[68, 4, 0, 0, 0]) == (None, 0));
+    // One byte more, and it isn't the budget that refuses it.
+    let too_large = Some(End::Broke(Failure::Undecodable(Error::TooLarge)));
+    assert!(follow_from(&[], &[], sent, small, &[68, 4, 0, 0, 1]) == (too_large, 0));
+    assert!(follow_from(&[], &[], sent, DEFAULT_BUDGET, &[68, 4, 0, 0, 1]) == (too_large, 0));
+    assert!(follow_from(&[], &[], sent, Budget { messages: 0, bytes: 4096 }, &[]) == (over, 0));
+}
+
+/// Between queries too. So to stay open, it needs a budget for one message more than what comes.
+#[test]
+fn no_message_left_ends_a_silence_too() {
+    let idle = Machine::Idle(IdleState::IdleReady);
+    let over = Some(End::Broke(Failure::OverBudget));
+    assert!(follow_from(&[], &[], idle, Budget { messages: 1, bytes: 1000 }, &NOTICE) == (over, 1));
+    assert!(follow_from(&[], &[], idle, Budget { messages: 2, bytes: 1000 }, &NOTICE) == (None, 1));
 }
 
 #[test]
