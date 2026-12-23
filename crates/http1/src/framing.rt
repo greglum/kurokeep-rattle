@@ -1,6 +1,6 @@
-//! RFC 9112 Sections 3.2, 6.1, 6.2, and 6.3 message framing decision.
+//! Finding fields by name, and message framing (RFC 9112 Section 6.3).
 
-use crate::{tokens, ByteRange, Framing, HeadError, Header, Version};
+use crate::{tokens, ByteRange, Framing, HeadError, Header, RequestKind, Version};
 
 ghost { from Rattle.http1.specs.Rfc9112 use headers_ranges_valid };
 
@@ -75,150 +75,172 @@ pub fn first_named_value(bytes: &[u8], headers: &[Header], target: &[u8]) -> Opt
     None
 }
 
-/// True for response status codes that MUST NOT carry a body (RFC 9112 Section 6.3 item 1).
+/// How often a field occurs, with its value if that is once.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Field {
+    FieldAbsent,
+    FieldOnce(ByteRange),
+    FieldRepeated,
+}
+
+/// Look up the fields whose name matches `target` ASCII case-insensitively.
 #[total]
-pub fn is_bodiless_status(code: u16) -> bool
+pub fn find_field(bytes: &[u8], headers: &[Header], target: &[u8]) -> Field
+    requires { headers_ranges_valid (length bytes.now) headers.now }
+    ensures absent {
+        result ≡ types.FieldAbsent →
+            specs.header_values target.now (specs.header_slices bytes.now headers.now) ≡ []
+    }
+    ensures once {
+        (r : types.ByteRange) → result ≡ types.FieldOnce r →
+            (r.start ≤ r.end) × (r.end ≤ length bytes.now)
+            × (specs.header_values target.now (specs.header_slices bytes.now headers.now)
+                ≡ [ specs.slice_bytes bytes.now r ])
+    }
+    ensures repeated {
+        result ≡ types.FieldRepeated →
+            (a : List ℕ) × (b : List ℕ) × (rest : List (List ℕ))
+            × (specs.header_values target.now (specs.header_slices bytes.now headers.now)
+                ≡ a ∷ b ∷ rest)
+    }
+{
+    let first = match first_named_value(bytes, headers, target) {
+        Some(r) => r,
+        None => return Field::FieldAbsent,
+    };
+    if count_named(bytes, headers, target) > 1 {
+        return Field::FieldRepeated;
+    }
+    Field::FieldOnce(first)
+}
+
+/// What Transfer-Encoding and Content-Length declare, or `None` with neither.
+#[total]
+pub fn declared_framing(
+    bytes: &[u8],
+    version: Version,
+    headers: &[Header],
+) -> Result<Option<Framing>, HeadError>
+    requires { headers_ranges_valid (length bytes.now) headers.now }
+    ensures {
+        result ≡ specs.declared_framing version (specs.header_slices bytes.now headers.now)
+    }
+{
+    let cl = find_field(bytes, headers, b"content-length");
+    match find_field(bytes, headers, b"transfer-encoding") {
+        Field::FieldAbsent => {}
+        Field::FieldOnce(te) => {
+            match cl {
+                Field::FieldAbsent => {}
+                Field::FieldOnce(_) => return Err(HeadError::ConflictingFraming),
+                Field::FieldRepeated => return Err(HeadError::ConflictingFraming),
+            }
+            match version {
+                Version::Http10 => return Err(HeadError::TransferEncodingInHttp10),
+                Version::Http11 => {}
+            }
+            if tokens::range_eq_ignore_ascii_case(bytes, te.start, te.end, b"chunked") {
+                return Ok(Some(Framing::Chunked));
+            }
+            return Err(HeadError::InvalidTransferEncoding);
+        }
+        Field::FieldRepeated => {
+            match cl {
+                Field::FieldAbsent => {}
+                Field::FieldOnce(_) => return Err(HeadError::ConflictingFraming),
+                Field::FieldRepeated => return Err(HeadError::ConflictingFraming),
+            }
+            match version {
+                Version::Http10 => return Err(HeadError::TransferEncodingInHttp10),
+                Version::Http11 => return Err(HeadError::InvalidTransferEncoding),
+            }
+        }
+    }
+    let length = match cl {
+        Field::FieldAbsent => return Ok(None),
+        Field::FieldOnce(r) => r,
+        Field::FieldRepeated => return Err(HeadError::DuplicateContentLength),
+    };
+    match parse_content_length_range(bytes, length.start, length.end) {
+        Some(n) => return Ok(Some(Framing::Length(n))),
+        None => return Err(HeadError::InvalidContentLength),
+    }
+}
+
+/// True for the 1xx, 204 and 304 status codes (RFC 9112 Section 6.3 item 1).
+#[total]
+fn is_bodiless_status(code: u16) -> bool
     ensures { result ≡ specs.is_bodiless_status code }
 {
     (code >= 100 && code <= 199) || code == 204 || code == 304
 }
 
-/// Determine unambiguous request framing (RFC 9112 Sections 3.2, 6.1, 6.3).
+/// True for a 2xx response to CONNECT (RFC 9112 Section 6.3 item 2).
 #[total]
-pub fn decide_request_framing(
-    bytes: &[u8],
-    version: Version,
-    headers: &[Header],
-) -> Result<Framing, HeadError>
-    requires { headers_ranges_valid (length bytes.now) headers.now }
-    ensures ok {
-        (f : types.Framing) → result ≡ Ok f →
-            specs.decide_request_framing version (specs.header_slices bytes.now headers.now) ≡ Some f
-    }
-    ensures err {
-        (e : types.HeadError) → result ≡ Err e →
-            specs.decide_request_framing version (specs.header_slices bytes.now headers.now) ≡ None
-    }
+fn is_tunnel(kind: RequestKind, status: u16) -> bool
+    ensures { result ≡ specs.is_tunnel kind status }
 {
-    let host_count = count_named(bytes, headers, b"host");
-    let cl_count = count_named(bytes, headers, b"content-length");
-    let te_count = count_named(bytes, headers, b"transfer-encoding");
-
-    if te_count > 0 && cl_count > 0 {
-        return Err(HeadError::ConflictingFraming);
-    }
-    if te_count > 0 {
-        match version {
-            Version::Http10 => return Err(HeadError::TransferEncodingInHttp10),
-            Version::Http11 => {}
-        }
-        if te_count > 1 {
-            return Err(HeadError::InvalidTransferEncoding);
-        }
-        let te = match first_named_value(bytes, headers, b"transfer-encoding") {
-            Some(r) => r,
-            None => return Err(HeadError::InvalidTransferEncoding),
-        };
-        if !tokens::range_eq_ignore_ascii_case(bytes, te.start, te.end, b"chunked") {
-            return Err(HeadError::InvalidTransferEncoding);
-        }
-        if host_count == 0 {
-            return Err(HeadError::MissingHost);
-        }
-        if host_count > 1 {
-            return Err(HeadError::DuplicateHost);
-        }
-        return Ok(Framing::Chunked);
-    }
-    if cl_count > 1 {
-        return Err(HeadError::DuplicateContentLength);
-    }
-    match version {
-        Version::Http11 => {
-            if host_count == 0 {
-                return Err(HeadError::MissingHost);
-            }
-            if host_count > 1 {
-                return Err(HeadError::DuplicateHost);
-            }
-        }
-        Version::Http10 => {}
-    }
-    if cl_count == 0 {
-        return Ok(Framing::NoBody);
-    }
-    let cl = match first_named_value(bytes, headers, b"content-length") {
-        Some(r) => r,
-        None => return Err(HeadError::InvalidContentLength),
-    };
-    match parse_content_length_range(bytes, cl.start, cl.end) {
-        Some(n) => Ok(Framing::Length(n)),
-        None => Err(HeadError::InvalidContentLength),
+    match kind {
+        RequestKind::Head => return false,
+        RequestKind::Connect => return status >= 200 && status <= 299,
+        RequestKind::Other => return false,
     }
 }
 
-/// Determine unambiguous response framing (RFC 9112 Sections 6.1, 6.3).
+/// True for a request whose response has no body (RFC 9112 Section 6.3 item 1).
 #[total]
-pub fn decide_response_framing(
+fn is_head_request(kind: RequestKind) -> bool
+    ensures { result ≡ specs.is_head_request kind }
+{
+    match kind {
+        RequestKind::Head => return true,
+        RequestKind::Connect => return false,
+        RequestKind::Other => return false,
+    }
+}
+
+/// Framing of the response to a request of this kind (RFC 9112 Section 6.3).
+#[total]
+fn response_framing(kind: RequestKind, status: u16, declared: Option<Framing>) -> Framing
+    ensures { result ≡ specs.response_framing kind status declared }
+{
+    if is_tunnel(kind, status) {
+        return Framing::Tunnel;
+    }
+    if is_head_request(kind) {
+        return Framing::NoBody;
+    }
+    if is_bodiless_status(status) {
+        return Framing::NoBody;
+    }
+    match declared {
+        Some(f) => return f,
+        None => return Framing::UntilClose,
+    }
+}
+
+/// The status code's range, and then the framing, of a response.
+#[total]
+pub fn check_response(
     bytes: &[u8],
+    kind: RequestKind,
     version: Version,
     status: u16,
     headers: &[Header],
 ) -> Result<Framing, HeadError>
     requires { headers_ranges_valid (length bytes.now) headers.now }
-    ensures ok {
-        (f : types.Framing) → result ≡ Ok f →
-            specs.decide_response_framing version status (specs.header_slices bytes.now headers.now) ≡ Some f
-    }
-    ensures err {
-        (e : types.HeadError) → result ≡ Err e →
-            specs.decide_response_framing version status (specs.header_slices bytes.now headers.now) ≡ None
+    ensures {
+        result ≡ specs.check_response kind version status (specs.header_slices bytes.now headers.now)
     }
 {
-    let cl_count = count_named(bytes, headers, b"content-length");
-    let te_count = count_named(bytes, headers, b"transfer-encoding");
-
-    if te_count > 0 && cl_count > 0 {
-        return Err(HeadError::ConflictingFraming);
+    if status < 100 {
+        return Err(HeadError::InvalidStatusCode);
     }
-    if te_count > 0 {
-        match version {
-            Version::Http10 => return Err(HeadError::TransferEncodingInHttp10),
-            Version::Http11 => {}
-        }
-        if te_count > 1 {
-            return Err(HeadError::InvalidTransferEncoding);
-        }
-        let te = match first_named_value(bytes, headers, b"transfer-encoding") {
-            Some(r) => r,
-            None => return Err(HeadError::InvalidTransferEncoding),
-        };
-        if !tokens::range_eq_ignore_ascii_case(bytes, te.start, te.end, b"chunked") {
-            return Err(HeadError::InvalidTransferEncoding);
-        }
-        if is_bodiless_status(status) {
-            return Ok(Framing::NoBody);
-        }
-        return Ok(Framing::Chunked);
+    if status > 599 {
+        return Err(HeadError::InvalidStatusCode);
     }
-    if cl_count > 1 {
-        return Err(HeadError::DuplicateContentLength);
-    }
-    if cl_count == 0 {
-        return Ok(Framing::NoBody);
-    }
-    let cl = match first_named_value(bytes, headers, b"content-length") {
-        Some(r) => r,
-        None => return Err(HeadError::InvalidContentLength),
-    };
-    match parse_content_length_range(bytes, cl.start, cl.end) {
-        Some(n) => {
-            if is_bodiless_status(status) {
-                Ok(Framing::NoBody)
-            } else {
-                Ok(Framing::Length(n))
-            }
-        }
-        None => Err(HeadError::InvalidContentLength),
+    match declared_framing(bytes, version, headers) {
+        Ok(declared) => return Ok(response_framing(kind, status, declared)),
+        Err(e) => return Err(e),
     }
 }

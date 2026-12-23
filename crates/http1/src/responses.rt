@@ -1,0 +1,68 @@
+//! HTTP/1.1 response heads.
+
+use crate::{framing, heads, Limits, RequestKind, ResponseHeadResult};
+
+/// Parse the head of the response to a request of this `kind` (RFC 9112 Sections 2, 4, 5 and 6).
+/// `Incomplete` means that more input is needed, which stops at `limits.head_bytes`.
+#[total]
+pub fn parse_response_head(bytes: &[u8], kind: RequestKind, limits: Limits) -> ResponseHeadResult
+    ensures complete {
+        (version : types.Version) → (status : ℕ) → (reason : types.ByteRange)
+            → (headers : List types.Header) → (head_length : ℕ) → (framing : types.Framing)
+            → result ≡ types.ResponseHeadResult.Complete version status reason headers head_length framing →
+                (head_length ≤ length bytes.now)
+                × specs.range_valid head_length reason
+                × specs.headers_ranges_valid head_length headers
+                × specs.ValidResponseHead
+                    kind
+                    (take head_length bytes.now)
+                    limits
+                    version
+                    status
+                    (specs.slice_bytes bytes.now reason)
+                    (specs.header_slices bytes.now headers)
+                    framing
+    }
+    ensures invalid {
+        (err : types.HeadError) → result ≡ types.ResponseHeadResult.Invalid err →
+            (ext : List ℕ) → (n : ℕ) → (v : types.Version) → (s : ℕ) → (r : List ℕ)
+                → (hs : List (List ℕ × List ℕ)) → (f : types.Framing)
+                → n ≤ length (bytes.now ++ ext)
+                → specs.ValidResponseHead kind (take n (bytes.now ++ ext)) limits v s r hs f
+                → ⊥
+    }
+    ensures incomplete {
+        result ≡ types.ResponseHeadResult.Incomplete →
+            (length bytes.now < limits.head_bytes) × (specs.has_crlf_crlf bytes.now ≡ false)
+    }
+    ensures cause {
+        (err : types.HeadError) → result ≡ types.ResponseHeadResult.Invalid err →
+            specs.ResponseFault kind bytes.now limits err
+    }
+    ensures refused {
+        (n : ℕ) → (v : types.Version) → (s : ℕ) → (r : List ℕ)
+            → (hs : List (List ℕ × List ℕ)) → (err : types.HeadError)
+            → n ≤ length bytes.now
+            → specs.ResponseLines (take n bytes.now) v s r hs
+            → specs.refusal limits n (length hs) (specs.error_of (specs.check_response kind v s hs)) ≡ Some err
+            → result ≡ types.ResponseHeadResult.Invalid err
+    }
+{
+    match heads::read_response_head(bytes, limits) {
+        heads::RawResponse::MoreResponse => return ResponseHeadResult::Incomplete,
+        heads::RawResponse::BadResponse(e) => return ResponseHeadResult::Invalid(e),
+        heads::RawResponse::ResponseRead { version, status, reason, headers, head_length } => {
+            match framing::check_response(bytes, kind, version, status, &headers) {
+                Ok(framing) => return ResponseHeadResult::Complete {
+                    version,
+                    status,
+                    reason,
+                    headers,
+                    head_length,
+                    framing,
+                },
+                Err(e) => return ResponseHeadResult::Invalid(e),
+            }
+        }
+    }
+}

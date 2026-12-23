@@ -1,0 +1,156 @@
+//! The lines of a message head, before asking what its fields mean (RFC 9112 Sections 2 to 5).
+
+use crate::{headers, lines, ByteRange, HeadError, Header, Limits, Version};
+
+/// The lines of a request head.
+#[derive(Drop)]
+pub enum RawRequest {
+    MoreRequest,
+    BadRequest(HeadError),
+    RequestRead {
+        method: ByteRange,
+        target: ByteRange,
+        version: Version,
+        headers: Vec<Header>,
+        head_length: usize,
+    },
+}
+
+/// The lines of a response head.
+#[derive(Drop)]
+pub enum RawResponse {
+    MoreResponse,
+    BadResponse(HeadError),
+    ResponseRead {
+        version: Version,
+        status: u16,
+        reason: ByteRange,
+        headers: Vec<Header>,
+        head_length: usize,
+    },
+}
+
+/// Read the request line and the fields.
+#[total]
+pub fn read_request_head(bytes: &[u8], limits: Limits) -> RawRequest
+    ensures complete {
+        (method : types.ByteRange) → (target : types.ByteRange) → (version : types.Version)
+            → (headers : List types.Header) → (head_length : ℕ)
+            → result ≡ types.RequestRead method target version headers head_length →
+                (head_length ≤ length bytes.now)
+                × specs.range_valid head_length method
+                × specs.range_valid head_length target
+                × specs.headers_ranges_valid head_length headers
+                × specs.RequestShape
+                    (take head_length bytes.now)
+                    limits
+                    (specs.slice_bytes bytes.now method)
+                    (specs.slice_bytes bytes.now target)
+                    version
+                    (specs.header_slices bytes.now headers)
+    }
+    ensures invalid {
+        (err : types.HeadError) → result ≡ types.BadRequest err →
+            (ext : List ℕ) → (n : ℕ) → (m : List ℕ) → (t : List ℕ) → (v : types.Version)
+                → (hs : List (List ℕ × List ℕ))
+                → n ≤ length (bytes.now ++ ext)
+                → specs.RequestLines (take n (bytes.now ++ ext)) m t v hs
+                → ((err ≡ types.HeadTooLarge) × (limits.head_bytes < n))
+                  ⊎ ((err ≡ types.TooManyHeaders) × (n ≤ limits.head_bytes)
+                     × (limits.headers < length hs))
+    }
+    ensures cause {
+        (err : types.HeadError) → result ≡ types.BadRequest err → specs.LineFault bytes.now limits err
+    }
+    ensures incomplete {
+        result ≡ types.MoreRequest →
+            (length bytes.now < limits.head_bytes) × (specs.has_crlf_crlf bytes.now ≡ false)
+    }
+{
+    let head_length = match lines::find_head_end(bytes, limits.head_bytes) {
+        lines::HeadEnd::ScanIncomplete => return RawRequest::MoreRequest,
+        lines::HeadEnd::ScanInvalid(e) => return RawRequest::BadRequest(e),
+        lines::HeadEnd::ScanFound(n) => n,
+    };
+    let line_end = match lines::find_crlf(bytes, 0, head_length) {
+        Some(i) => i,
+        None => return RawRequest::BadRequest(HeadError::BareLf),
+    };
+    let (method, target, version) = match lines::parse_request_line(bytes, 0, line_end) {
+        Ok(parts) => parts,
+        Err(e) => return RawRequest::BadRequest(e),
+    };
+    let headers = match headers::parse_headers(bytes, line_end + 2, head_length, limits.headers) {
+        Ok(hs) => hs,
+        Err(e) => return RawRequest::BadRequest(e),
+    };
+    RawRequest::RequestRead {
+        method,
+        target,
+        version,
+        headers,
+        head_length,
+    }
+}
+
+/// Read the status line and the fields.
+#[total]
+pub fn read_response_head(bytes: &[u8], limits: Limits) -> RawResponse
+    ensures complete {
+        (version : types.Version) → (status : ℕ) → (reason : types.ByteRange)
+            → (headers : List types.Header) → (head_length : ℕ)
+            → result ≡ types.ResponseRead version status reason headers head_length →
+                (head_length ≤ length bytes.now)
+                × specs.range_valid head_length reason
+                × specs.headers_ranges_valid head_length headers
+                × specs.ResponseShape
+                    (take head_length bytes.now)
+                    limits
+                    version
+                    status
+                    (specs.slice_bytes bytes.now reason)
+                    (specs.header_slices bytes.now headers)
+    }
+    ensures invalid {
+        (err : types.HeadError) → result ≡ types.BadResponse err →
+            (ext : List ℕ) → (n : ℕ) → (v : types.Version) → (s : ℕ) → (r : List ℕ)
+                → (hs : List (List ℕ × List ℕ))
+                → n ≤ length (bytes.now ++ ext)
+                → specs.ResponseLines (take n (bytes.now ++ ext)) v s r hs
+                → ((err ≡ types.HeadTooLarge) × (limits.head_bytes < n))
+                  ⊎ ((err ≡ types.TooManyHeaders) × (n ≤ limits.head_bytes)
+                     × (limits.headers < length hs))
+    }
+    ensures cause {
+        (err : types.HeadError) → result ≡ types.BadResponse err → specs.LineFault bytes.now limits err
+    }
+    ensures incomplete {
+        result ≡ types.MoreResponse →
+            (length bytes.now < limits.head_bytes) × (specs.has_crlf_crlf bytes.now ≡ false)
+    }
+{
+    let head_length = match lines::find_head_end(bytes, limits.head_bytes) {
+        lines::HeadEnd::ScanIncomplete => return RawResponse::MoreResponse,
+        lines::HeadEnd::ScanInvalid(e) => return RawResponse::BadResponse(e),
+        lines::HeadEnd::ScanFound(n) => n,
+    };
+    let line_end = match lines::find_crlf(bytes, 0, head_length) {
+        Some(i) => i,
+        None => return RawResponse::BadResponse(HeadError::BareLf),
+    };
+    let (version, status, reason) = match lines::parse_status_line(bytes, 0, line_end) {
+        Ok(parts) => parts,
+        Err(e) => return RawResponse::BadResponse(e),
+    };
+    let headers = match headers::parse_headers(bytes, line_end + 2, head_length, limits.headers) {
+        Ok(hs) => hs,
+        Err(e) => return RawResponse::BadResponse(e),
+    };
+    RawResponse::ResponseRead {
+        version,
+        status,
+        reason,
+        headers,
+        head_length,
+    }
+}

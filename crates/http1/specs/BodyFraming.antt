@@ -1,0 +1,81 @@
+-- Where a message body ends (RFC 9112 Section 6.3), as exact functions of the header fields.
+-- One cascade serves requests and responses, so the two cannot drift apart.
+
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.http1.specs.Rfc9112 use
+    eq_ci, header_values, name_content_length, name_transfer_encoding, parse_content_length, val_chunked
+from Rattle.http1.types use
+    Chunked, ConflictingFraming, Connect, DuplicateContentLength, Framing, Head, HeadError, Http10, Http11,
+    InvalidContentLength, InvalidStatusCode, InvalidTransferEncoding, Length, NoBody, Other, RequestKind,
+    TransferEncodingInHttp10, Tunnel, UntilClose, Version
+
+-- What Transfer-Encoding and Content-Length declare, given every value of each, in order.
+-- `None` means that neither field is there. Stricter than Section 6.3 asks:
+--   * both fields at once are refused (item 3 allows that, Section 11.2 explains the attack)
+--   * two Content-Length fields are refused even if equal, and so is a list such as "5, 5" (item 5)
+--   * Transfer-Encoding in HTTP/1.0 is refused (Section 6.1)
+--   * the only coding accepted is one "chunked", so "gzip, chunked" is refused too (Section 6.1)
+abbrev pub framing_of : Version → List (List ℕ) → List (List ℕ) → Result (Option Framing) HeadError
+framing_of _ [] [] = Ok None
+framing_of _ [] [ cl ] =
+  elim (parse_content_length cl) [
+    None ↦ Err InvalidContentLength
+  | Some n ↦ Ok (Some (Length n))
+  ]
+framing_of _ [] (_ ∷ _ ∷ _) = Err DuplicateContentLength
+framing_of _ (_ ∷ _) (_ ∷ _) = Err ConflictingFraming
+framing_of Http10 (_ ∷ _) [] = Err TransferEncodingInHttp10
+framing_of Http11 [ te ] [] = cond (eq_ci te val_chunked) (Ok (Some Chunked)) (Err InvalidTransferEncoding)
+framing_of Http11 (_ ∷ _ ∷ _) [] = Err InvalidTransferEncoding
+
+abbrev pub declared_framing : Version → List (List ℕ × List ℕ) → Result (Option Framing) HeadError
+declared_framing ver hs =
+  framing_of ver (header_values name_transfer_encoding hs) (header_values name_content_length hs)
+
+-- Section 6.3 item 7: a request that declares nothing has no body.
+abbrev pub request_framing : Option Framing → Framing
+request_framing None = NoBody
+request_framing (Some f) = f
+
+-- Section 6.3 item 1: any 1xx, 204 or 304 response ends at its head.
+abbrev pub is_bodiless_status : ℕ → Bool
+is_bodiless_status code = (leb 100 code && leb code 199) || eqb code 204 || eqb code 304
+
+-- Section 6.3 item 2: a 2xx response to CONNECT turns the connection into a tunnel.
+abbrev pub is_tunnel : RequestKind → ℕ → Bool
+is_tunnel Head _ = false
+is_tunnel Connect status = leb 200 status && leb status 299
+is_tunnel Other _ = false
+
+-- Section 6.3 item 1: a response to HEAD ends at its head, whatever its fields say.
+abbrev pub is_head_request : RequestKind → Bool
+is_head_request Head = true
+is_head_request Connect = false
+is_head_request Other = false
+
+-- Section 6.3 item 8: a response that declares nothing runs until the server closes the connection.
+abbrev pub declared_or_until_close : Option Framing → Framing
+declared_or_until_close None = UntilClose
+declared_or_until_close (Some f) = f
+
+-- Section 6.3 items 1, 2, 4, 6 and 8, for the response to a request of this kind.
+abbrev pub response_framing : RequestKind → ℕ → Option Framing → Framing
+response_framing kind status declared =
+  cond (is_tunnel kind status) Tunnel
+    (cond (is_head_request kind || is_bodiless_status status) NoBody
+      (declared_or_until_close declared))
+
+abbrev pub response_verdict : RequestKind → ℕ → Result (Option Framing) HeadError → Result Framing HeadError
+response_verdict _ _ (Err e) = Err e
+response_verdict kind status (Ok declared) = Ok (response_framing kind status declared)
+
+-- RFC 9110 Section 15: a status code is 100 to 599. The fields are checked even if the body is
+-- then ignored, so no accepted response has both Content-Length and Transfer-Encoding.
+abbrev pub check_response : RequestKind → Version → ℕ → List (List ℕ × List ℕ) → Result Framing HeadError
+check_response kind ver status hs =
+  cond (leb 100 status && leb status 599)
+    (response_verdict kind status (declared_framing ver hs))
+    (Err InvalidStatusCode)

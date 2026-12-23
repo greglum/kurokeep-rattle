@@ -13,8 +13,7 @@ from native.List use
 from std.List use Perm, append-nil, append_assoc, map, reverse
 use std.List.Perm
 from std.Path use ap, subst, sym, ◌∙◌
-from Rattle.http1.types use
-    ByteRange, Chunked, Framing, Header, Http10, Http11, Length, Limits, NoBody, Version
+from Rattle.http1.types use ByteRange, Header, Http10, Http11, Version
 
 -- ---------------------------------------------------------------------------
 -- Character classes (RFC 5234 Appendix B.1, RFC 9110 Sections 5.5, 5.6.2, 5.6.3)
@@ -80,7 +79,8 @@ abbrev pub is_token : List ℕ → Bool
 is_token [] = false
 is_token (b ∷ rest) = is_tchar b && all_bytes is_tchar rest
 
--- RFC 9112 Section 3.2: request-target (non-empty VCHAR sequence; no SP or CTLs).
+-- What the request line itself needs of a target: a non-empty run of VCHAR, so no SP or CTLs.
+-- The four forms of RFC 9112 Section 3.2 are in Target.antt.
 abbrev pub is_request_target : List ℕ → Bool
 is_request_target [] = false
 is_request_target (b ∷ rest) = is_vchar b && all_bytes is_vchar rest
@@ -150,11 +150,6 @@ has_crlf (a ∷ b ∷ rest) =
 -- Start lines and field lines (RFC 9112 Sections 2.3, 3, 4, 5)
 -- ---------------------------------------------------------------------------
 
-abbrev pub eq_version : Version → Version → Bool
-eq_version Http10 Http10 = true
-eq_version Http11 Http11 = true
-eq_version _ _ = false
-
 -- RFC 9112 Section 2.3: HTTP-version = "HTTP/1.0" / "HTTP/1.1"
 abbrev pub version_bytes : Version → List ℕ
 version_bytes Http10 = [ 72, 84, 84, 80, 47, 49, 46, 48 ]
@@ -172,7 +167,10 @@ abbrev pub status_code_bytes : ℕ → List ℕ
 status_code_bytes code =
   [ 48 + (code / 100) % 10, 48 + (code / 10) % 10, 48 + code % 10 ]
 
--- RFC 9112 Section 4: status-line = HTTP-version SP status-code [ SP [ reason-phrase ] ]
+-- RFC 9112 Section 4: status-line = HTTP-version SP status-code SP [ reason-phrase ].
+-- Deliberate leniency: the SP after the code is required by the grammar, but some servers leave it
+-- out when there is no reason, so `HTTP/1.1 200` CRLF is accepted too. The reason is then empty.
+-- It cannot change where the head ends or what it means.
 abbrev pub ValidStatusLine : List ℕ → Version → ℕ → List ℕ → Type 0
 ValidStatusLine line ver code reason =
   (code < 1000)
@@ -200,8 +198,17 @@ ValidFieldLines bs ((name, val) ∷ rest) =
   × ValidFieldLine line name val
   × ValidFieldLines tail rest
 
+-- `bs` starts with the field lines `hs`, each with its CRLF, and `rem` is what follows them.
+abbrev pub ValidFieldLinesPrefix : List ℕ → List (List ℕ × List ℕ) → List ℕ → Type 0
+ValidFieldLinesPrefix bs [] rem = bs ≡ rem
+ValidFieldLinesPrefix bs ((n, v) ∷ rest) rem =
+  (line : List ℕ) × (tail : List ℕ)
+  × (bs ≡ line ++ [ 13, 10 ] ++ tail)
+  × ValidFieldLine line n v
+  × ValidFieldLinesPrefix tail rest rem
+
 -- ---------------------------------------------------------------------------
--- Framing decision (RFC 9112 Sections 3.2, 6.1, 6.2, 6.3)
+-- Header lookup by name (RFC 9110 Section 5.1) and Content-Length (RFC 9110 Section 8.6)
 -- ---------------------------------------------------------------------------
 
 abbrev pub name_host : List ℕ
@@ -240,82 +247,25 @@ abbrev pub parse_content_length : List ℕ → Option ℕ
 parse_content_length [] = None
 parse_content_length (b ∷ rest) = parse_dec_acc 0 (b ∷ rest)
 
--- RFC 9112 Section 6.3 item 1: 1xx, 204, and 304 responses carry no message body.
-abbrev pub is_bodiless_status : ℕ → Bool
-is_bodiless_status code = (leb 100 code && leb code 199) || eqb code 204 || eqb code 304
-
--- RFC 9112 Sections 3.2, 6.1, 6.3: request framing decision.
--- Strict gateway policy (Section 6.3 item 5): duplicate Content-Length headers and
--- comma-separated Content-Length lists are refused.
-abbrev pub decide_request_framing : Version → List (List ℕ × List ℕ) → Option Framing
-decide_request_framing ver hs =
-  let hosts = count_header name_host hs in
-  let cls = header_values name_content_length hs in
-  let tes = header_values name_transfer_encoding hs in
-  cond (eq_version ver Http11 && not (eqb hosts 1))
-    None
-    (elim tes [
-      [] ↦ elim cls [
-        [] ↦ Some NoBody
-      | [ cl ] ↦ elim (parse_content_length cl) [
-          None ↦ None
-        | Some n ↦ Some (Length n)
-        ]
-      | _ ∷ _ ∷ _ ↦ None
-      ]
-    | [ te ] ↦
-        cond (eq_version ver Http11 && eqb (length cls) 0 && eq_ci te val_chunked)
-          (Some Chunked)
-          None
-    | _ ∷ _ ∷ _ ↦ None
-    ])
-
--- RFC 9112 Sections 6.1, 6.3: response framing decision (Host is not required).
-abbrev pub decide_response_framing : Version → ℕ → List (List ℕ × List ℕ) → Option Framing
-decide_response_framing ver status hs =
-  let cls = header_values name_content_length hs in
-  let tes = header_values name_transfer_encoding hs in
-  elim tes [
-    [] ↦ elim cls [
-      [] ↦ Some NoBody
-    | [ cl ] ↦ elim (parse_content_length cl) [
-        None ↦ None
-      | Some n ↦ cond (is_bodiless_status status) (Some NoBody) (Some (Length n))
-      ]
-    | _ ∷ _ ∷ _ ↦ None
-    ]
-  | [ te ] ↦
-      cond (eq_version ver Http11 && eqb (length cls) 0 && eq_ci te val_chunked)
-        (cond (is_bodiless_status status) (Some NoBody) (Some Chunked))
-        None
-  | _ ∷ _ ∷ _ ↦ None
-  ]
-
 -- ---------------------------------------------------------------------------
--- Complete head acceptance predicates (RFC 9112 Sections 2.1, 3, 4, 5, 6.3)
+-- The lines of a head, without limits or framing (RFC 9112 Sections 2.1, 3, 4, 5)
 -- ---------------------------------------------------------------------------
 
-abbrev pub ValidRequestHead :
-    List ℕ → Limits → List ℕ → List ℕ → Version → List (List ℕ × List ℕ) → Framing → Type 0
-ValidRequestHead head limits method target ver hs framing =
-  (length head ≤ limits.head_bytes)
-  × (length hs ≤ limits.headers)
-  × ((line : List ℕ) × (tail : List ℕ)
-     × (head ≡ line ++ [ 13, 10 ] ++ tail)
-     × ValidRequestLine line method target ver
-     × ValidFieldLines tail hs
-     × (decide_request_framing ver hs ≡ Some framing))
+-- request-line CRLF *( field-line CRLF ) CRLF
+abbrev pub RequestLines : List ℕ → List ℕ → List ℕ → Version → List (List ℕ × List ℕ) → Type 0
+RequestLines head method target ver hs =
+  (line : List ℕ) × (tail : List ℕ)
+  × (head ≡ line ++ [ 13, 10 ] ++ tail)
+  × ValidRequestLine line method target ver
+  × ValidFieldLines tail hs
 
-abbrev pub ValidResponseHead :
-    List ℕ → Limits → Version → ℕ → List ℕ → List (List ℕ × List ℕ) → Framing → Type 0
-ValidResponseHead head limits ver status reason hs framing =
-  (length head ≤ limits.head_bytes)
-  × (length hs ≤ limits.headers)
-  × ((line : List ℕ) × (tail : List ℕ)
-     × (head ≡ line ++ [ 13, 10 ] ++ tail)
-     × ValidStatusLine line ver status reason
-     × ValidFieldLines tail hs
-     × (decide_response_framing ver status hs ≡ Some framing))
+-- status-line CRLF *( field-line CRLF ) CRLF
+abbrev pub ResponseLines : List ℕ → Version → ℕ → List ℕ → List (List ℕ × List ℕ) → Type 0
+ResponseLines head ver status reason hs =
+  (line : List ℕ) × (tail : List ℕ)
+  × (head ≡ line ++ [ 13, 10 ] ++ tail)
+  × ValidStatusLine line ver status reason
+  × ValidFieldLines tail hs
 
 -- ---------------------------------------------------------------------------
 -- Chunked transfer coding grammar (RFC 9112 Section 7.1, 7.1.1, 7.1.2)
@@ -336,7 +286,10 @@ abbrev pub parse_chunk_size : List ℕ → Option ℕ
 parse_chunk_size [] = None
 parse_chunk_size (b ∷ rest) = parse_hex_acc 0 (b ∷ rest)
 
--- RFC 9112 Section 7.1.1: optional chunk-ext begins with BWS ";" and printable bytes.
+-- RFC 9112 Section 7.1.1, checked loosely: an extension is optional SP / HTAB, then ";", then any
+-- run of HTAB / SP / VCHAR / obs-text up to the CRLF. The name, "=" and quoted-string grammar is
+-- not checked, so ";;" and ";=" pass. A recipient must ignore extensions it does not know, and
+-- none of the accepted bytes can end the line.
 abbrev pub ValidChunkExt : List ℕ → Type 0
 ValidChunkExt ext =
   (ext ≡ [])
@@ -345,17 +298,10 @@ ValidChunkExt ext =
      × (all_bytes is_field_byte rest ≡ true)
      × (ext ≡ bws ++ [ 59 ] ++ rest))
 
--- RFC 9112 Section 7.1: chunk-header = chunk-size [ chunk-ext ] CRLF
-abbrev pub ValidChunkHeader : List ℕ → ℕ → Type 0
-ValidChunkHeader line size =
+-- RFC 9112 Section 7.1: chunk-size [ chunk-ext ] CRLF, of any length.
+abbrev pub ChunkLine : List ℕ → ℕ → Type 0
+ChunkLine line size =
   (digits : List ℕ) × (ext : List ℕ)
   × (parse_chunk_size digits ≡ Some size)
   × ValidChunkExt ext
   × (line ≡ digits ++ ext ++ [ 13, 10 ])
-
--- RFC 9112 Section 7.1.2: trailer-section CRLF = *( field-line CRLF ) CRLF
-abbrev pub ValidTrailerSection : List ℕ → Limits → List (List ℕ × List ℕ) → Type 0
-ValidTrailerSection bs limits hs =
-  (length bs ≤ limits.head_bytes)
-  × (length hs ≤ limits.headers)
-  × ValidFieldLines bs hs

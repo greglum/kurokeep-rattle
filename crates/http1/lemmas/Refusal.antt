@@ -1,0 +1,107 @@
+-- What `refusal` comes to, and that two readings of one input are owed the same error.
+
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.http1.specs.Rfc9112 use RequestLines, ResponseLines, ValidFieldLines
+from Rattle.http1.specs.BodyFraming use check_response
+from Rattle.http1.specs.Heads use RequestShape, ResponseShape, check_request, error_of, refusal
+from Rattle.http1.specs.Trailers use TrailerShape
+from Rattle.http1.specs.Lemmas.HeadDet use request_lines_unique, response_lines_unique
+from Rattle.http1.specs.Lemmas.ChunkDet use field_lines_unique
+from Rattle.http1.types use HeadError, HeadTooLarge, Limits, RequestKind, TooManyHeaders, Version
+
+refusal_large : (limits : Limits) (n k : ℕ) (meaning : Option HeadError)
+    → limits.head_bytes < n → refusal limits n k meaning ≡ Some HeadTooLarge
+refusal_large limits n _ _ h =
+  let hb : ltb limits.head_bytes n ≡ true = grind only h in
+  rw hb refl
+
+refusal_many : (limits : Limits) (n k : ℕ) (meaning : Option HeadError)
+    → n ≤ limits.head_bytes → limits.headers < k → refusal limits n k meaning ≡ Some TooManyHeaders
+refusal_many limits n k _ h1 h2 =
+  let hb : ltb limits.head_bytes n ≡ false = grind only h1 in
+  let hk : ltb limits.headers k ≡ true = grind only h2 in
+  rw (hb, hk) refl
+
+pub refusal_fits : (limits : Limits) (n k : ℕ) (meaning : Option HeadError)
+    → n ≤ limits.head_bytes → k ≤ limits.headers → refusal limits n k meaning ≡ meaning
+refusal_fits limits n k _ h1 h2 =
+  let hb : ltb limits.head_bytes n ≡ false = grind only h1 in
+  let hk : ltb limits.headers k ≡ false = grind only h2 in
+  rw (hb, hk) refl
+
+-- An error given for the size or the number of fields is the one that is owed.
+pub refusal_over : (limits : Limits) (n k : ℕ) (meaning : Option HeadError) (e err : HeadError)
+    → ((e ≡ HeadTooLarge) × (limits.head_bytes < n))
+      ⊎ ((e ≡ TooManyHeaders) × (n ≤ limits.head_bytes) × (limits.headers < k))
+    → refusal limits n k meaning ≡ Some err
+    → e ≡ err
+refusal_over limits n k meaning e err (inl (he, h)) hr =
+  let hs : Some HeadTooLarge ≡ Some err = sym (refusal_large limits n k meaning h) ∙ hr in
+  he ∙ cc only hs
+refusal_over limits n k meaning e err (inr (he, h1, h2)) hr =
+  let hs : Some TooManyHeaders ≡ Some err = sym (refusal_many limits n k meaning h1 h2) ∙ hr in
+  he ∙ cc only hs
+
+pub error_of_err : {A : Type 0} (r : Result A HeadError) (err : HeadError)
+    → error_of r ≡ Some err → r ≡ Err err
+error_of_err (Ok _) _ h = absurd (cc only h)
+error_of_err (Err e) err h =
+  let he : e ≡ err = cc only h in
+  ap (λ x. Err x) he
+
+-- If the lines were read within the limits, the error owed is that of what they mean.
+pub request_refusal : (bs : List ℕ) (limits : Limits) (n1 n2 : ℕ) (m1 t1 m2 t2 : List ℕ)
+    (v1 v2 : Version) (hs1 hs2 : List (List ℕ × List ℕ)) (err : HeadError)
+    → n1 ≤ length bs → n2 ≤ length bs
+    → RequestShape (take n1 bs) limits m1 t1 v1 hs1
+    → n1 ≤ limits.head_bytes
+    → RequestLines (take n2 bs) m2 t2 v2 hs2
+    → refusal limits n2 (length hs2) (error_of (check_request m2 t2 v2 hs2)) ≡ Some err
+    → check_request m1 t1 v1 hs1 ≡ Err err
+request_refusal bs limits n1 n2 m1 t1 m2 t2 v1 v2 hs1 hs2 err hn1 hn2 (_, hk, h1) hb h2 hr =
+  let u = request_lines_unique bs n1 n2 m1 t1 m2 t2 v1 v2 hs1 hs2 hn1 hn2 h1 h2 in
+  let hfit = refusal_fits limits n2 (length hs2) (error_of (check_request m2 t2 v2 hs2))
+        (subst (λ k. k ≤ limits.head_bytes) u.0 hb)
+        (subst (λ hs. length hs ≤ limits.headers) u.4 hk) in
+  let herr : check_request m2 t2 v2 hs2 ≡ Err err =
+    error_of_err (check_request m2 t2 v2 hs2) err (sym hfit ∙ hr) in
+  let heq : check_request m1 t1 v1 hs1 ≡ check_request m2 t2 v2 hs2 = rw (u.1, u.2, u.3, u.4) refl in
+  heq ∙ herr
+
+pub response_refusal : (kind : RequestKind) (bs : List ℕ) (limits : Limits) (n1 n2 : ℕ)
+    (v1 v2 : Version) (s1 s2 : ℕ) (r1 r2 : List ℕ) (hs1 hs2 : List (List ℕ × List ℕ)) (err : HeadError)
+    → n1 ≤ length bs → n2 ≤ length bs
+    → ResponseShape (take n1 bs) limits v1 s1 r1 hs1
+    → n1 ≤ limits.head_bytes
+    → ResponseLines (take n2 bs) v2 s2 r2 hs2
+    → refusal limits n2 (length hs2) (error_of (check_response kind v2 s2 hs2)) ≡ Some err
+    → check_response kind v1 s1 hs1 ≡ Err err
+response_refusal kind bs limits n1 n2 v1 v2 s1 s2 r1 r2 hs1 hs2 err hn1 hn2 (_, hk, h1) hb h2 hr =
+  let u = response_lines_unique bs n1 n2 v1 v2 s1 s2 r1 r2 hs1 hs2 hn1 hn2 h1 h2 in
+  let hfit = refusal_fits limits n2 (length hs2) (error_of (check_response kind v2 s2 hs2))
+        (subst (λ k. k ≤ limits.head_bytes) u.0 hb)
+        (subst (λ hs. length hs ≤ limits.headers) u.4 hk) in
+  let herr : check_response kind v2 s2 hs2 ≡ Err err =
+    error_of_err (check_response kind v2 s2 hs2) err (sym hfit ∙ hr) in
+  let heq : check_response kind v1 s1 hs1 ≡ check_response kind v2 s2 hs2 = rw (u.1, u.2, u.4) refl in
+  heq ∙ herr
+
+pub trailer_refusal : (bs : List ℕ) (limits : Limits) (n1 n2 : ℕ)
+    (hs1 hs2 : List (List ℕ × List ℕ)) (meaning : List (List ℕ × List ℕ) → Option HeadError) (err : HeadError)
+    → n1 ≤ length bs → n2 ≤ length bs
+    → TrailerShape (take n1 bs) limits hs1
+    → n1 ≤ limits.head_bytes
+    → ValidFieldLines (take n2 bs) hs2
+    → refusal limits n2 (length hs2) (meaning hs2) ≡ Some err
+    → meaning hs1 ≡ Some err
+trailer_refusal bs limits n1 n2 hs1 hs2 meaning err hn1 hn2 (_, hk, h1) hb h2 hr =
+  let u = field_lines_unique bs n1 n2 hs1 hs2 hn1 hn2 h1 h2 in
+  let hfit = refusal_fits limits n2 (length hs2) (meaning hs2)
+        (subst (λ k. k ≤ limits.head_bytes) u.0 hb)
+        (subst (λ hs. length hs ≤ limits.headers) u.1 hk) in
+  ap meaning u.1 ∙ sym hfit ∙ hr

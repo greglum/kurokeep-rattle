@@ -1,0 +1,196 @@
+-- One input has at most one accepted request head and one accepted response head, and neither has
+-- both Content-Length and Transfer-Encoding.
+
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_front, at_take
+from native.List use length-append, length-drop, length-take, lengths, take-append-drop, take-append_of_le
+from std.List use append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.http1.specs.Rfc9112 use
+    RequestLines, ResponseLines, ValidFieldLines, ValidRequestLine, ValidStatusLine, count_header,
+    header_values, name_content_length, name_transfer_encoding
+from Rattle.http1.specs.BodyFraming use check_response, declared_framing, framing_of, response_verdict
+from Rattle.http1.specs.Heads use ValidRequestHead, ValidResponseHead, check_request, request_verdict
+from Rattle.http1.specs.Target use host_error, target_form
+from Rattle.http1.specs.Lemmas.Scanning use
+    is_line_byte, request_line_is_line, split_delim2_unique, status_line_is_line
+from Rattle.http1.specs.Lemmas.Determinism use
+    count_header_eq_length_values, field_lines_prefix_free, request_line_unique, status_line_unique,
+    take_prefix_split
+from Rattle.http1.types use
+    ConflictingFraming, Framing, Http10, Http11, InvalidStatusCode, Limits, RequestKind, TargetForm,
+    Version
+
+-- A prefix of the input is a prefix of any extension of it.
+pub take_of_extension : (bs ext : List ℕ) (n : ℕ)
+    → n ≤ length bs → take n bs ≡ take n (bs ++ ext)
+take_of_extension bs ext n hn = sym (take-append_of_le n bs ext hn)
+
+request_lines_prefix_free : (p1 extra : List ℕ) (m1 t1 m2 t2 : List ℕ) (v1 v2 : Version)
+    (hs1 hs2 : List (List ℕ × List ℕ))
+    → RequestLines p1 m1 t1 v1 hs1
+    → RequestLines (p1 ++ extra) m2 t2 v2 hs2
+    → (extra ≡ []) × (m1 ≡ m2) × (t1 ≡ t2) × (v1 ≡ v2) × (hs1 ≡ hs2)
+request_lines_prefix_free p1 extra m1 t1 m2 t2 v1 v2 hs1 hs2 (l1, tail1, e1, h1, hfl1) (l2, tail2, e2, h2, hfl2) =
+  let hl1 = request_line_is_line l1 m1 t1 v1 h1 in
+  let hl2 = request_line_is_line l2 m2 t2 v2 h2 in
+  let eq_all : l1 ++ [ 13, 10 ] ++ (tail1 ++ extra) ≡ l2 ++ [ 13, 10 ] ++ tail2 =
+    grind only (append_assoc, e1, e2) in
+  let sp = split_delim2_unique is_line_byte 13 10 (λ b h. grind only h)
+        l1 (tail1 ++ extra) l2 tail2 hl1 hl2 eq_all in
+  let h2' : ValidRequestLine l1 m2 t2 v2 = subst (λ x. ValidRequestLine x m2 t2 v2) (sym sp.0) h2 in
+  let hsame = request_line_unique l1 m1 t1 m2 t2 v1 v2 h1 h2' in
+  let hfl2' : ValidFieldLines (tail1 ++ extra) hs2 = subst (λ x. ValidFieldLines x hs2) (sym sp.1) hfl2 in
+  let hpf = field_lines_prefix_free hs1 hs2 tail1 extra hfl1 hfl2' in
+  (hpf.0, hsame.0, hsame.1, hsame.2, hpf.1)
+
+-- Two prefixes of one input that are both the lines of a request head are the same.
+pub request_lines_unique : (bs : List ℕ) (n1 n2 : ℕ) (m1 t1 m2 t2 : List ℕ) (v1 v2 : Version)
+    (hs1 hs2 : List (List ℕ × List ℕ))
+    → n1 ≤ length bs → n2 ≤ length bs
+    → RequestLines (take n1 bs) m1 t1 v1 hs1
+    → RequestLines (take n2 bs) m2 t2 v2 hs2
+    → (n1 ≡ n2) × (m1 ≡ m2) × (t1 ≡ t2) × (v1 ≡ v2) × (hs1 ≡ hs2)
+request_lines_unique bs n1 n2 m1 t1 m2 t2 v1 v2 hs1 hs2 hn1 hn2 h1 h2 =
+  let cmp : (n1 ≤ n2) ⊎ (n2 ≤ n1) = omega in
+  elim cmp [
+    inl hle ↦
+      let split = take_prefix_split bs n1 n2 hle hn2 in
+      let h2' : RequestLines (take n1 bs ++ take (n2 - n1) (drop n1 bs)) m2 t2 v2 hs2 = rw (sym split) h2 in
+      let res = request_lines_prefix_free (take n1 bs) (take (n2 - n1) (drop n1 bs))
+            m1 t1 m2 t2 v1 v2 hs1 hs2 h1 h2' in
+      let hlen_extra : length (take (n2 - n1) (drop n1 bs)) ≡ 0 = ap length res.0 in
+      (grind only (length-take, length-drop, hle, hn2, hlen_extra), res.1, res.2, res.3, res.4)
+  | inr hge ↦
+      let split = take_prefix_split bs n2 n1 hge hn1 in
+      let h1' : RequestLines (take n2 bs ++ take (n1 - n2) (drop n2 bs)) m1 t1 v1 hs1 = rw (sym split) h1 in
+      let res = request_lines_prefix_free (take n2 bs) (take (n1 - n2) (drop n2 bs))
+            m2 t2 m1 t1 v2 v1 hs2 hs1 h2 h1' in
+      let hlen_extra : length (take (n1 - n2) (drop n2 bs)) ≡ 0 = ap length res.0 in
+      (grind only (length-take, length-drop, hge, hn1, hlen_extra), sym res.1, sym res.2, sym res.3, sym res.4)
+  ]
+
+response_lines_prefix_free : (p1 extra : List ℕ) (v1 v2 : Version) (s1 s2 : ℕ) (r1 r2 : List ℕ)
+    (hs1 hs2 : List (List ℕ × List ℕ))
+    → ResponseLines p1 v1 s1 r1 hs1
+    → ResponseLines (p1 ++ extra) v2 s2 r2 hs2
+    → (extra ≡ []) × (v1 ≡ v2) × (s1 ≡ s2) × (r1 ≡ r2) × (hs1 ≡ hs2)
+response_lines_prefix_free p1 extra v1 v2 s1 s2 r1 r2 hs1 hs2 (l1, tail1, e1, h1, hfl1) (l2, tail2, e2, h2, hfl2) =
+  let hl1 = status_line_is_line l1 v1 s1 r1 h1 in
+  let hl2 = status_line_is_line l2 v2 s2 r2 h2 in
+  let eq_all : l1 ++ [ 13, 10 ] ++ (tail1 ++ extra) ≡ l2 ++ [ 13, 10 ] ++ tail2 =
+    grind only (append_assoc, e1, e2) in
+  let sp = split_delim2_unique is_line_byte 13 10 (λ b h. grind only h)
+        l1 (tail1 ++ extra) l2 tail2 hl1 hl2 eq_all in
+  let h2' : ValidStatusLine l1 v2 s2 r2 = subst (λ x. ValidStatusLine x v2 s2 r2) (sym sp.0) h2 in
+  let hsame = status_line_unique l1 v1 v2 s1 s2 r1 r2 h1 h2' in
+  let hfl2' : ValidFieldLines (tail1 ++ extra) hs2 = subst (λ x. ValidFieldLines x hs2) (sym sp.1) hfl2 in
+  let hpf = field_lines_prefix_free hs1 hs2 tail1 extra hfl1 hfl2' in
+  (hpf.0, hsame.0, hsame.1, hsame.2, hpf.1)
+
+-- Two prefixes of one input that are both the lines of a response head are the same.
+pub response_lines_unique : (bs : List ℕ) (n1 n2 : ℕ) (v1 v2 : Version) (s1 s2 : ℕ) (r1 r2 : List ℕ)
+    (hs1 hs2 : List (List ℕ × List ℕ))
+    → n1 ≤ length bs → n2 ≤ length bs
+    → ResponseLines (take n1 bs) v1 s1 r1 hs1
+    → ResponseLines (take n2 bs) v2 s2 r2 hs2
+    → (n1 ≡ n2) × (v1 ≡ v2) × (s1 ≡ s2) × (r1 ≡ r2) × (hs1 ≡ hs2)
+response_lines_unique bs n1 n2 v1 v2 s1 s2 r1 r2 hs1 hs2 hn1 hn2 h1 h2 =
+  let cmp : (n1 ≤ n2) ⊎ (n2 ≤ n1) = omega in
+  elim cmp [
+    inl hle ↦
+      let split = take_prefix_split bs n1 n2 hle hn2 in
+      let h2' : ResponseLines (take n1 bs ++ take (n2 - n1) (drop n1 bs)) v2 s2 r2 hs2 = rw (sym split) h2 in
+      let res = response_lines_prefix_free (take n1 bs) (take (n2 - n1) (drop n1 bs))
+            v1 v2 s1 s2 r1 r2 hs1 hs2 h1 h2' in
+      let hlen_extra : length (take (n2 - n1) (drop n1 bs)) ≡ 0 = ap length res.0 in
+      (grind only (length-take, length-drop, hle, hn2, hlen_extra), res.1, res.2, res.3, res.4)
+  | inr hge ↦
+      let split = take_prefix_split bs n2 n1 hge hn1 in
+      let h1' : ResponseLines (take n2 bs ++ take (n1 - n2) (drop n2 bs)) v1 s1 r1 hs1 = rw (sym split) h1 in
+      let res = response_lines_prefix_free (take n2 bs) (take (n1 - n2) (drop n2 bs))
+            v2 v1 s2 s1 r2 r1 hs2 hs1 h2 h1' in
+      let hlen_extra : length (take (n1 - n2) (drop n2 bs)) ≡ 0 = ap length res.0 in
+      (grind only (length-take, length-drop, hge, hn1, hlen_extra), sym res.1, sym res.2, sym res.3, sym res.4)
+  ]
+
+-- MAIN THEOREM 1: no byte stream has two accepted request heads, even of different lengths. So its
+-- framing and the form of its target are functions of the bytes.
+pub request_head_deterministic : (bs : List ℕ) (limits : Limits)
+    (n1 n2 : ℕ) (m1 t1 m2 t2 : List ℕ) (v1 v2 : Version)
+    (hs1 hs2 : List (List ℕ × List ℕ)) (f1 f2 : Framing) (form1 form2 : TargetForm)
+    → n1 ≤ length bs → n2 ≤ length bs
+    → ValidRequestHead (take n1 bs) limits m1 t1 v1 hs1 f1 form1
+    → ValidRequestHead (take n2 bs) limits m2 t2 v2 hs2 f2 form2
+    → (n1 ≡ n2) × (m1 ≡ m2) × (t1 ≡ t2) × (v1 ≡ v2) × (hs1 ≡ hs2) × (f1 ≡ f2) × (form1 ≡ form2)
+request_head_deterministic bs limits n1 n2 m1 t1 m2 t2 v1 v2 hs1 hs2 f1 f2 form1 form2 hn1 hn2
+    ((_, _, h1), c1) ((_, _, h2), c2) =
+  let u = request_lines_unique bs n1 n2 m1 t1 m2 t2 v1 v2 hs1 hs2 hn1 hn2 h1 h2 in
+  let heq : check_request m1 t1 v1 hs1 ≡ check_request m2 t2 v2 hs2 = rw (u.1, u.2, u.3, u.4) refl in
+  let hok : Ok (f1, form1) ≡ Ok (f2, form2) = sym c1 ∙ heq ∙ c2 in
+  (u.0, u.1, u.2, u.3, u.4, cc only hok, cc only hok)
+
+-- The same for responses to one kind of request.
+pub response_head_deterministic : (kind : RequestKind) (bs : List ℕ) (limits : Limits)
+    (n1 n2 : ℕ) (v1 v2 : Version) (s1 s2 : ℕ) (r1 r2 : List ℕ)
+    (hs1 hs2 : List (List ℕ × List ℕ)) (f1 f2 : Framing)
+    → n1 ≤ length bs → n2 ≤ length bs
+    → ValidResponseHead kind (take n1 bs) limits v1 s1 r1 hs1 f1
+    → ValidResponseHead kind (take n2 bs) limits v2 s2 r2 hs2 f2
+    → (n1 ≡ n2) × (v1 ≡ v2) × (s1 ≡ s2) × (r1 ≡ r2) × (hs1 ≡ hs2) × (f1 ≡ f2)
+response_head_deterministic kind bs limits n1 n2 v1 v2 s1 s2 r1 r2 hs1 hs2 f1 f2 hn1 hn2
+    ((_, _, h1), c1) ((_, _, h2), c2) =
+  let u = response_lines_unique bs n1 n2 v1 v2 s1 s2 r1 r2 hs1 hs2 hn1 hn2 h1 h2 in
+  let heq : check_response kind v1 s1 hs1 ≡ check_response kind v2 s2 hs2 = rw (u.1, u.2, u.4) refl in
+  let hok : Ok f1 ≡ Ok f2 = sym c1 ∙ heq ∙ c2 in
+  (u.0, u.1, u.2, u.3, u.4, cc only hok)
+
+mixed_framing_of : (v : Version) (tes cls : List (List ℕ))
+    → 0 < length tes → 0 < length cls → framing_of v tes cls ≡ Err ConflictingFraming
+mixed_framing_of _ [] _ h _ = absurd (omega h)
+mixed_framing_of _ (_ ∷ _) [] _ h = absurd (omega h)
+mixed_framing_of Http10 (_ ∷ _) [ _ ] _ _ = refl
+mixed_framing_of Http11 (_ ∷ _) [ _ ] _ _ = refl
+mixed_framing_of Http10 (_ ∷ _) (_ ∷ _ ∷ _) _ _ = refl
+mixed_framing_of Http11 (_ ∷ _) (_ ∷ _ ∷ _) _ _ = refl
+
+pub mixed_framing_refused : (v : Version) (hs : List (List ℕ × List ℕ))
+    → 0 < count_header name_content_length hs
+    → 0 < count_header name_transfer_encoding hs
+    → declared_framing v hs ≡ Err ConflictingFraming
+mixed_framing_refused v hs hcl hte =
+  mixed_framing_of v (header_values name_transfer_encoding hs) (header_values name_content_length hs)
+    (subst (λ k. 0 < k) (count_header_eq_length_values name_transfer_encoding hs) hte)
+    (subst (λ k. 0 < k) (count_header_eq_length_values name_content_length hs) hcl)
+
+-- MAIN THEOREM 2: an accepted request head never has both Content-Length and Transfer-Encoding.
+pub request_head_no_mixed_framing : (head : List ℕ) (limits : Limits)
+    (m t : List ℕ) (v : Version) (hs : List (List ℕ × List ℕ)) (f : Framing) (form : TargetForm)
+    → ValidRequestHead head limits m t v hs f form
+    → 0 < count_header name_content_length hs
+    → 0 < count_header name_transfer_encoding hs
+    → ⊥
+request_head_no_mixed_framing _ _ m t v hs f form (_, hok) hcl hte =
+  let herr : check_request m t v hs ≡ Err ConflictingFraming =
+    ap (λ d. request_verdict d (host_error v hs) (target_form m t)) (mixed_framing_refused v hs hcl hte) in
+  cc only (sym herr ∙ hok)
+
+-- The same for responses, even to HEAD or CONNECT, where the fields are otherwise ignored.
+pub response_head_no_mixed_framing : (kind : RequestKind) (head : List ℕ) (limits : Limits)
+    (v : Version) (s : ℕ) (r : List ℕ) (hs : List (List ℕ × List ℕ)) (f : Framing)
+    → ValidResponseHead kind head limits v s r hs f
+    → 0 < count_header name_content_length hs
+    → 0 < count_header name_transfer_encoding hs
+    → ⊥
+response_head_no_mixed_framing kind _ _ v s _ hs f (_, hok) hcl hte =
+  go (leb 100 s && leb s 599)
+    (ap (λ d. cond (leb 100 s && leb s 599) (response_verdict kind s d) (Err InvalidStatusCode))
+      (mixed_framing_refused v hs hcl hte))
+  where
+    go : (b : Bool) → check_response kind v s hs ≡ cond b (Err ConflictingFraming) (Err InvalidStatusCode) → ⊥
+    go true h = cc only (sym h ∙ hok)
+    go false h = cc only (sym h ∙ hok)

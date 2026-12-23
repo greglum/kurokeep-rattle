@@ -1,0 +1,61 @@
+-- The chunked transfer coding (RFC 9112 Section 7.1): one chunk line, a whole body, and what is
+-- left of a body from each state of the decoder.
+
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.http1.specs.Rfc9112 use ChunkLine
+from Rattle.http1.specs.Trailers use ValidTrailerSection
+from Rattle.http1.types use AtChunkLine, AtTrailers, ChunkedState, InChunkData, Limits
+
+-- chunk-size [ chunk-ext ] CRLF, in at most `limits.chunk_line_bytes` bytes. The RFC has no such
+-- limit, but asks for one (Section 7.1.1), since a size can start with any number of zeros.
+abbrev pub ValidChunkHeader : List ℕ → Limits → ℕ → Type 0
+ValidChunkHeader line limits size =
+  (length line ≤ limits.chunk_line_bytes) × ChunkLine line size
+
+-- `wire` is exactly the chunks with these pieces, then the last chunk, the trailer section and the
+-- final CRLF. A chunk holds as many bytes as its line says, which is never 0.
+abbrev pub ValidChunks : Limits → List ℕ → List (List ℕ) → List (List ℕ × List ℕ) → Type 0
+ValidChunks limits wire [] trailers =
+  (line : List ℕ) × (tail : List ℕ)
+  × (wire ≡ line ++ tail)
+  × ValidChunkHeader line limits 0
+  × ValidTrailerSection tail limits trailers
+ValidChunks limits wire (piece ∷ rest) trailers =
+  (line : List ℕ) × (tail : List ℕ)
+  × (wire ≡ line ++ piece ++ [ 13, 10 ] ++ tail)
+  × (0 < length piece)
+  × ValidChunkHeader line limits (length piece)
+  × ValidChunks limits tail rest trailers
+
+abbrev pub joined : List (List ℕ) → List ℕ
+joined [] = []
+joined (first ∷ rest) = first ++ joined rest
+
+-- `wire` is exactly a chunked body that decodes to `body`, with these trailers.
+abbrev pub ValidChunkedBody : Limits → List ℕ → List ℕ → List (List ℕ × List ℕ) → Type 0
+ValidChunkedBody limits wire body trailers =
+  (chunks : List (List ℕ)) × (body ≡ joined chunks) × ValidChunks limits wire chunks trailers
+
+-- `wire` is exactly what is left of a chunked body in this state, and it decodes to `body`.
+--   * AtChunkLine: a chunk line comes next, so this is the state to start in.
+--   * InChunkData n: n bytes of data come next, and then their CRLF.
+--   * AtTrailers: the last chunk's line has been read.
+abbrev pub ValidRest : Limits → ChunkedState → List ℕ → List ℕ → List (List ℕ × List ℕ) → Type 0
+ValidRest limits AtChunkLine wire body trailers = ValidChunkedBody limits wire body trailers
+ValidRest limits (InChunkData n) wire body trailers =
+  (now : List ℕ) × (tail : List ℕ) × (later : List ℕ)
+  × (length now ≡ n)
+  × (wire ≡ now ++ [ 13, 10 ] ++ tail)
+  × (body ≡ now ++ later)
+  × ValidChunkedBody limits tail later trailers
+ValidRest limits AtTrailers wire body trailers =
+  (body ≡ []) × ValidTrailerSection wire limits trailers
+
+-- How long the unread input can get before a step has to give an answer.
+abbrev pub step_window : Limits → ChunkedState → ℕ
+step_window limits AtChunkLine = limits.chunk_line_bytes
+step_window _ (InChunkData _) = 2
+step_window limits AtTrailers = limits.head_bytes

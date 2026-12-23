@@ -1,0 +1,160 @@
+-- The request target and the Host field (RFC 9112 Section 3.2, RFC 9110 Sections 4.2 and 7.2,
+-- RFC 3986 Section 3).
+
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.http1.specs.Rfc9112 use
+    all_bytes, eq_ci, header_values, is_alpha, is_digit, is_hexdig, name_host, parse_content_length
+from Rattle.http1.types use
+    Absolute, Asterisk, Authority, DuplicateHost, HeadError, Http10, Http11, InvalidHost, MissingHost,
+    Origin, TargetForm, Version
+
+-- "CONNECT"
+abbrev pub method_connect : List ℕ
+method_connect = [ 67, 79, 78, 78, 69, 67, 84 ]
+
+-- "OPTIONS"
+abbrev pub method_options : List ℕ
+method_options = [ 79, 80, 84, 73, 79, 78, 83 ]
+
+-- "http://"
+abbrev pub scheme_http : List ℕ
+scheme_http = [ 104, 116, 116, 112, 58, 47, 47 ]
+
+-- "https://"
+abbrev pub scheme_https : List ℕ
+scheme_https = [ 104, 116, 116, 112, 115, 58, 47, 47 ]
+
+-- Byte-list equality. Methods are case-sensitive (RFC 9110 Section 9.1).
+abbrev pub eq_bytes : List ℕ → List ℕ → Bool
+eq_bytes [] [] = true
+eq_bytes [] (_ ∷ _) = false
+eq_bytes (_ ∷ _) [] = false
+eq_bytes (a ∷ xs) (b ∷ ys) = eqb a b && eq_bytes xs ys
+
+-- The bytes before the first `d`, or all of them, and the bytes from that `d` on.
+abbrev pub before : ℕ → List ℕ → List ℕ
+before _ [] = []
+before d (b ∷ rest) = cond (eqb b d) [] (b ∷ before d rest)
+
+abbrev pub from_first : ℕ → List ℕ → List ℕ
+from_first _ [] = []
+from_first d (b ∷ rest) = cond (eqb b d) (b ∷ rest) (from_first d rest)
+
+-- ---------------------------------------------------------------------------
+-- uri-host [ ":" port ]
+-- ---------------------------------------------------------------------------
+
+-- RFC 3986 Section 2.3: unreserved = ALPHA / DIGIT / "-" / "." / "_" / "~"
+abbrev pub is_unreserved : ℕ → Bool
+is_unreserved b = is_alpha b || is_digit b || eqb b 45 || eqb b 46 || eqb b 95 || eqb b 126
+
+-- One byte of a host. In brackets: HEXDIG / ":" / ".". Otherwise: unreserved.
+abbrev pub is_host_byte : Bool → ℕ → Bool
+is_host_byte true b = is_hexdig b || eqb b 58 || eqb b 46
+is_host_byte false b = is_unreserved b
+
+-- A host has at least one byte (RFC 9110 Section 4.2.1 refuses an empty one for http).
+abbrev pub is_host : Bool → List ℕ → Bool
+is_host _ [] = false
+is_host bracketed (b ∷ rest) = is_host_byte bracketed b && all_bytes (is_host_byte bracketed) rest
+
+-- port = 1*DIGIT below 65536. RFC 3986 also allows an empty port, which this refuses.
+abbrev pub is_port : List ℕ → Bool
+is_port digits =
+  elim (parse_content_length digits) [
+    None ↦ false
+  | Some n ↦ ltb n 65536
+  ]
+
+-- What may follow a host: nothing, unless a port is required, or ":" port.
+abbrev pub is_port_part : Bool → List ℕ → Bool
+is_port_part port_required [] = not port_required
+is_port_part _ (b ∷ digits) = eqb b 58 && is_port digits
+
+-- What follows the "[" of an address in brackets, from the first "]" on.
+abbrev pub is_bracket_end : Bool → List ℕ → Bool
+is_bracket_end _ [] = false
+is_bracket_end port_required (_ ∷ rest) = is_port_part port_required rest
+
+-- uri-host [ ":" port ], more strictly than RFC 3986 Section 3.2.2: a name has only unreserved
+-- bytes, with no percent-escape and no sub-delims, so "," "@" "/" "%" and SP are all refused.
+-- An address in brackets has only hex digits, ":" and ".". Its groups are not counted.
+abbrev pub is_authority : Bool → List ℕ → Bool
+is_authority _ [] = false
+is_authority port_required (b ∷ rest) =
+  cond (eqb b 91)
+    (is_host true (before 93 rest) && is_bracket_end port_required (from_first 93 rest))
+    (is_host false (before 58 (b ∷ rest)) && is_port_part port_required (from_first 58 (b ∷ rest)))
+
+-- RFC 9112 Section 3.2: HTTP/1.1 needs a Host field, no version may have two, and its value has
+-- to be uri-host [ ":" port ].
+abbrev pub host_error_of : Version → List (List ℕ) → Option HeadError
+host_error_of Http10 [] = None
+host_error_of Http11 [] = Some MissingHost
+host_error_of _ [ value ] = cond (is_authority false value) None (Some InvalidHost)
+host_error_of _ (_ ∷ _ ∷ _) = Some DuplicateHost
+
+abbrev pub host_error : Version → List (List ℕ × List ℕ) → Option HeadError
+host_error ver hs = host_error_of ver (header_values name_host hs)
+
+-- ---------------------------------------------------------------------------
+-- The four forms of a request target (RFC 9112 Section 3.2)
+-- ---------------------------------------------------------------------------
+
+-- RFC 3986 Sections 3.3 and 3.4, apart from "%": pchar = unreserved / sub-delims / ":" / "@", and
+-- "/" and "?". "#" is not here, so a fragment is refused.
+abbrev pub is_uri_byte : ℕ → Bool
+is_uri_byte b =
+  is_unreserved b
+    || eqb b 33 || eqb b 36 || eqb b 38 || eqb b 39 || eqb b 40 || eqb b 41 || eqb b 42 || eqb b 43
+    || eqb b 44 || eqb b 59 || eqb b 61 || eqb b 58 || eqb b 64 || eqb b 47 || eqb b 63
+
+-- A path and query, where `digits` hex digits of a "%" HEXDIG HEXDIG are still to come.
+abbrev pub is_uri_tail : ℕ → List ℕ → Bool
+is_uri_tail digits [] = eqb digits 0
+is_uri_tail digits (b ∷ rest) =
+  cond (eqb digits 0)
+    (cond (eqb b 37) (is_uri_tail 2 rest) (is_uri_byte b && is_uri_tail 0 rest))
+    (is_hexdig b && is_uri_tail (digits - 1) rest)
+
+-- Section 3.2.1: origin-form = absolute-path [ "?" query ]
+abbrev pub is_origin_form : List ℕ → Bool
+is_origin_form [] = false
+is_origin_form (b ∷ rest) = eqb b 47 && is_uri_tail 0 rest
+
+-- Section 3.2.2: absolute-form, for http and https only. The scheme has no case. Its authority
+-- is what comes before the first "/" or "?".
+abbrev pub scheme_length : List ℕ → ℕ
+scheme_length target =
+  cond (eq_ci (take 7 target) scheme_http) 7
+    (cond (eq_ci (take 8 target) scheme_https) 8 0)
+
+abbrev pub absolute_authority : List ℕ → List ℕ
+absolute_authority target = before 63 (before 47 (drop (scheme_length target) target))
+
+abbrev pub is_absolute_form : List ℕ → Bool
+is_absolute_form target =
+  ltb 0 (scheme_length target)
+    && is_authority false (absolute_authority target)
+    && is_uri_tail 0 (drop (scheme_length target + length (absolute_authority target)) target)
+
+-- Section 3.2.3: CONNECT takes authority-form with a port and nothing else, and no other method
+-- takes it. Section 3.2.4: only OPTIONS takes "*".
+abbrev pub target_form : List ℕ → List ℕ → Option TargetForm
+target_form method target =
+  cond (eq_bytes method method_connect)
+    (cond (is_authority true target) (Some Authority) None)
+    (cond (eq_bytes target [ 42 ])
+      (cond (eq_bytes method method_options) (Some Asterisk) None)
+      (cond (is_origin_form target) (Some Origin)
+        (cond (is_absolute_form target) (Some Absolute) None)))
+
+-- The authority that a target of this form names. It replaces the Host field (Section 3.2.2).
+abbrev pub target_authority : TargetForm → List ℕ → List ℕ
+target_authority Origin _ = []
+target_authority Absolute target = absolute_authority target
+target_authority Authority target = target
+target_authority Asterisk _ = []

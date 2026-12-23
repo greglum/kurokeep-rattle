@@ -1,0 +1,98 @@
+//! Handwritten cases for `Limits`: at each limit, one below and one above.
+
+use super::*;
+
+fn within(head_bytes: usize, headers: usize) -> Limits {
+    Limits { head_bytes, headers, chunk_line_bytes: 8 }
+}
+
+fn fits(wire: &[u8], limits: Limits) -> bool {
+    match parse_request_head(wire, limits) {
+        HeadResult::Complete { head_length, .. } => head_length == wire.len(),
+        HeadResult::Incomplete => false,
+        HeadResult::Invalid(_) => false,
+    }
+}
+
+fn trailer_fits(wire: &[u8], limits: Limits) -> bool {
+    match parse_trailer_section(wire, limits) {
+        TrailerResult::Complete { trailer_length, .. } => trailer_length == wire.len(),
+        TrailerResult::Incomplete => false,
+        TrailerResult::Invalid(_) => false,
+    }
+}
+
+#[test]
+fn head_bytes() {
+    // 27 bytes
+    let head = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+    assert!(head.len() == 27);
+    assert!(fits(head, within(27, 9)));
+    assert!(fits(head, within(28, 9)));
+    assert!(refused_within(head, within(26, 9), HeadError::HeadTooLarge));
+    // Unfinished input of exactly the limit is refused, so a full buffer always has an answer
+    assert!(unfinished(&head[..25], within(26, 9)));
+    assert!(refused_within(&head[..26], within(26, 9), HeadError::HeadTooLarge));
+    assert!(refused_within(b"", within(0, 9), HeadError::HeadTooLarge));
+}
+
+#[test]
+fn head_fields() {
+    let head = b"GET / HTTP/1.1\r\nHost: a\r\nX: y\r\n\r\n";
+    assert!(fits(head, within(99, 3)));
+    assert!(fits(head, within(99, 2)));
+    assert!(refused_within(head, within(99, 1), HeadError::TooManyHeaders));
+}
+
+#[test]
+fn response_head_bytes() {
+    // 19 bytes
+    let head = b"HTTP/1.1 200 OK\r\n\r\n";
+    match parse_response_head(head, RequestKind::Other, within(19, 0)) {
+        ResponseHeadResult::Complete { head_length, .. } => assert!(head_length == 19),
+        _ => assert!(false),
+    }
+    match parse_response_head(head, RequestKind::Other, within(18, 0)) {
+        ResponseHeadResult::Invalid(e) => assert!(e == HeadError::HeadTooLarge),
+        _ => assert!(false),
+    }
+    match parse_response_head(&head[..18], RequestKind::Other, within(19, 0)) {
+        ResponseHeadResult::Incomplete => {}
+        _ => assert!(false),
+    }
+}
+
+#[test]
+fn trailer_bytes_and_fields() {
+    // 8 bytes
+    let section = b"X: y\r\n\r\n";
+    assert!(trailer_fits(section, within(8, 1)));
+    assert!(trailer_fits(section, within(9, 1)));
+    assert!(trailer_refused_within(section, within(7, 1), HeadError::HeadTooLarge));
+    assert!(trailer_unfinished(&section[..6], within(7, 1)));
+    assert!(trailer_refused_within(&section[..7], within(7, 1), HeadError::HeadTooLarge));
+    assert!(trailer_refused_within(section, within(8, 0), HeadError::TooManyHeaders));
+    // An empty section is 2 bytes
+    assert!(trailer_fits(b"\r\n", within(2, 0)));
+    assert!(trailer_refused_within(b"\r\n", within(1, 0), HeadError::HeadTooLarge));
+    assert!(trailer_unfinished(b"\r", within(2, 0)));
+    assert!(trailer_unfinished(b"", within(2, 0)));
+}
+
+#[test]
+fn chunk_line_bytes() {
+    // The limit is 8 bytes
+    let limits = within(99, 9);
+    let too_long = ChunkResult::Invalid(ChunkError::LineTooLong);
+    assert!(parse_chunk_header(b"000005\r\n", limits) == ChunkResult::Chunk { size: 5, header_length: 8 });
+    assert!(parse_chunk_header(b"0000005\r\n", limits) == too_long);
+    assert!(parse_chunk_header(b"5;aaaa\r\n", limits) == ChunkResult::Chunk { size: 5, header_length: 8 });
+    assert!(parse_chunk_header(b"5;aaaaa\r\n", limits) == too_long);
+    // An endless line gets an answer as soon as the buffer holds the limit
+    assert!(parse_chunk_header(b"0000000", limits) == ChunkResult::Incomplete);
+    assert!(parse_chunk_header(b"00000000", limits) == too_long);
+    assert!(parse_chunk_header(b"5;aaaaaa", limits) == too_long);
+    assert!(parse_chunk_header(b"0000000\r", limits) == too_long);
+    // What comes after the line does not count
+    assert!(parse_chunk_header(b"5\r\nhello world", limits) == ChunkResult::Chunk { size: 5, header_length: 3 });
+}

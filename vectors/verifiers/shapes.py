@@ -10,8 +10,13 @@ from .common import check_uniform_schema, from_hex
 # rather than recomputable cryptographic functions. They are schema-checked and
 # explicitly reported as "not machine-verified" (never silently skipped).
 NOT_MACHINE_VERIFIED = {
+    "http1/chunk-lines.json",
     "http1/chunked.json",
+    "http1/request-targets.json",
+    "http1/requests.json",
+    "http1/responses.json",
     "http1/smuggling.json",
+    "http1/trailers.json",
     "json/rfc8259.json",
     "json/jsontestsuite.json",
 }

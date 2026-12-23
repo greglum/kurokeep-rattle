@@ -1,0 +1,161 @@
+//! Chunk lines with a limit, and a chunked body one step at a time (RFC 9112 Section 7.1).
+
+use crate::{
+    chunks, trailers, ChunkCrlfResult, ChunkError, ChunkResult, ChunkedState, ChunkedStep, Limits, TrailerResult,
+};
+
+/// Parse one `chunk-size [ chunk-ext ] CRLF` line of at most `limits.chunk_line_bytes` bytes (RFC
+/// 9112 Section 7.1). `Incomplete` means that more input is needed, which stops at that limit.
+#[total]
+pub fn parse_chunk_header(bytes: &[u8], limits: Limits) -> ChunkResult
+    ensures chunk {
+        (size : ℕ) → (header_length : ℕ) → result ≡ types.ChunkResult.Chunk size header_length →
+            (header_length ≤ length bytes.now)
+            × specs.ValidChunkHeader (take header_length bytes.now) limits size
+    }
+    ensures invalid {
+        (err : types.ChunkError) → result ≡ types.ChunkResult.Invalid err →
+            (ext : List ℕ) → (n : ℕ) → (size : ℕ)
+                → n ≤ length (bytes.now ++ ext)
+                → specs.ValidChunkHeader (take n (bytes.now ++ ext)) limits size
+                → ⊥
+    }
+    ensures incomplete {
+        result ≡ types.ChunkResult.Incomplete →
+            (length bytes.now < limits.chunk_line_bytes) × (specs.has_crlf bytes.now ≡ false)
+    }
+    ensures cause {
+        result ≡ types.ChunkResult.Invalid types.LineTooLong →
+            (limits.chunk_line_bytes ≤ length bytes.now)
+            × (specs.has_crlf (take limits.chunk_line_bytes bytes.now) ≡ false)
+    }
+    ensures refused {
+        (n : ℕ) → (size : ℕ) → n ≤ length bytes.now
+            → specs.ChunkLine (take n bytes.now) size
+            → limits.chunk_line_bytes < n
+            → result ≡ types.ChunkResult.Invalid types.LineTooLong
+    }
+{
+    if bytes.len() < limits.chunk_line_bytes {
+        return chunks::scan_chunk_line(bytes);
+    }
+    match chunks::scan_chunk_line(&bytes[..limits.chunk_line_bytes]) {
+        ChunkResult::Incomplete => return ChunkResult::Invalid(ChunkError::LineTooLong),
+        ChunkResult::Invalid(e) => return ChunkResult::Invalid(e),
+        ChunkResult::Chunk { size, header_length } => return ChunkResult::Chunk { size, header_length },
+    }
+}
+
+/// Take the next step through a chunked body. `bytes` is the unread input. Start in
+/// `AtChunkLine`, and after each `Advance` drop `consumed` bytes and go on from `next`.
+#[total]
+pub fn decode_chunk_step(state: ChunkedState, bytes: &[u8], limits: Limits) -> ChunkedStep
+    ensures more {
+        result ≡ types.NeedMore →
+            (length bytes.now < specs.step_window limits state)
+            × ((n : ℕ) → (body : List ℕ) → (trailers : List (List ℕ × List ℕ))
+                → n ≤ length bytes.now
+                → specs.ValidRest limits state (take n bytes.now) body trailers → ⊥)
+    }
+    ensures bad_chunk {
+        (err : types.ChunkError) → result ≡ types.BadChunk err →
+            (ext : List ℕ) → (n : ℕ) → (body : List ℕ) → (trailers : List (List ℕ × List ℕ))
+                → n ≤ length (bytes.now ++ ext)
+                → specs.ValidRest limits state (take n (bytes.now ++ ext)) body trailers → ⊥
+    }
+    ensures bad_trailer {
+        (err : types.HeadError) → result ≡ types.BadTrailer err →
+            (ext : List ℕ) → (n : ℕ) → (body : List ℕ) → (trailers : List (List ℕ × List ℕ))
+                → n ≤ length (bytes.now ++ ext)
+                → specs.ValidRest limits state (take n (bytes.now ++ ext)) body trailers → ⊥
+    }
+    ensures advance {
+        (consumed : ℕ) → (body_bytes : ℕ) → (next : types.ChunkedState)
+            → result ≡ types.Advance consumed body_bytes next →
+                (0 < consumed) × (consumed ≤ length bytes.now) × (body_bytes ≤ consumed)
+    }
+    ensures sound {
+        (consumed : ℕ) → (body_bytes : ℕ) → (next : types.ChunkedState)
+            → result ≡ types.Advance consumed body_bytes next →
+                (wire : List ℕ) → (body : List ℕ) → (trailers : List (List ℕ × List ℕ))
+                    → specs.ValidRest limits next wire body trailers
+                    → specs.ValidRest limits state
+                        (take consumed bytes.now ++ wire) (take body_bytes bytes.now ++ body) trailers
+    }
+    ensures complete {
+        (consumed : ℕ) → (body_bytes : ℕ) → (next : types.ChunkedState)
+            → result ≡ types.Advance consumed body_bytes next →
+                (ext : List ℕ) → (n : ℕ) → (body : List ℕ) → (trailers : List (List ℕ × List ℕ))
+                    → n ≤ length (bytes.now ++ ext)
+                    → specs.ValidRest limits state (take n (bytes.now ++ ext)) body trailers
+                    → (wire : List ℕ) × (later : List ℕ)
+                        × (take n (bytes.now ++ ext) ≡ take consumed bytes.now ++ wire)
+                        × (body ≡ take body_bytes bytes.now ++ later)
+                        × specs.ValidRest limits next wire later trailers
+    }
+    ensures finished {
+        (trailers : List types.Header) → (consumed : ℕ) → result ≡ types.Finished trailers consumed →
+            (consumed ≤ length bytes.now)
+            × specs.headers_ranges_valid consumed trailers
+            × specs.ValidRest limits state
+                (take consumed bytes.now) [] (specs.header_slices bytes.now trailers)
+    }
+{
+    match state {
+        ChunkedState::AtChunkLine => match parse_chunk_header(bytes, limits) {
+            ChunkResult::Incomplete => return ChunkedStep::NeedMore,
+            ChunkResult::Invalid(e) => return ChunkedStep::BadChunk(e),
+            ChunkResult::Chunk { size, header_length } => {
+                if size == 0 {
+                    return ChunkedStep::Advance {
+                        consumed: header_length,
+                        body_bytes: 0,
+                        next: ChunkedState::AtTrailers,
+                    };
+                }
+                return ChunkedStep::Advance {
+                    consumed: header_length,
+                    body_bytes: 0,
+                    next: ChunkedState::InChunkData(size),
+                };
+            }
+        },
+        ChunkedState::InChunkData(left) => {
+            if left == 0 {
+                match chunks::parse_chunk_crlf(bytes) {
+                    ChunkCrlfResult::Incomplete => return ChunkedStep::NeedMore,
+                    ChunkCrlfResult::Invalid(e) => return ChunkedStep::BadChunk(e),
+                    ChunkCrlfResult::Complete => return ChunkedStep::Advance {
+                        consumed: 2,
+                        body_bytes: 0,
+                        next: ChunkedState::AtChunkLine,
+                    },
+                }
+            }
+            let ready = bytes.len();
+            if ready == 0 {
+                return ChunkedStep::NeedMore;
+            }
+            if left < ready as u64 {
+                return ChunkedStep::Advance {
+                    consumed: left as usize,
+                    body_bytes: left as usize,
+                    next: ChunkedState::InChunkData(0),
+                };
+            }
+            return ChunkedStep::Advance {
+                consumed: ready,
+                body_bytes: ready,
+                next: ChunkedState::InChunkData(left - ready as u64),
+            };
+        }
+        ChunkedState::AtTrailers => match trailers::parse_trailer_section(bytes, limits) {
+            TrailerResult::Incomplete => return ChunkedStep::NeedMore,
+            TrailerResult::Invalid(e) => return ChunkedStep::BadTrailer(e),
+            TrailerResult::Complete { headers, trailer_length } => return ChunkedStep::Finished {
+                trailers: headers,
+                consumed: trailer_length,
+            },
+        },
+    }
+}

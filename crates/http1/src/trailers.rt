@@ -1,0 +1,329 @@
+//! Trailer sections (RFC 9112 Section 7.1.2, RFC 9110 Section 6.5.1).
+
+use crate::{headers, lines, tokens, ByteRange, HeadError, Header, Limits, TrailerResult};
+
+ghost { from Rattle.http1.specs.Rfc9112 use headers_ranges_valid };
+
+/// The lines of a trailer section, before looking at its names.
+#[derive(Drop)]
+pub enum RawTrailers {
+    MoreTrailers,
+    BadTrailers(HeadError),
+    TrailersRead {
+        headers: Vec<Header>,
+        trailer_length: usize,
+    },
+}
+
+/// Read a trailer section and its final CRLF.
+#[total]
+pub fn read_trailers(bytes: &[u8], limits: Limits) -> RawTrailers
+    ensures complete {
+        (headers : List types.Header) → (trailer_length : ℕ)
+            → result ≡ types.TrailersRead headers trailer_length →
+                (trailer_length ≤ length bytes.now)
+                × specs.headers_ranges_valid trailer_length headers
+                × specs.TrailerShape
+                    (take trailer_length bytes.now)
+                    limits
+                    (specs.header_slices bytes.now headers)
+    }
+    ensures invalid {
+        (err : types.HeadError) → result ≡ types.BadTrailers err →
+            (ext : List ℕ) → (n : ℕ) → (hs : List (List ℕ × List ℕ))
+                → n ≤ length (bytes.now ++ ext)
+                → specs.ValidFieldLines (take n (bytes.now ++ ext)) hs
+                → ((err ≡ types.HeadTooLarge) × (limits.head_bytes < n))
+                  ⊎ ((err ≡ types.TooManyHeaders) × (n ≤ limits.head_bytes)
+                     × (limits.headers < length hs))
+    }
+    ensures cause {
+        (err : types.HeadError) → result ≡ types.BadTrailers err →
+            specs.LineFault bytes.now limits err
+            ⊎ ((err ≡ types.HeadTooLarge) × (limits.head_bytes < 2))
+    }
+    ensures incomplete {
+        result ≡ types.MoreTrailers →
+            (length bytes.now < limits.head_bytes)
+            × ((n : ℕ) → (hs : List (List ℕ × List ℕ)) → n ≤ length bytes.now
+                → specs.ValidFieldLines (take n bytes.now) hs → ⊥)
+    }
+{
+    if limits.head_bytes < 2 {
+        return RawTrailers::BadTrailers(HeadError::HeadTooLarge);
+    }
+    let len = bytes.len();
+    if len == 0 {
+        return RawTrailers::MoreTrailers;
+    }
+    if bytes[0] == 10 {
+        return RawTrailers::BadTrailers(HeadError::BareLf);
+    }
+    if bytes[0] == 13 {
+        if len == 1 {
+            return RawTrailers::MoreTrailers;
+        }
+        if bytes[1] == 10 {
+            return RawTrailers::TrailersRead {
+                headers: Vec::new(),
+                trailer_length: 2,
+            };
+        }
+        return RawTrailers::BadTrailers(HeadError::BareCr);
+    }
+    let trailer_length = match lines::find_head_end(bytes, limits.head_bytes) {
+        lines::HeadEnd::ScanIncomplete => return RawTrailers::MoreTrailers,
+        lines::HeadEnd::ScanInvalid(e) => return RawTrailers::BadTrailers(e),
+        lines::HeadEnd::ScanFound(n) => n,
+    };
+    match headers::parse_headers(bytes, 0, trailer_length, limits.headers) {
+        Ok(hs) => RawTrailers::TrailersRead {
+            headers: hs,
+            trailer_length,
+        },
+        Err(e) => RawTrailers::BadTrailers(e),
+    }
+}
+
+/// Names of fields for message framing or the connection.
+#[total]
+fn is_in_framing_names(bytes: &[u8], start: usize, end: usize) -> bool
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures { result ≡ specs.is_named specs.framing_names (take (end - start) (drop start bytes.now)) }
+{
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"content-length") {
+        return true;
+    }
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"transfer-encoding") {
+        return true;
+    }
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"trailer") {
+        return true;
+    }
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"te") {
+        return true;
+    }
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"connection") {
+        return true;
+    }
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"keep-alive") {
+        return true;
+    }
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"proxy-connection") {
+        return true;
+    }
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"upgrade") {
+        return true;
+    }
+    false
+}
+
+/// Names of fields for routing or credentials.
+#[total]
+fn is_in_routing_names(bytes: &[u8], start: usize, end: usize) -> bool
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures { result ≡ specs.is_named specs.routing_names (take (end - start) (drop start bytes.now)) }
+{
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"host") {
+        return true;
+    }
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"authorization") {
+        return true;
+    }
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"proxy-authorization") {
+        return true;
+    }
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"www-authenticate") {
+        return true;
+    }
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"proxy-authenticate") {
+        return true;
+    }
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"cookie") {
+        return true;
+    }
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"set-cookie") {
+        return true;
+    }
+    false
+}
+
+/// Names of fields for how to process the content.
+#[total]
+fn is_in_content_names(bytes: &[u8], start: usize, end: usize) -> bool
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures { result ≡ specs.is_named specs.content_names (take (end - start) (drop start bytes.now)) }
+{
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"content-type") {
+        return true;
+    }
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"content-encoding") {
+        return true;
+    }
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"content-range") {
+        return true;
+    }
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"content-location") {
+        return true;
+    }
+    false
+}
+
+/// Names of fields for request controls and conditionals.
+#[total]
+fn is_in_request_names(bytes: &[u8], start: usize, end: usize) -> bool
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures { result ≡ specs.is_named specs.request_names (take (end - start) (drop start bytes.now)) }
+{
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"cache-control") {
+        return true;
+    }
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"expect") {
+        return true;
+    }
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"max-forwards") {
+        return true;
+    }
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"pragma") {
+        return true;
+    }
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"range") {
+        return true;
+    }
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"if-match") {
+        return true;
+    }
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"if-none-match") {
+        return true;
+    }
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"if-modified-since") {
+        return true;
+    }
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"if-unmodified-since") {
+        return true;
+    }
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"if-range") {
+        return true;
+    }
+    false
+}
+
+/// Names of fields for response control data.
+#[total]
+fn is_in_response_names(bytes: &[u8], start: usize, end: usize) -> bool
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures { result ≡ specs.is_named specs.response_names (take (end - start) (drop start bytes.now)) }
+{
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"age") {
+        return true;
+    }
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"date") {
+        return true;
+    }
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"expires") {
+        return true;
+    }
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"location") {
+        return true;
+    }
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"retry-after") {
+        return true;
+    }
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"vary") {
+        return true;
+    }
+    if tokens::range_eq_ignore_ascii_case(bytes, start, end, b"warning") {
+        return true;
+    }
+    false
+}
+
+/// True for a field that a trailer may not carry (RFC 9110 Section 6.5.1).
+#[total]
+fn is_forbidden_trailer(bytes: &[u8], name: ByteRange) -> bool
+    requires { (name.start ≤ name.end) × (name.end ≤ length bytes.now) }
+    ensures { result ≡ specs.is_forbidden_trailer (specs.slice_bytes bytes.now name) }
+{
+    if is_in_framing_names(bytes, name.start, name.end) {
+        return true;
+    }
+    if is_in_routing_names(bytes, name.start, name.end) {
+        return true;
+    }
+    if is_in_content_names(bytes, name.start, name.end) {
+        return true;
+    }
+    if is_in_request_names(bytes, name.start, name.end) {
+        return true;
+    }
+    is_in_response_names(bytes, name.start, name.end)
+}
+
+/// True if a trailer may carry every one of these fields.
+#[total]
+fn trailers_allowed(bytes: &[u8], headers: &[Header]) -> bool
+    requires { headers_ranges_valid (length bytes.now) headers.now }
+    ensures { result ≡ specs.trailers_allowed (specs.header_slices bytes.now headers.now) }
+{
+    let mut i: usize = 0;
+    'scan: while i < headers.len() {
+        let h = headers[i];
+        if is_forbidden_trailer(bytes, h.name) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Parse the trailer section and the final CRLF of a chunked body (RFC 9112 Section 7.1.2).
+/// `Incomplete` means that more input is needed, which stops at `limits.head_bytes`. Never merge
+/// the fields into the head's.
+#[total]
+pub fn parse_trailer_section(bytes: &[u8], limits: Limits) -> TrailerResult
+    ensures complete {
+        (headers : List types.Header) → (trailer_length : ℕ)
+            → result ≡ types.TrailerResult.Complete headers trailer_length →
+                (trailer_length ≤ length bytes.now)
+                × specs.headers_ranges_valid trailer_length headers
+                × specs.ValidTrailerSection
+                    (take trailer_length bytes.now)
+                    limits
+                    (specs.header_slices bytes.now headers)
+    }
+    ensures invalid {
+        (err : types.HeadError) → result ≡ types.TrailerResult.Invalid err →
+            (ext : List ℕ) → (n : ℕ) → (hs : List (List ℕ × List ℕ))
+                → n ≤ length (bytes.now ++ ext)
+                → specs.ValidTrailerSection (take n (bytes.now ++ ext)) limits hs
+                → ⊥
+    }
+    ensures incomplete {
+        result ≡ types.TrailerResult.Incomplete →
+            (length bytes.now < limits.head_bytes)
+            × ((n : ℕ) → (hs : List (List ℕ × List ℕ)) → n ≤ length bytes.now
+                → specs.ValidTrailerSection (take n bytes.now) limits hs → ⊥)
+    }
+    ensures cause {
+        (err : types.HeadError) → result ≡ types.TrailerResult.Invalid err →
+            specs.TrailerFault bytes.now limits err
+    }
+    ensures refused {
+        (n : ℕ) → (hs : List (List ℕ × List ℕ)) → (err : types.HeadError)
+            → n ≤ length bytes.now
+            → specs.ValidFieldLines (take n bytes.now) hs
+            → specs.refusal limits n (length hs) (specs.trailer_meaning hs) ≡ Some err
+            → result ≡ types.TrailerResult.Invalid err
+    }
+{
+    match read_trailers(bytes, limits) {
+        RawTrailers::MoreTrailers => return TrailerResult::Incomplete,
+        RawTrailers::BadTrailers(e) => return TrailerResult::Invalid(e),
+        RawTrailers::TrailersRead { headers, trailer_length } => {
+            if trailers_allowed(bytes, &headers) {
+                return TrailerResult::Complete { headers, trailer_length };
+            }
+            return TrailerResult::Invalid(HeadError::ForbiddenTrailer);
+        }
+    }
+}

@@ -1,0 +1,86 @@
+//! Every case of vectors/http1/smuggling.json and vectors/http1/chunked.json. The error reasons are
+//! handwritten.
+
+use super::*;
+
+#[test]
+fn smuggling() {
+    // rfc9112-accept-simple-get
+    assert!(accepted(b"GET /v1/models HTTP/1.1\r\nHost: example.com\r\n\r\n", Framing::NoBody, TargetForm::Origin, b""));
+    // rfc9112-accept-post-content-length
+    assert!(accepted(b"POST /v1/chat HTTP/1.1\r\nHost: example.com\r\nContent-Length: 2\r\n\r\n{}", Framing::Length(2), TargetForm::Origin, b""));
+    // rfc9112-accept-post-chunked
+    assert!(accepted(b"POST /v1/chat HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n", Framing::Chunked, TargetForm::Origin, b""));
+    // rfc9112-reject-dup-cl-conflicting
+    assert!(refused_for(b"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello", HeadError::DuplicateContentLength));
+    // rfc9112-reject-dup-cl-identical
+    assert!(refused_for(b"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello", HeadError::DuplicateContentLength));
+    // rfc9112-reject-dup-cl-comma-list
+    assert!(refused_for(b"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5, 5\r\n\r\nhello", HeadError::InvalidContentLength));
+    // rfc9112-reject-cl-then-te
+    assert!(refused_for(b"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", HeadError::ConflictingFraming));
+    // rfc9112-reject-te-then-cl
+    assert!(refused_for(b"POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n", HeadError::ConflictingFraming));
+    // rfc9112-reject-te-non-final-chunked
+    assert!(refused_for(b"POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked, gzip\r\n\r\n0\r\n\r\n", HeadError::InvalidTransferEncoding));
+    // rfc9112-reject-te-double-chunked
+    assert!(refused_for(b"POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n", HeadError::InvalidTransferEncoding));
+    // rfc9112-reject-obs-fold-sp
+    assert!(refused_for(b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Header: first\r\n second\r\n\r\n", HeadError::ObsFold));
+    // rfc9112-reject-obs-fold-htab
+    assert!(refused_for(b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Header: first\r\n\tsecond\r\n\r\n", HeadError::ObsFold));
+    // rfc9112-reject-bare-lf-request-line
+    assert!(refused_for(b"GET / HTTP/1.1\nHost: example.com\r\n\r\n", HeadError::BareLf));
+    // rfc9112-reject-bare-lf-header
+    assert!(refused_for(b"GET / HTTP/1.1\r\nHost: example.com\nX-Test: 1\r\n\r\n", HeadError::BareLf));
+    // rfc9112-reject-bare-lf-terminator
+    assert!(refused_for(b"GET / HTTP/1.1\r\nHost: example.com\r\n\n", HeadError::BareLf));
+    // rfc9112-reject-bare-cr-in-header
+    assert!(refused_for(b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Test: a\rb\r\n\r\n", HeadError::BareCr));
+    // rfc9112-reject-sp-before-colon
+    assert!(refused_for(b"GET / HTTP/1.1\r\nHost : example.com\r\n\r\n", HeadError::WhitespaceBeforeColon));
+    // rfc9112-reject-htab-before-colon
+    assert!(refused_for(b"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length\t: 0\r\n\r\n", HeadError::WhitespaceBeforeColon));
+    // rfc9112-reject-te-sp-before-colon
+    assert!(refused_for(b"POST / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding : chunked\r\n\r\n0\r\n\r\n", HeadError::WhitespaceBeforeColon));
+    // rfc9112-reject-cl-signed
+    assert!(refused_for(b"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: +5\r\n\r\nhello", HeadError::InvalidContentLength));
+    // rfc9112-reject-cl-negative
+    assert!(refused_for(b"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: -5\r\n\r\nhello", HeadError::InvalidContentLength));
+}
+
+#[test]
+fn chunked_bodies() {
+    // rfc9112-sec7.1-empty-body
+    assert!(decodes(b"0\r\n\r\n", b""));
+    // rfc9112-sec7.1-single-chunk
+    assert!(decodes(b"5\r\nhello\r\n0\r\n\r\n", b"hello"));
+    // rfc9112-sec7.1-multi-chunk
+    assert!(decodes(b"4\r\nWiki\r\n5\r\npedia\r\nE\r\n in\r\n\r\nchunks.\r\n0\r\n\r\n", b"Wikipedia in\r\n\r\nchunks."));
+    // rfc9112-sec7.1-lowercase-hex-size
+    assert!(decodes(b"a\r\n0123456789\r\n0\r\n\r\n", b"0123456789"));
+    // rfc9112-sec7.1-leading-zero-size
+    assert!(decodes(b"0005\r\nhello\r\n0000\r\n\r\n", b"hello"));
+    // rfc9112-sec7.1.1-chunk-extension
+    assert!(decodes(b"5;ext=val;foo=\"bar\"\r\nhello\r\n0;last=1\r\n\r\n", b"hello"));
+    // rfc9112-sec7.1.2-trailer-section
+    assert!(decodes(b"5\r\nhello\r\n0\r\nX-Checksum: abcdef\r\n\r\n", b"hello"));
+    // rfc9112-sec7.1-reject-bare-lf-size
+    assert!(!has_body(b"5\nhello\r\n0\r\n\r\n"));
+    // rfc9112-sec7.1-reject-bare-lf-data
+    assert!(!has_body(b"5\r\nhello\n0\r\n\r\n"));
+    // rfc9112-sec7.1-reject-missing-final-crlf
+    assert!(!has_body(b"5\r\nhello\r\n0\r\n"));
+    // rfc9112-sec7.1-reject-truncated-chunk
+    assert!(!has_body(b"6\r\nhello\r\n0\r\n\r\n"));
+    // rfc9112-sec7.1-reject-non-hex-size
+    assert!(!has_body(b"5g\r\nhello\r\n0\r\n\r\n"));
+    // rfc9112-sec7.1-reject-leading-space-size
+    assert!(!has_body(b" 5\r\nhello\r\n0\r\n\r\n"));
+    // rfc9112-sec7.1-reject-signed-size
+    assert!(!has_body(b"+5\r\nhello\r\n0\r\n\r\n"));
+    // rfc9112-sec7.1-reject-hex-prefix-size
+    assert!(!has_body(b"0x5\r\nhello\r\n0\r\n\r\n"));
+    // rfc9112-sec7.1-reject-size-overflow
+    assert!(!has_body(b"10000000000000000\r\nhello\r\n0\r\n\r\n"));
+}

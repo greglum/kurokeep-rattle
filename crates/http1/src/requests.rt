@@ -1,0 +1,135 @@
+//! HTTP/1.1 request heads.
+
+use crate::{
+    framing, heads, target, ByteRange, Framing, HeadError, HeadResult, Header, Limits, TargetForm, Version,
+};
+
+ghost { from Rattle.http1.specs.Rfc9112 use headers_ranges_valid };
+
+/// What the fields of a request mean: its framing, the form of its target, and the authority that
+/// the target names.
+#[total]
+fn check_request(
+    bytes: &[u8],
+    method: ByteRange,
+    target: ByteRange,
+    version: Version,
+    headers: &[Header],
+) -> Result<(Framing, TargetForm, ByteRange), HeadError>
+    requires {
+        (method.start ≤ method.end) × (method.end ≤ length bytes.now)
+        × (target.start ≤ target.end) × (target.end ≤ length bytes.now)
+        × headers_ranges_valid (length bytes.now) headers.now
+    }
+    ensures ok {
+        (framing : types.Framing) → (form : types.TargetForm) → (a : types.ByteRange)
+            → result ≡ Ok (framing, form, a) →
+                (target.start ≤ a.start) × (a.start ≤ a.end) × (a.end ≤ target.end)
+                × (specs.slice_bytes bytes.now a
+                    ≡ specs.target_authority form (specs.slice_bytes bytes.now target))
+                × (specs.check_request
+                    (specs.slice_bytes bytes.now method)
+                    (specs.slice_bytes bytes.now target)
+                    version
+                    (specs.header_slices bytes.now headers.now)
+                    ≡ Ok (framing, form))
+    }
+    ensures err {
+        (e : types.HeadError) → result ≡ Err e →
+            specs.check_request
+                (specs.slice_bytes bytes.now method)
+                (specs.slice_bytes bytes.now target)
+                version
+                (specs.header_slices bytes.now headers.now)
+                ≡ Err e
+    }
+{
+    let declared = match framing::declared_framing(bytes, version, headers) {
+        Ok(d) => d,
+        Err(e) => return Err(e),
+    };
+    if let Some(e) = target::host_error(bytes, version, headers) {
+        return Err(e);
+    }
+    let (form, authority) = match target::classify_target(bytes, method, target) {
+        Some(found) => found,
+        None => return Err(HeadError::InvalidTarget),
+    };
+    match declared {
+        Some(f) => return Ok((f, form, authority)),
+        None => return Ok((Framing::NoBody, form, authority)),
+    }
+}
+
+/// Parse a request head (RFC 9112 Sections 2 to 6). `Incomplete` means that more input is needed,
+/// which stops at `limits.head_bytes`.
+#[total]
+pub fn parse_request_head(bytes: &[u8], limits: Limits) -> HeadResult
+    ensures complete {
+        (method : types.ByteRange) → (target : types.ByteRange) → (form : types.TargetForm)
+            → (authority : types.ByteRange) → (version : types.Version)
+            → (headers : List types.Header) → (head_length : ℕ) → (framing : types.Framing)
+            → result ≡ types.HeadResult.Complete
+                method target form authority version headers head_length framing →
+                (head_length ≤ length bytes.now)
+                × specs.range_valid head_length method
+                × specs.range_valid head_length target
+                × specs.range_valid head_length authority
+                × specs.headers_ranges_valid head_length headers
+                × (specs.slice_bytes bytes.now authority
+                    ≡ specs.target_authority form (specs.slice_bytes bytes.now target))
+                × specs.ValidRequestHead
+                    (take head_length bytes.now)
+                    limits
+                    (specs.slice_bytes bytes.now method)
+                    (specs.slice_bytes bytes.now target)
+                    version
+                    (specs.header_slices bytes.now headers)
+                    framing
+                    form
+    }
+    ensures invalid {
+        (err : types.HeadError) → result ≡ types.HeadResult.Invalid err →
+            (ext : List ℕ) → (n : ℕ) → (m : List ℕ) → (t : List ℕ) → (v : types.Version)
+                → (hs : List (List ℕ × List ℕ)) → (f : types.Framing) → (form : types.TargetForm)
+                → n ≤ length (bytes.now ++ ext)
+                → specs.ValidRequestHead (take n (bytes.now ++ ext)) limits m t v hs f form
+                → ⊥
+    }
+    ensures incomplete {
+        result ≡ types.HeadResult.Incomplete →
+            (length bytes.now < limits.head_bytes) × (specs.has_crlf_crlf bytes.now ≡ false)
+    }
+    ensures cause {
+        (err : types.HeadError) → result ≡ types.HeadResult.Invalid err →
+            specs.RequestFault bytes.now limits err
+    }
+    ensures refused {
+        (n : ℕ) → (m : List ℕ) → (t : List ℕ) → (v : types.Version)
+            → (hs : List (List ℕ × List ℕ)) → (err : types.HeadError)
+            → n ≤ length bytes.now
+            → specs.RequestLines (take n bytes.now) m t v hs
+            → specs.refusal limits n (length hs) (specs.error_of (specs.check_request m t v hs)) ≡ Some err
+            → result ≡ types.HeadResult.Invalid err
+    }
+{
+    match heads::read_request_head(bytes, limits) {
+        heads::RawRequest::MoreRequest => return HeadResult::Incomplete,
+        heads::RawRequest::BadRequest(e) => return HeadResult::Invalid(e),
+        heads::RawRequest::RequestRead { method, target, version, headers, head_length } => {
+            match check_request(bytes, method, target, version, &headers) {
+                Ok((framing, form, authority)) => return HeadResult::Complete {
+                    method,
+                    target,
+                    form,
+                    authority,
+                    version,
+                    headers,
+                    head_length,
+                    framing,
+                },
+                Err(e) => return HeadResult::Invalid(e),
+            }
+        }
+    }
+}

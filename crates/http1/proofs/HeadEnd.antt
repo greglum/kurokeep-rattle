@@ -2,39 +2,24 @@ from RattleGenerated.Prelude use ThisTarget
 mod HeadEnd ⦃this_target : ThisTarget⦄ where
 
 from Rattle.http1.crate.needs use
-    lines-find_head_end-returns-clause-incomplete-goal,
-    lines-find_head_end-returns-clause-invalid-goal,
     lines-find_head_end-returns-then-b-eq10-clause-invalid-goal,
     lines-find_head_end-returns-then-bytes-ne10-clause-invalid-goal,
     lines-find_head_end-returns-then-i-bound-clause-invalid-goal,
     lines-find_head_end-returns-then-i-len-clause-incomplete-goal,
     lines-find_head_end-returns-then-len-max_bytes-clause-invalid-goal,
-    lines-find_head_end-returns-then-prev_crlf-clause-found-goal,
-    lines-find_head_end-scan-preserved-goal
-from Rattle.http1.specs.Rfc9112 use
-    ValidRequestLine, ValidStatusLine, all_bytes, has_crlf_crlf, is_digit, is_field_byte,
-    is_request_target, is_tchar, is_token, is_vchar, slice_bytes, status_code_bytes, version_bytes
-from Rattle.http1.specs.Lemmas.Scanning use
-    all_bytes_append, all_bytes_at_true, get_elem_take_drop, is_line_byte, slice_split_at_byte,
-    split_delim_unique, take_drop_concat, take_drop_empty, take_drop_snoc, take_drop_step,
-    target_all_vchar, tchar_ne, token_all_tchar, vchar_ne
+    lines-find_head_end-returns-then-prev_crlf-clause-found-goal
+from Rattle.http1.specs.Rfc9112 use has_crlf_crlf
 from Rattle.http1.specs.Lemmas.HeadScan use
-    bare_cr_refuses_ext, bare_lf_refuses_ext, has_crlf_crlf_prefix_false, has_crlf_crlf_snoc_crlf,
+    WellFramedHead, bare_cr_refuses_ext, bare_lf_refuses_ext, has_crlf_crlf_prefix_false,
     has_crlf_crlf_snoc_crlf_crlf, has_crlf_crlf_snoc_ne10, too_large_refuses_ext
-from Rattle.http1.types use Http10, Http11, Version
-from Prim.Native.Nat use suc, zero
+from Rattle.http1.types use HeadError, HeadTooLarge
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
-from Rattle.core.specs.Lemmas.Unsafe.Elements use
-    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
-    is_nil, swap_permutes, take_next
-from native.List use
-    drop-drop, drop_left, drop_of_length-le, elements, get_elem?, get_elem?-eq-get_or,
-    get_elem?-eq-none, get_or, length-append, length-drop, length-take, lengths, replicate, set,
-    take-add, take-append, take-append-drop, take-length, take-nil, take-take, take_left
-from std.List use Perm, append-nil, append_assoc, map, reverse
+from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next
+from native.List use get_elem?, take-length, take-take
+from std.List use append_assoc
 use std.List.Perm
 from std.Path use ap, subst, sym, ◌∙◌
 
@@ -42,11 +27,18 @@ from std.Path use ap, subst, sym, ◌∙◌
 -- Helpers for find_head_end
 -- ---------------------------------------------------------------------------
 
-bound_le_both : (len max_bytes bound : ℕ)
-    → (((len < max_bytes) × (bound ≡ len)) ⊎ ((max_bytes ≤ len) × (bound ≡ max_bytes)))
-    → (bound ≤ len) × (bound ≤ max_bytes)
-bound_le_both _ _ _ (inl (h1, h2)) = (omega h2, omega (h1, h2))
-bound_le_both _ _ _ (inr (h1, h2)) = (omega (h1, h2), omega h2)
+too_large_or_longer : (bs ext : List ℕ) (max_bytes n : ℕ) (err : HeadError)
+    → max_bytes ≤ length bs → n ≤ length (bs ++ ext)
+    → has_crlf_crlf (take max_bytes bs) ≡ false
+    → WellFramedHead (take n (bs ++ ext))
+    → err ≡ HeadTooLarge
+    → (err ≡ HeadTooLarge) × (max_bytes < n)
+too_large_or_longer bs ext max_bytes n _ hlen hn hno hwf herr =
+  let cmp : (n ≤ max_bytes) ⊎ (max_bytes < n) = omega in
+  elim cmp [
+    inl hnm ↦ absurd (too_large_refuses_ext bs ext max_bytes n hlen hnm hn hno hwf)
+  | inr hlt ↦ (herr, hlt)
+  ]
 
 take_plus2 : (bs : List ℕ) (i a b : ℕ)
     → get_elem? bs i ≡ Some a → get_elem? bs (i + 1) ≡ Some b
@@ -57,21 +49,13 @@ take_plus2 bs i a b ha hb =
   let hadd : i + 2 ≡ (i + 1) + 1 = omega in
   ap (λ k. take k bs) hadd ∙ h2 ∙ ap (λ xs. xs ++ [ b ]) h1 ∙ grind only append_assoc
 
-tchar_all_ne32 : (xs : List ℕ) → all_bytes is_tchar xs ≡ true → all_bytes (λ b. not (eqb b 32)) xs ≡ true
-tchar_all_ne32 [] _ = refl
-tchar_all_ne32 (_ ∷ xs) h = grind only (h, tchar_all_ne32 xs (grind only h))
-
-vchar_all_ne32 : (xs : List ℕ) → all_bytes is_vchar xs ≡ true → all_bytes (λ b. not (eqb b 32)) xs ≡ true
-vchar_all_ne32 [] _ = refl
-vchar_all_ne32 (_ ∷ xs) h = grind only (h, vchar_all_ne32 xs (grind only h))
-
 -- ---------------------------------------------------------------------------
 -- find_head_end proofs
 -- ---------------------------------------------------------------------------
 
 pub lines-find_head_end-returns-then-b-eq10-clause-invalid {𝓁} :
     lines-find_head_end-returns-then-b-eq10-clause-invalid-goal {𝓁}
-lines-find_head_end-returns-then-b-eq10-clause-invalid known _ _ ext n _ hn hwf =
+lines-find_head_end-returns-then-b-eq10-clause-invalid known _ _ ext n hn hwf =
   let bs = known.args.bytes.now in
   let i = known.scan.i in
   let hlen : length bs ≡ known.len-len.result = sym known.len-len.ensures.value in
@@ -90,11 +74,11 @@ lines-find_head_end-returns-then-b-eq10-clause-invalid known _ _ ext n _ hn hwf 
         let r = known.scan.invariant.5 (i - 1) (omega hpos) h13 in
         omega (hpos, r.0))
     ] in
-  bare_lf_refuses_ext bs ext i n hi hn known.scan.invariant.1 h10 hprev hwf
+  absurd (bare_lf_refuses_ext bs ext i n hi hn known.scan.invariant.1 h10 hprev hwf)
 
 pub lines-find_head_end-returns-then-len-max_bytes-clause-invalid {𝓁} :
     lines-find_head_end-returns-then-len-max_bytes-clause-invalid-goal {𝓁}
-lines-find_head_end-returns-then-len-max_bytes-clause-invalid known _ _ ext n hnm hn hwf =
+lines-find_head_end-returns-then-len-max_bytes-clause-invalid known err heq ext n hn hwf =
   let bs = known.args.bytes.now in
   let i = known.scan.i in
   let hlen : length bs ≡ known.len-len.result = sym known.len-len.ensures.value in
@@ -111,7 +95,7 @@ lines-find_head_end-returns-then-len-max_bytes-clause-invalid known _ _ ext n hn
   let hno : has_crlf_crlf (take known.args.max_bytes bs) ≡ false =
     subst (λ xs. has_crlf_crlf xs ≡ false) (sym htk)
       (has_crlf_crlf_snoc_ne10 (take i bs) 13 (omega) known.scan.invariant.1) in
-  too_large_refuses_ext bs ext known.args.max_bytes n hmax_le hnm hn hno hwf
+  too_large_or_longer bs ext known.args.max_bytes n err hmax_le hn hno hwf (sym (cc only heq))
 
 pub lines-find_head_end-returns-then-i-len-clause-incomplete {𝓁} :
     lines-find_head_end-returns-then-i-len-clause-incomplete-goal {𝓁}
@@ -129,7 +113,7 @@ lines-find_head_end-returns-then-i-len-clause-incomplete known _ =
 
 pub lines-find_head_end-returns-then-bytes-ne10-clause-invalid {𝓁} :
     lines-find_head_end-returns-then-bytes-ne10-clause-invalid-goal {𝓁}
-lines-find_head_end-returns-then-bytes-ne10-clause-invalid known _ _ ext n _ hn hwf =
+lines-find_head_end-returns-then-bytes-ne10-clause-invalid known _ _ ext n hn hwf =
   let bs = known.args.bytes.now in
   let i = known.scan.i in
   let hlen : length bs ≡ known.len-len.result = sym known.len-len.ensures.value in
@@ -142,11 +126,11 @@ lines-find_head_end-returns-then-bytes-ne10-clause-invalid known _ _ ext n _ hn 
   let h13 : get_elem? bs i ≡ Some 13 = known.element-bytes.is ∙ ap Some known.if-b-eq13.is in
   let hne10 : get_elem? bs (i + 1) ≢ Some 10 =
     λ h10. known.if-bytes-ne10.is (cc only (sym known.element-bytes-2.is ∙ h10)) in
-  bare_cr_refuses_ext bs ext i n hi1 hn known.scan.invariant.1 h13 hne10 hwf
+  absurd (bare_cr_refuses_ext bs ext i n hi1 hn known.scan.invariant.1 h13 hne10 hwf)
 
 pub lines-find_head_end-returns-then-i-bound-clause-invalid {𝓁} :
     lines-find_head_end-returns-then-i-bound-clause-invalid-goal {𝓁}
-lines-find_head_end-returns-then-i-bound-clause-invalid known _ _ ext n hnm hn hwf =
+lines-find_head_end-returns-then-i-bound-clause-invalid known err heq ext n hn hwf =
   let bs = known.args.bytes.now in
   let i = known.scan.i in
   let hlen : length bs ≡ known.len-len.result = sym known.len-len.ensures.value in
@@ -162,7 +146,7 @@ lines-find_head_end-returns-then-i-bound-clause-invalid known _ _ ext n hnm hn h
   let hno : has_crlf_crlf (take known.args.max_bytes bs) ≡ false =
     subst (λ xs. has_crlf_crlf xs ≡ false) (sym htk)
       (has_crlf_crlf_snoc_ne10 (take i bs) 13 (omega) known.scan.invariant.1) in
-  too_large_refuses_ext bs ext known.args.max_bytes n hb.0 hnm hn hno hwf
+  too_large_or_longer bs ext known.args.max_bytes n err hb.0 hn hno hwf (sym (cc only heq))
 
 pub lines-find_head_end-returns-then-prev_crlf-clause-found {𝓁} :
     lines-find_head_end-returns-then-prev_crlf-clause-found-goal {𝓁}
@@ -228,125 +212,3 @@ lines-find_head_end-returns-then-prev_crlf-clause-found known head_len heq =
    subst (λ n. get_elem? bs n ≡ Some 13) (omega hhl) h13,
    subst (λ n. get_elem? bs n ≡ Some 10) (omega hhl) h10,
    hlf, hcr)
-
-pub lines-find_head_end-scan-preserved {𝓁} : lines-find_head_end-scan-preserved-goal {𝓁}
-lines-find_head_end-scan-preserved known =
-  let bs = known.args.bytes.now in
-  let i = known.scan.i in
-  let hlen : length bs ≡ known.len-len.result = sym known.len-len.ensures.value in
-  let hbl : known.if-len-max_bytes.bound ≤ length bs =
-    elim known.if-len-max_bytes.branch [
-      inl w ↦ omega (w.bound-is, hlen)
-    | inr w ↦ omega (w.if-len-max_bytes.is, w.bound-is, hlen)
-    ] in
-  elim known.if-b-eq13.branch [
-    inl w ↦
-      let inew = known.if-b-eq13.i in
-      let hi2 : inew ≡ i + 2 = w.i-is ∙ w.i.is in
-      let h13 : get_elem? bs i ≡ Some 13 = known.element-bytes.is ∙ ap Some w.if-b-eq13.is in
-      let h10 : get_elem? bs (i + 1) ≡ Some 10 = w.element-bytes-2.is ∙ ap Some w.if-bytes-ne10.is in
-      let htk : take inew bs ≡ take i bs ++ [ 13, 10 ] =
-        ap (λ k. take k bs) hi2 ∙ take_plus2 bs i 13 10 h13 h10 in
-      let hlast : (take i bs ≡ []) ⊎ (get_elem? (take i bs) (length (take i bs) - 1) ≢ Some 10) =
-        let hli : length (take i bs) ≡ i = grind only (length-take, known.scan.invariant.0, hbl) in
-        elim (known.scan.invariant.3 w.if-prev_crlf.is) [
-          inl hi0 ↦ inl (ap (λ k. take k bs) hi0)
-        | inr hne10 ↦ inr (λ h10'.
-            let hipos : 0 < i =
-              let cmp : (i ≡ 0) ⊎ (0 < i) = omega in
-              elim cmp [
-                inl z ↦ absurd (cc only (sym (ap (λ k. get_elem? (take k bs) (length (take k bs) - 1)) z) ∙ h10'))
-              | inr p ↦ p
-              ] in
-            let h10_bs : get_elem? bs (i - 1) ≡ Some 10 =
-              sym (at_take bs i (i - 1) (omega hipos))
-                ∙ subst (λ n. get_elem? (take i bs) n ≡ Some 10) (omega hli) h10' in
-            hne10 h10_bs)
-        ] in
-      let hno : has_crlf_crlf (take inew bs) ≡ false =
-        subst (λ xs. has_crlf_crlf xs ≡ false) (sym htk)
-          (has_crlf_crlf_snoc_crlf (take i bs) known.scan.invariant.1 hlast) in
-      (omega (hi2, w.if-i-bound.is),
-       hno,
-       λ _. (omega hi2, subst (λ n. get_elem? bs n ≡ Some 13) (omega hi2) h13,
-             subst (λ n. get_elem? bs n ≡ Some 10) (omega hi2) h10),
-       λ hf. absurd (cc only (sym w.prev_crlf-is ∙ hf)),
-       λ k hk hat10.
-         let cmp : (k < i) ⊎ (k ≡ i) ⊎ (k ≡ i + 1) = omega (hk, hi2) in
-         elim cmp [
-           inl hlt ↦ known.scan.invariant.4 k hlt hat10
-         | inr (inl ki) ↦ absurd (cc only (sym h13 ∙ subst (λ n. get_elem? bs n ≡ Some 10) ki hat10))
-         | inr (inr ki1) ↦ (omega ki1, subst (λ n. get_elem? bs n ≡ Some 13) (omega ki1) h13)
-         ],
-       λ k hk hat13.
-         let cmp : (k < i) ⊎ (k ≡ i) ⊎ (k ≡ i + 1) = omega (hk, hi2) in
-         elim cmp [
-           inl hlt ↦ let r = known.scan.invariant.5 k hlt hat13 in (omega (r.0, hi2), r.1)
-         | inr (inl ki) ↦ (omega (ki, hi2), subst (λ n. get_elem? bs n ≡ Some 10) (omega ki) h10)
-         | inr (inr ki1) ↦ absurd (cc only (sym h10 ∙ subst (λ n. get_elem? bs n ≡ Some 13) ki1 hat13))
-         ])
-  | inr w ↦
-      let inew = known.if-b-eq13.i in
-      let hi1 : inew ≡ i + 1 = w.i-is ∙ w.i.is in
-      let htk : take inew bs ≡ take i bs ++ [ known.element-bytes.value ] =
-        ap (λ k. take k bs) hi1 ∙ take_next bs i known.element-bytes.is in
-      let hno : has_crlf_crlf (take inew bs) ≡ false =
-        subst (λ xs. has_crlf_crlf xs ≡ false) (sym htk)
-          (has_crlf_crlf_snoc_ne10 (take i bs) known.element-bytes.value known.if-b-eq10.is known.scan.invariant.1) in
-      (omega (hi1, known.scan-test.is),
-       hno,
-       λ ht. absurd (cc only (sym w.prev_crlf-is ∙ ht)),
-       λ _. inr (λ h10.
-         let h10' : get_elem? bs i ≡ Some 10 = subst (λ n. get_elem? bs n ≡ Some 10) (omega hi1) h10 in
-         known.if-b-eq10.is (cc only (sym known.element-bytes.is ∙ h10'))),
-       λ k hk hat10.
-         let cmp : (k < i) ⊎ (k ≡ i) = omega (hk, hi1) in
-         elim cmp [
-           inl hlt ↦ known.scan.invariant.4 k hlt hat10
-         | inr ki ↦ absurd (known.if-b-eq10.is (cc only (sym known.element-bytes.is ∙ subst (λ n. get_elem? bs n ≡ Some 10) ki hat10)))
-         ],
-       λ k hk hat13.
-         let cmp : (k < i) ⊎ (k ≡ i) = omega (hk, hi1) in
-         elim cmp [
-           inl hlt ↦ let r = known.scan.invariant.5 k hlt hat13 in (omega (r.0, hi1), r.1)
-         | inr ki ↦ absurd (w.if-b-eq13.is (cc only (sym known.element-bytes.is ∙ subst (λ n. get_elem? bs n ≡ Some 13) ki hat13)))
-         ])
-  ]
-
-pub lines-find_head_end-returns-clause-invalid {𝓁} : lines-find_head_end-returns-clause-invalid-goal {𝓁}
-lines-find_head_end-returns-clause-invalid known _ heq ext n hnm hn hwf =
-  let bs = known.args.bytes.now in
-  let hlen : length bs ≡ known.len-len.result = sym known.len-len.ensures.value in
-  elim known.if-len-max_bytes-2.branch [
-    inl w ↦
-      let hb_eq : known.if-len-max_bytes.bound ≡ known.args.max_bytes =
-        elim known.if-len-max_bytes.branch [
-          inl w0 ↦ absurd (omega (w0.if-len-max_bytes.is, w.if-len-max_bytes-2.is))
-        | inr w0 ↦ w0.bound-is
-        ] in
-      let hi_eq : known.scan.i ≡ known.args.max_bytes = omega (known.scan.invariant.0, known.scan-test.is, hb_eq) in
-      let hno : has_crlf_crlf (take known.args.max_bytes bs) ≡ false =
-        subst (λ k. has_crlf_crlf (take k bs) ≡ false) hi_eq known.scan.invariant.1 in
-      too_large_refuses_ext bs ext known.args.max_bytes n (omega (w.if-len-max_bytes-2.is, hlen)) hnm hn hno hwf
-  | inr w ↦ absurd (cc only (sym w.value-is ∙ heq))
-  ]
-
-pub lines-find_head_end-returns-clause-incomplete {𝓁} : lines-find_head_end-returns-clause-incomplete-goal {𝓁}
-lines-find_head_end-returns-clause-incomplete known heq =
-  let bs = known.args.bytes.now in
-  let hlen : length bs ≡ known.len-len.result = sym known.len-len.ensures.value in
-  elim known.if-len-max_bytes-2.branch [
-    inl w ↦ absurd (cc only (sym w.value-is ∙ heq))
-  | inr w ↦
-      let hb_eq : known.if-len-max_bytes.bound ≡ length bs =
-        elim known.if-len-max_bytes.branch [
-          inl w0 ↦ w0.bound-is ∙ sym hlen
-        | inr w0 ↦ absurd (omega (w0.if-len-max_bytes.is, w.if-len-max_bytes-2.is))
-        ] in
-      let hi_eq : known.scan.i ≡ length bs = omega (known.scan.invariant.0, known.scan-test.is, hb_eq) in
-      let hno : has_crlf_crlf bs ≡ false =
-        subst (λ xs. has_crlf_crlf xs ≡ false) (take-length bs)
-          (subst (λ k. has_crlf_crlf (take k bs) ≡ false) hi_eq known.scan.invariant.1) in
-      (omega (hlen, w.if-len-max_bytes-2.is), hno)
-  ]
-

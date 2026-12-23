@@ -1,0 +1,113 @@
+//! Handwritten cases. Each cites the rule that it is about.
+
+use super::*;
+
+#[test]
+fn request_parts() {
+    // RFC 9112 Section 3: the parts of a request head, which stop where the body starts
+    let wire = b"POST /v1/chat HTTP/1.1\r\nHost: example.com\r\nContent-Length:\t 2 \r\n\r\n{}";
+    match parse_request_head(wire, limits()) {
+        HeadResult::Complete { method, target, form, authority, version, headers, head_length, framing } => {
+            assert!(holds(wire, method, b"POST"));
+            assert!(holds(wire, target, b"/v1/chat"));
+            assert!(form == TargetForm::Origin);
+            assert!(holds(wire, authority, b""));
+            assert!(version == Version::Http11);
+            assert!(headers.len() == 2);
+            assert!(holds(wire, headers[0].name, b"Host"));
+            assert!(holds(wire, headers[0].value, b"example.com"));
+            assert!(holds(wire, headers[1].value, b"2"));
+            assert!(head_length == wire.len() - 2);
+            assert!(framing == Framing::Length(2));
+        }
+        HeadResult::Incomplete => assert!(false),
+        HeadResult::Invalid(_) => assert!(false),
+    }
+}
+
+#[test]
+fn response_parts() {
+    // RFC 9112 Section 4: the parts of a response head
+    let wire = b"HTTP/1.0 404 Not Found\r\nX: y\r\n\r\nhello";
+    match parse_response_head(wire, RequestKind::Other, limits()) {
+        ResponseHeadResult::Complete { version, status, reason, headers, head_length, framing } => {
+            assert!(version == Version::Http10);
+            assert!(status == 404);
+            assert!(holds(wire, reason, b"Not Found"));
+            assert!(headers.len() == 1);
+            assert!(head_length == wire.len() - 5);
+            assert!(framing == Framing::UntilClose);
+        }
+        ResponseHeadResult::Incomplete => assert!(false),
+        ResponseHeadResult::Invalid(_) => assert!(false),
+    }
+}
+
+#[test]
+fn request_rules() {
+    // RFC 9112 Section 3.2: HTTP/1.1 needs a Host, HTTP/1.0 does not, and neither takes two
+    assert!(refused_for(b"GET / HTTP/1.1\r\n\r\n", HeadError::MissingHost));
+    assert!(accepted(b"GET / HTTP/1.0\r\n\r\n", Framing::NoBody, TargetForm::Origin, b""));
+    assert!(refused_for(b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", HeadError::DuplicateHost));
+    // RFC 9112 Section 6.1: Transfer-Encoding in HTTP/1.0
+    assert!(refused_for(
+        b"POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n",
+        HeadError::TransferEncodingInHttp10,
+    ));
+    // RFC 9110 Section 5.6.2: a name is a token
+    assert!(refused_for(b"GET / HTTP/1.1\r\nHost: a\r\n: val\r\n\r\n", HeadError::InvalidHeaderName));
+    assert!(refused_for(b"GET / HTTP/1.1\r\nHost: a\r\nBad(Name): val\r\n\r\n", HeadError::InvalidHeaderName));
+    // RFC 9112 Section 3: SP and controls in a target, and another major version
+    assert!(refused_for(b"GET /a b HTTP/1.1\r\nHost: a\r\n\r\n", HeadError::InvalidTarget));
+    assert!(refused_for(b"GET /a\x01b HTTP/1.1\r\nHost: a\r\n\r\n", HeadError::InvalidTarget));
+    assert!(refused_for(b"GET / HTTP/2.0\r\nHost: a\r\n\r\n", HeadError::InvalidVersion));
+    // RFC 9112 Section 2.2: a last CR may be the first half of a CRLF
+    assert!(unfinished(b"GET / HTTP/1.1\r\nHost: a\r\n\r", limits()));
+    // A name that cannot be right is not refused before the head ends (see README.md).
+    assert!(unfinished(b"GET / HTTP/1.1\r\nBad Name", limits()));
+}
+
+#[test]
+fn ranges_and_names() {
+    // The precondition of slice_range
+    let sample = b"hello";
+    assert!(range_in_bounds(sample, ByteRange { start: 1, end: 4 }));
+    assert!(range_in_bounds(sample, ByteRange { start: 5, end: 5 }));
+    assert!(!range_in_bounds(sample, ByteRange { start: 4, end: 2 }));
+    assert!(!range_in_bounds(sample, ByteRange { start: 0, end: 6 }));
+    // RFC 9110 Section 5.1: names have no case
+    assert!(header_name_eq_ignore_ascii_case(b"Content-LENGTH", b"content-length"));
+    assert!(!header_name_eq_ignore_ascii_case(b"content-length", b"content_length"));
+    assert!(!header_name_eq_ignore_ascii_case(b"te", b"tex"));
+}
+
+#[test]
+fn chunk_ends() {
+    // RFC 9112 Section 7.1: chunk-data is followed by CRLF and nothing else
+    assert!(parse_chunk_crlf(b"\r\n0") == ChunkCrlfResult::Complete);
+    assert!(parse_chunk_crlf(b"\r") == ChunkCrlfResult::Incomplete);
+    assert!(parse_chunk_crlf(b"") == ChunkCrlfResult::Incomplete);
+    assert!(parse_chunk_crlf(b"\n0\r\n\r\n") == ChunkCrlfResult::Invalid(ChunkError::BareLf));
+    assert!(parse_chunk_crlf(b"\ra") == ChunkCrlfResult::Invalid(ChunkError::BareCr));
+    assert!(parse_chunk_crlf(b"a\r\n") == ChunkCrlfResult::Invalid(ChunkError::MissingCrlf));
+}
+
+#[test]
+fn chunked_bodies() {
+    // RFC 9110 Section 6.5.1: a body with a refused trailer field is refused
+    assert!(!has_body(b"0\r\nHost: a\r\n\r\n"));
+    // RFC 9112 Section 7.1: data that looks like chunk syntax is still data
+    assert!(decodes(b"7\r\n0\r\n\r\n\r\n\r\n0\r\nX: y\r\n\r\n", b"0\r\n\r\n\r\n"));
+    // RFC 9112 Section 7.1: the decoder stops at the end of the body, and gives the trailers
+    match decode_chunk_step(ChunkedState::AtTrailers, b"X: y\r\n\r\nGET /", limits()) {
+        ChunkedStep::Finished { trailers, consumed } => assert!(trailers.len() == 1 && consumed == 8),
+        _ => assert!(false),
+    }
+    // A chunk's data can be taken as it comes
+    match decode_chunk_step(ChunkedState::InChunkData(5), b"hel", limits()) {
+        ChunkedStep::Advance { consumed, body_bytes, next } => {
+            assert!(consumed == 3 && body_bytes == 3 && next == ChunkedState::InChunkData(2));
+        }
+        _ => assert!(false),
+    }
+}

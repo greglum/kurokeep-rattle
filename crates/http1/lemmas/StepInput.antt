@@ -1,0 +1,123 @@
+-- The steps of `StepSpec`, for the front `take n (bs ++ ext)` of some later input.
+
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use drop-append_of_le, length-append, length-take, lengths, take-append-drop, take-append_of_le, take-take
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.http1.specs.Rfc9112 use ChunkLine, has_crlf
+from Rattle.http1.specs.ChunkedBody use ValidChunkHeader, ValidRest
+from Rattle.http1.specs.Lemmas.ChunkDet use chunk_line_deterministic
+from Rattle.http1.specs.Lemmas.ChunkLimit use front_within, no_line_within, no_line_without
+from Rattle.http1.specs.Lemmas.Determinism use take_prefix_split
+from Rattle.http1.specs.Lemmas.StepSpec use
+    AfterStep, body_has_line, crlf_complete, crlf_next, data_complete, data_next, line_last_complete,
+    line_size_complete
+from Rattle.http1.types use AtChunkLine, AtTrailers, InChunkData, Limits
+
+-- `bs` holds a chunk line of `k` bytes, and a body starts with `bs`: then it starts with that line.
+line_front : (limits : Limits) (bs ext body : List ℕ) (k n size : ℕ) (trailers : List (List ℕ × List ℕ))
+    → k ≤ length bs
+    → ValidChunkHeader (take k bs) limits size
+    → ValidRest limits AtChunkLine (take n (bs ++ ext)) body trailers
+    → (rest : List ℕ) × (take n (bs ++ ext) ≡ take k bs ++ rest)
+line_front limits bs ext body k n size trailers hk (_, hl) h =
+  let (j, size2, hj, (_, hl2)) = body_has_line limits (take n (bs ++ ext)) body trailers (length (take n (bs ++ ext)))
+        (subst (λ xs. ValidRest limits AtChunkLine xs body trailers) (sym (take_all (take n (bs ++ ext)))) h) in
+  let xs = bs ++ ext in
+  let hjn : j ≤ n = grind only (length-take, hj) in
+  let hjx : j ≤ length xs = grind only (length-take, hj) in
+  let ht : take j (take n xs) ≡ take j xs = take-take j n xs ∙ ap (λ i. take i xs) (omega hjn) in
+  let hkx : k ≤ length xs = grind only (length-append, hk) in
+  let hkb : take k xs ≡ take k bs = take-append_of_le k bs ext hk in
+  let d = chunk_line_deterministic xs k j size size2 hkx hjx
+        (subst (λ l. ChunkLine l size) (sym hkb) hl) (subst (λ l. ChunkLine l size2) ht hl2) in
+  (drop k (take n xs),
+   sym (take-append-drop k (take n xs))
+     ∙ ap (λ l. l ++ drop k (take n xs)) (ap (λ i. take i (take n xs)) d.0 ∙ ht ∙ ap (λ i. take i xs) (sym d.0) ∙ hkb))
+  where
+    take_all : (ys : List ℕ) → take (length ys) ys ≡ ys
+    take_all [] = refl
+    take_all (y ∷ ys) = ap (λ zs. y ∷ zs) (take_all ys)
+
+pub step_last_line : (limits : Limits) (bs ext body : List ℕ) (k n : ℕ) (trailers : List (List ℕ × List ℕ))
+    → k ≤ length bs
+    → ValidChunkHeader (take k bs) limits 0
+    → ValidRest limits AtChunkLine (take n (bs ++ ext)) body trailers
+    → AfterStep limits AtTrailers (take n (bs ++ ext)) body (take k bs) [] trailers
+step_last_line limits bs ext body k n trailers hk hl h =
+  let (rest, e) = line_front limits bs ext body k n 0 trailers hk hl h in
+  line_last_complete limits (take k bs) rest (take n (bs ++ ext)) body trailers hl e h
+
+pub step_line : (limits : Limits) (bs ext body : List ℕ) (k n size : ℕ) (trailers : List (List ℕ × List ℕ))
+    → k ≤ length bs → 0 < size
+    → ValidChunkHeader (take k bs) limits size
+    → ValidRest limits AtChunkLine (take n (bs ++ ext)) body trailers
+    → AfterStep limits (InChunkData size) (take n (bs ++ ext)) body (take k bs) [] trailers
+step_line limits bs ext body k n size trailers hk hpos hl h =
+  let (rest, e) = line_front limits bs ext body k n size trailers hk hl h in
+  line_size_complete limits (take k bs) rest (take n (bs ++ ext)) body size trailers hpos hl e h
+
+pub step_crlf : (limits : Limits) (bs wire body : List ℕ) (trailers : List (List ℕ × List ℕ))
+    → take 2 bs ≡ [ 13, 10 ]
+    → ValidRest limits (InChunkData 0) wire body trailers
+    → AfterStep limits AtChunkLine wire body (take 2 bs) [] trailers
+step_crlf limits _ wire body trailers h2 h =
+  subst (λ seen. AfterStep limits AtChunkLine wire body seen [] trailers) (sym h2)
+    (crlf_complete limits wire body trailers h)
+
+-- All of the `c` bytes are data. A valid rest is at least as long as the data that is to come.
+pub step_data : (limits : Limits) (bs ext body : List ℕ) (c n left : ℕ) (trailers : List (List ℕ × List ℕ))
+    → c ≤ length bs → c ≤ left → n ≤ length (bs ++ ext)
+    → ValidRest limits (InChunkData left) (take n (bs ++ ext)) body trailers
+    → AfterStep limits (InChunkData (left - c)) (take n (bs ++ ext)) body (take c bs) (take c bs) trailers
+step_data limits bs ext body c n left trailers hc hl hn h =
+  let xs = bs ++ ext in
+  let hlen : length (take c bs) ≡ c = grind only (length-take, hc) in
+  let hlong : left ≤ length (take n xs) = long h in
+  let hcn : c ≤ n = grind only (length-take, hlong, hl) in
+  let e : take n xs ≡ take c bs ++ take (n - c) (drop c xs) =
+    take_prefix_split xs c n hcn hn ∙ ap (λ l. l ++ take (n - c) (drop c xs)) (take-append_of_le c bs ext hc) in
+  subst (λ k. AfterStep limits (InChunkData (left - k)) (take n xs) body (take c bs) (take c bs) trailers) hlen
+    (data_complete limits (take c bs) (take (n - c) (drop c xs)) (take n xs) body left trailers
+      (omega (hlen, hl)) e h)
+  where
+    long : {wire : List ℕ} → ValidRest limits (InChunkData left) wire body trailers → left ≤ length wire
+    long (piece, tail, _, hp, ew, _, _) = grind only (length-append, ap length ew, hp)
+
+-- ---------------------------------------------------------------------------
+-- Why a step refuses its input, or asks for more
+-- ---------------------------------------------------------------------------
+
+pub no_body_without_line : (limits : Limits) (xs body : List ℕ) (n : ℕ) (trailers : List (List ℕ × List ℕ))
+    → ((k size : ℕ) → k ≤ length xs → ValidChunkHeader (take k xs) limits size → ⊥)
+    → ValidRest limits AtChunkLine (take n xs) body trailers → ⊥
+no_body_without_line limits xs body n trailers refute h =
+  let (k, size, hk, hl) = body_has_line limits xs body trailers n h in
+  refute k size hk hl
+
+pub no_body_yet : (limits : Limits) (bs body : List ℕ) (n : ℕ) (trailers : List (List ℕ × List ℕ))
+    → has_crlf bs ≡ false
+    → ValidRest limits AtChunkLine (take n bs) body trailers → ⊥
+no_body_yet limits bs body n trailers hno =
+  no_body_without_line limits bs body n trailers (λ k size _ (_, hl). no_line_without bs k size hno hl)
+
+pub no_data_yet : (limits : Limits) (bs body : List ℕ) (n left : ℕ) (trailers : List (List ℕ × List ℕ))
+    → length bs ≡ 0
+    → ValidRest limits (InChunkData left) (take n bs) body trailers → ⊥
+no_data_yet limits bs body n left trailers h0 h =
+  let hpos = data_next limits (take n bs) body left trailers h in
+  grind only (length-take, hpos, h0)
+
+pub no_crlf_yet : (limits : Limits) (bs body : List ℕ) (n : ℕ) (trailers : List (List ℕ × List ℕ))
+    → length bs < 2
+    → ValidRest limits (InChunkData 0) (take n bs) body trailers → ⊥
+no_crlf_yet limits bs body n trailers hlt h = omega (hlt, (crlf_next limits bs body trailers n h).0)
+
+pub no_crlf_ever : (limits : Limits) (xs body : List ℕ) (n : ℕ) (trailers : List (List ℕ × List ℕ))
+    → take 2 xs ≢ [ 13, 10 ]
+    → ValidRest limits (InChunkData 0) (take n xs) body trailers → ⊥
+no_crlf_ever limits xs body n trailers hne h = hne (crlf_next limits xs body trailers n h).1

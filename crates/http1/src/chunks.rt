@@ -1,26 +1,29 @@
-//! RFC 9112 Section 7.1 chunked transfer-coding header, CRLF terminator, and trailer section parsers.
+//! One chunk line of any length, and the CRLF after a chunk's data (RFC 9112 Section 7.1).
 
-use crate::{headers, lines, tokens, ChunkCrlfResult, ChunkError, ChunkResult, HeadError, Limits, TrailerResult};
+use crate::{headers, tokens, ChunkCrlfResult, ChunkError, ChunkResult};
 
 ghost { from native.List use get_elem? };
 
-/// Parse one `chunk-size [ chunk-ext ] CRLF` line (RFC 9112 Section 7.1 & 7.1.1).
+/// Parse one `chunk-size [ chunk-ext ] CRLF` line, with no limit on its length.
 #[total]
-pub fn parse_chunk_header(bytes: &[u8]) -> ChunkResult
+pub fn scan_chunk_line(bytes: &[u8]) -> ChunkResult
     ensures chunk {
         (size : ℕ) → (header_length : ℕ) → result ≡ types.ChunkResult.Chunk size header_length →
             (header_length ≤ length bytes.now)
-            × specs.ValidChunkHeader (take header_length bytes.now) size
+            × specs.ChunkLine (take header_length bytes.now) size
     }
     ensures invalid {
         (err : types.ChunkError) → result ≡ types.ChunkResult.Invalid err →
             (ext : List ℕ) → (n : ℕ) → (size : ℕ)
                 → n ≤ length (bytes.now ++ ext)
-                → specs.ValidChunkHeader (take n (bytes.now ++ ext)) size
+                → specs.ChunkLine (take n (bytes.now ++ ext)) size
                 → ⊥
     }
     ensures incomplete {
         result ≡ types.ChunkResult.Incomplete → specs.has_crlf bytes.now ≡ false
+    }
+    ensures cause {
+        (err : types.ChunkError) → result ≡ types.ChunkResult.Invalid err → err ≢ types.LineTooLong
     }
 {
     let len = bytes.len();
@@ -139,66 +142,5 @@ pub fn parse_chunk_crlf(bytes: &[u8]) -> ChunkCrlfResult
         ChunkCrlfResult::Complete
     } else {
         ChunkCrlfResult::Invalid(ChunkError::BareCr)
-    }
-}
-
-/// Parse the trailer section and final `CRLF` following a zero-length last-chunk (RFC 9112 Section 7.1.2).
-#[total]
-pub fn parse_trailer_section(bytes: &[u8], limits: Limits) -> TrailerResult
-    ensures complete {
-        (headers : List types.Header) → (trailer_length : ℕ)
-            → result ≡ types.TrailerResult.Complete headers trailer_length →
-                (trailer_length ≤ length bytes.now)
-                × specs.headers_ranges_valid trailer_length headers
-                × specs.ValidTrailerSection
-                    (take trailer_length bytes.now)
-                    limits
-                    (specs.header_slices bytes.now headers)
-    }
-    ensures invalid {
-        (err : types.HeadError) → result ≡ types.TrailerResult.Invalid err →
-            (ext : List ℕ) → (n : ℕ) → (hs : List (List ℕ × List ℕ))
-                → n ≤ length (bytes.now ++ ext)
-                → specs.ValidTrailerSection (take n (bytes.now ++ ext)) limits hs
-                → ⊥
-    }
-    ensures incomplete {
-        result ≡ types.TrailerResult.Incomplete →
-            (length bytes.now < limits.head_bytes) × (specs.has_crlf_crlf bytes.now ≡ false)
-    }
-{
-    if limits.head_bytes < 2 {
-        return TrailerResult::Invalid(HeadError::HeadTooLarge);
-    }
-    let len = bytes.len();
-    if len == 0 {
-        return TrailerResult::Incomplete;
-    }
-    if bytes[0] == 10 {
-        return TrailerResult::Invalid(HeadError::BareLf);
-    }
-    if bytes[0] == 13 {
-        if len == 1 {
-            return TrailerResult::Incomplete;
-        }
-        if bytes[1] == 10 {
-            return TrailerResult::Complete {
-                headers: Vec::new(),
-                trailer_length: 2,
-            };
-        }
-        return TrailerResult::Invalid(HeadError::BareCr);
-    }
-    let trailer_length = match lines::find_head_end(bytes, limits.head_bytes) {
-        lines::HeadEnd::ScanIncomplete => return TrailerResult::Incomplete,
-        lines::HeadEnd::ScanInvalid(e) => return TrailerResult::Invalid(e),
-        lines::HeadEnd::ScanFound(n) => n,
-    };
-    match headers::parse_headers(bytes, 0, trailer_length, limits.headers) {
-        Ok(hs) => TrailerResult::Complete {
-            headers: hs,
-            trailer_length,
-        },
-        Err(e) => TrailerResult::Invalid(e),
     }
 }

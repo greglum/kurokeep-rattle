@@ -1,0 +1,261 @@
+//! Host values and request targets (RFC 9112 Section 3.2).
+
+use crate::framing::{find_field, parse_content_length_range, Field};
+use crate::{lines, tokens, ByteRange, HeadError, Header, TargetForm, Version};
+
+ghost { from Rattle.http1.specs.Rfc9112 use headers_ranges_valid };
+
+/// The end of the bytes in `bytes[start..end]` that come before the first `needle`.
+#[total]
+fn end_before(bytes: &[u8], start: usize, end: usize, needle: u8) -> usize
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures within { (start ≤ result) × (result ≤ end) }
+    ensures before {
+        specs.before needle (take (end - start) (drop start bytes.now))
+            ≡ take (result - start) (drop start bytes.now)
+    }
+    ensures after {
+        specs.from_first needle (take (end - start) (drop start bytes.now))
+            ≡ take (end - result) (drop result bytes.now)
+    }
+{
+    match lines::find_byte(bytes, start, end, needle) {
+        Some(i) => return i,
+        None => return end,
+    }
+}
+
+/// True when `bytes[start..end]` is a host: an address in brackets, or a name.
+#[total]
+fn is_host_range(bytes: &[u8], start: usize, end: usize, bracketed: bool) -> bool
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures { result ≡ specs.is_host bracketed (take (end - start) (drop start bytes.now)) }
+{
+    if start == end {
+        return false;
+    }
+    let mut i: usize = start;
+    'scan: while i < end {
+        if !tokens::is_host_byte(bracketed, bytes[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// True when `bytes[start..end]` is `1*DIGIT` below 65536.
+#[total]
+fn is_port_range(bytes: &[u8], start: usize, end: usize) -> bool
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures { result ≡ specs.is_port (take (end - start) (drop start bytes.now)) }
+{
+    match parse_content_length_range(bytes, start, end) {
+        Some(n) => return n < 65536,
+        None => return false,
+    }
+}
+
+/// True when `bytes[start..end]` is empty and may be, or is `":" port`.
+#[total]
+fn is_port_part_range(bytes: &[u8], start: usize, end: usize, port_required: bool) -> bool
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures { result ≡ specs.is_port_part port_required (take (end - start) (drop start bytes.now)) }
+{
+    if start == end {
+        return !port_required;
+    }
+    if bytes[start] != 58 {
+        return false;
+    }
+    is_port_range(bytes, start + 1, end)
+}
+
+/// True when `bytes[start..end]` is `uri-host [ ":" port ]`, with the port if it is required.
+#[total]
+pub fn is_authority_range(bytes: &[u8], start: usize, end: usize, port_required: bool) -> bool
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures { result ≡ specs.is_authority port_required (take (end - start) (drop start bytes.now)) }
+{
+    if start == end {
+        return false;
+    }
+    if bytes[start] == 91 {
+        let close = end_before(bytes, start + 1, end, 93);
+        if !is_host_range(bytes, start + 1, close, true) {
+            return false;
+        }
+        if close == end {
+            return false;
+        }
+        return is_port_part_range(bytes, close + 1, end, port_required);
+    }
+    let host_end = end_before(bytes, start, end, 58);
+    if !is_host_range(bytes, start, host_end, false) {
+        return false;
+    }
+    is_port_part_range(bytes, host_end, end, port_required)
+}
+
+/// What is wrong with the Host fields, if anything (RFC 9112 Section 3.2).
+#[total]
+pub fn host_error(bytes: &[u8], version: Version, headers: &[Header]) -> Option<HeadError>
+    requires { headers_ranges_valid (length bytes.now) headers.now }
+    ensures { result ≡ specs.host_error version (specs.header_slices bytes.now headers.now) }
+{
+    match find_field(bytes, headers, b"host") {
+        Field::FieldAbsent => match version {
+            Version::Http10 => return None,
+            Version::Http11 => return Some(HeadError::MissingHost),
+        },
+        Field::FieldOnce(value) => {
+            if is_authority_range(bytes, value.start, value.end, false) {
+                return None;
+            }
+            return Some(HeadError::InvalidHost);
+        }
+        Field::FieldRepeated => return Some(HeadError::DuplicateHost),
+    }
+}
+
+/// True when `bytes[start..end]` is a path and query, with every percent-escape whole.
+#[total]
+fn is_uri_tail_range(bytes: &[u8], start: usize, end: usize) -> bool
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures { result ≡ specs.is_uri_tail 0 (take (end - start) (drop start bytes.now)) }
+{
+    let mut digits: u8 = 0;
+    let mut i: usize = start;
+    'scan: while i < end {
+        let b = bytes[i];
+        if digits > 0 {
+            if !tokens::is_hexdig(b) {
+                return false;
+            }
+            digits -= 1;
+        } else if b == 37 {
+            digits = 2;
+        } else if !tokens::is_uri_byte(b) {
+            return false;
+        }
+        i += 1;
+    }
+    digits == 0
+}
+
+/// True when `bytes[start..end]` is an origin-form target (RFC 9112 Section 3.2.1).
+#[total]
+fn is_origin_form_range(bytes: &[u8], start: usize, end: usize) -> bool
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures { result ≡ specs.is_origin_form (take (end - start) (drop start bytes.now)) }
+{
+    if start == end {
+        return false;
+    }
+    if bytes[start] != 47 {
+        return false;
+    }
+    is_uri_tail_range(bytes, start + 1, end)
+}
+
+/// The length of `http://` or `https://` at the start of `bytes[start..end]`, or 0.
+#[total]
+fn scheme_length_range(bytes: &[u8], start: usize, end: usize) -> usize
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures value { result ≡ specs.scheme_length (take (end - start) (drop start bytes.now)) }
+    ensures fits { result ≤ end - start }
+{
+    if end - start < 7 {
+        return 0;
+    }
+    if tokens::range_eq_ignore_ascii_case(bytes, start, start + 7, b"http://") {
+        return 7;
+    }
+    if end - start < 8 {
+        return 0;
+    }
+    if tokens::range_eq_ignore_ascii_case(bytes, start, start + 8, b"https://") {
+        return 8;
+    }
+    0
+}
+
+/// The authority of an absolute-form target (RFC 9112 Section 3.2.2), or `None` if
+/// `bytes[start..end]` is not one.
+#[total]
+fn absolute_form_range(bytes: &[u8], start: usize, end: usize) -> Option<ByteRange>
+    requires { (start ≤ end) × (end ≤ length bytes.now) }
+    ensures some {
+        (a : types.ByteRange) → result ≡ Some a →
+            (start ≤ a.start) × (a.start ≤ a.end) × (a.end ≤ end)
+            × (specs.is_absolute_form (take (end - start) (drop start bytes.now)) ≡ true)
+            × (specs.slice_bytes bytes.now a
+                ≡ specs.absolute_authority (take (end - start) (drop start bytes.now)))
+    }
+    ensures none {
+        result ≡ None → specs.is_absolute_form (take (end - start) (drop start bytes.now)) ≡ false
+    }
+{
+    let scheme = scheme_length_range(bytes, start, end);
+    if scheme == 0 {
+        return None;
+    }
+    let first = start + scheme;
+    let before_slash = end_before(bytes, first, end, 47);
+    let last = end_before(bytes, first, before_slash, 63);
+    if !is_authority_range(bytes, first, last, false) {
+        return None;
+    }
+    if !is_uri_tail_range(bytes, last, end) {
+        return None;
+    }
+    Some(ByteRange { start: first, end: last })
+}
+
+/// The form of a request target, and the range of the authority that it names. `None` if the target
+/// has no form that its method takes.
+#[total]
+pub fn classify_target(
+    bytes: &[u8],
+    method: ByteRange,
+    target: ByteRange,
+) -> Option<(TargetForm, ByteRange)>
+    requires {
+        (method.start ≤ method.end) × (method.end ≤ length bytes.now)
+        × (target.start ≤ target.end) × (target.end ≤ length bytes.now)
+    }
+    ensures some {
+        (form : types.TargetForm) → (a : types.ByteRange) → result ≡ Some (form, a) →
+            (target.start ≤ a.start) × (a.start ≤ a.end) × (a.end ≤ target.end)
+            × (specs.target_form (specs.slice_bytes bytes.now method) (specs.slice_bytes bytes.now target)
+                ≡ Some form)
+            × (specs.slice_bytes bytes.now a
+                ≡ specs.target_authority form (specs.slice_bytes bytes.now target))
+    }
+    ensures none {
+        result ≡ None →
+            specs.target_form (specs.slice_bytes bytes.now method) (specs.slice_bytes bytes.now target)
+                ≡ None
+    }
+{
+    let nothing = ByteRange { start: target.start, end: target.start };
+    if tokens::range_eq(bytes, method.start, method.end, b"CONNECT") {
+        if is_authority_range(bytes, target.start, target.end, true) {
+            return Some((TargetForm::Authority, target));
+        }
+        return None;
+    }
+    if tokens::range_eq(bytes, target.start, target.end, b"*") {
+        if tokens::range_eq(bytes, method.start, method.end, b"OPTIONS") {
+            return Some((TargetForm::Asterisk, nothing));
+        }
+        return None;
+    }
+    if is_origin_form_range(bytes, target.start, target.end) {
+        return Some((TargetForm::Origin, nothing));
+    }
+    match absolute_form_range(bytes, target.start, target.end) {
+        Some(authority) => return Some((TargetForm::Absolute, authority)),
+        None => return None,
+    }
+}

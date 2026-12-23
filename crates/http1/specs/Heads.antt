@@ -1,0 +1,124 @@
+-- Which message heads are accepted, and which error each refused one gets.
+
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.http1.specs.Rfc9112 use
+    RequestLines, ResponseLines, ValidFieldLinesPrefix, has_crlf_crlf
+from Rattle.http1.specs.BodyFraming use check_response, declared_framing, request_framing
+from Rattle.http1.specs.Target use host_error, target_form
+from Rattle.http1.types use
+    ConflictingFraming, DuplicateContentLength, DuplicateHost, ForbiddenTrailer, Framing, HeadError,
+    HeadTooLarge, InvalidContentLength, InvalidHost, InvalidStatusCode, InvalidTarget,
+    InvalidTransferEncoding, Limits, MissingHost, RequestKind, TargetForm, TooManyHeaders,
+    TransferEncodingInHttp10, Version
+
+-- What is said of a request whose framing, Host and target were looked at. If several rules are
+-- broken, the error is the first of the three.
+abbrev pub request_verdict :
+    Result (Option Framing) HeadError → Option HeadError → Option TargetForm
+      → Result (Framing × TargetForm) HeadError
+request_verdict (Err e) _ _ = Err e
+request_verdict (Ok _) (Some e) _ = Err e
+request_verdict (Ok _) None None = Err InvalidTarget
+request_verdict (Ok declared) None (Some form) = Ok (request_framing declared, form)
+
+-- What the fields of a request mean: its framing and the form of its target.
+abbrev pub check_request :
+    List ℕ → List ℕ → Version → List (List ℕ × List ℕ) → Result (Framing × TargetForm) HeadError
+check_request method target ver hs =
+  request_verdict (declared_framing ver hs) (host_error ver hs) (target_form method target)
+
+-- A request head within the limits, whatever its fields mean.
+abbrev pub RequestShape :
+    List ℕ → Limits → List ℕ → List ℕ → Version → List (List ℕ × List ℕ) → Type 0
+RequestShape head limits method target ver hs =
+  (length head ≤ limits.head_bytes)
+  × (length hs ≤ limits.headers)
+  × RequestLines head method target ver hs
+
+abbrev pub ValidRequestHead :
+    List ℕ → Limits → List ℕ → List ℕ → Version → List (List ℕ × List ℕ) → Framing → TargetForm
+      → Type 0
+ValidRequestHead head limits method target ver hs framing form =
+  RequestShape head limits method target ver hs
+  × (check_request method target ver hs ≡ Ok (framing, form))
+
+abbrev pub ResponseShape :
+    List ℕ → Limits → Version → ℕ → List ℕ → List (List ℕ × List ℕ) → Type 0
+ResponseShape head limits ver status reason hs =
+  (length head ≤ limits.head_bytes)
+  × (length hs ≤ limits.headers)
+  × ResponseLines head ver status reason hs
+
+-- `kind` is the kind of request that this responds to.
+abbrev pub ValidResponseHead :
+    RequestKind → List ℕ → Limits → Version → ℕ → List ℕ → List (List ℕ × List ℕ) → Framing → Type 0
+ValidResponseHead kind head limits ver status reason hs framing =
+  ResponseShape head limits ver status reason hs
+  × (check_response kind ver status hs ≡ Ok framing)
+
+-- ---------------------------------------------------------------------------
+-- Which error: callers map HeadTooLarge and TooManyHeaders to 431 and the Host errors to 400 or 421
+-- ---------------------------------------------------------------------------
+
+-- The error owed to a head of `head_length` bytes and `fields` fields, or None if it is accepted.
+abbrev pub refusal : Limits → ℕ → ℕ → Option HeadError → Option HeadError
+refusal limits head_length fields meaning =
+  cond (ltb limits.head_bytes head_length) (Some HeadTooLarge)
+    (cond (ltb limits.headers fields) (Some TooManyHeaders) meaning)
+
+abbrev pub error_of : {A : Type 0} → Result A HeadError → Option HeadError
+error_of (Ok _) = None
+error_of (Err e) = Some e
+
+-- The errors that stand for one cause each. The others are for lines that break the grammar, where
+-- which of them is given is not proved. InvalidTarget is given for both.
+abbrev pub is_pinned : HeadError → Bool
+is_pinned HeadTooLarge = true
+is_pinned TooManyHeaders = true
+is_pinned InvalidContentLength = true
+is_pinned DuplicateContentLength = true
+is_pinned ConflictingFraming = true
+is_pinned InvalidTransferEncoding = true
+is_pinned TransferEncodingInHttp10 = true
+is_pinned MissingHost = true
+is_pinned DuplicateHost = true
+is_pinned InvalidHost = true
+is_pinned InvalidStatusCode = true
+is_pinned ForbiddenTrailer = true
+is_pinned _ = false
+
+-- Some part of the input holds as many fields as are allowed, and then not its last CRLF.
+abbrev pub TooManyFields : List ℕ → Limits → Type 0
+TooManyFields bs limits =
+  (start : ℕ) × (stop : ℕ) × (hs : List (List ℕ × List ℕ)) × (rem : List ℕ)
+  × (start ≤ stop) × (stop ≤ length bs) × (stop ≤ limits.head_bytes)
+  × ValidFieldLinesPrefix (take (stop - start) (drop start bs)) hs rem
+  × (length hs ≡ limits.headers)
+  × (rem ≢ [ 13, 10 ])
+
+-- Why the lines of a head or trailer section were refused, before asking what they mean.
+abbrev pub LineFault : List ℕ → Limits → HeadError → Type 0
+LineFault bs limits e =
+  (is_pinned e ≡ false)
+  ⊎ ((e ≡ HeadTooLarge) × (limits.head_bytes ≤ length bs)
+     × (has_crlf_crlf (take limits.head_bytes bs) ≡ false))
+  ⊎ ((e ≡ TooManyHeaders) × TooManyFields bs limits)
+
+abbrev pub RequestFault : List ℕ → Limits → HeadError → Type 0
+RequestFault bs limits e =
+  LineFault bs limits e
+  ⊎ ((n : ℕ) × (method : List ℕ) × (target : List ℕ) × (ver : Version) × (hs : List (List ℕ × List ℕ))
+     × (n ≤ length bs)
+     × RequestShape (take n bs) limits method target ver hs
+     × (check_request method target ver hs ≡ Err e))
+
+abbrev pub ResponseFault : RequestKind → List ℕ → Limits → HeadError → Type 0
+ResponseFault kind bs limits e =
+  LineFault bs limits e
+  ⊎ ((n : ℕ) × (ver : Version) × (status : ℕ) × (reason : List ℕ) × (hs : List (List ℕ × List ℕ))
+     × (n ≤ length bs)
+     × ResponseShape (take n bs) limits ver status reason hs
+     × (check_response kind ver status hs ≡ Err e))
