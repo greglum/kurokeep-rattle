@@ -1,0 +1,205 @@
+-- Which fault is said: the first attribute with a fault counts, and `ServerRefused` is only for a server error in the
+-- form of the RFC.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.scram.specs.Lemmas.Pieces use fault_is, others, split_is
+from Rattle.scram.specs.Lemmas.Reading use cut_after, cut_joined, tail_of, value_back
+from Rattle.scram.specs.Messages use
+    extension_fault, extensions_fault, final_fault, first_fault, is_assigned, or_else, reason_named, server_error
+from Rattle.scram.specs.Syntax use cut, is_letter, is_text, is_value, onto_first, split, value_of
+from Rattle.scram.types use Error, Malformed, MandatoryExtension, Reason, ServerRefused, WrongSignature
+from std.Path use ap, subst, sym, ◌∙◌
+from text.TextBytes use bytes
+
+-- ---- The first fault counts
+
+onto_first-append : (byte : ℕ) (one : List ℕ) (more after : List (List ℕ))
+    → onto_first byte ((one ∷ more) ++ after) ≡ onto_first byte (one ∷ more) ++ after
+onto_first-append _ _ _ _ = refl
+
+split_joined : (text rest : List ℕ) → split (text ++ 0x2c ∷ rest) ≡ split text ++ split rest
+split_joined [] rest = refl
+split_joined (byte ∷ text) rest = go (split_joined text rest) (eqb byte 0x2c)
+  where
+    go : split (text ++ 0x2c ∷ rest) ≡ split text ++ split rest → (t : Bool)
+        → cond t ([] ∷ split (text ++ 0x2c ∷ rest)) (onto_first byte (split (text ++ 0x2c ∷ rest)))
+          ≡ cond t ([] ∷ split text) (onto_first byte (split text)) ++ split rest
+    go ih true = ap (λ (l : List (List ℕ)). [] ∷ l) ih
+    go ih false =
+      ap (onto_first byte) ih
+        ∙ ap (λ (l : List (List ℕ)). onto_first byte (l ++ split rest)) (split_is text)
+        ∙ onto_first-append byte (cut text).0 (others (cut text).1) (split rest)
+        ∙ ap (λ (l : List (List ℕ)). onto_first byte l ++ split rest) (sym (split_is text))
+
+or_else-assoc : (a b c : Option Error) → or_else a (or_else b c) ≡ or_else (or_else a b) c
+or_else-assoc (Some _) _ _ = refl
+or_else-assoc None _ _ = refl
+
+first_fault-append : (xs ys : List (List ℕ)) → first_fault (xs ++ ys) ≡ or_else (first_fault xs) (first_fault ys)
+first_fault-append [] _ = refl
+first_fault-append (x ∷ xs) ys =
+    ap (or_else (extension_fault x)) (first_fault-append xs ys)
+      ∙ or_else-assoc (extension_fault x) (first_fault xs) (first_fault ys)
+
+-- Attributes without a fault change nothing: what follows them is judged as if it stood alone.
+pub faults_after : (good rest : List ℕ) → extensions_fault (Some good) ≡ None
+    → extensions_fault (Some (good ++ 0x2c ∷ rest)) ≡ extensions_fault (Some rest)
+faults_after good rest quiet =
+    ap first_fault (split_joined good rest)
+      ∙ first_fault-append (split good) (split rest)
+      ∙ ap (λ (f : Option Error). or_else f (first_fault (split rest))) quiet
+
+-- An attribute with a fault decides, whatever follows it, be it text or not.
+pub fault_decides : (one : List ℕ) (more : Option (List ℕ)) (fault : Error) → (cut one).1 ≡ None
+    → extension_fault one ≡ Some fault → extensions_fault (Some (one ++ tail_of more)) ≡ Some fault
+fault_decides one more fault alone is =
+    fault_is (one ++ tail_of more)
+      ∙ ap (λ (it : List ℕ × Option (List ℕ)). or_else (extension_fault it.0) (first_fault (others it.1)))
+          (cut_after one more alone)
+      ∙ ap (λ (f : Option Error). or_else f (first_fault (others more))) is
+
+-- A value is not empty, and is text. Any other text is a value.
+pub empty_no_value : is_value [] ≡ false
+empty_no_value = refl
+
+pub value_is_text : (text : List ℕ) → is_value text ≡ true → is_text text ≡ true
+value_is_text [] h = absurd (cc only h)
+value_is_text (_ ∷ _) h = h
+
+pub text_is_value : (byte : ℕ) (rest : List ℕ) → is_text (byte ∷ rest) ≡ true → is_value (byte ∷ rest) ≡ true
+text_is_value _ _ h = h
+
+-- `m` with a value, and any attribute without one
+pub mandatory : (value : List ℕ) → is_value value ≡ true
+    → extension_fault (bytes "m=" ++ value) ≡ Some MandatoryExtension
+mandatory value is = rw is refl
+
+pub no_value : (name : ℕ) (value : List ℕ) → is_value value ≡ false
+    → extension_fault (name ∷ 0x3d ∷ value) ≡ Some Malformed
+no_value name value is = go (is_letter name)
+  where
+    go : (letter : Bool)
+        → cond (letter && true && is_value value)
+            (cond (eqb name 0x6d) (Some MandatoryExtension) (cond (is_assigned name) (Some Malformed) None))
+            (Some Malformed)
+          ≡ Some Malformed
+    go true = rw is refl
+    go false = refl
+
+-- ---- The server's error
+
+is_malformed_or_mandatory : (one : List ℕ) (fault : Error) → extension_fault one ≡ Some fault
+    → (fault ≡ Malformed) ⊎ (fault ≡ MandatoryExtension)
+is_malformed_or_mandatory [] _ h = inl (cc only h)
+is_malformed_or_mandatory (_ ∷ []) _ h = inl (cc only h)
+is_malformed_or_mandatory (name ∷ equals ∷ value) fault h =
+    go (is_letter name && eqb equals 0x3d && is_value value) (eqb name 0x6d) (is_assigned name) h
+  where
+    go : (formed mandatory assigned : Bool)
+        → cond formed (cond mandatory (Some MandatoryExtension) (cond assigned (Some Malformed) None)) (Some Malformed)
+          ≡ Some fault
+        → (fault ≡ Malformed) ⊎ (fault ≡ MandatoryExtension)
+    go true true _ e = inr (cc only e)
+    go true false true e = inl (cc only e)
+    go true false false e = absurd (cc only e)
+    go false _ _ e = inl (cc only e)
+
+faults_are : (all : List (List ℕ)) (fault : Error) → first_fault all ≡ Some fault
+    → (fault ≡ Malformed) ⊎ (fault ≡ MandatoryExtension)
+faults_are [] _ h = absurd (cc only h)
+faults_are (one ∷ rest) fault h = go (faults_are rest fault) (extension_fault one) refl h
+  where
+    go : (first_fault rest ≡ Some fault → (fault ≡ Malformed) ⊎ (fault ≡ MandatoryExtension))
+        → (f : Option Error) → extension_fault one ≡ f → or_else f (first_fault rest) ≡ Some fault
+        → (fault ≡ Malformed) ⊎ (fault ≡ MandatoryExtension)
+    go _ (Some _) is e = is_malformed_or_mandatory one fault (is ∙ e)
+    go ih None _ e = ih e
+
+no_refusal : (more : Option (List ℕ)) (reason : Reason) → extensions_fault more ≢ Some (ServerRefused reason)
+no_refusal None _ h = absurd (cc only h)
+no_refusal (Some all) reason h =
+    elim (faults_are (split all) (ServerRefused reason) h) [
+      inl is ↦ absurd (cc only is)
+    | inr is ↦ absurd (cc only is)
+    ]
+
+-- The form that a server error has: a reason that is a value, and extensions without a fault.
+abbrev pub IsServerError : (text : List ℕ) → Reason → Type 0
+IsServerError text reason =
+  (name : List ℕ) × (more : Option (List ℕ)) × (text ≡ bytes "e=" ++ name ++ tail_of more) × (is_value name ≡ true)
+    × (extensions_fault more ≡ None) × (reason ≡ reason_named name)
+
+-- Nothing else is reported as the server's refusal.
+pub refused_is : (text : List ℕ) (reason : Reason) → final_fault text ≡ ServerRefused reason
+    → IsServerError text reason
+refused_is text reason h = first (value_of 0x76 text) h
+  where
+    third : (value : List ℕ) → value_of 0x65 text ≡ Some value → is_value (cut value).0 ≡ true
+        → (f : Option Error) → extensions_fault (cut value).1 ≡ f
+        → elim f [ Some fault ↦ fault | None ↦ ServerRefused (reason_named (cut value).0) ] ≡ ServerRefused reason
+        → IsServerError text reason
+    third value _ _ (Some fault) is e =
+      absurd (no_refusal (cut value).1 reason (is ∙ ap (λ (f : Error). Some f) e))
+    third value found formed None quiet e =
+      ( (cut value).0, (cut value).1
+      , value_back 0x65 text value found ∙ ap (λ (l : List ℕ). 0x65 ∷ 0x3d ∷ l) (sym (cut_joined value))
+      , formed, quiet, cc only e )
+    second : (value : List ℕ) → value_of 0x65 text ≡ Some value → (t : Bool) → is_value (cut value).0 ≡ t
+        → cond t
+            (elim (extensions_fault (cut value).1) [
+              Some fault ↦ fault
+            | None ↦ ServerRefused (reason_named (cut value).0)
+            ])
+            Malformed
+          ≡ ServerRefused reason
+        → IsServerError text reason
+    second _ _ false _ e = absurd (cc only e)
+    second value found true formed e = third value found formed (extensions_fault (cut value).1) refl e
+    named : (v : Option (List ℕ)) → value_of 0x65 text ≡ v
+        → elim v [ Some value ↦ server_error (cut value) | None ↦ Malformed ] ≡ ServerRefused reason
+        → IsServerError text reason
+    named None _ e = absurd (cc only e)
+    named (Some value) found e = second value found (is_value (cut value).0) refl e
+    first : (v : Option (List ℕ))
+        → elim v [
+            Some _ ↦ WrongSignature
+          | None ↦ elim (value_of 0x65 text) [ Some value ↦ server_error (cut value) | None ↦ Malformed ]
+          ] ≡ ServerRefused reason
+        → IsServerError text reason
+    first (Some _) e = absurd (cc only e)
+    first None e = named (value_of 0x65 text) refl e
+
+-- And every message of this form is.
+pub refused_right : (name : List ℕ) (more : Option (List ℕ)) → (cut name).1 ≡ None → is_value name ≡ true
+    → extensions_fault more ≡ None
+    → final_fault (bytes "e=" ++ name ++ tail_of more) ≡ ServerRefused (reason_named name)
+refused_right name more alone formed quiet =
+    ap server_error (cut_after name more alone)
+      ∙ ap (λ (t : Bool).
+            cond t (elim (extensions_fault more) [ Some fault ↦ fault | None ↦ ServerRefused (reason_named name) ])
+              Malformed) formed
+      ∙ ap (λ (f : Option Error). elim f [ Some fault ↦ fault | None ↦ ServerRefused (reason_named name) ]) quiet
+
+-- A reason that is empty or no text is malformed, whatever follows it.
+pub bad_reason : (name : List ℕ) (more : Option (List ℕ)) → (cut name).1 ≡ None → is_value name ≡ false
+    → final_fault (bytes "e=" ++ name ++ tail_of more) ≡ Malformed
+bad_reason name more alone bad =
+    ap server_error (cut_after name more alone)
+      ∙ ap (λ (t : Bool).
+            cond t (elim (extensions_fault more) [ Some fault ↦ fault | None ↦ ServerRefused (reason_named name) ])
+              Malformed) bad
+
+-- After a good reason, the fault of the extensions is what is said.
+pub bad_extensions : (name : List ℕ) (more : Option (List ℕ)) (fault : Error) → (cut name).1 ≡ None
+    → is_value name ≡ true → extensions_fault more ≡ Some fault
+    → final_fault (bytes "e=" ++ name ++ tail_of more) ≡ fault
+bad_extensions name more fault alone formed is =
+    ap server_error (cut_after name more alone)
+      ∙ ap (λ (t : Bool).
+            cond t (elim (extensions_fault more) [ Some f ↦ f | None ↦ ServerRefused (reason_named name) ]) Malformed)
+          formed
+      ∙ ap (λ (f : Option Error). elim f [ Some g ↦ g | None ↦ ServerRefused (reason_named name) ]) is

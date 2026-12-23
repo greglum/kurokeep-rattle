@@ -1,0 +1,78 @@
+//! Which exchange goes with which offer, connection and policy (RFC 5802, section 6). The answers were first computed
+//! by the model: see `tests.rt`.
+
+use super::*;
+
+const HASH: &[u8] = b"the hash of a certificate";
+
+const PLUS: &[u8] = b"SCRAM-SHA-256-PLUS";
+const PLAIN: &[u8] = b"SCRAM-SHA-256";
+
+const REQUIRE: BindingPolicy = BindingPolicy::RequireBinding;
+const ALLOW: BindingPolicy = BindingPolicy::AllowUnbound;
+
+/// Which flag the answer stands for, or `x` for a hash that is not the caller's. The name has to go with it.
+fn flag(offered: &[&[u8]], transport: Transport<'_>, policy: BindingPolicy) -> u8 {
+    match choose_binding(offered, transport, policy) {
+        Ok(binding) => match binding {
+            Binding::Unsupported => {
+                if mechanism_of(binding).to_vec() == PLAIN.to_vec() { b'n' } else { b'x' }
+            }
+            Binding::NotOffered => {
+                if mechanism_of(binding).to_vec() == PLAIN.to_vec() { b'y' } else { b'x' }
+            }
+            Binding::ServerEndPoint { certificate_hash } => {
+                if certificate_hash.to_vec() != HASH.to_vec() {
+                    return b'x';
+                }
+                if mechanism_of(binding).to_vec() == PLUS.to_vec() { b'p' } else { b'x' }
+            }
+        },
+        Err(_) => b'-',
+    }
+}
+
+fn declined(offered: &[&[u8]], transport: Transport<'_>, policy: BindingPolicy, refusal: Refusal) -> bool {
+    match choose_binding(offered, transport, policy) {
+        Ok(_) => false,
+        Err(why) => why == refusal,
+    }
+}
+
+#[test]
+fn over_tls_with_a_hash() {
+    let tls = Transport::TlsWithBinding { certificate_hash: HASH };
+    assert!(flag(&[PLUS, PLAIN], tls, REQUIRE) == b'p');
+    assert!(flag(&[PLAIN, PLUS], tls, ALLOW) == b'p');
+    assert!(flag(&[PLUS], tls, REQUIRE) == b'p');
+    assert!(flag(&[PLUS], tls, ALLOW) == b'p');
+    assert!(flag(&[PLAIN], tls, ALLOW) == b'y');
+    assert!(declined(&[PLAIN], tls, REQUIRE, Refusal::BindingUnavailable));
+    assert!(declined(&[], tls, ALLOW, Refusal::NoSharedMechanism));
+    assert!(declined(&[b"SCRAM-SHA-1-PLUS", b"scram-sha-256-plus"], tls, REQUIRE, Refusal::NoSharedMechanism));
+}
+
+/// Without a hash, and with an empty one, which is the same.
+#[test]
+fn over_tls_without_a_hash() {
+    for tls in [Transport::Tls, Transport::TlsWithBinding { certificate_hash: b"" }] {
+        assert!(flag(&[PLUS, PLAIN], tls, ALLOW) == b'n');
+        assert!(flag(&[PLAIN], tls, ALLOW) == b'y');
+        assert!(declined(&[PLUS, PLAIN], tls, REQUIRE, Refusal::BindingUnavailable));
+        assert!(declined(&[PLAIN], tls, REQUIRE, Refusal::BindingUnavailable));
+        assert!(declined(&[PLUS], tls, ALLOW, Refusal::NoSharedMechanism));
+        assert!(declined(&[PLUS], tls, REQUIRE, Refusal::NoSharedMechanism));
+    }
+}
+
+#[test]
+fn without_tls() {
+    let open = Transport::Plaintext;
+    assert!(flag(&[PLAIN], open, ALLOW) == b'n');
+    assert!(declined(&[PLAIN], open, REQUIRE, Refusal::BindingUnavailable));
+    assert!(declined(&[], open, ALLOW, Refusal::NoSharedMechanism));
+    // The offer of a server that has TLS, on a connection that doesn't
+    assert!(declined(&[PLUS, PLAIN], open, ALLOW, Refusal::PlusWithoutTls));
+    assert!(declined(&[PLAIN, PLUS], open, REQUIRE, Refusal::PlusWithoutTls));
+    assert!(declined(&[PLUS], open, ALLOW, Refusal::PlusWithoutTls));
+}

@@ -1,10 +1,11 @@
 //! The three steps of the client.
 
+use crate::binding::{binding_data, header_of};
 use crate::keys::{client_proof, salted_password, server_signature};
 use crate::server_final::{final_fault, has_signature};
 use crate::server_first::read_server_first;
 use crate::writing::{push, push_escaped};
-use crate::{Error, Limits};
+use crate::{Binding, Error, Limits};
 use std::marker::Model;
 
 /// A client that sent its first message.
@@ -22,6 +23,21 @@ impl Model for Started {
     ghost Started = { λ bare nonce. (bare, nonce) };
 }
 
+/// A client that sent its first message, which says whether it uses channel binding.
+///
+/// It holds what `Started` holds, and what the last message will say of the binding. Nothing of it is a secret.
+#[derive(Drop)]
+pub struct StartedBound {
+    bare: Vec<u8>,
+    nonce: Vec<u8>,
+    input: Vec<u8>,
+}
+
+impl Model for StartedBound {
+    ghost Value = { List ℕ × List ℕ × List ℕ };
+    ghost StartedBound = { λ bare nonce input. (bare, nonce, input) };
+}
+
 /// A client that sent its proof. **The server is not authenticated yet**: `finish` has to accept its answer.
 ///
 /// It holds the signature that the server has to send, and neither the password nor a key made from it. The
@@ -37,7 +53,7 @@ impl Model for Answered {
     ghost Answered = { λ signature. signature };
 }
 
-/// Starts an exchange. Send the bytes as the first response, with the mechanism `MECHANISM`.
+/// Starts an exchange without channel binding, and says so with the flag `n`. Send the bytes as the first response, with the mechanism `MECHANISM`.
 ///
 /// `client_nonce` has to be new and random for every exchange: use at least 18 random bytes, in base64. A nonce
 /// that was used before lets a recorded server be replayed. `is_nonce` checks its form, and `is_user` that of the
@@ -63,13 +79,16 @@ pub fn start(user: &[u8], client_nonce: &[u8]) -> (Started, Vec<u8>)
     (Started { bare, nonce }, message)
 }
 
-/// The client's last message without its proof.
+/// The client's last message without its proof. The input is the header of its first message, and the binding data
+/// if there are any. Neither is a secret.
 #[total]
-fn without_proof(nonce: &[u8]) -> Vec<u8>
-    ensures { result ≡ specs.client_final_without_proof nonce.now }
+fn without_proof(input: &[u8], nonce: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.bound_without_proof input.now nonce.now }
 {
     let mut out = Vec::new();
-    push(&mut out, b"c=biws,r=");
+    push(&mut out, b"c=");
+    push(&mut out, &base64::encode(input));
+    push(&mut out, b",r=");
     push(&mut out, nonce);
     out
 }
@@ -92,6 +111,7 @@ fn auth_message(bare: &[u8], server_first: &[u8], without_proof: &[u8]) -> Vec<u
 #[total]
 fn answer(
     bare: &[u8],
+    input: &[u8],
     password: &[u8],
     server_first: &[u8],
     nonce: &[u8],
@@ -99,14 +119,17 @@ fn answer(
     iterations: u32,
 ) -> (Answered, Vec<u8>)
     requires { 1 ≤ iterations }
-    ensures { result ≡ specs.answer bare.now password.now server_first.now (nonce.now, salt.now, iterations) }
+    ensures {
+        result
+            ≡ specs.answer_bound bare.now input.now password.now server_first.now (nonce.now, salt.now, iterations)
+    }
 {
-    let mut message = without_proof(nonce);
+    let mut message = without_proof(input, nonce);
     let auth = auth_message(bare, server_first, &message);
     let salted = salted_password(password, salt, iterations);
     let proof = client_proof(&salted, &auth);
     push(&mut message, b",p=");
-    push(&mut message, &base64::encode(&proof));
+    push(&mut message, &base64::encode_branchless(&proof));
     (Answered { signature: server_signature(&salted, &auth) }, message)
 }
 
@@ -127,13 +150,55 @@ pub fn respond(
     match read_server_first(limits, &nonce, server_first) {
         Err(why) => return Err(why),
         Ok((combined, salt, iterations)) => {
-            return Ok(answer(&bare, password, server_first, combined, &salt, iterations));
+            return Ok(answer(&bare, b"n,,", password, server_first, combined, &salt, iterations));
         }
     }
 }
 
-/// Checks the server's last message. `Ok` means that the server knows the password's keys, and that both sides
-/// saw the same messages. Until then nothing that the server says can be trusted.
+/// Starts an exchange that says whether it is bound to the TLS connection. Take the binding from `choose_binding`, and
+/// send the bytes with the mechanism that `mechanism_of` names. The state goes to `respond_bound`.
+///
+/// `user` and `client_nonce` are as in `start`. `is_binding` checks that a binding with a hash has one that is not
+/// empty. That it is the hash of the certificate that the server showed is for the caller to see to.
+#[total]
+pub fn start_bound(user: &[u8], client_nonce: &[u8], binding: Binding<'_>) -> (StartedBound, Vec<u8>)
+    requires user { specs.is_text user.now ≡ true }
+    requires nonce { specs.is_nonce client_nonce.now ≡ true }
+    requires binding { specs.is_binding binding ≡ true }
+    ensures { result ≡ specs.start_bound user.now client_nonce.now binding }
+{
+    let (Started { bare, nonce }, _) = start(user, client_nonce);
+    let mut message = Vec::new();
+    push(&mut message, header_of(binding));
+    let mut input = Vec::new();
+    push(&mut input, header_of(binding));
+    push(&mut input, binding_data(binding));
+    push(&mut message, &bare);
+    (StartedBound { bare, nonce, input }, message)
+}
+
+/// `respond` for an exchange that `start_bound` started. What both sides sign has the flag and the binding data, so
+/// the server refuses the answer if it sees another certificate or offered channel binding after all.
+#[total]
+pub fn respond_bound(
+    state: StartedBound,
+    password: &[u8],
+    server_first: &[u8],
+    limits: Limits,
+) -> Result<(Answered, Vec<u8>), Error>
+    ensures { result ≡ specs.respond_bound state password.now server_first.now limits }
+{
+    let StartedBound { bare, nonce, input } = state;
+    match read_server_first(limits, &nonce, server_first) {
+        Err(why) => return Err(why),
+        Ok((combined, salt, iterations)) => {
+            return Ok(answer(&bare, &input, password, server_first, combined, &salt, iterations));
+        }
+    }
+}
+
+/// Checks the server's last message, of either kind of exchange. `Ok` means that the server knows the password's
+/// keys, and that both sides saw the same messages. Until then nothing that the server says can be trusted.
 ///
 /// The signature is compared with `ct::equal`, so the time does not show how many of its bytes were right.
 #[total]

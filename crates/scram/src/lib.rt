@@ -5,10 +5,13 @@
 //! checks the fourth. Only `finish` says whether the server knows the password too, so nobody is authenticated
 //! before it returns `Ok`. Nothing here does IO, and the client's nonce comes from the caller.
 //!
-//! There is no channel binding (SCRAM-SHA-256-PLUS), and SASLprep is not applied. The README says what follows.
+//! `start` and `respond` do not use channel binding. Over TLS use `choose_binding`, `start_bound` and `respond_bound`:
+//! they can tie the exchange to the server's certificate (SCRAM-SHA-256-PLUS). SASLprep is not applied. The README
+//! says what follows.
 
 #![targets("x86_64-linux")]
 
+mod binding;
 mod exchange;
 mod keys;
 mod mechanism;
@@ -17,7 +20,8 @@ mod server_first;
 mod syntax;
 mod writing;
 
-pub use exchange::{finish, respond, start, Answered, Started};
+pub use binding::{choose_binding, is_binding, mechanism_of};
+pub use exchange::{finish, respond, respond_bound, start, start_bound, Answered, Started, StartedBound};
 pub use mechanism::{choose_mechanism, MECHANISM};
 pub use syntax::{is_nonce, is_user};
 
@@ -32,6 +36,50 @@ pub struct Limits {
 
 /// From 4096, which RFC 7677 asks for at least and which is PostgreSQL's default, to 600,000.
 pub const DEFAULT_LIMITS: Limits = Limits { min_iterations: 4096, max_iterations: 600000 };
+
+/// What the caller knows about the connection that the exchange runs over.
+#[derive(Copy, Clone)]
+pub enum Transport<'a> {
+    /// No TLS.
+    Plaintext,
+    /// TLS, but there is no hash to bind to. RFC 5929 defines none for a certificate whose signature algorithm uses
+    /// no hash function, or more than one.
+    Tls,
+    /// TLS, and the hash of the server's certificate that RFC 5929, section 4.1, defines. An empty one counts as none.
+    TlsWithBinding { certificate_hash: &'a [u8] },
+}
+
+/// What to do if the exchange can't be bound to a TLS connection.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum BindingPolicy {
+    /// Refuse.
+    RequireBinding,
+    /// Go on without binding.
+    AllowUnbound,
+}
+
+/// What the client says about channel binding (RFC 5802, section 7, `gs2-cbind-flag`).
+#[derive(Copy, Clone)]
+pub enum Binding<'a> {
+    /// `n`: the client does not support it on this connection.
+    Unsupported,
+    /// `y`: the client supports it, but thinks that the server does not. A server that does has to refuse this.
+    NotOffered,
+    /// `p=tls-server-end-point`: the exchange is bound to the certificate with this hash.
+    ServerEndPoint { certificate_hash: &'a [u8] },
+}
+
+/// Why no mechanism was chosen. Close the connection.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// The server offers no mechanism that this client can use here.
+    NoSharedMechanism,
+    /// The server offers SCRAM-SHA-256-PLUS on a connection without TLS. Servers do that only over TLS, so somebody
+    /// in the middle may have taken it off.
+    PlusWithoutTls,
+    /// The caller requires channel binding, and it is not possible here.
+    BindingUnavailable,
+}
 
 /// Why the exchange failed. After any of these the server is not authenticated: close the connection.
 #[derive(Copy, Clone, PartialEq, Eq)]

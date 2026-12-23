@@ -1,0 +1,124 @@
+//! Channel binding with the type `tls-server-end-point`, and which mechanism goes with which connection.
+
+use crate::mechanism::MECHANISM;
+use crate::syntax::same;
+use crate::{Binding, BindingPolicy, Refusal, Transport};
+
+/// The start of the client's first message, up to the name.
+#[total]
+pub fn header_of(binding: Binding<'_>) -> &'static [u8]
+    ensures { result.now ≡ specs.header_of binding }
+{
+    match binding {
+        Binding::Unsupported => return b"n,,",
+        Binding::NotOffered => return b"y,,",
+        Binding::ServerEndPoint { .. } => return b"p=tls-server-end-point,,",
+    }
+}
+
+/// What follows the header in the client's last message.
+#[total]
+pub fn binding_data<'a>(binding: Binding<'a>) -> &'a [u8]
+    ensures { result.now ≡ specs.binding_data binding }
+{
+    match binding {
+        Binding::Unsupported => return b"",
+        Binding::NotOffered => return b"",
+        Binding::ServerEndPoint { certificate_hash } => return certificate_hash,
+    }
+}
+
+/// Whether `start_bound` takes this binding: a hash must not be empty. What `choose_binding` returns always passes.
+#[total]
+pub fn is_binding(binding: Binding<'_>) -> bool
+    ensures { result ≡ specs.is_binding binding }
+{
+    match binding {
+        Binding::Unsupported => return true,
+        Binding::NotOffered => return true,
+        Binding::ServerEndPoint { certificate_hash } => return certificate_hash.len() != 0,
+    }
+}
+
+/// The name to send in the SASLInitialResponse together with the message of `start_bound`.
+#[total]
+pub fn mechanism_of(binding: Binding<'_>) -> &'static [u8]
+    ensures { result.now ≡ specs.mechanism_of binding }
+{
+    match binding {
+        Binding::Unsupported => return b"SCRAM-SHA-256",
+        Binding::NotOffered => return b"SCRAM-SHA-256",
+        Binding::ServerEndPoint { .. } => return b"SCRAM-SHA-256-PLUS",
+    }
+}
+
+/// Whether the server offers this mechanism.
+#[total]
+fn offers(wanted: &[u8], offered: &[&[u8]]) -> bool
+    ensures { result ≡ specs.offers wanted.now (specs.names_of offered.now) }
+{
+    for &name in offered {
+        if same(name, wanted) {
+            return true;
+        }
+    }
+    false
+}
+
+/// An exchange without binding, if the server offers it and the caller allows it.
+#[total]
+fn unbound<'a>(plain: bool, policy: BindingPolicy, binding: Binding<'a>) -> Result<Binding<'a>, Refusal>
+    ensures { result ≡ specs.unbound plain policy binding }
+{
+    if !plain {
+        return Err(Refusal::NoSharedMechanism);
+    }
+    match policy {
+        BindingPolicy::RequireBinding => return Err(Refusal::BindingUnavailable),
+        BindingPolicy::AllowUnbound => return Ok(binding),
+    }
+}
+
+/// The choice over TLS without a hash to bind to.
+#[total]
+fn over_tls<'a>(plus: bool, plain: bool, policy: BindingPolicy) -> Result<Binding<'a>, Refusal>
+    ensures { result ≡ specs.over_tls plus plain policy }
+{
+    if plus {
+        return unbound(plain, policy, Binding::Unsupported);
+    }
+    unbound(plain, policy, Binding::NotOffered)
+}
+
+/// How to run the exchange with a server that offers these mechanisms on this connection. Give the answer to
+/// `start_bound`, and its `mechanism_of` to the server.
+///
+/// With `RequireBinding` the answer is an exchange that is bound to the certificate, or a refusal. Without TLS, a
+/// server that offers `SCRAM-SHA-256-PLUS` is refused with either policy.
+#[total]
+pub fn choose_binding<'a>(
+    offered: &[&[u8]],
+    transport: Transport<'a>,
+    policy: BindingPolicy,
+) -> Result<Binding<'a>, Refusal>
+    ensures value { result ≡ specs.choose_binding (specs.names_of offered.now) transport policy }
+    ensures usable { (binding : _) → result ≡ Ok binding → specs.is_binding binding ≡ true }
+{
+    let plus = offers(b"SCRAM-SHA-256-PLUS", offered);
+    let plain = offers(&MECHANISM, offered);
+    match transport {
+        Transport::Plaintext => {
+            if plus {
+                return Err(Refusal::PlusWithoutTls);
+            }
+            return unbound(plain, policy, Binding::Unsupported);
+        }
+        Transport::Tls => return over_tls(plus, plain, policy),
+        Transport::TlsWithBinding { certificate_hash } => {
+            if plus && certificate_hash.len() != 0 {
+                return Ok(Binding::ServerEndPoint { certificate_hash });
+            }
+            return over_tls(plus, plain, policy);
+        }
+    }
+}

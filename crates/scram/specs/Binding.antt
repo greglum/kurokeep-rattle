@@ -1,0 +1,112 @@
+-- Channel binding (RFC 5802, sections 5.1, 6 and 7) with the type tls-server-end-point (RFC 5929, section 4), and
+-- which mechanism goes with which connection.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.base64.specs use encode
+from Rattle.scram.specs.Exchange use mechanism
+from Rattle.scram.specs.Keys use auth_message, client_proof, salted_password, server_signature
+from Rattle.scram.specs.Messages use client_first_bare, read_server_first
+from Rattle.scram.specs.Syntax use is_empty, same
+from Rattle.scram.types use
+    AllowUnbound, Binding, BindingPolicy, BindingUnavailable, Error, Limits, NoSharedMechanism, NotOffered, Plaintext,
+    PlusWithoutTls, Refusal, RequireBinding, ServerEndPoint, Tls, TlsWithBinding, Transport, Unsupported
+from text.TextBytes use bytes
+
+-- ---- The flag and the data
+
+-- gs2-cbind-flag  = ("p=" cb-name) / "n" / "y"
+--                   ;; "n" -> client doesn't support channel binding.
+--                   ;; "y" -> client does support channel binding
+--                   ;;        but thinks the server does not.
+--                   ;; "p" -> client requires channel binding.
+-- gs2-header      = gs2-cbind-flag "," [ authzid ] ","
+abbrev pub header_of : Binding → List ℕ
+header_of Unsupported = bytes "n,,"
+header_of NotOffered = bytes "y,,"
+header_of (ServerEndPoint _) = bytes "p=tls-server-end-point,,"
+
+-- cbind-input     = gs2-header [ cbind-data ]
+--                   ;; cbind-data MUST be present for
+--                   ;; gs2-cbind-flag of "p" and MUST be absent
+--                   ;; for "y" or "n".
+abbrev pub binding_data : Binding → List ℕ
+binding_data Unsupported = []
+binding_data NotOffered = []
+binding_data (ServerEndPoint hash) = hash.now
+
+abbrev pub binding_input : Binding → List ℕ
+binding_input binding = header_of binding ++ binding_data binding
+
+-- cbind-data      = 1*OCTET
+abbrev pub is_binding : Binding → Bool
+is_binding Unsupported = true
+is_binding NotOffered = true
+is_binding (ServerEndPoint hash) = not (is_empty hash.now)
+
+-- ---- The exchange. The input is that of the binding.
+
+-- client-first-message = gs2-header client-first-message-bare
+abbrev pub start_bound : (user nonce : List ℕ) → Binding → (List ℕ × List ℕ × List ℕ) × List ℕ
+start_bound user nonce binding =
+  ((client_first_bare user nonce, nonce, binding_input binding), header_of binding ++ client_first_bare user nonce)
+
+-- channel-binding = "c=" base64, of cbind-input. After it the server's nonce.
+abbrev pub bound_without_proof : (input nonce : List ℕ) → List ℕ
+bound_without_proof input nonce = bytes "c=" ++ encode input ++ bytes ",r=" ++ nonce
+
+abbrev pub answer_bound : (bare input password server_first : List ℕ) → List ℕ × List ℕ × ℕ → List ℕ × List ℕ
+answer_bound bare input password server_first (nonce, salt, iterations) =
+  let salted = salted_password password salt iterations in
+  let auth = auth_message bare server_first (bound_without_proof input nonce) in
+  (server_signature salted auth, bound_without_proof input nonce ++ bytes ",p=" ++ encode (client_proof salted auth))
+
+abbrev pub answered_bound :
+    (bare input password server_first : List ℕ) → Result (List ℕ × List ℕ × ℕ) Error
+    → Result (List ℕ × List ℕ) Error
+answered_bound _ _ _ _ (Err why) = Err why
+answered_bound bare input password server_first (Ok challenge) =
+  Ok (answer_bound bare input password server_first challenge)
+
+abbrev pub respond_bound :
+    List ℕ × List ℕ × List ℕ → (password server_first : List ℕ) → Limits → Result (List ℕ × List ℕ) Error
+respond_bound (bare, nonce, input) password server_first limits =
+  answered_bound bare input password server_first (read_server_first limits nonce server_first)
+
+-- ---- The mechanism
+
+abbrev pub plus_mechanism : List ℕ
+plus_mechanism = bytes "SCRAM-SHA-256-PLUS"
+
+abbrev pub mechanism_of : Binding → List ℕ
+mechanism_of Unsupported = mechanism
+mechanism_of NotOffered = mechanism
+mechanism_of (ServerEndPoint _) = plus_mechanism
+
+abbrev pub offers : (wanted : List ℕ) → List (List ℕ) → Bool
+offers _ [] = false
+offers wanted (name ∷ others) = same name wanted || offers wanted others
+
+-- Without binding: only with the plain mechanism, and only if the caller allows it.
+abbrev pub unbound : (plain : Bool) → BindingPolicy → Binding → Result Binding Refusal
+unbound false _ _ = Err NoSharedMechanism
+unbound true RequireBinding _ = Err BindingUnavailable
+unbound true AllowUnbound binding = Ok binding
+
+-- TLS without binding data. If the server offers the PLUS mechanism, this client can't use it. If it doesn't, "y"
+-- lets a server that did offer it notice that somebody took it off the list.
+abbrev pub over_tls : (plus plain : Bool) → BindingPolicy → Result Binding Refusal
+over_tls plus plain policy = unbound plain policy (cond plus Unsupported NotOffered)
+
+abbrev pub choose_from : (plus plain : Bool) → Transport → BindingPolicy → Result Binding Refusal
+choose_from plus plain Plaintext policy = cond plus (Err PlusWithoutTls) (unbound plain policy Unsupported)
+choose_from plus plain Tls policy = over_tls plus plain policy
+choose_from plus plain (TlsWithBinding hash) policy =
+  cond (plus && not (is_empty hash.now)) (Ok (ServerEndPoint hash)) (over_tls plus plain policy)
+
+abbrev pub choose_binding : List (List ℕ) → Transport → BindingPolicy → Result Binding Refusal
+choose_binding offered transport policy =
+  choose_from (offers plus_mechanism offered) (offers mechanism offered) transport policy

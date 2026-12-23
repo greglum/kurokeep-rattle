@@ -1,0 +1,158 @@
+-- The exchange with channel binding: what both sides sign, and that it can't say another hash. The texts are written
+-- out here, and don't come from the definitions of Binding.antt.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.base64.specs use AllBytes, decode, encode
+from Rattle.base64.specs.Lemmas.RoundTrip use decode-encode
+from Rattle.scram.specs.Binding use
+    answer_bound, answered_bound, binding_input, bound_without_proof, respond_bound, start_bound
+from Rattle.scram.specs.Exchange use answer, answered, finish, respond, start
+from Rattle.scram.specs.Keys use auth_message, client_proof, salted_password, server_signature
+from Rattle.scram.specs.Lemmas.Theorems use Challenge, finish_only
+from Rattle.scram.specs.Messages use client_first_bare, read_server_first
+from Rattle.scram.specs.Syntax use all
+from Rattle.scram.types use Binding, Error, Limits, NotOffered, ServerEndPoint, Unsupported
+from RattleOwnership.References use RefValue
+from std.Path use ap, subst, sym, ◌∙◌
+from text.TextBytes use bytes
+
+-- ---- Any binding
+
+pub respond_bound_is : (bare nonce input password server_first : List ℕ) (limits : Limits) (signature last : List ℕ)
+    → respond_bound (bare, nonce, input) password server_first limits ≡ Ok (signature, last)
+    → (got : Challenge) × (read_server_first limits nonce server_first ≡ Ok got)
+      × (answer_bound bare input password server_first got ≡ (signature, last))
+respond_bound_is bare nonce input password server_first limits signature last h =
+    go (read_server_first limits nonce server_first) h
+  where
+    go : (r : Result Challenge Error) → answered_bound bare input password server_first r ≡ Ok (signature, last)
+        → (got : Challenge) × (r ≡ Ok got) × (answer_bound bare input password server_first got ≡ (signature, last))
+    go (Err _) e = absurd (cc only e)
+    go (Ok got) e = (got, refl, cc only e)
+
+pub authenticated_bound : (user nonce password server_first server_last : List ℕ) (binding : Binding) (limits : Limits)
+    → (signature last : List ℕ)
+    → respond_bound (start_bound user nonce binding).0 password server_first limits ≡ Ok (signature, last)
+    → finish signature server_last ≡ Ok tt
+    → (got : Challenge) × (read_server_first limits nonce server_first ≡ Ok got)
+      × (server_last
+          ≡ bytes "v="
+            ++ encode
+                (server_signature (salted_password password got.1 got.2)
+                  (auth_message (client_first_bare user nonce) server_first
+                    (bound_without_proof (binding_input binding) got.0))))
+authenticated_bound user nonce password server_first server_last binding limits signature last answered_is finished =
+    let r = respond_bound_is (client_first_bare user nonce) nonce (binding_input binding) password server_first limits
+          signature last answered_is in
+    ( r.0, r.1
+    , finish_only signature server_last finished
+        ∙ ap (λ (it : List ℕ × List ℕ). bytes "v=" ++ encode it.0) (sym r.2) )
+
+-- ---- Bound to the certificate with this hash
+
+-- The first message, and with it the mechanism's flag
+pub first_end_point : (user nonce : List ℕ) (hash : RefValue (List ℕ))
+    → (start_bound user nonce (ServerEndPoint hash)).1
+      ≡ bytes "p=tls-server-end-point,," ++ client_first_bare user nonce
+first_end_point user nonce hash = refl
+
+-- If `respond_bound` answered and `finish` said Ok, the server's signature is one of an AuthMessage whose `c=` has
+-- exactly the hash that the caller gave.
+pub authenticated_end_point : (user nonce password server_first server_last : List ℕ) (hash : RefValue (List ℕ))
+    → (limits : Limits) (signature last : List ℕ)
+    → respond_bound (start_bound user nonce (ServerEndPoint hash)).0 password server_first limits ≡ Ok (signature, last)
+    → finish signature server_last ≡ Ok tt
+    → (got : Challenge) × (read_server_first limits nonce server_first ≡ Ok got)
+      × (server_last
+          ≡ bytes "v="
+            ++ encode
+                (server_signature (salted_password password got.1 got.2)
+                  (auth_message (client_first_bare user nonce) server_first
+                    (bytes "c=" ++ encode (bytes "p=tls-server-end-point,," ++ hash.now) ++ bytes ",r=" ++ got.0))))
+authenticated_end_point user nonce password server_first server_last hash limits signature last answered_is finished =
+    authenticated_bound user nonce password server_first server_last (ServerEndPoint hash) limits signature last
+      answered_is finished
+
+-- The client's last message, written out
+pub client_final_end_point : (user nonce password server_first : List ℕ) (hash : RefValue (List ℕ)) (limits : Limits)
+    → (signature last : List ℕ)
+    → respond_bound (start_bound user nonce (ServerEndPoint hash)).0 password server_first limits ≡ Ok (signature, last)
+    → (got : Challenge) × (read_server_first limits nonce server_first ≡ Ok got)
+      × (last
+          ≡ bytes "c=" ++ encode (bytes "p=tls-server-end-point,," ++ hash.now) ++ bytes ",r=" ++ got.0 ++ bytes ",p="
+            ++ encode
+                (client_proof (salted_password password got.1 got.2)
+                  (auth_message (client_first_bare user nonce) server_first
+                    (bytes "c=" ++ encode (bytes "p=tls-server-end-point,," ++ hash.now) ++ bytes ",r=" ++ got.0))))
+client_final_end_point user nonce password server_first hash limits signature last answered_is =
+    let r = respond_bound_is (client_first_bare user nonce) nonce (binding_input (ServerEndPoint hash)) password
+          server_first limits signature last answered_is in
+    (r.0, r.1, ap (λ (it : List ℕ × List ℕ). it.1) (sym r.2))
+
+-- ---- What `c=` says
+
+all_bytes_append : (xs ys : List ℕ) → AllBytes xs → AllBytes ys → AllBytes (xs ++ ys)
+all_bytes_append [] ys _ h = h
+all_bytes_append (x ∷ xs) ys hx hy = (hx.0, all_bytes_append xs ys hx.1 hy)
+
+all_bytes_if : (xs : List ℕ) → all (λ b. ltb b 256) xs ≡ true → AllBytes xs
+all_bytes_if [] _ = tt
+all_bytes_if (x ∷ xs) h =
+    let first : x < 256 = grind only h in
+    let rest : all (λ b. ltb b 256) xs ≡ true = grind only h in
+    (first, all_bytes_if xs rest)
+
+-- Who decodes the value reads the flag and the data.
+pub input_carried : (sent : List ℕ) → AllBytes sent
+    → decode (encode (bytes "p=tls-server-end-point,," ++ sent)) ≡ Some (bytes "p=tls-server-end-point,," ++ sent)
+input_carried sent h =
+    decode-encode (bytes "p=tls-server-end-point,," ++ sent)
+      (all_bytes_append (bytes "p=tls-server-end-point,,") sent
+        (all_bytes_if (bytes "p=tls-server-end-point,,") refl) h)
+
+-- So two hashes never give the same `c=`.
+pub hash_determined : (one other : List ℕ) → AllBytes one → AllBytes other
+    → encode (bytes "p=tls-server-end-point,," ++ one) ≡ encode (bytes "p=tls-server-end-point,," ++ other)
+    → one ≡ other
+hash_determined one other h1 h2 same =
+    let whole : bytes "p=tls-server-end-point,," ++ one ≡ bytes "p=tls-server-end-point,," ++ other =
+        cc only (input_carried one h1, input_carried other h2, ap decode same) in
+    ap (λ (l : List ℕ). drop 24 l) whole
+
+-- ---- Not bound
+
+-- The flag "y": what both sides sign says that the client thought that the server does not support binding. A server
+-- that does has to refuse it, and nobody in between can change it.
+pub authenticated_not_offered : (user nonce password server_first server_last : List ℕ) (limits : Limits)
+    → (signature last : List ℕ)
+    → respond_bound (start_bound user nonce NotOffered).0 password server_first limits ≡ Ok (signature, last)
+    → finish signature server_last ≡ Ok tt
+    → (got : Challenge) × (read_server_first limits nonce server_first ≡ Ok got)
+      × (server_last
+          ≡ bytes "v="
+            ++ encode
+                (server_signature (salted_password password got.1 got.2)
+                  (auth_message (client_first_bare user nonce) server_first (bytes "c=eSws,r=" ++ got.0))))
+authenticated_not_offered user nonce password server_first server_last limits signature last answered_is finished =
+    authenticated_bound user nonce password server_first server_last NotOffered limits signature last answered_is
+      finished
+
+-- The flag "n": the messages are those of `start` and `respond`.
+pub first_unsupported : (user nonce : List ℕ) → (start_bound user nonce Unsupported).1 ≡ (start user nonce).1
+first_unsupported user nonce = refl
+
+pub respond_unsupported : (user nonce password server_first : List ℕ) (limits : Limits)
+    → respond_bound (start_bound user nonce Unsupported).0 password server_first limits
+      ≡ respond (start user nonce).0 password server_first limits
+respond_unsupported user nonce password server_first limits =
+    go (read_server_first limits nonce server_first)
+  where
+    go : (r : Result Challenge Error)
+        → answered_bound (client_first_bare user nonce) (binding_input Unsupported) password server_first r
+          ≡ answered (client_first_bare user nonce) password server_first r
+    go (Err _) = refl
+    go (Ok _) = refl

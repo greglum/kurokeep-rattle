@@ -7,7 +7,7 @@ from RattleGenerated.Prelude use
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 from Rattle.base64.specs use decode, encode
 from Rattle.scram.specs.Syntax use
-    cut, escape, extends, is_count, is_empty, is_letter, is_nonce, is_one_of, is_text, number, same, split, value_of
+    cut, escape, extends, is_count, is_empty, is_letter, is_nonce, is_one_of, is_value, number, same, split, value_of
 from Rattle.scram.types use
     BadSalt, ChannelBindingNotSupported, ChannelBindingsDontMatch, Error, ExtensionsNotSupported, InvalidEncoding,
     InvalidProof, InvalidUsernameEncoding, Limits, Malformed, MandatoryExtension, NoResources, NonceMismatch,
@@ -16,7 +16,7 @@ from Rattle.scram.types use
 from RattleOwnership.References use RefValue
 from text.TextBytes use bytes
 
--- ---- What the client writes
+-- ---- What the client writes. Binding.antt has the messages with channel binding.
 
 -- gs2-header: no channel binding, and no other identity to act as
 abbrev pub gs2_header : List ℕ
@@ -78,26 +78,28 @@ required text =
 abbrev pub is_assigned : ℕ → Bool
 is_assigned name = is_one_of name (bytes "anmrcsipve")
 
--- extensions = attr-val *("," attr-val), and attr-val = ALPHA "=" 1*value-char. Only names that have no meaning yet
--- can be extensions, and `m` (0x6d) has to be refused wherever it is (section 5.1).
+-- extensions = attr-val *("," attr-val), and attr-val = ALPHA "=" value. An attribute without this form is malformed.
+-- One that has it can be `m` (0x6d), which has to be refused wherever it is (section 5.1). Of the others only names
+-- that have no meaning yet can be extensions.
 abbrev pub extension_fault : List ℕ → Option Error
 extension_fault (name ∷ equals ∷ value) =
-  cond (not (eqb equals 0x3d)) (Some Malformed)
-    (cond (eqb name 0x6d) (Some MandatoryExtension)
-      (cond (is_letter name && not (is_assigned name) && not (is_empty value)) None (Some Malformed)))
+  cond (is_letter name && eqb equals 0x3d && is_value value)
+    (cond (eqb name 0x6d) (Some MandatoryExtension) (cond (is_assigned name) (Some Malformed) None))
+    (Some Malformed)
 extension_fault _ = Some Malformed
 
 abbrev pub or_else : Option Error → Option Error → Option Error
 or_else (Some fault) _ = Some fault
 or_else None other = other
 
+-- Each attribute is judged alone, in the order of the message, and the first fault counts.
 abbrev pub first_fault : List (List ℕ) → Option Error
 first_fault [] = None
 first_fault (one ∷ others) = or_else (extension_fault one) (first_fault others)
 
 abbrev pub extensions_fault : Option (List ℕ) → Option Error
 extensions_fault None = None
-extensions_fault (Some all) = cond (is_text all) (first_fault (split all)) (Some Malformed)
+extensions_fault (Some all) = first_fault (split all)
 
 -- salt = "s=" base64, where the RFC would allow an empty one.
 abbrev pub read_salt : List ℕ → Result (List ℕ) Error
@@ -133,11 +135,15 @@ checked limits client_nonce (Some it) =
     cond (extends client_nonce it.0) (with_salt it.0 (read_salt it.1) (read_count limits it.2)) (Err NonceMismatch)
   ]
 
+-- reserved-mext = "m=" 1*(value-char), before the nonce. Without a value it is malformed, like any other attribute.
+abbrev pub mandatory_fault : (value : List ℕ) → Error
+mandatory_fault value = cond (is_value value) MandatoryExtension Malformed
+
 -- The nonce, the salt and the iteration count that the server sent to a client with this nonce.
 abbrev pub read_server_first : Limits → (client_nonce text : List ℕ) → Result (List ℕ × List ℕ × ℕ) Error
 read_server_first limits client_nonce text =
   elim (value_of 0x6d text) [
-    Some _ ↦ Err MandatoryExtension
+    Some rest ↦ Err (mandatory_fault (cut rest).0)
   | None ↦ checked limits client_nonce (required text)
   ]
 
@@ -166,11 +172,18 @@ reason_named name =
   (cond (same name (bytes "no-resources")) NoResources
     OtherError)))))))))
 
+-- What follows "e=": a reason, which is a value, and extensions with the same faults as in the first message.
+abbrev pub server_error : List ℕ × Option (List ℕ) → Error
+server_error (reason, more) =
+  cond (is_value reason)
+    (elim (extensions_fault more) [ Some fault ↦ fault | None ↦ ServerRefused (reason_named reason) ])
+    Malformed
+
 -- What a message says that is not the one with the right signature. With `v` (0x76) it has a wrong signature, or
--- something after the right one. With `e` (0x65) it has a reason, up to a comma or the end.
+-- something after the right one. With `e` (0x65) it is an error of the server.
 abbrev pub final_fault : List ℕ → Error
 final_fault text =
   elim (value_of 0x76 text) [
     Some _ ↦ WrongSignature
-  | None ↦ elim (value_of 0x65 text) [ Some reason ↦ ServerRefused (reason_named (cut reason).0) | None ↦ Malformed ]
+  | None ↦ elim (value_of 0x65 text) [ Some value ↦ server_error (cut value) | None ↦ Malformed ]
   ]
