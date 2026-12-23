@@ -1,0 +1,105 @@
+//! One client request that goes from target to target under one idempotency key.
+
+use super::*;
+
+/// The next attempt of a request: a new id, and the attempt that it replaces.
+fn instead(first: Request, id: u128, of: u128) -> Request {
+    let mut next = first;
+    next.request = id;
+    next.failover_from = Some(of);
+    next
+}
+
+/// Dispatches a hold, and learns that nothing was sent.
+fn not_sent(ledger: &mut Ledger, id: u128) -> bool {
+    let sent = ledger.apply(id, Event::Dispatch).is_ok();
+    let released = ledger.apply(id, Event::Release).is_ok();
+    sent && released
+}
+
+#[test]
+fn a_failover_after_a_dispatch_that_was_not_sent_gets_the_key() {
+    let mut ledger = Ledger::new();
+    let first = request(1, 50);
+    assert!(fresh(ledger.hold(first, ample(), WINDOW, NOW)));
+    assert!(not_sent(&mut ledger, 1));
+    let second = instead(first, 2, 1);
+    assert!(fresh(ledger.hold(second, ample(), WINDOW, NOW)));
+    assert!(serve(&mut ledger, 2, 2, 3));
+    // One charge, and a replay of the client's request finds it.
+    assert!(usage_is(&ledger, (5, 8), 0, (0, 0), 0));
+    let mut replay = first;
+    replay.request = 3;
+    assert!(duplicate_of(ledger.hold(replay, ample(), WINDOW, NOW)) == Some(2));
+    // The first attempt gave the key away, and can't do it twice.
+    assert!(duplicate_of(ledger.hold(instead(first, 4, 1), ample(), WINDOW, NOW)) == Some(2));
+}
+
+#[test]
+fn a_chain_of_failovers_goes_on_from_the_newest() {
+    let mut ledger = Ledger::new();
+    let first = request(1, 50);
+    assert!(fresh(ledger.hold(first, ample(), WINDOW, NOW)));
+    assert!(not_sent(&mut ledger, 1));
+    assert!(fresh(ledger.hold(instead(first, 2, 1), ample(), WINDOW, NOW)));
+    // The second is open: neither of the two gives the key away.
+    assert!(duplicate_of(ledger.hold(instead(first, 3, 2), ample(), WINDOW, NOW)) == Some(2));
+    assert!(not_sent(&mut ledger, 2));
+    assert!(duplicate_of(ledger.hold(instead(first, 3, 1), ample(), WINDOW, NOW)) == Some(2));
+    assert!(fresh(ledger.hold(instead(first, 3, 2), ample(), WINDOW, NOW)));
+    assert!(serve(&mut ledger, 3, 2, 3));
+    assert!(usage_is(&ledger, (5, 8), 0, (0, 0), 0));
+}
+
+#[test]
+fn no_failover_from_a_settled_call() {
+    let mut ledger = Ledger::new();
+    let first = request(1, 50);
+    assert!(fresh(ledger.hold(first, ample(), WINDOW, NOW)));
+    assert!(serve(&mut ledger, 1, 2, 3));
+    assert!(duplicate_of(ledger.hold(instead(first, 2, 1), ample(), WINDOW, NOW)) == Some(1));
+    assert!(ledger.entry(2).is_none());
+}
+
+#[test]
+fn no_failover_from_an_unresolved_or_a_dispatched_call() {
+    let mut ledger = Ledger::new();
+    let first = request(1, 50);
+    assert!(fresh(ledger.hold(first, ample(), WINDOW, NOW)));
+    assert!(ledger.apply(1, Event::Dispatch).is_ok());
+    assert!(duplicate_of(ledger.hold(instead(first, 2, 1), ample(), WINDOW, NOW)) == Some(1));
+    // A vendor that answers with an error was reached, so the call is unresolved.
+    let nothing = Amount { tokens: 0, cost: Some(0) };
+    assert!(ledger.apply(1, Event::MarkUnresolved(Reason::ProviderError, nothing)).is_ok());
+    assert!(duplicate_of(ledger.hold(instead(first, 2, 1), ample(), WINDOW, NOW)) == Some(1));
+    assert!(ledger.entry(2).is_none());
+}
+
+#[test]
+fn a_failover_has_to_be_for_the_same_thing_and_within_the_limits() {
+    let mut ledger = Ledger::new();
+    let first = request(1, 50);
+    assert!(fresh(ledger.hold(first, ample(), WINDOW, NOW)));
+    assert!(not_sent(&mut ledger, 1));
+    let mut other = instead(first, 2, 1);
+    other.fingerprint = digest(1001);
+    assert!(refusal(ledger.hold(other, ample(), WINDOW, NOW)) == Some(HoldError::IdempotencyReused));
+    let small = app_only(AppLimit { tokens: 61, cost: None, calls: 1 });
+    assert!(refusal(ledger.hold(instead(first, 2, 1), small, WINDOW, NOW)) == Some(HoldError::AppTokensSpent));
+    // A refused failover does not use the key up.
+    assert!(fresh(ledger.hold(instead(first, 2, 1), ample(), WINDOW, NOW)));
+}
+
+#[test]
+fn an_operator_release_lets_a_key_be_unresolved_twice() {
+    let mut ledger = Ledger::new();
+    let first = request(1, 50);
+    assert!(fresh(ledger.hold(first, ample(), WINDOW, NOW)));
+    assert!(fail(&mut ledger, 1, Reason::ProviderError));
+    // The vendor may have completed this call. The operator says that it cost nothing.
+    assert!(ledger.apply(1, Event::OperatorRelease).is_ok());
+    assert!(fresh(ledger.hold(instead(first, 2, 1), ample(), WINDOW, NOW)));
+    assert!(fail(&mut ledger, 2, Reason::ProviderError));
+    // Only one of the two holds something at any time.
+    assert!(usage_is(&ledger, (0, 0), 0, (62, 1), 112));
+}

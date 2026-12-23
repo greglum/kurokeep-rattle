@@ -1,0 +1,170 @@
+-- When an idempotency key moves from one row to another.
+
+from Rattle.ledger.specs.Admission use
+    Answer, checks, entry_of, first, is_released, or_answer, recall, takes_over, unless, window_checks, with_app
+from Rattle.ledger.specs.Calendar use month
+from Rattle.ledger.specs.Operations use Applied, apply, empty, find, hold, hold_answer, is_some, keep_answer, latest, put
+from Rattle.ledger.specs.Rows use is_id, same_digest, same_key
+from Rattle.ledger.specs.Runs use Became, Op, Replaces, ending, is_final, run
+from Rattle.ledger.specs.Sums use all_used
+from Rattle.ledger.specs.Lemmas.Cases use Granted, HoldDone, fresh_is, hold_cases
+from Rattle.ledger.specs.Lemmas.History use can_end
+from Rattle.ledger.specs.Lemmas.Keys use OneLive, all_put, recall_none, released_is
+from Rattle.ledger.specs.Lemmas.Newest use latest_became, latest_exists, latest_is, live_is_newest
+from Rattle.ledger.specs.Lemmas.Once use one_live
+from Rattle.ledger.specs.Lemmas.Sound use Sound, always_sound
+from Rattle.ledger.specs.Lemmas.Sums use Unique, eqb_same, find-put, put_keeps, unique-map
+from Rattle.ledger.types use
+    AppLimit, Dispatched, Duplicate, Entry, Fresh, HoldError, IdempotencyReused, Ledger, Limits, Released, Request,
+    Reserved, Settled, Status, Unresolved, Window
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use elements, get_elem?, lengths, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Only from a released row that the request names
+
+pub granted_replaces : (ledger : Ledger) (request : Request) (limits : Limits) (window : Window) (now : ℕ)
+    → Sound ledger → OneLive request ledger.entries → Granted ledger request limits window now
+    → (id : ℕ) (e : Entry) → find id ledger.entries ≡ Some e → same_key request e ≡ true
+    → (e.status ≡ Released) × ((old : Entry) × Replaces request request ledger.entries old)
+granted_replaces ledger request limits window now (unique, _) live (_, _, _, nothing, _) id e found mine =
+    ( gone (is_released e.status) refl
+    , named (latest request ledger.entries) refl (latest_exists request id ledger.entries e found mine) )
+  where
+    at_ : (x : Entry) → latest request ledger.entries ≡ Some x
+        → (x.status ≡ Released) × (request.failover_from ≡ Some x.request)
+          × (same_digest x.fingerprint request.fingerprint ≡ true)
+    at_ x newest = recall_none request x (ap (recall request) (sym newest) ∙ nothing)
+    gone : (r : Bool) → is_released e.status ≡ r → e.status ≡ Released
+    gone true is = released_is e.status is
+    gone false is = (at_ e (live_is_newest request id ledger.entries e live found mine is)).0
+    named : (r : Option Entry) → latest request ledger.entries ≡ r → is_some r ≡ true
+        → (old : Entry) × Replaces request request ledger.entries old
+    named None _ k = absurd (cc only k)
+    named (Some x) newest _ =
+      let (there, owned) = latest_is request ledger.entries x unique newest in
+      (x, (there, owned, (at_ x newest).0, (at_ x newest).1))
+
+-- After any sequence of operations: if a key has a row already and a request gets a hold under it, then every row under
+-- the key is released, and the request names one of them in `failover_from`.
+pub fresh_replaces : (ops : List Op) (request : Request) (limits : Limits) (window : Window) (now : ℕ) (entry : Entry)
+    → (hold (run empty ops) request limits window now).1 ≡ Ok (Fresh entry)
+    → (id : ℕ) (e : Entry) → find id (run empty ops).entries ≡ Some e → same_key request e ≡ true
+    → (e.status ≡ Released) × ((old : Entry) × Replaces request request (run empty ops).entries old)
+fresh_replaces ops request limits window now entry given =
+    granted_replaces (run empty ops) request limits window now (always_sound ops) (one_live request ops)
+      ((fresh_is (run empty ops) request limits window now entry given).0)
+
+-- So a request that names no released row of its key gets no hold if the key has a row, and nothing changes. It has no
+-- row of its own then, and can never be dispatched.
+pub unnamed_changes_nothing : (ops : List Op) (request : Request) (limits : Limits) (window : Window) (now : ℕ)
+    (id : ℕ) (e : Entry) → find id (run empty ops).entries ≡ Some e → same_key request e ≡ true
+    → ((old : Entry) → Replaces request request (run empty ops).entries old → ⊥)
+    → ((hold (run empty ops) request limits window now).0 ≡ run empty ops)
+      × ((entry : Entry) → (hold (run empty ops) request limits window now).1 ≢ Ok (Fresh entry))
+unnamed_changes_nothing ops request limits window now id e found mine unnamed =
+    ( go (hold_cases (run empty ops) request limits window now)
+    , λ entry given. never ((fresh_is (run empty ops) request limits window now entry given).0) )
+  where
+    clash : (e.status ≡ Released) × ((old : Entry) × Replaces request request (run empty ops).entries old) → ⊥
+    clash (_, (old, replaces)) = unnamed old replaces
+    never : Granted (run empty ops) request limits window now → ⊥
+    never granted =
+      clash (granted_replaces (run empty ops) request limits window now (always_sound ops) (one_live request ops)
+        granted id e found mine)
+    go : ((hold (run empty ops) request limits window now).0 ≡ run empty ops)
+          ⊎ HoldDone (run empty ops) request limits window now
+        → (hold (run empty ops) request limits window now).0 ≡ run empty ops
+    go (inl same) = same
+    go (inr (granted, _, _)) = absurd (never granted)
+
+-- ---- And always from such a row
+
+-- If the newest row under the key is released and the request names it, then only the other checks can refuse it.
+pub failover_gets_hold : (ledger : Ledger) (request : Request) (limits : Limits) (window : Window) (now : ℕ)
+    (app : AppLimit) (old : Entry)
+    → latest request ledger.entries ≡ Some old → same_digest old.fingerprint request.fingerprint ≡ true
+    → old.status ≡ Released → request.failover_from ≡ Some old.request
+    → first (window_checks request.issued window now) ≡ None → limits.app ≡ Some app
+    → first (checks request limits app (is_some (find request.request ledger.entries))
+        (all_used request (month now) ledger.entries ledger.totals)) ≡ None
+    → (hold ledger request limits window now).1 ≡ Ok (Fresh (entry_of request now))
+failover_gets_hold ledger request limits window now app old newest same gone named open_ limited passed =
+    ap (λ (r : Option HoldError). unless r (other (latest request ledger.entries) limits.app)) open_
+      ∙ ap (λ (n : Option Entry). other n limits.app) newest ∙ ap (other (Some old)) limited
+      ∙ ap (λ (s : Bool).
+            or_answer (cond s (cond (takes_over request old) None (Some (Ok (Duplicate old.request old.status))))
+                (Some (Err IdempotencyReused)))
+              rest)
+          same
+      ∙ ap (λ (t : Bool). or_answer (cond t None (Some (Ok (Duplicate old.request old.status)))) rest) takes
+      ∙ ap (λ (r : Option HoldError). unless r (Ok (Fresh (entry_of request now)))) passed
+  where
+    other : Option Entry → Option AppLimit → Answer
+    other n a = with_app request limits now n (is_some (find request.request ledger.entries))
+      (all_used request (month now) ledger.entries ledger.totals) a
+    rest : Answer
+    rest = unless (first (checks request limits app (is_some (find request.request ledger.entries))
+      (all_used request (month now) ledger.entries ledger.totals))) (Ok (Fresh (entry_of request now)))
+    takes : takes_over request old ≡ true
+    takes =
+      ap (λ (s : Status). cond (is_released s) (is_id request.failover_from old.request) false) gone
+        ∙ ap (λ (f : Option ℕ). is_id f old.request) named ∙ eqb_same old.request
+
+-- A call that did not end yet, dispatched or not, can be released without a charge, and then its key goes to the next
+-- request that names it: `ending` is `Release`, or `OperatorRelease` for an unresolved call.
+pub released_call_fails_over : (ops : List Op) (id : ℕ) (e : Entry) → find id (run empty ops).entries ≡ Some e
+    → is_final e.status ≡ false
+    → (request : Request) (limits : Limits) (window : Window) (now : ℕ) (app : AppLimit)
+    → same_key request e ≡ true → same_digest e.fingerprint request.fingerprint ≡ true
+    → request.failover_from ≡ Some e.request
+    → first (window_checks request.issued window now) ≡ None → limits.app ≡ Some app
+    → first (checks request limits app
+          (is_some (find request.request (apply (run empty ops) id (ending e.status)).0.entries))
+        (all_used request (month now) (apply (run empty ops) id (ending e.status)).0.entries
+          (apply (run empty ops) id (ending e.status)).0.totals)) ≡ None
+    → (hold (apply (run empty ops) id (ending e.status)).0 request limits window now).1
+      ≡ Ok (Fresh (entry_of request now))
+released_call_fails_over ops id e found lives request limits window now app mine same named open_ limited passed =
+    failover_gets_hold (apply ledger id (ending e.status)).0 request limits window now app new
+      (ap (λ (l : Ledger). latest request l.entries) ended ∙ newest) same refl named open_ limited passed
+  where
+    ledger : Ledger
+    ledger = run empty ops
+    new : Entry
+    new = record e { status = Released }
+    ended : (apply ledger id (ending e.status)).0 ≡ record ledger { entries = put new ledger.entries }
+    ended = ap (λ (a : Applied). a.0) (can_end ledger id e found lives)
+    unique : Unique ledger.entries
+    unique = (always_sound ops).0
+    not_gone : (status : Status) → is_final status ≡ false → is_released status ≡ false
+    not_gone Reserved _ = refl
+    not_gone Dispatched _ = refl
+    not_gone (Unresolved _) _ = refl
+    not_gone (Settled _) _ = refl
+    not_gone Released k = absurd (cc only k)
+    before : latest request ledger.entries ≡ Some e
+    before = live_is_newest request id ledger.entries e (one_live request ops) found mine (not_gone e.status lives)
+    there : find e.request ledger.entries ≡ Some e
+    there = (latest_is request ledger.entries e unique before).0
+    became : Became e new
+    became = (refl, (λ final. absurd (cc only (final, lives))), (λ sent. sent))
+    newest : latest request (put new ledger.entries) ≡ Some new
+    newest = go (latest_became request ledger.entries (put new ledger.entries) e
+        (all_put new e ledger.entries unique there became) before)
+      where
+        go : (x : Entry) × (latest request (put new ledger.entries) ≡ Some x) × Became e x
+            → latest request (put new ledger.entries) ≡ Some new
+        go (x, newest_x, (is, _, _)) =
+          let found_x : find x.request (put new ledger.entries) ≡ Some x =
+              (latest_is request (put new ledger.entries) x
+                (unique-map (λ r. cond (eqb r.request new.request) new r) (put_keeps new) ledger.entries unique)
+                newest_x).0 in
+          let id_x : x.request ≡ new.request = ap (λ (r : Entry). r.request) is in
+          newest_x ∙ sym found_x ∙ ap (λ (n : ℕ). find n (put new ledger.entries)) id_x
+            ∙ find-put new e ledger.entries there

@@ -1,0 +1,260 @@
+-- What a request with a known idempotency key is answered.
+
+from Rattle.ledger.specs.Admission use
+    Answer, checks, entry_of, first, is_released, or_answer, recall, takes_over, unless, window_checks, with_app
+from Rattle.ledger.specs.Calendar use month
+from Rattle.ledger.specs.Operations use empty, find, hold, hold_answer, is_some, keep_answer, latest, or_else
+from Rattle.ledger.specs.Rows use held, is_id, same_digest, same_key
+from Rattle.ledger.specs.Runs use Became, Holds, Op, after_op, run
+from Rattle.ledger.specs.Sums use all_used
+from Rattle.ledger.specs.Lemmas.Cases use Granted, fresh_is
+from Rattle.ledger.specs.Lemmas.History use StillThere, there_after
+from Rattle.ledger.specs.Lemmas.Keys use Became_all, OneLive, id_is, latest_same, not_released, recall_none, released_is
+from Rattle.ledger.specs.Lemmas.Newest use latest_became, latest_snoc, live_is_newest
+from Rattle.ledger.specs.Lemmas.Once use NewRow, fresh_row, live_op, live_run, one_live, op_rows
+from Rattle.ledger.specs.Lemmas.Sound use Sound, sound_empty, sound_op, sound_run
+from Rattle.ledger.specs.Lemmas.Sums use eqb_is, eqb_same, test
+from Rattle.ledger.types use
+    AppLimit, Digest, Duplicate, Entry, Fresh, HoldError, IdempotencyReused, Ledger, Limits, Released, Request, Window
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use elements, get_elem?, lengths, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- One answer
+
+-- The answer to a request whose key is taken: the first request's id, and the status it has now.
+pub answers_duplicate : (ledger : Ledger) (request : Request) (limits : Limits) (window : Window) (now : ℕ)
+    (app : AppLimit) (e : Entry) → first (window_checks request.issued window now) ≡ None → limits.app ≡ Some app
+    → latest request ledger.entries ≡ Some e → same_digest e.fingerprint request.fingerprint ≡ true
+    → takes_over request e ≡ false
+    → hold ledger request limits window now ≡ (ledger, Ok (Duplicate e.request e.status))
+answers_duplicate ledger request limits window now app e open_ limited newest same stays =
+    ap (λ (a : Answer). (keep_answer ledger a, a)) answer
+  where
+    other : Option Entry → Option AppLimit → Answer
+    other n a = with_app request limits now n (is_some (find request.request ledger.entries))
+      (all_used request (month now) ledger.entries ledger.totals) a
+    answer : hold_answer ledger request limits window now ≡ Ok (Duplicate e.request e.status)
+    answer =
+      ap (λ (r : Option HoldError). unless r (other (latest request ledger.entries) limits.app)) open_
+        ∙ ap (λ (n : Option Entry). other n limits.app) newest ∙ ap (other (Some e)) limited
+        ∙ ap (λ (s : Bool).
+              or_answer (cond s (cond (takes_over request e) None (Some (Ok (Duplicate e.request e.status))))
+                  (Some (Err IdempotencyReused)))
+                (unless (first (checks request limits app (is_some (find request.request ledger.entries))
+                  (all_used request (month now) ledger.entries ledger.totals))) (Ok (Fresh (entry_of request now)))))
+            same
+        ∙ ap (λ (t : Bool).
+              or_answer (cond t None (Some (Ok (Duplicate e.request e.status))))
+                (unless (first (checks request limits app (is_some (find request.request ledger.entries))
+                  (all_used request (month now) ledger.entries ledger.totals))) (Ok (Fresh (entry_of request now)))))
+            stays
+
+-- A key that was used for something else is refused, and nothing changes.
+pub answers_reused : (ledger : Ledger) (request : Request) (limits : Limits) (window : Window) (now : ℕ)
+    (app : AppLimit) (e : Entry) → first (window_checks request.issued window now) ≡ None → limits.app ≡ Some app
+    → latest request ledger.entries ≡ Some e → same_digest e.fingerprint request.fingerprint ≡ false
+    → hold ledger request limits window now ≡ (ledger, Err IdempotencyReused)
+answers_reused ledger request limits window now app e open_ limited newest other_print =
+    ap (λ (a : Answer). (keep_answer ledger a, a)) answer
+  where
+    other : Option Entry → Option AppLimit → Answer
+    other n a = with_app request limits now n (is_some (find request.request ledger.entries))
+      (all_used request (month now) ledger.entries ledger.totals) a
+    answer : hold_answer ledger request limits window now ≡ Err IdempotencyReused
+    answer =
+      ap (λ (r : Option HoldError). unless r (other (latest request ledger.entries) limits.app)) open_
+        ∙ ap (λ (n : Option Entry). other n limits.app) newest ∙ ap (other (Some e)) limited
+        ∙ ap (λ (s : Bool).
+              or_answer (cond s (cond (takes_over request e) None (Some (Ok (Duplicate e.request e.status))))
+                  (Some (Err IdempotencyReused)))
+                (unless (first (checks request limits app (is_some (find request.request ledger.entries))
+                  (all_used request (month now) ledger.entries ledger.totals))) (Ok (Fresh (entry_of request now)))))
+            other_print
+
+-- A row that is not released, or that the request does not name, keeps its key.
+pub not_named : (request : Request) (e : Entry)
+    → (e.status ≡ Released → request.failover_from ≢ Some e.request) → takes_over request e ≡ false
+not_named request e other =
+    go (is_released e.status) refl (is_id request.failover_from e.request) refl
+  where
+    go : (r : Bool) → is_released e.status ≡ r → (n : Bool) → is_id request.failover_from e.request ≡ n
+        → cond r n false ≡ false
+    go false _ _ _ = refl
+    go true _ false _ = refl
+    go true gone true named =
+      absurd (other (released_is e.status gone) (id_is request.failover_from e.request named))
+
+-- ---- Retries
+
+digest_same : (d : Digest) → same_digest d d ≡ true
+digest_same d = ap (λ (t : Bool). t && eqb d.low d.low) (eqb_same d.high) ∙ eqb_same d.low
+
+own_key : (request : Request) (now : ℕ) → same_key request (entry_of request now) ≡ true
+own_key request now =
+    ap (λ (t : Bool). t && eqb request.principal request.principal && same_digest request.key request.key)
+        (eqb_same request.app)
+      ∙ ap (λ (t : Bool). t && same_digest request.key request.key) (eqb_same request.principal)
+      ∙ digest_same request.key
+
+-- As long as the hold is not released, every later request with its idempotency key and its fingerprint is answered with
+-- the first request's id and what became of it, and changes nothing. That holds whatever the later request names in
+-- `failover_from`, and it may have a request id of its own.
+pub retry_answers : (before after : List Op) (request : Request) (limits : Limits) (window : Window) (now : ℕ)
+    (entry : Entry) → (hold (run empty before) request limits window now).1 ≡ Ok (Fresh entry)
+    → (again : Request) → same_key again (entry_of request now) ≡ true
+    → same_digest request.fingerprint again.fingerprint ≡ true
+    → (new_limits : Limits) (new_window : Window) (later : ℕ) (app : AppLimit)
+    → first (window_checks again.issued new_window later) ≡ None → new_limits.app ≡ Some app
+    → (e : Entry)
+    → find request.request (run (hold (run empty before) request limits window now).0 after).entries ≡ Some e
+    → e.status ≢ Released
+    → hold (run (hold (run empty before) request limits window now).0 after) again new_limits new_window later
+      ≡ (run (hold (run empty before) request limits window now).0 after, Ok (Duplicate request.request e.status))
+retry_answers before after request limits window now entry given again shares same_print new_limits new_window later app
+    open_ limited e found lives =
+    go (there_after start after request.request (entry_of request now)
+      (fresh_row ledger request limits window now entry given))
+  where
+    ledger : Ledger
+    ledger = run empty before
+    start : Ledger
+    start = (hold ledger request limits window now).0
+    end : Ledger
+    end = run start after
+    sound : Sound ledger
+    sound = sound_run empty before sound_empty
+    live : OneLive again end.entries
+    live =
+      live_run again start after (sound_op ledger (Holds request limits window now) sound)
+        (live_op again ledger (Holds request limits window now) sound (one_live again before))
+    go : StillThere request.request (entry_of request now) end
+        → hold end again new_limits new_window later ≡ (end, Ok (Duplicate request.request e.status))
+    go (x, found_x, (is, _, _)) =
+      let same : x ≡ e = cc only (sym found_x ∙ found) in
+      let row : e ≡ record (entry_of request now) { held = x.held; status = x.status; dispatched = x.dispatched } =
+          sym same ∙ is in
+      let newest : latest again end.entries ≡ Some e =
+          live_is_newest again request.request end.entries e live found (ap (same_key again) row ∙ shares)
+            (not_released e.status lives) in
+      answers_duplicate end again new_limits new_window later app e open_ limited newest
+          (ap (λ (r : Entry). same_digest r.fingerprint again.fingerprint) row ∙ same_print)
+          (not_named again e (λ gone _. lives gone))
+        ∙ ap (λ (r : Entry). (end, Ok (Duplicate r.request e.status))) row
+
+-- So the request itself, asked again, gets its own id.
+pub replay_answers : (before after : List Op) (request : Request) (limits : Limits) (window : Window) (now : ℕ)
+    (entry : Entry) → (hold (run empty before) request limits window now).1 ≡ Ok (Fresh entry)
+    → (new_limits : Limits) (new_window : Window) (later : ℕ) (app : AppLimit)
+    → first (window_checks request.issued new_window later) ≡ None → new_limits.app ≡ Some app
+    → (e : Entry)
+    → find request.request (run (hold (run empty before) request limits window now).0 after).entries ≡ Some e
+    → e.status ≢ Released
+    → hold (run (hold (run empty before) request limits window now).0 after) request new_limits new_window later
+      ≡ (run (hold (run empty before) request limits window now).0 after, Ok (Duplicate request.request e.status))
+replay_answers before after request limits window now entry given =
+    retry_answers before after request limits window now entry given request (own_key request now)
+      (digest_same request.fingerprint)
+
+-- ---- Retries after a release
+
+two : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+two true true _ = (refl, refl)
+two true false h = absurd (cc only h)
+two false _ h = absurd (cc only h)
+
+digest_through : (a b c : Digest) → same_digest a b ≡ true → same_digest a c ≡ true → same_digest b c ≡ true
+digest_through a b c ab ac = go (two (eqb a.high b.high) (eqb a.low b.low) ab)
+  where
+    go : (eqb a.high b.high ≡ true) × (eqb a.low b.low ≡ true) → same_digest b c ≡ true
+    go (high, low) =
+      ap (λ (n : ℕ). eqb n c.high && eqb b.low c.low) (sym (eqb_is a.high b.high high))
+        ∙ ap (λ (n : ℕ). eqb a.high c.high && eqb n c.low) (sym (eqb_is a.low b.low low)) ∙ ac
+
+-- There is a newest row under the key of `again`, and it was made for the same thing.
+abbrev pub Newest : Request → List Entry → Type 0
+Newest again es =
+  (x : Entry) × (latest again es ≡ Some x) × (same_digest x.fingerprint again.fingerprint ≡ true)
+
+newest_op : (again : Request) (ledger : Ledger) (op : Op) → Sound ledger → Newest again ledger.entries
+    → Newest again (after_op ledger op).entries
+newest_op again ledger op sound (x, newest, print) = go (op_rows ledger op sound)
+  where
+    went_on : (z : Entry) × (latest again (after_op ledger op).entries ≡ Some z) × Became x z
+        → Newest again (after_op ledger op).entries
+    went_on (z, found, (is, _, _)) =
+      (z, found, ap (λ (r : Entry). same_digest r.fingerprint again.fingerprint) is ∙ print)
+    added : (request : Request) (now : ℕ) → recall request (latest request ledger.entries) ≡ None
+        → (same_key again (entry_of request now) ≡ true) ⊎ (same_key again (entry_of request now) ≡ false)
+        → Newest again (ledger.entries ++ [ entry_of request now ])
+    added request now nothing (inl shares) =
+      ( entry_of request now
+      , latest_snoc again ledger.entries (entry_of request now)
+          ∙ ap (λ (t : Bool). or_else (cond t (Some (entry_of request now)) None) (latest again ledger.entries)) shares
+      , digest_through x.fingerprint request.fingerprint again.fingerprint
+          ((recall_none request x
+            (ap (recall request) (sym newest ∙ latest_same again request now shares ledger.entries) ∙ nothing)).2)
+          print )
+    added request now nothing (inr other) =
+      ( x
+      , latest_snoc again ledger.entries (entry_of request now)
+          ∙ ap (λ (t : Bool). or_else (cond t (Some (entry_of request now)) None) (latest again ledger.entries)) other
+          ∙ newest
+      , print )
+    go : Became_all ledger.entries (after_op ledger op).entries ⊎ NewRow ledger op
+        → Newest again (after_op ledger op).entries
+    go (inl all) = went_on (latest_became again ledger.entries (after_op ledger op).entries x all newest)
+    go (inr (request, limits, window, now, _, (_, _, _, nothing, _), is)) =
+      subst (Newest again) (sym is) (added request now nothing (test (same_key again (entry_of request now))))
+
+newest_run : (again : Request) (ledger : Ledger) (ops : List Op) → Sound ledger → Newest again ledger.entries
+    → Newest again (run ledger ops).entries
+newest_run again ledger [] _ newest = newest
+newest_run again ledger (op ∷ ops) sound newest =
+    newest_run again (after_op ledger op) ops (sound_op ledger op sound) (newest_op again ledger op sound newest)
+
+-- After a hold was given, whatever happens, every request with its idempotency key and its fingerprint is answered with
+-- the newest row under the key, unless that row is released and the request names it. So a retry that names nothing is
+-- never sent, and the answer moves from one row to the next only when a failover gets a hold.
+pub retry_names_newest : (before after : List Op) (request : Request) (limits : Limits) (window : Window) (now : ℕ)
+    (entry : Entry) → (hold (run empty before) request limits window now).1 ≡ Ok (Fresh entry)
+    → (again : Request) → same_key again (entry_of request now) ≡ true
+    → same_digest request.fingerprint again.fingerprint ≡ true
+    → (new_limits : Limits) (new_window : Window) (later : ℕ) (app : AppLimit)
+    → first (window_checks again.issued new_window later) ≡ None → new_limits.app ≡ Some app
+    → (x : Entry)
+      × (latest again (run (hold (run empty before) request limits window now).0 after).entries ≡ Some x)
+      × ((x.status ≡ Released → again.failover_from ≢ Some x.request)
+        → hold (run (hold (run empty before) request limits window now).0 after) again new_limits new_window later
+          ≡ (run (hold (run empty before) request limits window now).0 after, Ok (Duplicate x.request x.status)))
+retry_names_newest before after request limits window now entry given again shares same_print new_limits new_window later
+    app open_ limited =
+    go (newest_run again start after (sound_op ledger (Holds request limits window now) (sound_run empty before sound_empty))
+      (at_first (fresh_is ledger request limits window now entry given)))
+  where
+    ledger : Ledger
+    ledger = run empty before
+    start : Ledger
+    start = (hold ledger request limits window now).0
+    end : Ledger
+    end = run start after
+    at_first : Granted ledger request limits window now × (entry ≡ entry_of request now) → Newest again start.entries
+    at_first (_, is) =
+      ( entry_of request now
+      , ap (λ (a : Answer). latest again (keep_answer ledger a).entries) (given ∙ ap (λ (e : Entry). Ok (Fresh e)) is)
+          ∙ latest_snoc again ledger.entries (entry_of request now)
+          ∙ ap (λ (t : Bool). or_else (cond t (Some (entry_of request now)) None) (latest again ledger.entries)) shares
+      , same_print )
+    go : Newest again end.entries
+        → (x : Entry) × (latest again end.entries ≡ Some x)
+          × ((x.status ≡ Released → again.failover_from ≢ Some x.request)
+            → hold end again new_limits new_window later ≡ (end, Ok (Duplicate x.request x.status)))
+    go (x, newest, print) =
+      ( x, newest
+      , λ other. answers_duplicate end again new_limits new_window later app x open_ limited newest print
+          (not_named again x other) )

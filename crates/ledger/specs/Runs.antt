@@ -10,7 +10,8 @@ from Rattle.ledger.types use
     Ledger, Limits, MarkUnresolved, Measure, OperatorRelease, OperatorSettle, Principal, PrincipalLimit, Reason, Release,
     Released, Request, Reserved, Settle, Settled, Status, StepError, Tokens, Unresolved, Window
 from RattleGenerated.Prelude use
-    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, max, true, ℕ, ⊤, ◌+◌, ◌-◌, ◌∷◌, ◌≡◌, ◌≤◌
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, max, true, ℕ, ⊤, ◌++◌, ◌+◌, ◌-◌, ◌∷◌, ◌≡◌,
+    ◌≢◌, ◌≤◌
 
 pub data Op : Type 0 where
   Holds : Request → Limits → Window → (now : ℕ) → Op
@@ -231,3 +232,46 @@ dispatches _ _ (ReleasesStale _ _) = 0
 abbrev pub all_dispatches : (key : Request) → Ledger → List Op → ℕ
 all_dispatches _ _ [] = 0
 all_dispatches key ledger (op ∷ ops) = dispatches key ledger op + all_dispatches key (after_op ledger op) ops
+
+-- ---- Failover
+
+-- A row under the key of `key` that is released, and that `request` names in `failover_from`.
+abbrev pub Replaces : (key request : Request) → List Entry → Entry → Type 0
+Replaces key request entries old =
+  (find old.request entries ≡ Some old) × (same_key key old ≡ true) × (old.status ≡ Released)
+    × (request.failover_from ≡ Some old.request)
+
+-- A request under the key does not name a released row of the key: it names nothing, or another row.
+abbrev pub Unnamed : (key : Request) → Ledger → Op → Type 0
+Unnamed key ledger (Holds request _ _ _) =
+  same_key key (entry_of request 0) ≡ true → (old : Entry) → Replaces key request ledger.entries old → ⊥
+Unnamed _ _ (Applies _ _) = ⊤
+Unnamed _ _ (Reconciles _ _) = ⊤
+Unnamed _ _ (ReconcilesAll _) = ⊤
+Unnamed _ _ (ReleasesStale _ _) = ⊤
+
+-- Somewhere in a run, the row `id` got its hold from a request that replaced a row of the key. That row was released
+-- before, in `first_`.
+abbrev pub Failed_over : (key : Request) → (ops : List Op) → (id : ℕ) → Ledger → Type 0
+Failed_over key ops id start =
+  (first_ : List Op) × (rest : List Op) × (request : Request) × (limits : Limits) × (window : Window) × (now : ℕ)
+    × (old : Entry) × (ops ≡ first_ ++ (Holds request limits window now ∷ rest)) × (request.request ≡ id)
+    × ((hold (run start first_) request limits window now).1 ≡ Ok (Fresh (entry_of request now)))
+    × Replaces key request (run start first_).entries old
+
+-- ---- Runs without an operator who releases
+
+abbrev pub NoOperatorRelease : Ledger → Op → Type 0
+NoOperatorRelease _ (Applies _ event) = event ≢ OperatorRelease
+NoOperatorRelease _ (Holds _ _ _ _) = ⊤
+NoOperatorRelease _ (Reconciles _ _) = ⊤
+NoOperatorRelease _ (ReconcilesAll _) = ⊤
+NoOperatorRelease _ (ReleasesStale _ _) = ⊤
+
+-- The row charges, or may still charge, for a call: it is settled or unresolved.
+abbrev pub bears : Status → Bool
+bears (Settled _) = true
+bears (Unresolved _) = true
+bears Reserved = false
+bears Dispatched = false
+bears Released = false

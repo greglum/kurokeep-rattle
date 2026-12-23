@@ -1,0 +1,172 @@
+-- Every dispatch under a key after the first belongs to a failover.
+
+from Rattle.ledger.specs.Admission use entry_of
+from Rattle.ledger.specs.Operations use apply, empty, find, hold, is_reserved, latest, put, totals_after
+from Rattle.ledger.specs.Rows use same_key
+from Rattle.ledger.specs.Runs use Became, Failed_over, Holds, Op, Replaces, after_op, all_dispatches, is_final, run
+from Rattle.ledger.specs.Steps use after, allows, fits, step
+from Rattle.ledger.specs.Sums use sum
+from Rattle.ledger.specs.Lemmas.Attempts use Added, AllLive, Made, made, no_rows, row_of, rows, rows_op, run-append
+from Rattle.ledger.specs.Lemmas.Balance use apply_ok
+from Rattle.ledger.specs.Lemmas.Cases use Granted, fresh_is, step_ok
+from Rattle.ledger.specs.Lemmas.Dispatches use AllUnsent, run_sent, sent_row, unsent_found, unsent_run
+from Rattle.ledger.specs.Lemmas.Handovers use granted_replaces
+from Rattle.ledger.specs.Lemmas.History use StillThere, final_stays, there_after, there_after_op
+from Rattle.ledger.specs.Lemmas.Keys use OneLive, key_same, latest_same, same_owner
+from Rattle.ledger.specs.Lemmas.Newest use latest_is
+from Rattle.ledger.specs.Lemmas.Once use fresh_row, live_op, one_live
+from Rattle.ledger.specs.Lemmas.Sound use Sound, always_sound, sound_empty, sound_op
+from Rattle.ledger.specs.Lemmas.Sums use sum_both
+from Rattle.ledger.types use
+    Dispatch, Dispatched, Entry, Fresh, Ledger, Limits, Released, Request, Reserved, Settled, Status, Total,
+    Unresolved, Window
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use elements, get_elem?, lengths, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- As long as a row under the key is not released, no other row comes under it.
+stays_alone : (key : Request) (ledger : Ledger) (ops : List Op) (id : ℕ) (e x : Entry) → Sound ledger → AllLive ledger
+    → find id ledger.entries ≡ Some e → same_key key e ≡ true
+    → find id (run ledger ops).entries ≡ Some x → x.status ≢ Released
+    → rows key (run ledger ops).entries ≡ rows key ledger.entries
+stays_alone key ledger [] id e x _ _ _ _ _ _ = refl
+stays_alone key ledger (op ∷ ops) id e x sound live found mine found_x lives =
+    go (λ m there mine_m. stays_alone key (after_op ledger op) ops id m x (sound_op ledger op sound)
+        (λ k. live_op k ledger op sound (live k)) there mine_m found_x lives)
+      (rows_op key ledger op sound) (there_after_op ledger op id e found)
+  where
+    go : ((m : Entry) → find id (after_op ledger op).entries ≡ Some m → same_key key m ≡ true
+          → rows key (run (after_op ledger op) ops).entries ≡ rows key (after_op ledger op).entries)
+        → (rows key (after_op ledger op).entries ≡ rows key ledger.entries) ⊎ Added key ledger op
+        → StillThere id e (after_op ledger op)
+        → rows key (run (after_op ledger op) ops).entries ≡ rows key ledger.entries
+    go next (inl same) (m, there, became) = next m there (key_same key e m became ∙ mine) ∙ same
+    go _ (inr (request, limits, window, now, _, granted, owned, _)) _ =
+      let gone : e.status ≡ Released =
+          (granted_replaces ledger request limits window now sound (live request) granted id e found
+            (sym (same_owner key request now owned e) ∙ mine)).0 in
+      let kept : Some x ≡ Some e =
+          sym found_x ∙ final_stays ledger (op ∷ ops) id e found (ap is_final gone) in
+      let same : x ≡ e = cc only kept in
+      absurd (lives (ap (λ (r : Entry). r.status) same ∙ gone))
+
+row_in : (w : Entry → ℕ) (id : ℕ) (es : List Entry) (e : Entry) → find id es ≡ Some e → w e ≤ sum w es
+row_in w id [] e h = absurd (cc only h)
+row_in w id (x ∷ es) e h = go (λ k. row_in w id es e k) (eqb x.request id) h
+  where
+    go : (find id es ≡ Some e → w e ≤ sum w es) → (t : Bool) → cond t (Some x) (find id es) ≡ Some e
+        → w e ≤ w x + sum w es
+    go _ true k = let same : x ≡ e = cc only k in omega only (ap w same)
+    go later false k = omega only (later k)
+
+abbrev unsent_row : (key : Request) → Entry → ℕ
+unsent_row key e = cond (same_key key e) (cond e.dispatched 0 1) 0
+
+each_row : (key : Request) (e : Entry) → row_of key e ≡ sent_row key e + unsent_row key e
+each_row key e = go (same_key key e) e.dispatched
+  where
+    go : (s d : Bool) → cond {A = ℕ} s 1 0 ≡ cond s (cond d 1 0) 0 + cond s (cond d 0 1) 0
+    go true true = refl
+    go true false = refl
+    go false _ = refl
+
+-- Over any sequence of operations: if a call was dispatched under a key before, and now another dispatch under that key
+-- is applied to the row `id`, then that row got its hold from a request that named in `failover_from` a row of the same
+-- key, which was released at that time.
+pub later_dispatch_failed_over : (key : Request) (before : List Op) (id : ℕ) (sent : Entry)
+    → (apply (run empty before) id Dispatch).1 ≡ Ok sent → same_key key sent ≡ true
+    → 1 ≤ all_dispatches key empty before → Failed_over key before id empty
+later_dispatch_failed_over key before id sent ok sent_mine earlier = start (apply_ok (run empty before) id Dispatch sent ok)
+  where
+    reserved : (status : Status) → allows status Dispatch ≡ true → status ≡ Reserved
+    reserved Reserved _ = refl
+    reserved Dispatched k = absurd (cc only k)
+    reserved (Unresolved _) k = absurd (cc only k)
+    reserved (Settled _) k = absurd (cc only k)
+    reserved Released k = absurd (cc only k)
+    -- `e` is the row before the dispatch, and `split` says where it was made.
+    look : (e : Entry) → find id (run empty before).entries ≡ Some e → e.status ≡ Reserved → same_key key e ≡ true
+        → Made empty before id → Failed_over key before id empty
+    look e found open_ mine (first_, rest, request, limits, window, now, split, id_is_, given) =
+      go (latest request (run empty first_).entries) refl
+      where
+        early : Ledger
+        early = run empty first_
+        start_ : Ledger
+        start_ = (hold early request limits window now).0
+        granted : Granted early request limits window now
+        granted = (fresh_is early request limits window now (entry_of request now) given).0
+        end_is : run empty before ≡ run start_ rest
+        end_is = ap (run empty) split ∙ run-append empty first_ (Holds request limits window now ∷ rest)
+        row : find id start_.entries ≡ Some (entry_of request now)
+        row =
+          ap (λ (n : ℕ). find n start_.entries) (sym id_is_)
+            ∙ fresh_row early request limits window now (entry_of request now) given
+        found_end : find id (run start_ rest).entries ≡ Some e
+        found_end = sym (ap (λ (l : Ledger). find id l.entries) end_is) ∙ found
+        owned : same_key key (entry_of request now) ≡ true
+        owned = back (there_after start_ rest id (entry_of request now) row)
+          where
+            back : StillThere id (entry_of request now) (run start_ rest) → same_key key (entry_of request now) ≡ true
+            back (m, there, became) =
+              let same : m ≡ e = cc only (sym there ∙ found_end) in
+              sym (key_same key (entry_of request now) m became) ∙ ap (same_key key) same ∙ mine
+        sound_start : Sound start_
+        sound_start = sound_op early (Holds request limits window now) (always_sound first_)
+        alone : rows key (run start_ rest).entries ≡ rows key start_.entries
+        alone =
+          stays_alone key start_ rest id (entry_of request now) e sound_start
+            (λ k. live_op k early (Holds request limits window now) (always_sound first_) (one_live k first_))
+            row owned found_end (λ gone. absurd (cc only (sym open_ ∙ gone)))
+        at_most : latest request early.entries ≡ None → rows key start_.entries ≤ 1
+        at_most none = count (rows_op key early (Holds request limits window now) (always_sound first_))
+          where
+            zero_ : rows key early.entries ≡ 0
+            zero_ = no_rows key early.entries (latest_same key request now owned early.entries ∙ none)
+            count : (rows key start_.entries ≡ rows key early.entries)
+                  ⊎ Added key early (Holds request limits window now)
+                → rows key start_.entries ≤ 1
+            count (inl same) = omega only (same, zero_)
+            count (inr (_, _, _, _, _, _, _, more)) = omega only (more, zero_)
+        fresh_e : unsent_row key e ≡ 1
+        fresh_e =
+          ap (λ (s : Bool). cond s (cond e.dispatched 0 1) 0) mine
+            ∙ ap (λ (d : Bool). cond {A = ℕ} d 0 1)
+              (unsent_found id (run empty before).entries e (unsent_run empty before tt) found (ap is_reserved open_))
+        two_rows : 2 ≤ rows key (run empty before).entries
+        two_rows =
+          omega only (earlier, run_sent key empty before sound_empty tt, fresh_e
+            , row_in (unsent_row key) id (run empty before).entries e found
+            , sum_both (row_of key) (sent_row key) (unsent_row key) (each_row key) (run empty before).entries)
+        named : (last : Entry) → latest request early.entries ≡ Some last
+            → (old : Entry) × Replaces key request early.entries old
+        named last newest =
+          to_key ((granted_replaces early request limits window now (always_sound first_) (one_live request first_)
+            granted last.request last (there_.0) (there_.1)).1)
+          where
+            there_ : (find last.request early.entries ≡ Some last) × (same_key request last ≡ true)
+            there_ = latest_is request early.entries last ((always_sound first_).0) newest
+            to_key : (old : Entry) × Replaces request request early.entries old
+                → (old : Entry) × Replaces key request early.entries old
+            to_key (old, (there, old_mine, gone, names)) =
+              (old, (there, same_owner key request now owned old ∙ old_mine, gone, names))
+        finish : (old : Entry) × Replaces key request early.entries old → Failed_over key before id empty
+        finish (old, replaces) = (first_, rest, request, limits, window, now, old, split, id_is_, given, replaces)
+        go : (r : Option Entry) → latest request early.entries ≡ r → Failed_over key before id empty
+        go (Some x) is = finish (named x is)
+        go None is =
+          absurd (omega only (two_rows, ap (λ (l : Ledger). rows key l.entries) end_is, alone, at_most is))
+    start : (old : Entry) × (totals : List Total) × (find id (run empty before).entries ≡ Some old)
+          × (step old Dispatch ≡ Ok sent) × (totals_after sent sent.status (run empty before).totals ≡ Some totals)
+          × ((apply (run empty before) id Dispatch).0
+              ≡ record { entries = put sent (run empty before).entries; totals = totals })
+        → Failed_over key before id empty
+    start (old, _, found, stepped, _, _) =
+      let (allowed, _, is) = step_ok old Dispatch sent stepped in
+      look old found (reserved old.status allowed) (sym (ap (same_key key) is) ∙ sent_mine)
+        (made empty before id old refl found)

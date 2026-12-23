@@ -1,0 +1,220 @@
+-- An idempotency key is charged at most once.
+
+from Rattle.ledger.specs.Admission use entry_of
+from Rattle.ledger.specs.Operations use
+    apply, drop_stale, empty, find, hold, is_reserved, is_stale, put, suspend, suspend_own, suspended, totals_after
+from Rattle.ledger.specs.Rows use same_key
+from Rattle.ledger.specs.Runs use
+    Always, Applies, Holds, NoOperatorRelease, Op, Reconciles, ReconcilesAll, ReleasesStale, after_op, bears, is_final,
+    run
+from Rattle.ledger.specs.Steps use after, allows, fits, status_after, step
+from Rattle.ledger.specs.Lemmas.Attempts use run-append
+from Rattle.ledger.specs.Lemmas.Balance use apply_ok
+from Rattle.ledger.specs.Lemmas.Cases use Done, HoldDone, apply_cases, hold_cases, step_ok
+from Rattle.ledger.specs.Lemmas.History use StillThere, final_stays, final_takes_none, there_after
+from Rattle.ledger.specs.Lemmas.Keys use key_same
+from Rattle.ledger.specs.Lemmas.Once use one_hold_per_key
+from Rattle.ledger.specs.Lemmas.Sound use drop_keeps, new_found, own_keeps, suspend_keeps
+from Rattle.ledger.specs.Lemmas.Sums use
+    eqb_is, find-append, find-map, find-put, find-put-other, find_is, in_some, test
+from Rattle.ledger.types use
+    Amount, Dispatch, Dispatched, Entry, Event, Ledger, MarkUnresolved, OperatorRelease, OperatorSettle, Reason, Release,
+    Released, Request, Reserved, Settle, Settled, Spent, Status, Total, Unresolved
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use elements, get_elem?, lengths, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+bears_lives : (status : Status) → bears status ≡ true → status ≢ Released
+bears_lives status h gone = absurd (cc only (sym h ∙ ap bears gone))
+
+-- ---- At one time
+
+-- At any time, at most one row under a key is settled or unresolved. So a key never has two charges, or a charge and an
+-- open question.
+pub one_row_bears : (key : Request) (ops : List Op) (left right : ℕ) (a b : Entry)
+    → find left (run empty ops).entries ≡ Some a → find right (run empty ops).entries ≡ Some b
+    → same_key key a ≡ true → same_key key b ≡ true → bears a.status ≡ true → bears b.status ≡ true → a ≡ b
+one_row_bears key ops left right a b find_a find_b key_a key_b bears_a bears_b =
+    one_hold_per_key key ops left right a b find_a find_b key_a key_b (bears_lives a.status bears_a)
+      (bears_lives b.status bears_b)
+
+-- ---- Over time
+
+-- At most one row under a key is ever settled, however far apart the two times are.
+pub settled_is_one : (key : Request) (before after_ : List Op) (left right : ℕ) (a b : Entry) (first_ second : Spent)
+    → find left (run empty before).entries ≡ Some a → find right (run empty (before ++ after_)).entries ≡ Some b
+    → same_key key a ≡ true → same_key key b ≡ true → a.status ≡ Settled first_ → b.status ≡ Settled second → a ≡ b
+settled_is_one key before after_ left right a b first_ second find_a find_b key_a key_b is_a is_b =
+    one_hold_per_key key (before ++ after_) left right a b
+      (ap (λ (l : Ledger). find left l.entries) (run-append empty before after_)
+        ∙ final_stays (run empty before) after_ left a find_a (ap is_final is_a))
+      find_b key_a key_b (bears_lives a.status (ap bears is_a)) (bears_lives b.status (ap bears is_b))
+
+-- And that row is settled once. So over any sequence of operations, of all the events that are applied to the rows of a
+-- key, at most one settles a row.
+pub charged_once : (key : Request) (before between : List Op) (left right : ℕ) (one two : Event) (a b : Entry)
+    (first_ second : Spent) → (apply (run empty before) left one).1 ≡ Ok a
+    → (apply (run (apply (run empty before) left one).0 between) right two).1 ≡ Ok b
+    → same_key key a ≡ true → same_key key b ≡ true → a.status ≡ Settled first_ → b.status ≡ Settled second → ⊥
+charged_once key before between left right one two a b first_ second ok_a ok_b key_a key_b is_a is_b =
+    go (apply_ok (run empty before) left one a ok_a) (apply_ok (run middle between) right two b ok_b)
+  where
+    middle : Ledger
+    middle = (apply (run empty before) left one).0
+    all_ops : List Op
+    all_ops = before ++ (Applies left one ∷ between)
+    end_is : run empty all_ops ≡ run middle between
+    end_is = run-append empty before (Applies left one ∷ between)
+    go : (old : Entry) × (totals : List Total) × (find left (run empty before).entries ≡ Some old)
+          × (step old one ≡ Ok a) × (totals_after a a.status (run empty before).totals ≡ Some totals)
+          × (middle ≡ record { entries = put a (run empty before).entries; totals = totals })
+        → (old : Entry) × (totals : List Total) × (find right (run middle between).entries ≡ Some old)
+          × (step old two ≡ Ok b) × (totals_after b b.status (run middle between).totals ≡ Some totals)
+          × ((apply (run middle between) right two).0
+              ≡ record { entries = put b (run middle between).entries; totals = totals })
+        → ⊥
+    go (old_a, _, found_a, step_a, _, middle_is) (old_b, _, found_b, step_b, _, _) =
+      absurd (cc only (sym (step_ok old_b two b step_b).0 ∙ ap (λ (e : Entry). allows e.status two) (sym same)
+        ∙ final_takes_none a.status two (ap is_final is_a)))
+      where
+        there : find a.request middle.entries ≡ Some a
+        there =
+          ap (λ (l : Ledger). find a.request l.entries) middle_is
+            ∙ find-put a old_a (run empty before).entries (new_found (run empty before) left one old_a a found_a step_a)
+        at_end : find a.request (run empty all_ops).entries ≡ Some a
+        at_end =
+          ap (λ (l : Ledger). find a.request l.entries) end_is
+            ∙ final_stays middle between a.request a there (ap is_final is_a)
+        lives : old_b.status ≢ Released
+        lives gone =
+          absurd (cc only (sym (step_ok old_b two b step_b).0 ∙ ap (λ (s : Status). allows s two) gone
+            ∙ final_takes_none Released two refl))
+        key_old : same_key key old_b ≡ true
+        key_old = sym (ap (same_key key) ((step_ok old_b two b step_b).2)) ∙ key_b
+        same : a ≡ old_b
+        same =
+          one_hold_per_key key all_ops a.request right a old_b at_end
+            (ap (λ (l : Ledger). find right l.entries) end_is ∙ found_b) key_a key_old
+            (bears_lives a.status (ap bears is_a)) lives
+
+-- ---- Without an operator who releases
+
+abbrev pub Bears : (id : ℕ) → Ledger → Type 0
+Bears id ledger = (e : Entry) × (find id ledger.entries ≡ Some e) × (bears e.status ≡ true)
+
+bears_step : (old : Entry) (event : Event) (new : Entry) → step old event ≡ Ok new → event ≢ OperatorRelease
+    → bears old.status ≡ true → bears new.status ≡ true
+bears_step old event new h other had = go (step_ok old event new h)
+  where
+    next : (status : Status) (e : Event) → allows status e ≡ true → bears status ≡ true → e ≢ OperatorRelease
+        → bears (status_after old.held e) ≡ true
+    next Reserved e _ k _ = absurd (cc only k)
+    next Dispatched e _ k _ = absurd (cc only k)
+    next Released e _ k _ = absurd (cc only k)
+    next (Settled s) e k _ _ = absurd (cc only (sym k ∙ final_takes_none (Settled s) e refl))
+    next (Unresolved _) Dispatch k _ _ = absurd (cc only k)
+    next (Unresolved _) (Settle _) _ _ _ = refl
+    next (Unresolved _) Release k _ _ = absurd (cc only k)
+    next (Unresolved _) (MarkUnresolved _ _) k _ _ = absurd (cc only k)
+    next (Unresolved _) (OperatorSettle _) _ _ _ = refl
+    next (Unresolved _) OperatorRelease _ _ n = absurd (n refl)
+    go : (allows old.status event ≡ true) × (fits event ≡ true) × (new ≡ after old event) → bears new.status ≡ true
+    go (allowed, _, is) = ap (λ (e : Entry). bears e.status) is ∙ next old.status event allowed had other
+
+bears_suspended : (reason : Reason) (status : Status) → bears status ≡ true → bears (suspended reason status) ≡ true
+bears_suspended reason Reserved h = absurd (cc only h)
+bears_suspended reason Dispatched h = absurd (cc only h)
+bears_suspended reason (Unresolved _) _ = refl
+bears_suspended reason (Settled _) _ = refl
+bears_suspended reason Released h = absurd (cc only h)
+
+bears_op : (ledger : Ledger) (op : Op) (id : ℕ) → NoOperatorRelease ledger op → Bears id ledger
+    → Bears id (after_op ledger op)
+bears_op ledger (Reconciles instance reason) id _ (e, found, had) =
+    ( suspend_own instance reason e
+    , find-map (suspend_own instance reason) (own_keeps instance reason) id ledger.entries
+        ∙ ap (in_some (suspend_own instance reason)) found
+    , go (eqb e.instance instance) )
+  where
+    go : (t : Bool) → bears (cond t (suspend reason e) e).status ≡ true
+    go true = bears_suspended reason e.status had
+    go false = had
+bears_op ledger (ReconcilesAll reason) id _ (e, found, had) =
+    ( suspend reason e
+    , find-map (suspend reason) (suspend_keeps reason) id ledger.entries ∙ ap (in_some (suspend reason)) found
+    , bears_suspended reason e.status had )
+bears_op ledger (ReleasesStale now age) id _ (e, found, had) =
+    ( drop_stale now age e
+    , find-map (drop_stale now age) (drop_keeps now age) id ledger.entries ∙ ap (in_some (drop_stale now age)) found
+    , go (is_reserved e.status) refl (ltb (e.held_at + age) now) )
+  where
+    clash : (status : Status) → is_reserved status ≡ true → bears status ≡ true → ⊥
+    clash Reserved _ k = absurd (cc only k)
+    clash Dispatched k _ = absurd (cc only k)
+    clash (Unresolved _) k _ = absurd (cc only k)
+    clash (Settled _) k _ = absurd (cc only k)
+    clash Released k _ = absurd (cc only k)
+    go : (r : Bool) → is_reserved e.status ≡ r → (l : Bool)
+        → bears (cond (cond r l false) (record e { status = Released }) e).status ≡ true
+    go true is _ = absurd (clash e.status is had)
+    go false _ _ = had
+bears_op ledger (Holds request limits window now) id _ (e, found, had) =
+    go (hold_cases ledger request limits window now)
+  where
+    go : ((hold ledger request limits window now).0 ≡ ledger) ⊎ HoldDone ledger request limits window now
+        → Bears id (hold ledger request limits window now).0
+    go (inl same) = subst (Bears id) (sym same) (e, found, had)
+    go (inr (_, is, _)) = subst (Bears id) (sym is) (e, find-append id ledger.entries e found (entry_of request now), had)
+bears_op ledger (Applies request event) id other (e, found, had) = go (apply_cases ledger request event)
+  where
+    go : ((apply ledger request event).0 ≡ ledger) ⊎ Done ledger request event (apply ledger request event).0
+        → Bears id (apply ledger request event).0
+    go (inl same) = subst (Bears id) (sym same) (e, found, had)
+    go (inr (old, new, totals, there, stepped, _, is)) = subst (Bears id) (sym is) (which (test (eqb id new.request)))
+      where
+        old_there : find new.request ledger.entries ≡ Some old
+        old_there = new_found ledger request event old new there stepped
+        which : (eqb id new.request ≡ true) ⊎ (eqb id new.request ≡ false)
+            → Bears id (record { entries = put new ledger.entries; totals = totals })
+        which (inl same) =
+          let id_is_ : id ≡ new.request = eqb_is id new.request same in
+          let row_is : e ≡ old =
+              cc only (sym found ∙ ap (λ (n : ℕ). find n ledger.entries) id_is_ ∙ old_there) in
+          ( new
+          , ap (λ (n : ℕ). find n (put new ledger.entries)) id_is_ ∙ find-put new old ledger.entries old_there
+          , bears_step old event new stepped other (sym (ap (λ (r : Entry). bears r.status) row_is) ∙ had) )
+        which (inr away) = (e, find-put-other new id ledger.entries away ∙ found, had)
+
+bears_run : (ledger : Ledger) (ops : List Op) (id : ℕ) → Always NoOperatorRelease ledger ops → Bears id ledger
+    → Bears id (run ledger ops)
+bears_run ledger [] id _ had = had
+bears_run ledger (op ∷ ops) id (one, rest) had =
+    bears_run (after_op ledger op) ops id rest (bears_op ledger op id one had)
+
+-- If no operator releases a call in between, then at most one row under a key is ever settled or unresolved. An operator
+-- who releases an unresolved call lets the key go on to another row, which may cost something again.
+pub one_ever_bears : (key : Request) (before after_ : List Op) (left right : ℕ) (a b : Entry)
+    → Always NoOperatorRelease (run empty before) after_
+    → find left (run empty before).entries ≡ Some a → find right (run empty (before ++ after_)).entries ≡ Some b
+    → same_key key a ≡ true → same_key key b ≡ true → bears a.status ≡ true → bears b.status ≡ true
+    → a.request ≡ b.request
+one_ever_bears key before after_ left right a b quiet find_a find_b key_a key_b bears_a bears_b =
+    go (bears_run (run empty before) after_ left quiet (a, find_a, bears_a))
+      (there_after (run empty before) after_ left a find_a)
+  where
+    end_is : run empty (before ++ after_) ≡ run (run empty before) after_
+    end_is = run-append empty before after_
+    go : Bears left (run (run empty before) after_) → StillThere left a (run (run empty before) after_)
+        → a.request ≡ b.request
+    go (x, found, bears_x) (y, there, became) =
+      let same : y ≡ x = cc only (sym there ∙ found) in
+      let key_x : same_key key x ≡ true = sym (ap (same_key key) same) ∙ key_same key a y became ∙ key_a in
+      let one : x ≡ b =
+          one_row_bears key (before ++ after_) left right x b
+            (ap (λ (l : Ledger). find left l.entries) end_is ∙ found) find_b key_x key_b bears_x bears_b in
+      sym (ap (λ (r : Entry). r.request) (became.0)) ∙ ap (λ (r : Entry). r.request) (same ∙ one)

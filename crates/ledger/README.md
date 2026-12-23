@@ -49,8 +49,10 @@ ledger.apply(id, Event::Settle(spent));       // or Release, or MarkUnresolved
 | `admit`, `step`, `add_settled`, `month` | The same decisions for one row, for a store that keeps the rows itself |
 | `hold_cost`, `settled_cost` | Prices of a hold and of a finished call |
 
-**Prices** have three answers. `Ok(Some(cost))` is a cost. `Ok(None)` means that the model has no price, because its
-input or its output rate is 0. `Err(PriceTooLarge)` means that the input and output tokens together, or the cost, are
+**Prices** have three answers. `Ok(Some(cost))` is a cost. `Ok(None)` means that the model has no price: its
+input rate is 0, or its output rate is 0 and it gives output. `Rates::gives_output` says whether a model gives output,
+which is whether it generates or decides. A model for embeddings does neither, so it has a price with an output rate of
+0. `Err(PriceTooLarge)` means that the input and output tokens together, or the cost, are
 over 2^63 - 1. `hold_cost(..)?` fits straight into `Amount::cost`, and a price that is too large does not.
 
 **A report** of an app and a month has two parts. The settled tokens and cost are those of that month. The open and
@@ -93,9 +95,10 @@ The limit in these theorems is the highest one that a hold in the account was gi
 change it. If a hold was given without that limit, the theorems say nothing about the account. Requests that were
 refused do not matter.
 
-**Prices** (`Prices`): `unpriced_hold_is` and `unpriced_settlement_is` say that a call without a price has a plain rate
-of 0. `large_hold_is` and `large_settlement_is` say that a price that is too large has too many tokens or too high a
-cost.
+**Prices** (`Prices`): `unpriced_hold_is` and `unpriced_settlement_is` say that a call without a price has an input rate
+of 0, or an output rate of 0 and a model that gives output. `priced_is` is the other way: an input rate above 0, with an
+output rate above 0 or a model that gives no output, is a price. `large_hold_is` and `large_settlement_is` say that a
+price that is too large has too many tokens or too high a cost.
 
 **Months** (`Months`): the month of a time takes a fixed number of steps. The contract of `month` says that it is the
 same as in the simple definition, which counts months off one by one. `month_is`: it is the only month that started by
@@ -110,21 +113,41 @@ then and has not ended.
   `release_moves`: a release gives the whole amount back and charges nothing. `moves` says it for every event. No
   other row changes a sum.
 
-**Once** (`Dispatches`, `Once`, `History`)
+**Once** (`Once`, `Charges`, `Attempts`, `Failovers`, `Handovers`, `Retries`, `History`)
 
-- `one_dispatch_per_key`: under one idempotency key, at most one `Dispatch` is ever applied, whatever anyone does,
-  including the operator. `dispatched_is_one`: two rows under one key that were ever dispatched are the same row.
+One client request may be tried on several targets under one idempotency key. Each try is a row of its own.
+
+- `one_hold_per_key`: at any time, at most one row under a key is not released.
+- `charged_once`: of all the events that are ever applied to the rows of a key, at most one settles a row.
+  `settled_is_one`: two rows under a key that are settled, at any two times, are the same row.
+- `one_row_bears`: at any time, at most one row under a key is settled or unresolved. `one_ever_bears`: if no operator
+  releases a call between two times, the row that is settled or unresolved is the same at both. With such a release it
+  can be another one, and no theorem can say more: see "One charge for each key" below.
+- `later_dispatch_failed_over`: every dispatch under a key after the first is of a row whose request named, in
+  `failover_from`, a row of the same key that was released when the hold was given.
+- `one_dispatch_without_failover`: if no request under a key names a released row of the key, at most one `Dispatch` is
+  ever applied under it, whatever anyone does, including the operator. `unnamed_changes_nothing`: once a key has a row,
+  each request that names no released row of it gets no hold, and changes nothing.
+- `failover_gets_hold`: if the newest row under the key is released, the request names it and has its fingerprint, then
+  only the window, an app without limits and the checks from `RequestIdTaken` on can refuse the hold. `released_call_fails_over`: every row
+  that is not final, dispatched or not, can be released, and then its key goes on in this way.
 - `held_once`: after a request got its hold, the same request changes nothing, whatever happened in between and
   whatever the limits and the time are.
 - `same_again`: a request that was refused or was a duplicate, asked again at once, gets the same answer, and the
   ledger is the same.
-- `retry_answers`: until that hold is released, and for ever if it was dispatched, every request with its idempotency
-  key and its fingerprint is answered with `Duplicate`, the first request's id and its status, and changes nothing. The
-  retry may have a request id of its own. Its idempotency key has to be within the window still, and the app has to have
-  limits: those two checks come first, and refuse otherwise. `replay_answers` is the same for the identical request.
-- `one_hold_per_key`: two rows under one idempotency key are the same row, if each is not released or was dispatched.
+- `retry_answers`: until that hold is released, every request with its idempotency key and its fingerprint is answered
+  with `Duplicate`, the first request's id and its status, and changes nothing, whatever it names in `failover_from`.
+  The retry may have a request id of its own. Its idempotency key has to be within the window still, and the app has to
+  have limits: those two checks come first, and refuse otherwise. `replay_answers` is the same for the identical request.
+- `retry_names_newest`: after the release too, the answer is `Duplicate` with the id and the status of the newest row
+  under the key, and nothing changes, unless that row is released and the request names it.
 - `answers_reused`: under the same two conditions, a key that was used for something else is refused with
   `IdempotencyReused`, and nothing changes.
+
+So a retry stops getting the first request's id at exactly one moment: when a failover that names the released row gets
+its hold. From then on it gets the id and the status of the new row. A release alone changes only the status in the
+answer, to `Released`. A settled row never gives its key away, so its answer stays for as long as the row does.
+
 - `there_after`: a row is never lost. Its id, owner, key, month, time and instance never change, and once it was
   dispatched it says so for ever.
 - `final_stays`, `final_refuses`: a settled or released row stays exactly as it is, and every event on it is refused.
@@ -159,7 +182,7 @@ of `hold` also fixes the order: the first of these that applies is the answer.
 | 2 | `IdempotencyFromFuture` | The key's time is after now plus `window.future` |
 | 3 | `NoAppLimit` | The app has no limits |
 | 4 | `IdempotencyReused` | The newest row under the key has another fingerprint |
-| 5 | (`Duplicate`) | The newest row under the key answers, unless it is released, was never dispatched, and `failover_from` names it |
+| 5 | (`Duplicate`) | The newest row under the key answers, unless it is released and `failover_from` names it |
 | 6 | `RequestIdTaken` | The request id has a row |
 | 7 | `HoldTooLarge` | The tokens or the cost are over `MAX_AMOUNT` |
 | 8 | `LimitTooLarge` | One of the limits for tokens or for cost is over `MAX_AMOUNT` |
@@ -231,15 +254,21 @@ wait for each other.
 - **The request id is the primary key** of `entries`. Without lock 3, two apps can send one id at the same moment and
   share no lock. If the insert of a hold breaks this key, roll back and answer `RequestIdTaken`.
 - **A second index** is `one_hold_per_key`, checked by the database once more: unique on (app, principal, key) for rows
-  that are not released or were dispatched. With the locks above nothing breaks it. If something does, roll back and
+  that are not released. With the locks above nothing breaks it. If something does, roll back and
   report a fault.
 - **A row that waited for its lock** is checked again. `release_stale` and both forms of reconciling must not touch a row
   that got another status in the meantime.
 - **One clock.** `now` comes from the database clock, for `hold` and for `release_stale`, so that `held_at` and `now` can
   be compared. Read it once for each operation, after its locks 1 to 4, and not as the start of the transaction. Do the sum `held_at + age` in a type that cannot overflow.
 - **`Dispatch` is committed before the first byte goes to the vendor.** If the commit fails or its result is unknown,
-  send nothing. Open the connection first, and commit `Dispatch` as the last step: a row that was dispatched never gives
-  its key to a failover.
+  send nothing. The order is: open the connection, commit `Dispatch` durably, then write the first request byte.
+- **`Release` needs proof that nothing was sent**, such as a connection that was never made. It gives the key to a
+  failover, which sends the request again. A vendor that answered, with whatever error, was reached: that is
+  `MarkUnresolved`, and such a call has no failover. The same goes for a connection that broke after the first byte.
+- **A failover names the row that it saw released.** The gateway sets `failover_from` itself, to the attempt that it
+  has just released, and never takes it from a client.
+- **The fingerprint covers the route, not the target.** All targets of one client request must have the same one, or the
+  second is refused with `IdempotencyReused`.
 - **Instances.** Each start of a gateway draws a new random id. An instance reconciles its own id at the end of its
   shutdown, when none of its calls is running. Another one may do it only after it knows that the first is gone, for
   example because it got an advisory lock that every instance holds while it lives. All database sessions of the first
@@ -270,16 +299,22 @@ time. Totals are kept.
   the hold.
 - **An operator names the cost.** `OperatorSettle` without a cost is refused if a cost is held. A person who settles a
   call by hand knows its tokens, and the caller has the rates: it prices them with `settled_cost` first.
-- **No price is not free.** A model with a plain rate of 0 has no price. No cost limit of an app, a principal or an API
-  key lets its calls through. A model that gives no output tokens, such as one for embeddings, needs some output rate
-  above 0: with 0 output tokens it adds nothing.
+- **No price is not free.** A model that bills tokens at a plain rate of 0 has no price. No cost limit of an app, a
+  principal or an API key lets its calls through. The output rate counts only if the model gives output. A wrong
+  `gives_output: false` makes output look free, so say `true` if in doubt.
 - **Unresolved never means less.** `MarkUnresolved` names the most that the call can still cost. If that is less than
   the hold, the hold stays.
 - **Refused, not cut.** A price, an amount, a limit or a total over 2^63 - 1 is an error. It is never cut to the greatest
   value.
-- **One dispatch for each key.** An attempt that was released before any dispatch gives its key to a request that names
-  it in `failover_from`. After a dispatch the key is used up, also if the call was released later, by the gateway or by
-  the operator. Any further request gets `Duplicate` with `Released`, and needs a new key to be sent.
+- **One charge for each key.** An attempt that was released gives its key to a request that names it in
+  `failover_from`, also if it was dispatched before. So a key can have several dispatches, one after another, and at most
+  one settlement. There is one kind of release, and it always means that nothing was charged. Any request that does not
+  name the released row gets `Duplicate` with `Released`.
+- **An operator can allow a second send.** An operator's release counts like any other. If the vendor did complete the
+  unresolved call, and a request then names it in `failover_from`, the vendor gets the same request twice and may bill
+  both, while the ledger charges at most one. The second call can become unresolved too. This is a known property of the
+  Rust gateway that is kept here. The gateway's own loop names only a row that it has just released itself, so this
+  takes a caller that names an older one.
 - **Reconciling has no age.** An instance that is gone runs nothing, so all its open holds become unresolved. Only
   `release_stale` has an age, and it leaves dispatched holds alone, because they may have cost something. A hold that was
   made at the greatest time a `u64` can have is never older than any age, so `release_stale` never takes it. It can
@@ -292,17 +327,31 @@ time. Totals are kept.
 
 | Subject | Here | In the Rust gateway |
 | --- | --- | --- |
-| Failover | Only from a row that was never dispatched | From any released row. It marks a call as dispatched before it connects, and after a failed connection it releases the row and sends again under the same key. Its check looks only at the status, so an operator's release would do as well |
 | `Settle` without a cost | Charges the held cost | Stores no cost, which counts as 0 |
 | `OperatorSettle` without a cost | Refused if a cost is held | Prices the tokens itself. It asks for a cost if the model has cache or reasoning rates, takes the price of one query for a search, and the held cost for the rest |
 | `MarkUnresolved` with less than the hold | The hold stays | The new amount replaces the hold |
-| An output rate of 0 | No price | A price, if the model is one that gives no output |
+| A model with a rate of 0 and no price, on a private connection without a login | It has no cost, so a cost limit of the app, the principal or the API key refuses it | Such a connection may serve it (`connection/mod.rs:142-147`), and its rates are used as they are, zeros too (`accounting/mod.rs:246`). So a cost limit takes it as a call that costs 0, or that costs its input only |
 | A price that is too large | An error of its own | Cut to 2^63 - 1 |
 | Order of the checks | Request id and size of the amount come before all limits | The request id is only checked by the insert, after the limits |
 | Limits over 2^63 - 1, or 0 calls | Refused with each hold, by name | 0 calls are refused when a limit is written. Sums stop at 2^63 - 1, so a limit of just that is never passed |
 | Recovery | For one instance, or for all | For all |
 
-An exhausted keep refuses a call without a price in both.
+Paths are in `crates/resources/src/` of the Rust gateway.
+
+The same in both:
+
+- An exhausted keep refuses a call without a price.
+- **Which models have a price** (`config/model.rs:89-93`): the input rate is above 0, and the output rate is above 0 or
+  the model neither generates nor decides.
+- **When a key moves** (`accounting/mod.rs:218`): `failover_from` names the row that has the key, and the status of that
+  row is `released_no_charge`. That is its only released status, and the same as `Released` here. The gateway sets it
+  when nothing was sent (`ledger.rs:206-210`), when an operator says so (`ledger.rs:311`), and for a stale hold
+  (`ledger.rs:360`). The check does not ask which of the three it was, or whether the row was dispatched.
+- **What counts as not sent** (`model/http.rs:49-69`): a request that could not be built, or a connection that was not
+  made. Every HTTP status, also 429 and 503, leaves the call unresolved. So a vendor that refuses a call with an answer
+  causes no failover in either.
+- **Who asks for a failover** (`gateway_dispatch.rs:274-283`): the gateway's loop over the targets of a route, after it
+  released the last attempt.
 
 ## What is not proved
 
@@ -313,12 +362,13 @@ An exhausted keep refuses a call without a price in both.
   and it is counted as one. That a bound for `overrun_bounded` is true is up to the caller too.
 - That a hold does end. `can_end` says that it can: somebody has to send the event. An unresolved call waits for the
   operator.
-- That the limits and the time that are passed in are the right ones.
+- That a `Release` is true. If the vendor was reached after all, a failover sends the request a second time.
+- That the limits and the time that are passed in are the right ones, and that `gives_output` is.
 - Rate limits for each minute, idempotency keys as text, and deleting old rows are not in this crate.
 
 ## Tests
 
-`bazel test //crates/ledger:ledger_test` runs 59 tests. The names of the replays start with the id of the conformance
+`bazel test //crates/ledger:ledger_test` runs 66 tests. The names of the replays start with the id of the conformance
 case. Their expected numbers were worked out from the case texts, apart from this code.
 
 | Area | Replayed here | Needs the server |

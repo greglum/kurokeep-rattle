@@ -1,6 +1,6 @@
 -- An idempotency key gets one hold at a time, and the same request is held once.
 
-from Rattle.ledger.specs.Admission use entry_of, is_released, never_sent, recall
+from Rattle.ledger.specs.Admission use entry_of, is_released, recall
 from Rattle.ledger.specs.Operations use find, is_some, latest, map_rows, or_else, put
 from Rattle.ledger.specs.Rows use is_id, same_digest, same_key
 from Rattle.ledger.specs.Runs use Became, is_final
@@ -18,13 +18,33 @@ from native.List use elements, get_elem?, lengths, set
 from std.List use append-nil, append_assoc
 from std.Path use ap, subst, sym, ◌∙◌
 
+-- ---- Statuses and ids
+
+pub released_is : (status : Status) → is_released status ≡ true → status ≡ Released
+released_is Reserved h = absurd (cc only h)
+released_is Dispatched h = absurd (cc only h)
+released_is (Unresolved _) h = absurd (cc only h)
+released_is (Settled _) h = absurd (cc only h)
+released_is Released _ = refl
+
+pub not_released : (status : Status) → status ≢ Released → is_released status ≡ false
+not_released Reserved _ = refl
+not_released Dispatched _ = refl
+not_released (Unresolved _) _ = refl
+not_released (Settled _) _ = refl
+not_released Released h = absurd (h refl)
+
+pub id_is : (id : Option ℕ) (wanted : ℕ) → is_id id wanted ≡ true → id ≡ Some wanted
+id_is None wanted h = absurd (cc only h)
+id_is (Some id) wanted h = ap Some (eqb_is id wanted h)
+
 -- ---- Rows under a key
 
--- Of the rows under the key of `request`, all but the newest are released and were never dispatched.
+-- Of the rows under the key of `request`, all but the newest are released.
 abbrev pub OneLive : Request → List Entry → Type 0
 OneLive _ [] = ⊤
 OneLive request (e ∷ es) =
-  (same_key request e ≡ true → is_some (latest request es) ≡ true → never_sent e ≡ true) × OneLive request es
+  (same_key request e ≡ true → is_some (latest request es) ≡ true → is_released e.status ≡ true) × OneLive request es
 
 -- Rows that went on, one for one.
 abbrev pub Became_all : (before after : List Entry) → Type 0
@@ -33,7 +53,7 @@ Became_all (e ∷ es) (x ∷ xs) = Became e x × Became_all es xs
 Became_all [] (_ ∷ _) = ⊥
 Became_all (_ ∷ _) [] = ⊥
 
-all_same : (es : List Entry) → Became_all es es
+pub all_same : (es : List Entry) → Became_all es es
 all_same [] = tt
 all_same (e ∷ es) = (became_same e, all_same es)
 
@@ -58,10 +78,10 @@ all_put new old (e ∷ es) (fresh, rest) h became =
       , subst (λ (l : List Entry). Became_all es l) (sym (put_absent new es absent)) (all_same es) )
     go later false _ k = (became_same e, later k)
 
-key_same : (request : Request) (e x : Entry) → Became e x → same_key request x ≡ same_key request e
+pub key_same : (request : Request) (e x : Entry) → Became e x → same_key request x ≡ same_key request e
 key_same request e x (is, _, _) = ap (same_key request) is
 
-latest_some : (request : Request) (es xs : List Entry) → Became_all es xs
+pub latest_some : (request : Request) (es xs : List Entry) → Became_all es xs
     → is_some (latest request xs) ≡ is_some (latest request es)
 latest_some request [] [] _ = refl
 latest_some request [] (_ ∷ _) h = absurd h
@@ -80,18 +100,8 @@ latest_some request (e ∷ es) (x ∷ xs) (became, rest) =
     go (Some _) None h _ _ _ = absurd (cc only h)
     go (Some _) (Some _) _ _ _ _ = refl
 
-sent_never_final : (e : Entry) → never_sent e ≡ true → is_final e.status ≡ true
-sent_never_final e h = go e.status (both_true (is_released e.status) (not e.dispatched) h)
-  where
-    both_true : (a b : Bool) → a && b ≡ true → a ≡ true
-    both_true true _ _ = refl
-    both_true false _ k = absurd (cc only k)
-    go : (status : Status) → is_released status ≡ true → is_final status ≡ true
-    go Reserved k = absurd (cc only k)
-    go Dispatched k = absurd (cc only k)
-    go (Unresolved _) k = absurd (cc only k)
-    go (Settled _) k = absurd (cc only k)
-    go Released _ = refl
+released_final : (e : Entry) → is_released e.status ≡ true → is_final e.status ≡ true
+released_final e h = ap is_final (released_is e.status h)
 
 pub one_live_all : (request : Request) (es xs : List Entry) → Became_all es xs → OneLive request es → OneLive request xs
 one_live_all request [] [] _ _ = tt
@@ -99,9 +109,9 @@ one_live_all request [] (_ ∷ _) h _ = absurd h
 one_live_all request (_ ∷ _) [] h _ = absurd h
 one_live_all request (e ∷ es) (x ∷ xs) (became, rest) (head_, tail_) =
     ( λ key later.
-        let released : never_sent e ≡ true =
+        let released : is_released e.status ≡ true =
             head_ (sym (key_same request e x became) ∙ key) (sym (latest_some request es xs rest) ∙ later) in
-        ap never_sent (became.1 (sent_never_final e released)) ∙ released
+        ap (λ (r : Entry). is_released r.status) (became.1 (released_final e released)) ∙ released
     , one_live_all request es xs rest tail_ )
 
 -- ---- A new row
@@ -139,9 +149,9 @@ latest_append request (e ∷ es) new h =
             same None = refl
             same (Some _) = refl
 
--- A new row keeps the promise if the newest row before it under the key is released and was never dispatched.
+-- A new row keeps the promise if the newest row before it under the key is released.
 pub one_live_append : (request : Request) (es : List Entry) (new : Entry) → OneLive request es
-    → (same_key request new ≡ true → (x : Entry) → latest request es ≡ Some x → never_sent x ≡ true)
+    → (same_key request new ≡ true → (x : Entry) → latest request es ≡ Some x → is_released x.status ≡ true)
     → OneLive request (es ++ [ new ])
 one_live_append request [] new _ _ = (λ _ later. absurd (cc only later), tt)
 one_live_append request (e ∷ es) new (head_, tail_) before =
@@ -150,28 +160,37 @@ one_live_append request (e ∷ es) new (head_, tail_) before =
         (λ key x is. before key x (ap (λ (r : Option Entry). or_else r (cond (same_key request e) (Some e) None)) is)) )
   where
     newest : same_key request e ≡ true → same_key request new ≡ true → (r : Option Entry) → latest request es ≡ r
-        → never_sent e ≡ true
+        → is_released e.status ≡ true
     newest key _ (Some x) is = head_ key (ap is_some is)
     newest key new_key None is =
       before new_key e
         (ap (λ (r : Option Entry). or_else r (cond (same_key request e) (Some e) None)) is
           ∙ ap (λ (t : Bool). cond t (Some e) None) key)
     go : same_key request e ≡ true → (is_some (latest request es) ≡ true) ⊎ (same_key request new ≡ true)
-        → never_sent e ≡ true
+        → is_released e.status ≡ true
     go key (inl later) = head_ key later
     go key (inr new_key) = newest key new_key (latest request es) refl
 
--- If nothing answers for the key, its newest row, if there is one, is released and was never dispatched.
-pub recall_none : (request : Request) (e : Entry) → recall request (Some e) ≡ None → never_sent e ≡ true
-recall_none request e h = go (same_digest e.fingerprint request.fingerprint) (never_sent e) h
+-- If nothing answers for the key, its newest row, if there is one, is released, the request names it in `failover_from`,
+-- and it was made for the same thing.
+pub recall_none : (request : Request) (e : Entry) → recall request (Some e) ≡ None
+    → (e.status ≡ Released) × (request.failover_from ≡ Some e.request)
+      × (same_digest e.fingerprint request.fingerprint ≡ true)
+recall_none request e h =
+    go (same_digest e.fingerprint request.fingerprint) refl (is_released e.status) refl
+      (is_id request.failover_from e.request) refl h
   where
-    go : (s r : Bool)
-        → cond s (cond (cond r (is_id request.failover_from e.request) false) None
-              (Some (Ok (Duplicate e.request e.status)))) (Some (Err IdempotencyReused)) ≡ None
-        → r ≡ true
-    go true true _ = refl
-    go true false k = absurd (cc only k)
-    go false _ k = absurd (cc only k)
+    go : (s : Bool) → same_digest e.fingerprint request.fingerprint ≡ s → (r : Bool) → is_released e.status ≡ r
+        → (n : Bool) → is_id request.failover_from e.request ≡ n
+        → cond s (cond (cond r n false) None (Some (Ok (Duplicate e.request e.status)))) (Some (Err IdempotencyReused))
+          ≡ None
+        → (e.status ≡ Released) × (request.failover_from ≡ Some e.request)
+          × (same_digest e.fingerprint request.fingerprint ≡ true)
+    go true print true gone true named _ =
+      (released_is e.status gone, id_is request.failover_from e.request named, print)
+    go true _ true _ false _ k = absurd (cc only k)
+    go true _ false _ _ _ k = absurd (cc only k)
+    go false _ _ _ _ _ k = absurd (cc only k)
 
 both : (a b c d : Bool) → a && b && (c && d) ≡ true
     → (a ≡ true) × (b ≡ true) × (c ≡ true) × (d ≡ true)
@@ -181,13 +200,10 @@ both true true false _ h = absurd (cc only h)
 both true false _ _ h = absurd (cc only h)
 both false _ _ _ h = absurd (cc only h)
 
--- Two requests with one key find the same rows.
-pub latest_same : (left right : Request) (now : ℕ) → same_key left (entry_of right now) ≡ true → (es : List Entry)
-    → latest left es ≡ latest right es
-latest_same left right now h [] = refl
-latest_same left right now h (e ∷ es) =
-    ap (λ (r : Option Entry). or_else r (cond (same_key left e) (Some e) None)) (latest_same left right now h es)
-      ∙ ap (λ (t : Bool). or_else (latest right es) (cond t (Some e) None)) (keys (both _ _ _ _ h))
+-- Two requests with one key own the same rows.
+pub same_owner : (left right : Request) (now : ℕ) → same_key left (entry_of right now) ≡ true → (e : Entry)
+    → same_key left e ≡ same_key right e
+same_owner left right now h e = keys (both _ _ _ _ h)
   where
     keys : (eqb right.app left.app ≡ true) × (eqb right.principal left.principal ≡ true)
           × (eqb right.key.high left.key.high ≡ true) × (eqb right.key.low left.key.low ≡ true)
@@ -203,3 +219,10 @@ latest_same left right now h (e ∷ es) =
         ∙ ap (λ (n : ℕ). eqb e.app right.app && eqb e.principal right.principal
                 && (eqb e.key.high right.key.high && eqb e.key.low n))
             (sym (eqb_is right.key.low left.key.low low))
+
+pub latest_same : (left right : Request) (now : ℕ) → same_key left (entry_of right now) ≡ true → (es : List Entry)
+    → latest left es ≡ latest right es
+latest_same left right now h [] = refl
+latest_same left right now h (e ∷ es) =
+    ap (λ (r : Option Entry). or_else r (cond (same_key left e) (Some e) None)) (latest_same left right now h es)
+      ∙ ap (λ (t : Bool). or_else (latest right es) (cond t (Some e) None)) (same_owner left right now h e)
