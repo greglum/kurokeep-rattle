@@ -1,0 +1,146 @@
+-- Which errors each event of a caller can get, so that a table with a row for each of them is complete.
+
+from Rattle.ledger.specs.Operations use alive, apply, apply_to, find, stepped, totals_after, written_with
+from Rattle.ledger.specs.Steps use after, allows, because, complete, fits, is_dispatch, status_after, step
+from Rattle.ledger.types use
+    Amount, AmountTooLarge, CostMissing, Dispatch, Dispatched, Entry, Event, InstanceRetired, IsDispatched,
+    IsOperatorReleased, IsReleased, IsReserved, IsSettled, IsUnresolved, Ledger, MarkUnresolved, OperatorReleased,
+    Reason, Release, Released, Reserved, Settle, Settled, Spent, Status, StepError, Total, TotalTooLarge,
+    UnknownRequest, Unresolved
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Path use ap, sym, ◌∙◌
+
+abbrev pub One_of : StepError → List StepError → Type 0
+One_of _ [] = ⊥
+One_of error (other ∷ rest) = (error ≡ other) ⊎ One_of error rest
+
+-- The five ways in which an event is refused.
+abbrev Why : Ledger → Event → StepError → Type 0
+Why ledger event error =
+  (error ≡ UnknownRequest) ⊎ ((is_dispatch event ≡ true) × (error ≡ InstanceRetired))
+    ⊎ ((status : Status) × (allows status event ≡ false) × (error ≡ because status))
+    ⊎ ((held : Amount) × (complete held event ≡ false) × (error ≡ CostMissing))
+    ⊎ ((fits event ≡ false) × (error ≡ AmountTooLarge))
+    ⊎ ((row : Entry) × (held : Amount) × (totals_after row (status_after held event) ledger.totals ≡ None)
+      × (error ≡ TotalTooLarge))
+
+why : (ledger : Ledger) (id : ℕ) (event : Event) (error : StepError) → (apply ledger id event).1 ≡ Err error
+    → Why ledger event error
+why ledger id event error h = go (find id ledger.entries) h
+  where
+    move : (e : Entry) (a c f : Bool) → allows e.status event ≡ a → complete e.held event ≡ c → fits event ≡ f
+        → (r : Option (List Total)) → totals_after (after e event) (status_after e.held event) ledger.totals ≡ r
+        → (written_with ledger (after e event) (totals_after (after e event) (status_after e.held event) ledger.totals)).1
+          ≡ (written_with ledger (after e event) r).1
+        → (stepped ledger (cond a (cond c (cond f (Ok (after e event)) (Err AmountTooLarge)) (Err CostMissing))
+            (Err (because e.status)))).1 ≡ Err error
+        → Why ledger event error
+    move e true true true _ _ _ None is written k =
+      inr (inr (inr (inr (inr (after e event, e.held, is, cc only (sym written ∙ k))))))
+    move e true true true _ _ _ (Some _) is written k = absurd (cc only (sym written ∙ k))
+    move e true true false _ _ f _ _ _ k = inr (inr (inr (inr (inl (f, cc only k)))))
+    move e true false _ _ c _ _ _ _ k = inr (inr (inr (inl (e.held, c, cc only k))))
+    move e false _ _ a _ _ _ _ _ k = inr (inr (inl (e.status, a, cc only k)))
+    fenced : (e : Entry) (d r : Bool) → is_dispatch event ≡ d
+        → (stepped ledger (cond (d && not r) (Err InstanceRetired) (step e event))).1 ≡ Err error
+        → Why ledger event error
+    fenced e true false sends k = inr (inl (sends, cc only k))
+    fenced e true true _ k =
+      move e (allows e.status event) (complete e.held event) (fits event) refl refl refl
+        (totals_after (after e event) (status_after e.held event) ledger.totals) refl refl k
+    fenced e false _ _ k =
+      move e (allows e.status event) (complete e.held event) (fits event) refl refl refl
+        (totals_after (after e event) (status_after e.held event) ledger.totals) refl refl k
+    go : (r : Option Entry) → (apply_to ledger event r).1 ≡ Err error → Why ledger event error
+    go None k = inl (cc only k)
+    go (Some e) k = fenced e (is_dispatch event) (alive ledger e.instance) refl k
+
+-- A `Dispatch` that is refused gets one of these seven errors.
+pub dispatch_answers : (ledger : Ledger) (id : ℕ) (error : StepError) → (apply ledger id Dispatch).1 ≡ Err error
+    → One_of error
+        [ UnknownRequest, InstanceRetired, IsDispatched, IsUnresolved, IsSettled, IsReleased, IsOperatorReleased ]
+dispatch_answers ledger id error h = go (why ledger id Dispatch error h)
+  where
+    Goal : Type 0
+    Goal = One_of error
+      [ UnknownRequest, InstanceRetired, IsDispatched, IsUnresolved, IsSettled, IsReleased, IsOperatorReleased ]
+    named : (status : Status) → allows status Dispatch ≡ false → error ≡ because status → Goal
+    named Reserved k _ = absurd (cc only k)
+    named Dispatched _ is = inr (inr (inl is))
+    named (Unresolved _) _ is = inr (inr (inr (inl is)))
+    named (Settled _) _ is = inr (inr (inr (inr (inl is))))
+    named Released _ is = inr (inr (inr (inr (inr (inl is)))))
+    named OperatorReleased _ is = inr (inr (inr (inr (inr (inr (inl is))))))
+    go : Why ledger Dispatch error → Goal
+    go (inl is) = inl is
+    go (inr (inl (_, is))) = inr (inl is)
+    go (inr (inr (inl (status, no_, is)))) = named status no_ is
+    go (inr (inr (inr (inl (_, k, _))))) = absurd (cc only k)
+    go (inr (inr (inr (inr (inl (k, _)))))) = absurd (cc only k)
+    go (inr (inr (inr (inr (inr (_, _, k, _)))))) = absurd (cc only k)
+
+-- A `Release` that is refused gets one of these five.
+pub release_answers : (ledger : Ledger) (id : ℕ) (error : StepError) → (apply ledger id Release).1 ≡ Err error
+    → One_of error [ UnknownRequest, IsUnresolved, IsSettled, IsReleased, IsOperatorReleased ]
+release_answers ledger id error h = go (why ledger id Release error h)
+  where
+    Goal : Type 0
+    Goal = One_of error [ UnknownRequest, IsUnresolved, IsSettled, IsReleased, IsOperatorReleased ]
+    named : (status : Status) → allows status Release ≡ false → error ≡ because status → Goal
+    named Reserved k _ = absurd (cc only k)
+    named Dispatched k _ = absurd (cc only k)
+    named (Unresolved _) _ is = inr (inl is)
+    named (Settled _) _ is = inr (inr (inl is))
+    named Released _ is = inr (inr (inr (inl is)))
+    named OperatorReleased _ is = inr (inr (inr (inr (inl is))))
+    go : Why ledger Release error → Goal
+    go (inl is) = inl is
+    go (inr (inl (k, _))) = absurd (cc only k)
+    go (inr (inr (inl (status, no_, is)))) = named status no_ is
+    go (inr (inr (inr (inl (_, k, _))))) = absurd (cc only k)
+    go (inr (inr (inr (inr (inl (k, _)))))) = absurd (cc only k)
+    go (inr (inr (inr (inr (inr (_, _, k, _)))))) = absurd (cc only k)
+
+-- A `Settle` that is refused gets one of these seven.
+pub settle_answers : (ledger : Ledger) (id : ℕ) (spent : Spent) (error : StepError)
+    → (apply ledger id (Settle spent)).1 ≡ Err error
+    → One_of error
+        [ UnknownRequest, IsReserved, IsSettled, IsReleased, IsOperatorReleased, AmountTooLarge, TotalTooLarge ]
+settle_answers ledger id spent error h = go (why ledger id (Settle spent) error h)
+  where
+    Goal : Type 0
+    Goal = One_of error
+      [ UnknownRequest, IsReserved, IsSettled, IsReleased, IsOperatorReleased, AmountTooLarge, TotalTooLarge ]
+    named : (status : Status) → allows status (Settle spent) ≡ false → error ≡ because status → Goal
+    named Reserved _ is = inr (inl is)
+    named Dispatched k _ = absurd (cc only k)
+    named (Unresolved _) k _ = absurd (cc only k)
+    named (Settled _) _ is = inr (inr (inl is))
+    named Released _ is = inr (inr (inr (inl is)))
+    named OperatorReleased _ is = inr (inr (inr (inr (inl is))))
+    go : Why ledger (Settle spent) error → Goal
+    go (inl is) = inl is
+    go (inr (inl (k, _))) = absurd (cc only k)
+    go (inr (inr (inl (status, no_, is)))) = named status no_ is
+    go (inr (inr (inr (inl (_, k, _))))) = absurd (cc only k)
+    go (inr (inr (inr (inr (inl (_, is)))))) = inr (inr (inr (inr (inr (inl is)))))
+    go (inr (inr (inr (inr (inr (_, _, _, is)))))) = inr (inr (inr (inr (inr (inr (inl is))))))
+
+-- A dispatched call can always be marked unresolved, for any reason: with an amount of nothing, no check can refuse it.
+-- The row holds its bound then.
+pub can_mark_unresolved : (ledger : Ledger) (id : ℕ) (e : Entry) (reason : Reason) → find id ledger.entries ≡ Some e
+    → e.status ≡ Dispatched
+    → (row : Entry) × ((apply ledger id (MarkUnresolved reason (record { tokens = 0; cost = None }))).1 ≡ Ok row)
+      × (row.status ≡ Unresolved reason)
+can_mark_unresolved ledger id e reason found sent =
+    ( after e event
+    , ap (λ (r : Option Entry). (apply_to ledger event r).1) found
+        ∙ ap (λ (s : Status). (stepped ledger (cond (allows s event) (Ok (after e event)) (Err (because s)))).1) sent
+    , refl )
+  where
+    event : Event
+    event = MarkUnresolved reason (record { tokens = 0; cost = None })

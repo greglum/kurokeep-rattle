@@ -1,0 +1,263 @@
+-- The rule for deleting in Pruning keeps every old key too old, through any number of longer windows, and with a clock
+-- that goes back by no more than the grace period.
+
+from Rattle.ledger.specs.Calendar use month
+from Rattle.ledger.specs.Operations use find, hold, latest
+from Rattle.ledger.specs.Pruning use
+    Adopts, All_past, Among, Announces, Apart, Deletes, Follows, Gone, New_to, Runs, Turn, announced_at, clock_high,
+    current_past, deleted, forget_all, longest_past, stored, unpruned
+from Rattle.ledger.specs.Admission use is_released
+from Rattle.ledger.specs.Rows use is_id, same_digest, same_key
+from Rattle.ledger.specs.Runs use
+    Applies, Holds, Op, Reconciles, ReconcilesAll, Registers, ReleasesStale, after_op, forget, goes_on
+from Rattle.ledger.specs.Lemmas.Expiry use OneExpiry, one_expiry_op
+from Rattle.ledger.specs.Lemmas.Handovers use first_use_in_window
+from Rattle.ledger.specs.Lemmas.Months use month_grows
+from Rattle.ledger.specs.Lemmas.Prunes use pruned_hold, pruned_op
+from Rattle.ledger.specs.Lemmas.Sound use Sound, sound_empty, sound_op
+from Rattle.ledger.specs.Lemmas.Sums use eqb_is, test
+from Rattle.ledger.types use Digest, Entry, Fresh, Ledger, Limits, Request, Window
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- What stays true of a deleted row
+
+current_in_longest : (start : ℕ) (past : List Turn) → current_past start past ≤ longest_past start past
+current_in_longest start [] = omega
+current_in_longest start (Runs _ ∷ past) = current_in_longest start past
+current_in_longest start (Announces longer _ ∷ past) = omega only (current_in_longest start past)
+current_in_longest start (Adopts _ ∷ past) = omega
+current_in_longest start (Deletes _ _ ∷ past) = current_in_longest start past
+
+-- Its key is too old for the window that is in force. It is too old for the longest one that was announced, too, or it
+-- is from before the last announcement. Its expiry and its month are over.
+abbrev pub Old : (grace start issued : ℕ) → List Turn → Entry → Type 0
+Old grace start issued past entry =
+  (issued + current_past start past + grace < clock_high past)
+    × ((issued < announced_at past) ⊎ (issued + longest_past start past + grace < clock_high past))
+    × (entry.expires_at + grace < clock_high past) × (entry.month < month (clock_high past - grace))
+
+still_old : (grace start : ℕ) (issued_of : Digest → ℕ) (past : List Turn) (e : Entry)
+    → Follows grace start issued_of past → Among e (deleted past) → Old grace start (issued_of e.key) past e
+still_old grace start issued_of [] e _ h = absurd h
+still_old grace start issued_of (Runs _ ∷ past) e (_, before) in_ = still_old grace start issued_of past e before in_
+still_old grace start issued_of (Announces longer now ∷ past) e (clock, before) in_ =
+    go (still_old grace start issued_of past e before in_)
+  where
+    go : Old grace start (issued_of e.key) past e → Old grace start (issued_of e.key) (Announces longer now ∷ past) e
+    go (short, _, expired, over) =
+      ( omega only (short), inl (omega only (short, clock)), omega only (expired)
+      , omega only (over, month_grows (clock_high past - grace) (max (clock_high past) now - grace) omega) )
+still_old grace start issued_of (Adopts now ∷ past) e (waited, before) in_ =
+    go (still_old grace start issued_of past e before in_)
+  where
+    long : (issued_of e.key < announced_at past)
+          ⊎ (issued_of e.key + longest_past start past + grace < clock_high past)
+        → issued_of e.key + longest_past start past + grace < max (clock_high past) now
+    long (inl early) = omega only (early, waited)
+    long (inr late) = omega only (late)
+    go : Old grace start (issued_of e.key) past e → Old grace start (issued_of e.key) (Adopts now ∷ past) e
+    go (_, either, expired, over) =
+      ( long either, inr (long either), omega only (expired)
+      , omega only (over, month_grows (clock_high past - grace) (max (clock_high past) now - grace) omega) )
+still_old grace start issued_of (Deletes entry now ∷ past) e ((_, _, month_over, expired, old), _) (inl same) =
+    subst (λ (r : Entry). Old grace start (issued_of r.key) (Deletes entry now ∷ past) r) same
+      ( omega only (old, current_in_longest start past), inr (omega only (old)), omega only (expired)
+      , omega only (month_over, month_grows (now - grace) (max (clock_high past) now - grace) omega) )
+still_old grace start issued_of (Deletes entry now ∷ past) e (_, before) (inr in_) =
+    go (still_old grace start issued_of past e before in_)
+  where
+    either_ : (issued_of e.key < announced_at past)
+          ⊎ (issued_of e.key + longest_past start past + grace < clock_high past)
+        → (issued_of e.key < announced_at past)
+          ⊎ (issued_of e.key + longest_past start past + grace < max (clock_high past) now)
+    either_ (inl early) = inl early
+    either_ (inr late) = inr (omega only (late))
+    go : Old grace start (issued_of e.key) past e → Old grace start (issued_of e.key) (Deletes entry now ∷ past) e
+    go (short, either, expired, over) =
+      ( omega only (short), either_ either, omega only (expired)
+      , omega only (over, month_grows (clock_high past - grace) (max (clock_high past) now - grace) omega) )
+
+-- ---- What a later hold finds
+
+digest_is : (left right : Digest) → same_digest left right ≡ true → left ≡ right
+digest_is left right h = go (eqb left.high right.high) refl (eqb left.low right.low) refl h
+  where
+    go : (a : Bool) → eqb left.high right.high ≡ a → (b : Bool) → eqb left.low right.low ≡ b → a && b ≡ true
+        → left ≡ right
+    go true high true low _ =
+      ap (λ (n : ℕ). record left { high = n }) (eqb_is left.high right.high high)
+        ∙ ap (λ (n : ℕ). record right { low = n }) (eqb_is left.low right.low low)
+    go true _ false _ k = absurd (cc only k)
+    go false _ _ _ k = absurd (cc only k)
+
+key_is : (request : Request) (e : Entry) → same_key request e ≡ true → e.key ≡ request.key
+key_is request e h =
+    digest_is e.key request.key
+      (go (eqb e.app request.app) (eqb e.principal request.principal) (same_digest e.key request.key) h)
+  where
+    go : (a b c : Bool) → a && b && c ≡ true → c ≡ true
+    go _ _ true _ = refl
+    go true true false k = absurd (cc only k)
+    go true false false k = absurd (cc only k)
+    go false _ false k = absurd (cc only k)
+
+-- When a hold comes after a deletion, the month of the deleted row is over, and so is its expiry. A request under its
+-- key is too old for the window of the hold.
+pub deleted_is_past : (grace start : ℕ) (issued_of : Digest → ℕ) (past : List Turn) (request : Request)
+    (limits : Limits) (window : Window) (now : ℕ) (e : Entry)
+    → Follows grace start issued_of (Runs (Holds request limits window now) ∷ past) → Among e (deleted past)
+    → (e.month < month now) × (e.expires_at < now)
+      × (same_key request e ≡ true → request.issued + window.past < now)
+deleted_is_past grace start issued_of past request limits window now e ((clock, short, issued_is), before) in_ =
+    go (still_old grace start issued_of past e before in_)
+  where
+    go : Old grace start (issued_of e.key) past e
+        → (e.month < month now) × (e.expires_at < now)
+          × (same_key request e ≡ true → request.issued + window.past < now)
+    go (old, _, expired, over) =
+      ( omega only (over, month_grows (clock_high past - grace) now (omega only (clock)))
+      , omega only (expired, clock)
+      , λ mine. omega only (old, clock, short, issued_is, ap issued_of (key_is request e mine)) )
+
+-- No deleted key is ever taken as new: if a request under it gets a hold, then only because it takes over a row of the
+-- key that is still there and is `Released`.
+pub no_deleted_key_is_new : (grace start : ℕ) (issued_of : Digest → ℕ) (past : List Turn) (request : Request)
+    (limits : Limits) (window : Window) (now : ℕ) (e entry : Entry)
+    → Follows grace start issued_of (Runs (Holds request limits window now) ∷ past) → Among e (deleted past)
+    → same_key request e ≡ true → (hold (stored past) request limits window now).1 ≡ Ok (Fresh entry)
+    → goes_on request (latest request (stored past).entries) ≡ true
+no_deleted_key_is_new grace start issued_of past request limits window now e entry follows in_ mine given =
+    go (test (goes_on request (latest request (stored past).entries)))
+  where
+    go : (goes_on request (latest request (stored past).entries) ≡ true)
+          ⊎ (goes_on request (latest request (stored past).entries) ≡ false)
+        → goes_on request (latest request (stored past).entries) ≡ true
+    go (inl is) = is
+    go (inr first_) =
+      absurd (omega only
+        ( (first_use_in_window (stored past) request limits window now entry given first_).0
+        , (deleted_is_past grace start issued_of past request limits window now e follows in_).2 mine ))
+
+-- So a request that names no row in `failover_from` gets no hold under a deleted key.
+pub deleted_key_gets_nothing : (grace start : ℕ) (issued_of : Digest → ℕ) (past : List Turn) (request : Request)
+    (limits : Limits) (window : Window) (now : ℕ) (e entry : Entry)
+    → Follows grace start issued_of (Runs (Holds request limits window now) ∷ past) → Among e (deleted past)
+    → same_key request e ≡ true → request.failover_from ≡ None
+    → (hold (stored past) request limits window now).1 ≢ Ok (Fresh entry)
+deleted_key_gets_nothing grace start issued_of past request limits window now e entry follows in_ mine names_none
+    given =
+    absurd (cc only
+      ( no_deleted_key_is_new grace start issued_of past request limits window now e entry follows in_ mine given
+      , names (latest request (stored past).entries) ))
+  where
+    names : (newest : Option Entry) → goes_on request newest ≡ false
+    names None = refl
+    names (Some x) =
+      ap (λ (f : Option ℕ). cond (is_released x.status) (is_id f x.request) false) names_none
+        ∙ go (is_released x.status)
+      where
+        go : (r : Bool) → cond r false false ≡ false
+        go true = refl
+        go false = refl
+
+-- ---- The whole ledger
+
+all_past : (gone : List Entry) (ledger : Ledger) (op : Op) → New_to op gone
+    → ((request : Request) (limits : Limits) (window : Window) (now : ℕ) → op ≡ Holds request limits window now
+        → (e : Entry) → Among e gone
+        → (e.month < month now) × (e.expires_at < now)
+          × (same_key request e ≡ true → request.issued + window.past < now))
+    → All_past gone ledger op
+all_past [] ledger op _ _ = tt
+all_past (e ∷ rest) ledger (Holds request limits window now) (new, stays, others) over =
+    go (over request limits window now refl e (inl refl))
+      (all_past rest ledger (Holds request limits window now) others (λ r l w n is x in_. over r l w n is x (inr in_)))
+  where
+    go : (e.month < month now) × (e.expires_at < now)
+          × (same_key request e ≡ true → request.issued + window.past < now)
+        → All_past rest ledger (Holds request limits window now)
+        → All_past (e ∷ rest) ledger (Holds request limits window now)
+    go (month_over, expired, old) later =
+      ( (new, (λ same. absurd (omega only (month_over, same))), (λ mine. (stays mine, expired, old mine)))
+      , later )
+all_past (e ∷ rest) ledger (Applies i v) _ over =
+    (tt, all_past rest ledger (Applies i v) tt (λ r l w n is x in_. over r l w n is x (inr in_)))
+all_past (e ∷ rest) ledger (Reconciles i v) _ over =
+    (tt, all_past rest ledger (Reconciles i v) tt (λ r l w n is x in_. over r l w n is x (inr in_)))
+all_past (e ∷ rest) ledger (ReconcilesAll i v) _ over =
+    (tt, all_past rest ledger (ReconcilesAll i v) tt (λ r l w n is x in_. over r l w n is x (inr in_)))
+all_past (e ∷ rest) ledger (Registers i) _ over =
+    (tt, all_past rest ledger (Registers i) tt (λ r l w n is x in_. over r l w n is x (inr in_)))
+all_past (e ∷ rest) ledger (ReleasesStale i v) _ over =
+    (tt, all_past rest ledger (ReleasesStale i v) tt (λ r l w n is x in_. over r l w n is x (inr in_)))
+
+each_past : (grace start : ℕ) (issued_of : Digest → ℕ) (past : List Turn) (op : Op)
+    → Follows grace start issued_of (Runs op ∷ past) → New_to op (deleted past)
+    → All_past (deleted past) (unpruned past) op
+each_past grace start issued_of past op follows new =
+    all_past (deleted past) (unpruned past) op new
+      (λ request limits window now is e in_.
+        deleted_is_past grace start issued_of past request limits window now e
+          (subst (λ (o : Op). Follows grace start issued_of (Runs o ∷ past)) is follows) in_)
+
+sound_unpruned : (past : List Turn) → Sound (unpruned past) × OneExpiry (unpruned past)
+sound_unpruned [] = (sound_empty, λ _ _ _ _ _ k. absurd (cc only k))
+sound_unpruned (Runs op ∷ past) =
+    let (sound, one) = sound_unpruned past in
+    (sound_op (unpruned past) op sound, one_expiry_op (unpruned past) op sound one)
+sound_unpruned (Announces _ _ ∷ past) = sound_unpruned past
+sound_unpruned (Adopts _ ∷ past) = sound_unpruned past
+sound_unpruned (Deletes _ _ ∷ past) = sound_unpruned past
+
+-- After any number of deletions and of longer windows that follow the rule, the store has the ledger that it would
+-- have without them, only without the deleted rows. Each of those is final there.
+pub pruning_loses_nothing_else : (grace start : ℕ) (issued_of : Digest → ℕ) (turns : List Turn)
+    → Follows grace start issued_of turns → Apart turns
+    → (stored turns ≡ forget_all (deleted turns) (unpruned turns)) × Gone (deleted turns) (unpruned turns)
+pruning_loses_nothing_else grace start issued_of [] _ _ = (refl, tt)
+pruning_loses_nothing_else grace start issued_of (Runs op ∷ past) (may, before) (new, apart) =
+    go (pruning_loses_nothing_else grace start issued_of past before apart)
+  where
+    go : (stored past ≡ forget_all (deleted past) (unpruned past)) × Gone (deleted past) (unpruned past)
+        → (after_op (stored past) op ≡ forget_all (deleted past) (after_op (unpruned past) op))
+          × Gone (deleted past) (after_op (unpruned past) op)
+    go (same, were) =
+      let (next, later) =
+          pruned_op (deleted past) (unpruned past) op (sound_unpruned past).0 (sound_unpruned past).1 were
+            (each_past grace start issued_of past op (may, before) new) in
+      (ap (λ (l : Ledger). after_op l op) same ∙ next, later)
+pruning_loses_nothing_else grace start issued_of (Announces _ _ ∷ past) (_, before) apart =
+    pruning_loses_nothing_else grace start issued_of past before apart
+pruning_loses_nothing_else grace start issued_of (Adopts _ ∷ past) (_, before) apart =
+    pruning_loses_nothing_else grace start issued_of past before apart
+pruning_loses_nothing_else grace start issued_of (Deletes e now ∷ past) ((found, final, _, _, _), before) apart =
+    go (pruning_loses_nothing_else grace start issued_of past before apart)
+  where
+    go : (stored past ≡ forget_all (deleted past) (unpruned past)) × Gone (deleted past) (unpruned past)
+        → (forget e.request (stored past) ≡ forget e.request (forget_all (deleted past) (unpruned past)))
+          × Gone (e ∷ deleted past) (unpruned past)
+    go (same, were) =
+      ( ap (forget e.request) same
+      , (ap (λ (l : Ledger). find e.request l.entries) (sym same) ∙ found, final, were) )
+
+-- And every hold gets the answer that it would have got.
+pub pruned_store_answers : (grace start : ℕ) (issued_of : Digest → ℕ) (past : List Turn) (request : Request)
+    (limits : Limits) (window : Window) (now : ℕ)
+    → Follows grace start issued_of (Runs (Holds request limits window now) ∷ past)
+    → Apart (Runs (Holds request limits window now) ∷ past)
+    → (hold (stored past) request limits window now).1 ≡ (hold (unpruned past) request limits window now).1
+pruned_store_answers grace start issued_of past request limits window now (may, before) (new, apart) =
+    go (pruning_loses_nothing_else grace start issued_of past before apart)
+  where
+    go : (stored past ≡ forget_all (deleted past) (unpruned past)) × Gone (deleted past) (unpruned past)
+        → (hold (stored past) request limits window now).1 ≡ (hold (unpruned past) request limits window now).1
+    go (same, were) =
+      ap (λ (l : Ledger). (hold l request limits window now).1) same
+        ∙ pruned_hold (deleted past) (unpruned past) request limits window now (sound_unpruned past).0
+            (sound_unpruned past).1 were
+            (each_past grace start issued_of past (Holds request limits window now) (may, before) new)

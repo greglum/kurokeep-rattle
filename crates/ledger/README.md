@@ -39,15 +39,21 @@ instance that is not alive gets no hold and dispatches nothing, and no id can be
 
 ```rust
 let mut ledger = Ledger::new();
-ledger.reconcile_all(instance, Reason::ProcessRestart); // one gateway. With many, each calls register(instance)
+// The start of a single gateway. With many, each calls register(instance).
+if !ledger.reconcile_all(instance, Reason::ProcessRestart) {
+    return Err(IdWasUsed); // nothing changed. Draw another id and start again
+}
 match ledger.hold(request, limits, window, now) {
-    Ok(Admitted::Fresh(_)) => {}             // the only answer that allows a dispatch
+    Ok(Admitted::Fresh(_)) => {}              // the only answer that allows a dispatch
     Ok(Admitted::Duplicate(id, status)) => {} // answer with that request, send nothing
     Err(error) => {}                          // refused, nothing changed
 }
-ledger.apply(id, Event::Dispatch);            // before the request goes to a connection
-ledger.apply(id, Event::Settle(spent));       // or Release, or MarkUnresolved
+ledger.apply(id, Event::Dispatch);            // before the request goes to a connection. Only if this is Ok, send it
+ledger.apply(id, Event::Settle(spent));       // or Release if nothing was sent, or MarkUnresolved
 ```
+
+Only the caller whose `hold` was answered with `Fresh` may send `Dispatch` and `Release` for the row, and it never sends
+`Release` after its `Dispatch` was refused. The ledger can't check that. [STORE.md](STORE.md) has the whole rule.
 
 | Function | What it does |
 | --- | --- |
@@ -191,6 +197,21 @@ the answer, to `Released`. A settled row never gives its key away, so its answer
   dispatched it says so for ever.
 - `final_stays`, `final_refuses`: a final row stays exactly as it is, and every event on it is refused.
 
+**One owner for each row** (`Callers`, `Senders`). The ledger does not see who calls it. `specs/Callers.antt` has a
+history of moves, each by a numbered caller: an operation whose answer it heard or lost, or a request that it gave to a
+connection. `Obeys` is the rule for callers in [STORE.md](STORE.md). If a history keeps to it:
+
+- `only_dispatcher_releases`: if one caller's `Dispatch` of a row was accepted, no other caller sends `Release` for it.
+  `refused_never_releases`: nobody sends `Release` after hearing that its own `Dispatch` was refused.
+- `sent_takes_no_release`, `sent_is_never_released`: once a request was sent, nobody sends `Release` for its row. The
+  row is dispatched and never `Released`. `released_was_not_sent`: a `Released` row was never sent, and never will be.
+- `one_send_per_key`: at most one request is sent under a key, and only once.
+- `two_rows_one_unsent`: of any two rows under one key, one is `Released` and was never sent, and never will be.
+- `one_owner`: a row has one owner. This needs no rule. `a_call_obeys`: an ordinary call keeps to the rule.
+
+`dispatch_answers`, `release_answers` and `settle_answers` (`Answers`) list every error that these events can get.
+`can_mark_unresolved`: a dispatched call can always be marked unresolved, also if its usage is too large to settle.
+
 **Every hold can end** (`History`)
 
 - `can_end`: a row that is not final has an event that ends it at once, and that event always succeeds.
@@ -226,14 +247,22 @@ the answer, to `Released`. A settled row never gives its key away, so its answer
   that were are released, and every other row is untouched. `stale_is`: only a reserved row can be stale.
 - `release_keeps`: what is settled stays the same, and no more is held than before.
 
-**Deleting a row** (`Forgets`)
+**Deleting rows** (`Forgets`, `Prunes`, `Clocks`, `Without`)
 
-- `forgotten_goes_on`, `forgotten_is_not_missed`: if a final row is deleted, then every later hold gets the same answer
-  as if the row was still there. The conditions: no later hold has its id or its month, and every later request under
-  its key is no failover, comes after the row's `expires_at`, and is too old for the window of that moment. The last one
-  follows from the one before it unless `window.past` has become longer. Then it is needed: take a
-  key from 30 January and a window of one day. Its row may go in February. If the window is ten days by then, a replay
-  on 3 February is `Fresh`, and with the row it was `IdempotencyTooOld`. [STORE.md](STORE.md) has the rule for a store.
+- `forgotten_goes_on`, `forgotten_is_not_missed`: if one final row is deleted, then every later `hold` gets the same
+  answer as if the row was still there. The conditions: no later hold has its id or its month, and every later request
+  under its key is no failover, comes after the row's `expires_at`, and is too old for the window of that moment. The
+  last one follows from the one before it unless `window.past` has become longer.
+- `deleted_row_is_unknown`: `apply` on a deleted row changes nothing, as before, but it answers `UnknownRequest`. With
+  the row it was the status, or `InstanceRetired`. `other_rows_answer`: for every other row, `apply` answers as before.
+- `specs/Pruning.antt` has the rule of [STORE.md](STORE.md), `Follows`: for any number of deletions, any number of
+  windows, and a clock that goes back by no more than a grace period. `deleted_is_past`: under it, at every later
+  hold, the month and the expiry of every deleted row are over, and each request under its key is too old.
+- `no_deleted_key_is_new`: so a request under the key of a deleted row gets a hold only if it takes over a `Released`
+  row of the key that is still there. `deleted_key_gets_nothing`: without a name in `failover_from` it gets none.
+- `pruning_loses_nothing_else`, `pruned_store_answers`: if also no later hold has the id of a deleted row, or is a
+  failover under its key, then every hold is answered as if nothing was ever deleted.
+- `older_is_not_missed`: if any other row than the newest under a key is deleted, the newest is still the same.
 
 **The operator** (`History`): `operator_states_cost`: if a cost is held for a call, an operator who settles it has
 named a cost, and exactly that is charged.
@@ -279,7 +308,9 @@ memory.
 ## Storing it
 
 [STORE.md](STORE.md) says what a store and its caller have to do: the tables, the locks, the fence for instances, the
-order of commit and send, what happens after a crash, and when a row may be deleted. Nothing in it is proved.
+order of commit and send, what happens after a crash, and when a row may be deleted. It names the theorem behind each
+rule, if there is one. That a store or a caller keeps to the rules is not proved. [MIGRATION.md](MIGRATION.md) is the
+plan for the data of the Rust gateway.
 
 ## Decisions
 
@@ -295,6 +326,11 @@ order of commit and send, what happens after a crash, and when a row may be dele
 - **No cost, no gift.** A `Settle` without a cost charges the held cost. The held cost was made for the most that the
   call was expected to use, and the vendor's report did not say less. So a report without a price is never charged
   under the hold.
+- **A stated cost is charged.** `Settle` and `OperatorSettle` charge the cost that they name, also on a row that holds
+  none. The money is spent, and an operator may have a bill. Only `MarkUnresolved` leaves such a cost out, because it
+  makes a hold. The Rust gateway also stores what `finish` is given (`ledger.rs:189-206`), and its callers name no cost
+  for a model without a price (`embed.rs:143`, `ledger.rs:445-449`, `ingest/settle.rs:85`). So a caller here whose
+  `settled_cost` is `Ok(None)` settles without a cost.
 - **An operator names the cost.** `OperatorSettle` without a cost is refused if a cost is held. A person who settles a
   call by hand knows its tokens, and the caller has the rates: it prices them with `settled_cost` first.
 - **No price is not free.** A model that bills tokens at a plain rate of 0 has no price. No cost limit of an app, a
@@ -341,31 +377,14 @@ order of commit and send, what happens after a crash, and when a row may be dele
 | Order of the checks | Request id and size of the amount come before all limits | The request id is only checked by the insert, after the limits |
 | Limits over 2^63 - 1, or 0 calls | Refused with each hold, by name | 0 calls are refused when a limit is written. Sums stop at 2^63 - 1, so a limit of just that is never passed |
 | When a key that has a row is too old | By the time that its row stores, whatever the window is now | By the window of now (`accounting/mod.rs:76-81`). It stores a time too (`accounting/mod.rs:181-193`), but only its cleanup reads it (`retention.rs:52-55`) |
-| `NoAppLimit` and duplicates | `NoAppLimit` comes first | Its HTTP paths look for a duplicate first (`gateway_dispatch.rs:453-459`), and find a missing allowance later (`accounting/mod.rs:173-179`). [STORE.md](STORE.md) says how to keep that |
+| When a key that has a row is from the future | Never: `window.future` counts only for a new key | By the skew of now, for each request (`accounting/mod.rs:76-81`). So it refuses a retry if the skew was made shorter, or the clock went back. Here the retry gets its answer: a refusal would lead the client to a new key, and to a second charge |
+| `NoAppLimit` and duplicates | `NoAppLimit` comes first | Its HTTP paths look for a duplicate first (`gateway_dispatch.rs:453-459`), and find a missing allowance later (`accounting/mod.rs:173-179`). [MIGRATION.md](MIGRATION.md) says how to keep that |
 | A call without a price that becomes unresolved | Holds no cost, whatever `MarkUnresolved` names | The statement takes the cost that it is given (`ledger.rs:216`). Its caller works out both costs from the same prices (`accounting/mod.rs:254-259`, `ledger.rs:67`) |
 | Recovery | For one instance, or for all, and one that is not alive is refused | For all. One process serves a database at a time (`crates/server/src/instance_lock.rs:29`) |
 
 Paths are in `crates/resources/src/` of the Rust gateway, unless they begin with `crates/`.
 
-The same in both:
-
-- An exhausted keep refuses a call without a price.
-- **Which models have a price** (`config/model.rs:89-93`): the input rate is above 0, and the output rate is above 0
-  or the model neither generates nor decides.
-- **When a key moves** (`accounting/mod.rs:218`): `failover_from` names the row that has the key, and that row was
-  released. Whether it was dispatched does not matter.
-- **When the time in a key is checked**: for each request that comes in (`gateway_dispatch.rs:436-441`,
-  `accounting/mod.rs:55-85`). The hold of a failover does not check it (`accounting/mod.rs:166-243`).
-- **What time is stored for a key**: its own time plus the window at its first use (`accounting/mod.rs:181-193`). A
-  failover keeps it, because only the request id is changed (`accounting/mod.rs:219-222`).
-- **The price of many tokens** (`accounting/pricing.rs:269-286`): input and output are bounded one by one. Only their
-  cost has to fit, and not their sum.
-- **What counts as not sent** (`model/http.rs:49-69`): a request that could not be built, or a connection that was not
-  made. Every HTTP status, also 429 and 503, leaves the call unresolved. So a vendor that refuses a call with an
-  answer causes no failover in either.
-- **Who asks for a failover** (`gateway_dispatch.rs:274-283`, `371-375`): only the gateway's loop over the targets of
-  a route, with the attempt that its own stream has just released because nothing was sent. Every other caller names
-  no row. So no HTTP path there passes the id of a row that an operator released.
+[MIGRATION.md](MIGRATION.md) also lists what is the same in both.
 
 **Left to another layer.** The Rust gateway refuses a rate of 0 for writing to the cache when a model is saved
 (`connection/mod.rs:101-103`, `109-111`, `127-132`), unless the connection may be used without a price. Here such a
@@ -383,13 +402,16 @@ stores the rates.
 - That a hold does end. `can_end` says that it can: somebody has to send the event. An unresolved call waits for the
   operator.
 - That a `Release` is true. If the vendor was reached after all, a failover sends the request a second time.
+- That callers keep to `Obeys`, and that a store keeps to `Follows`. If a second caller releases a row that the first
+  has dispatched, the model lets a failover send again (the test `a_release_by_a_second_caller_lets_a_call_be_sent_twice`).
+- That a grace period is long enough for the clock of the database and for every failover.
 - That the limits and the time that are passed in are the right ones, and that `gives_output` is.
 - Rate limits for each minute and idempotency keys as text are not in this crate. Deleting a row is only in the model:
   `Ledger` has no function for it.
 
 ## Tests
 
-`bazel test //crates/ledger:ledger_test` runs 83 tests. The names of the replays start with the id of the conformance
+`bazel test //crates/ledger:ledger_test` runs 86 tests. The names of the replays start with the id of the conformance
 case. Their expected numbers were worked out from the case texts, apart from this code.
 
 | Area | Replayed here | Needs the server |

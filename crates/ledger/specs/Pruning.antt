@@ -1,0 +1,150 @@
+-- Deleting rows again and again, while the window changes: the rule of the store. No contract mentions this.
+
+from Rattle.ledger.specs.Calendar use month
+from Rattle.ledger.specs.Operations use empty, find
+from Rattle.ledger.specs.Rows use same_key
+from Rattle.ledger.specs.Runs use
+    Applies, Holds, Op, Past, Reconciles, ReconcilesAll, Registers, ReleasesStale, after_op, forget, is_final
+from Rattle.ledger.types use Digest, Entry, Ledger, Request
+from RattleGenerated.Prelude use List, None, Some, [], max, true, ℕ, ⊤, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+
+-- ---- Any number of deleted rows
+
+-- The ledger without some rows, the last one deleted first in the list.
+abbrev pub forget_all : List Entry → Ledger → Ledger
+forget_all [] ledger = ledger
+forget_all (entry ∷ rest) ledger = forget entry.request (forget_all rest ledger)
+
+-- Each of them was there and final when it was deleted.
+abbrev pub Gone : List Entry → Ledger → Type 0
+Gone [] _ = ⊤
+Gone (entry ∷ rest) ledger =
+  (find entry.request (forget_all rest ledger).entries ≡ Some entry) × (is_final entry.status ≡ true)
+    × Gone rest ledger
+
+-- The operation respects `Past` for each of them.
+abbrev pub All_past : List Entry → Ledger → Op → Type 0
+All_past [] _ _ = ⊤
+All_past (entry ∷ rest) ledger op = Past entry ledger op × All_past rest ledger op
+
+abbrev pub Among : Entry → List Entry → Type 0
+Among _ [] = ⊥
+Among entry (other ∷ rest) = (other ≡ entry) ⊎ Among entry rest
+
+-- ---- What a store does over time
+
+pub data Turn : Type 0 where
+  Runs : Op → Turn
+  -- `window.past` is to grow to `longer`. From now on rows are kept for that long, but no hold uses it yet.
+  Announces : (longer now : ℕ) → Turn
+  -- Holds may use the longest window that was announced.
+  Adopts : (now : ℕ) → Turn
+  Deletes : Entry → (now : ℕ) → Turn
+
+-- A list of turns has the newest first. This is the ledger that the store has, and the one that it would have if it
+-- had deleted nothing.
+abbrev pub stored : List Turn → Ledger
+stored [] = empty
+stored (Runs op ∷ past) = after_op (stored past) op
+stored (Announces _ _ ∷ past) = stored past
+stored (Adopts _ ∷ past) = stored past
+stored (Deletes entry _ ∷ past) = forget entry.request (stored past)
+
+abbrev pub unpruned : List Turn → Ledger
+unpruned [] = empty
+unpruned (Runs op ∷ past) = after_op (unpruned past) op
+unpruned (Announces _ _ ∷ past) = unpruned past
+unpruned (Adopts _ ∷ past) = unpruned past
+unpruned (Deletes _ _ ∷ past) = unpruned past
+
+abbrev pub deleted : List Turn → List Entry
+deleted [] = []
+deleted (Runs _ ∷ past) = deleted past
+deleted (Announces _ _ ∷ past) = deleted past
+deleted (Adopts _ ∷ past) = deleted past
+deleted (Deletes entry _ ∷ past) = entry ∷ deleted past
+
+-- ---- What the store remembers. `start` is `window.past` at the beginning.
+
+-- The latest time that a deletion, an announcement or an adoption read from the clock. Holds are not counted.
+abbrev pub clock_high : List Turn → ℕ
+clock_high [] = 0
+clock_high (Runs _ ∷ past) = clock_high past
+clock_high (Announces _ now ∷ past) = max (clock_high past) now
+clock_high (Adopts now ∷ past) = max (clock_high past) now
+clock_high (Deletes _ now ∷ past) = max (clock_high past) now
+
+-- The longest `window.past` that was ever announced. A deletion goes by this one.
+abbrev pub longest_past : (start : ℕ) → List Turn → ℕ
+longest_past start [] = start
+longest_past start (Runs _ ∷ past) = longest_past start past
+longest_past start (Announces longer _ ∷ past) = max (longest_past start past) longer
+longest_past start (Adopts _ ∷ past) = longest_past start past
+longest_past start (Deletes _ _ ∷ past) = longest_past start past
+
+-- The longest that a hold may use.
+abbrev pub current_past : (start : ℕ) → List Turn → ℕ
+current_past start [] = start
+current_past start (Runs _ ∷ past) = current_past start past
+current_past start (Announces _ _ ∷ past) = current_past start past
+current_past start (Adopts _ ∷ past) = longest_past start past
+current_past start (Deletes _ _ ∷ past) = current_past start past
+
+-- When a window was last announced.
+abbrev pub announced_at : List Turn → ℕ
+announced_at [] = 0
+announced_at (Runs _ ∷ past) = announced_at past
+announced_at (Announces _ now ∷ _) = now
+announced_at (Adopts _ ∷ past) = announced_at past
+announced_at (Deletes _ _ ∷ past) = announced_at past
+
+-- ---- The rule
+
+-- `issued_of` is the time that a digest covers. So a key can't come back with another time.
+abbrev pub May_run : (grace start : ℕ) → (issued_of : Digest → ℕ) → Op → List Turn → Type 0
+May_run grace start issued_of (Holds request _ window now) past =
+  (clock_high past ≤ now + grace) × (window.past ≤ current_past start past) × (request.issued ≡ issued_of request.key)
+May_run _ _ _ (Applies _ _) _ = ⊤
+May_run _ _ _ (Reconciles _ _) _ = ⊤
+May_run _ _ _ (ReconcilesAll _ _) _ = ⊤
+May_run _ _ _ (Registers _) _ = ⊤
+May_run _ _ _ (ReleasesStale _ _) _ = ⊤
+
+-- The clock went back by no more than the grace period. A longer window is used only when all of it and the grace have
+-- passed since the last announcement. A row is deleted only when it is final, its month is over, its expiry is over,
+-- and its key is too old for the longest window, each by more than the grace.
+abbrev pub May_turn : (grace start : ℕ) → (issued_of : Digest → ℕ) → Turn → List Turn → Type 0
+May_turn grace start issued_of (Runs op) past = May_run grace start issued_of op past
+May_turn grace _ _ (Announces _ now) past = clock_high past ≤ now + grace
+May_turn grace start _ (Adopts now) past = announced_at past + longest_past start past + grace ≤ now
+May_turn grace start issued_of (Deletes entry now) past =
+  (find entry.request (stored past).entries ≡ Some entry) × (is_final entry.status ≡ true)
+    × (entry.month < month (now - grace)) × (entry.expires_at + grace < now)
+    × (issued_of entry.key + longest_past start past + grace < now)
+
+abbrev pub Follows : (grace start : ℕ) → (issued_of : Digest → ℕ) → List Turn → Type 0
+Follows _ _ _ [] = ⊤
+Follows grace start issued_of (turn ∷ past) =
+  May_turn grace start issued_of turn past × Follows grace start issued_of past
+
+-- A hold comes with an id that no deleted row had, and is no failover under the key of a deleted row.
+abbrev pub Unlike : Request → List Entry → Type 0
+Unlike _ [] = ⊤
+Unlike request (entry ∷ rest) =
+  (request.request ≢ entry.request) × (same_key request entry ≡ true → request.failover_from ≡ None)
+    × Unlike request rest
+
+abbrev pub New_to : Op → List Entry → Type 0
+New_to (Holds request _ _ _) gone = Unlike request gone
+New_to (Applies _ _) _ = ⊤
+New_to (Reconciles _ _) _ = ⊤
+New_to (ReconcilesAll _ _) _ = ⊤
+New_to (Registers _) _ = ⊤
+New_to (ReleasesStale _ _) _ = ⊤
+
+abbrev pub Apart : List Turn → Type 0
+Apart [] = ⊤
+Apart (Runs op ∷ past) = New_to op (deleted past) × Apart past
+Apart (Announces _ _ ∷ past) = Apart past
+Apart (Adopts _ ∷ past) = Apart past
+Apart (Deletes _ _ ∷ past) = Apart past

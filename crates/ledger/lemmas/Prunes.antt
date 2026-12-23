@@ -1,0 +1,159 @@
+-- Any number of rows may be deleted, one after another. What `hold` and `apply` answer after that.
+
+from Rattle.ledger.specs.Operations use alive, apply, apply_to, find, hold, stepped, totals_after, written_with
+from Rattle.ledger.specs.Pruning use All_past, Among, Gone, forget_all
+from Rattle.ledger.specs.Runs use
+    Applies, Holds, Op, Past, Reconciles, ReconcilesAll, Registers, ReleasesStale, after_op, forget, is_final, without
+from Rattle.ledger.specs.Steps use because, fenced_step, is_dispatch
+from Rattle.ledger.specs.Lemmas.Expiry use OneExpiry
+from Rattle.ledger.specs.Lemmas.Forgets use answer_same, op_same
+from Rattle.ledger.specs.Lemmas.History use final_refuses, final_stays
+from Rattle.ledger.specs.Lemmas.Sound use Sound
+from Rattle.ledger.specs.Lemmas.Sums use Unique, eqb_is, eqb_same, test
+from Rattle.ledger.specs.Lemmas.Without use find_gone, find_without, unique_without
+from Rattle.ledger.types use
+    Entry, Event, InstanceRetired, Ledger, Limits, Request, StepError, Total, UnknownRequest, Window
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- What is left was there
+
+same_or_not : (a b : ℕ) → (a ≡ b) ⊎ (a ≢ b)
+same_or_not a b = go (test (eqb a b))
+  where
+    go : (eqb a b ≡ true) ⊎ (eqb a b ≡ false) → (a ≡ b) ⊎ (a ≢ b)
+    go (inl is) = inl (eqb_is a b is)
+    go (inr other) = inr (λ same. absurd (cc only (sym other ∙ ap (λ (n : ℕ). eqb n b) same ∙ eqb_same b)))
+
+find_fewer : (id other : ℕ) (es : List Entry) (a : Entry) → find other (without id es) ≡ Some a → find other es ≡ Some a
+find_fewer id other es a found = go (same_or_not other id)
+  where
+    go : (other ≡ id) ⊎ (other ≢ id) → find other es ≡ Some a
+    go (inl same) =
+      absurd (cc only (sym (find_gone id es) ∙ ap (λ (n : ℕ). find n (without id es)) (sym same) ∙ found))
+    go (inr differs) = sym (find_without id other es differs) ∙ found
+
+pub found_before : (gone : List Entry) (ledger : Ledger) (id : ℕ) (a : Entry)
+    → find id (forget_all gone ledger).entries ≡ Some a → find id ledger.entries ≡ Some a
+found_before [] ledger id a found = found
+found_before (e ∷ rest) ledger id a found =
+    found_before rest ledger id a (find_fewer e.request id (forget_all rest ledger).entries a found)
+
+unique_all : (gone : List Entry) (ledger : Ledger) → Unique ledger.entries → Unique (forget_all gone ledger).entries
+unique_all [] ledger unique = unique
+unique_all (e ∷ rest) ledger unique =
+    unique_without e.request (forget_all rest ledger).entries (unique_all rest ledger unique)
+
+expiry_all : (gone : List Entry) (ledger : Ledger) → OneExpiry ledger → OneExpiry (forget_all gone ledger)
+expiry_all gone ledger one key left right a b find_a find_b =
+    one key left right a b (found_before gone ledger left a find_a) (found_before gone ledger right b find_b)
+
+-- ---- One operation
+
+-- `Past` does not look at the ledger.
+past_any : (e : Entry) (one other : Ledger) (op : Op) → Past e one op → Past e other op
+past_any e one other (Holds _ _ _ _) past = past
+past_any e one other (Applies _ _) _ = tt
+past_any e one other (Reconciles _ _) _ = tt
+past_any e one other (ReconcilesAll _ _) _ = tt
+past_any e one other (Registers _) _ = tt
+past_any e one other (ReleasesStale _ _) _ = tt
+
+-- An operation that respects `Past` for every deleted row leaves the ledger that it would have left, without those
+-- rows.
+pub pruned_op : (gone : List Entry) (ledger : Ledger) (op : Op) → Sound ledger → OneExpiry ledger → Gone gone ledger
+    → All_past gone ledger op
+    → (after_op (forget_all gone ledger) op ≡ forget_all gone (after_op ledger op)) × Gone gone (after_op ledger op)
+pruned_op [] ledger op _ _ _ _ = (refl, tt)
+pruned_op (e ∷ rest) ledger op sound one (found, final, others) (past, pasts) =
+    go (pruned_op rest ledger op sound one others pasts)
+  where
+    fewer : Ledger
+    fewer = forget_all rest ledger
+    go : (after_op fewer op ≡ forget_all rest (after_op ledger op)) × Gone rest (after_op ledger op)
+        → (after_op (forget e.request fewer) op ≡ forget e.request (forget_all rest (after_op ledger op)))
+          × Gone (e ∷ rest) (after_op ledger op)
+    go (same, later) =
+      ( op_same fewer e op (unique_all rest ledger (sound.0)) (expiry_all rest ledger one) found final
+            (past_any e ledger fewer op past)
+          ∙ ap (forget e.request) same
+      , ( ap (λ (l : Ledger). find e.request l.entries) (sym same) ∙ final_stays fewer [ op ] e.request e found final
+        , final, later ) )
+
+-- And a hold gets the answer that it would have got.
+pub pruned_hold : (gone : List Entry) (ledger : Ledger) (request : Request) (limits : Limits) (window : Window)
+    (now : ℕ) → Sound ledger → OneExpiry ledger → Gone gone ledger → All_past gone ledger (Holds request limits window now)
+    → (hold (forget_all gone ledger) request limits window now).1 ≡ (hold ledger request limits window now).1
+pruned_hold [] ledger request limits window now _ _ _ _ = refl
+pruned_hold (e ∷ rest) ledger request limits window now sound one (found, final, others) (past, pasts) =
+    answer_same (forget_all rest ledger) e request limits window now (unique_all rest ledger (sound.0))
+        (expiry_all rest ledger one) found final past
+      ∙ pruned_hold rest ledger request limits window now sound one others pasts
+
+-- ---- What `apply` answers
+
+none_left : (gone : List Entry) (ledger : Ledger) (e : Entry) → Among e gone
+    → find e.request (forget_all gone ledger).entries ≡ None
+none_left [] _ _ h = absurd h
+none_left (x ∷ rest) ledger e (inl same) =
+    ap (λ (r : Entry). find r.request (without x.request (forget_all rest ledger).entries)) (sym same)
+      ∙ find_gone x.request (forget_all rest ledger).entries
+none_left (x ∷ rest) ledger e (inr later) = go (none_left rest ledger e later) (same_or_not e.request x.request)
+  where
+    go : find e.request (forget_all rest ledger).entries ≡ None → (e.request ≡ x.request) ⊎ (e.request ≢ x.request)
+        → find e.request (without x.request (forget_all rest ledger).entries) ≡ None
+    go _ (inl same) =
+      ap (λ (n : ℕ). find n (without x.request (forget_all rest ledger).entries)) same
+        ∙ find_gone x.request (forget_all rest ledger).entries
+    go none (inr differs) = find_without x.request e.request (forget_all rest ledger).entries differs ∙ none
+
+still_final : (gone : List Entry) (ledger : Ledger) (e : Entry) → Gone gone ledger → Among e gone
+    → (find e.request ledger.entries ≡ Some e) × (is_final e.status ≡ true)
+still_final [] _ _ _ h = absurd h
+still_final (x ∷ rest) ledger e (found, final, _) (inl same) =
+    subst (λ (r : Entry). (find r.request ledger.entries ≡ Some r) × (is_final r.status ≡ true)) same
+      (found_before rest ledger x.request x found, final)
+still_final (x ∷ rest) ledger e (_, _, others) (inr later) = still_final rest ledger e others later
+
+-- For a deleted row, no event changes anything, as before. But the error is another one: `UnknownRequest`, and not the
+-- status of the row, or `InstanceRetired`.
+pub deleted_row_is_unknown : (gone : List Entry) (ledger : Ledger) (e : Entry) (event : Event) → Gone gone ledger
+    → Among e gone
+    → (apply (forget_all gone ledger) e.request event ≡ (forget_all gone ledger, Err UnknownRequest))
+      × (apply ledger e.request event
+          ≡ ( ledger
+            , Err (cond (is_dispatch event && not (alive ledger e.instance)) InstanceRetired (because e.status)) ))
+deleted_row_is_unknown gone ledger e event were in_ =
+    ( ap (apply_to (forget_all gone ledger) event) (none_left gone ledger e in_)
+    , final_refuses ledger event e.request e (still_final gone ledger e were in_).0
+        (still_final gone ledger e were in_).1 )
+
+one_other : (id : ℕ) (ledger : Ledger) (request : ℕ) (event : Event) → request ≢ id
+    → (apply (forget id ledger) request event).1 ≡ (apply ledger request event).1
+one_other id ledger request event differs =
+    ap (λ (r : Option Entry). (apply_to (forget id ledger) event r).1) (find_without id request ledger.entries differs)
+      ∙ there (find request ledger.entries)
+  where
+    wrote : (next : Entry) (totals : Option (List Total))
+        → (written_with (forget id ledger) next totals).1 ≡ (written_with ledger next totals).1
+    wrote next None = refl
+    wrote next (Some _) = refl
+    moved : (r : Result Entry StepError) → (stepped (forget id ledger) r).1 ≡ (stepped ledger r).1
+    moved (Err _) = refl
+    moved (Ok next) = wrote next (totals_after next next.status ledger.totals)
+    there : (r : Option Entry) → (apply_to (forget id ledger) event r).1 ≡ (apply_to ledger event r).1
+    there None = refl
+    there (Some old) = moved (fenced_step old (alive ledger old.instance) event)
+
+-- For every other row, `apply` answers as if nothing was deleted.
+pub other_rows_answer : (gone : List Entry) (ledger : Ledger) (request : ℕ) (event : Event)
+    → ((e : Entry) → Among e gone → request ≢ e.request)
+    → (apply (forget_all gone ledger) request event).1 ≡ (apply ledger request event).1
+other_rows_answer [] _ _ _ _ = refl
+other_rows_answer (x ∷ rest) ledger request event differs =
+    one_other x.request (forget_all rest ledger) request event (differs x (inl refl))
+      ∙ other_rows_answer rest ledger request event (λ e in_. differs e (inr in_))

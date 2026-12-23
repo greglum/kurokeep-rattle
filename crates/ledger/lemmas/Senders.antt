@@ -1,0 +1,242 @@
+-- What follows if every caller keeps to the rule in Callers: no call is sent twice, and no sent call is released.
+
+from Rattle.ledger.specs.Callers use
+    Dispatched_by, Does, Happened, Let_go, Loses, May, Move, Obeys, Owns, Refused, Sends, Sent, at, ops_in
+from Rattle.ledger.specs.Operations use apply, empty, find
+from Rattle.ledger.specs.Rows use same_key
+from Rattle.ledger.specs.Runs use Applies, Gives, Holds, is_final, run
+from Rattle.ledger.specs.Lemmas.Callers use
+    at_is, dispatched_row, heard_or_not, just_dispatched, one_owner, only_release_releases, row_later, unsent_at
+from Rattle.ledger.specs.Lemmas.History use StillThere
+from Rattle.ledger.specs.Lemmas.Once use one_hold_per_key
+from Rattle.ledger.specs.Lemmas.Sums use find_is
+from Rattle.ledger.types use
+    Dispatch, Dispatched, Entry, Ledger, Limits, OperatorReleased, Release, Released, Request, Reserved, Settled,
+    Status, Unresolved, Window
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Only the owner dispatches
+
+owns_what_it_dispatched : (past : List Move) (caller id : ℕ) → Obeys past → Happened (Dispatched_by caller id) past
+    → Happened (Owns caller id) past
+owns_what_it_dispatched [] _ _ _ h = absurd h
+owns_what_it_dispatched (move ∷ past) caller id (allowed, _) (inl (_, _, is, _)) =
+    inr (subst (λ (m : Move). May m past) is allowed)
+owns_what_it_dispatched (move ∷ past) caller id (_, obeys) (inr earlier) =
+    inr (owns_what_it_dispatched past caller id obeys earlier)
+
+sent_was_dispatched : (past : List Move) (caller id : ℕ) → Obeys past → Happened (Sent caller id) past
+    → Happened (Dispatched_by caller id) past
+sent_was_dispatched [] _ _ _ h = absurd h
+sent_was_dispatched (move ∷ past) caller id (allowed, _) (inl is) =
+    inr (heard_or_not past caller id ((subst (λ (m : Move). May m past) is allowed).0))
+sent_was_dispatched (move ∷ past) caller id (_, obeys) (inr earlier) =
+    inr (sent_was_dispatched past caller id obeys earlier)
+
+-- A row that one caller dispatched is never released by another, whatever answer the other got to a `Dispatch` of its
+-- own, and also if it got none.
+pub only_dispatcher_releases : (past : List Move) (left right id : ℕ) (heard : Bool)
+    → Obeys (Does right heard (Applies id Release) ∷ past) → Happened (Dispatched_by left id) past → left ≡ right
+only_dispatcher_releases past left right id heard ((owns, _, _), obeys) dispatched =
+    one_owner past left right id (owns_what_it_dispatched past left id obeys dispatched) owns
+
+-- After a refused `Dispatch`, a caller releases nothing.
+pub refused_never_releases : (past : List Move) (caller id : ℕ) (heard : Bool)
+    → Obeys (Does caller heard (Applies id Release) ∷ past) → Happened (Refused caller id) past → ⊥
+refused_never_releases past caller id heard ((_, _, allowed), _) refused = allowed refused
+
+-- Once a request was sent, nobody releases its row.
+pub sent_takes_no_release : (past : List Move) (sender caller id : ℕ) (heard : Bool)
+    → Obeys (Does caller heard (Applies id Release) ∷ past) → Happened (Sent sender id) past → ⊥
+sent_takes_no_release past sender caller id heard ((owns, unsent, _), obeys) sent =
+    unsent (subst (λ (n : ℕ). Happened (Sent n id) past) same sent)
+  where
+    same : sender ≡ caller
+    same =
+      one_owner past sender caller id
+        (owns_what_it_dispatched past sender id obeys (sent_was_dispatched past sender id obeys sent)) owns
+
+-- ---- A row stays unreleased
+
+-- One more move makes a dispatched row `Released` only if it is a `Release` that was committed.
+moved : (move : Move) (past : List Move) (id : ℕ) (old new : Entry) → find id (at past).entries ≡ Some old
+    → old.dispatched ≡ true → old.status ≢ Released → find id (at (move ∷ past)).entries ≡ Some new
+    → new.status ≡ Released → (caller : ℕ) × (heard : Bool) × (move ≡ Does caller heard (Applies id Release))
+moved (Does caller heard op) past id old new found sent lives later gone =
+    ( caller, heard
+    , ap (Does caller heard)
+        (only_release_releases (at past) op id old new (unsent_at past) found sent lives later gone) )
+moved (Loses _ _) past id old new found sent lives later gone =
+    let row : old ≡ new = cc only (sym found ∙ later) in
+    absurd (lives (ap (λ (e : Entry). e.status) row ∙ gone))
+moved (Sends _ _) past id old new found sent lives later gone =
+    let row : old ≡ new = cc only (sym found ∙ later) in
+    absurd (lives (ap (λ (e : Entry). e.status) row ∙ gone))
+
+-- As long as the caller that dispatched a row sends no `Release`, the row is not `Released`.
+stays_held : (past : List Move) (caller id : ℕ) (e : Entry) → Obeys past → Happened (Dispatched_by caller id) past
+    → (Happened (Let_go caller id) past → ⊥) → find id (at past).entries ≡ Some e → e.status ≢ Released
+stays_held [] _ _ _ _ h _ _ = absurd h
+stays_held (move ∷ past) caller id e _ (inl (heard, row, is, ok)) _ found = λ gone. absurd (cc only (gone, now_))
+  where
+    there : (find id (apply (at past) id Dispatch).0.entries ≡ Some row) × (row.dispatched ≡ true)
+        × (row.status ≡ Dispatched)
+    there = just_dispatched (at past) id row ok
+    same : e ≡ row
+    same = cc only (sym found ∙ ap (λ (m : Move). find id (at (m ∷ past)).entries) is ∙ there.0)
+    now_ : e.status ≡ Dispatched
+    now_ = ap (λ (r : Entry). r.status) same ∙ there.2
+stays_held (move ∷ past) caller id e (allowed, obeys) (inr earlier) held_on found =
+    go (λ old there. stays_held past caller id old obeys earlier (λ h. held_on (inr h)) there)
+      (dispatched_row past caller id earlier)
+  where
+    go : ((old : Entry) → find id (at past).entries ≡ Some old → old.status ≢ Released)
+        → (old : Entry) × (find id (at past).entries ≡ Some old) × (old.dispatched ≡ true) → e.status ≢ Released
+    go before (old, there, sent) gone = by (moved move past id old e there sent (before old there) found gone)
+      where
+        by : (other : ℕ) × (heard : Bool) × (move ≡ Does other heard (Applies id Release)) → ⊥
+        by (other, heard, is) =
+          let same : other ≡ caller =
+              one_owner past other caller id ((subst (λ (m : Move). May m past) is allowed).0)
+                (owns_what_it_dispatched past caller id obeys earlier) in
+          held_on (inl (inl (heard, is ∙ ap (λ (n : ℕ). Does n heard (Applies id Release)) same)))
+
+unreleased : (past : List Move) (caller id : ℕ) (e : Entry) → Obeys past → Happened (Sent caller id) past
+    → find id (at past).entries ≡ Some e → e.status ≢ Released
+unreleased [] _ _ _ _ h _ = absurd h
+unreleased (move ∷ past) caller id e (allowed, obeys) (inl is) found =
+    let rule : May (Sends caller id) past = subst (λ (m : Move). May m past) is allowed in
+    stays_held past caller id e obeys (heard_or_not past caller id (rule.0)) (rule.1)
+      (sym (ap (λ (m : Move). find id (at (m ∷ past)).entries) is) ∙ found)
+unreleased (move ∷ past) caller id e (allowed, obeys) (inr earlier) found =
+    go (λ old there. unreleased past caller id old obeys earlier there)
+      (dispatched_row past caller id (sent_was_dispatched past caller id obeys earlier))
+  where
+    go : ((old : Entry) → find id (at past).entries ≡ Some old → old.status ≢ Released)
+        → (old : Entry) × (find id (at past).entries ≡ Some old) × (old.dispatched ≡ true) → e.status ≢ Released
+    go before (old, there, says) gone = by (moved move past id old e there says (before old there) found gone)
+      where
+        by : (other : ℕ) × (heard : Bool) × (move ≡ Does other heard (Applies id Release)) → ⊥
+        by (other, heard, is) =
+          sent_takes_no_release past caller other id heard
+            ((subst (λ (m : Move). May m past) is allowed), obeys) earlier
+
+-- Once a request was sent, its row is there, says that it was dispatched, and is never `Released`.
+pub sent_is_never_released : (past : List Move) (caller id : ℕ) (e : Entry) → Obeys past
+    → Happened (Sent caller id) past → find id (at past).entries ≡ Some e
+    → (e.dispatched ≡ true) × (e.status ≢ Released)
+sent_is_never_released past caller id e obeys sent found =
+    (marked (dispatched_row past caller id (sent_was_dispatched past caller id obeys sent))
+    , unreleased past caller id e obeys sent found)
+  where
+    marked : (z : Entry) × (find id (at past).entries ≡ Some z) × (z.dispatched ≡ true) → e.dispatched ≡ true
+    marked (z, there, says) =
+      let same : z ≡ e = cc only (sym there ∙ found) in ap (λ (r : Entry). r.dispatched) (sym same) ∙ says
+
+-- ---- One key
+
+-- After any history that keeps to the rule: once a request was sent under a key, no other is, and it is not sent
+-- again.
+pub one_send_per_key : (key : Request) (past : List Move) (first_ caller left right : ℕ) (a b : Entry)
+    → Obeys (Sends caller right ∷ past) → Happened (Sent first_ left) past
+    → find left (at past).entries ≡ Some a → find right (at past).entries ≡ Some b
+    → same_key key a ≡ true → same_key key b ≡ true → ⊥
+one_send_per_key key past first_ caller left right a b ((accepted, held_on, unsent), obeys) sent find_a find_b
+    key_a key_b =
+    unsent (subst (λ (n : ℕ). Happened (Sent n right) past) callers
+      (subst (λ (n : ℕ). Happened (Sent first_ n) past) ids sent))
+  where
+    in_run : (id : ℕ) (e : Entry) → find id (at past).entries ≡ Some e
+        → find id (run empty (ops_in past)).entries ≡ Some e
+    in_run id e found = sym (ap (λ (l : Ledger). find id l.entries) (at_is past)) ∙ found
+    same : a ≡ b
+    same =
+      one_hold_per_key key (ops_in past) left right a b (in_run left a find_a) (in_run right b find_b) key_a key_b
+        ((sent_is_never_released past first_ left a obeys sent find_a).1)
+        (stays_held past caller right b obeys (heard_or_not past caller right accepted) held_on find_b)
+    ids : left ≡ right
+    ids =
+      sym (find_is left (at past).entries a find_a) ∙ ap (λ (e : Entry). e.request) same
+        ∙ find_is right (at past).entries b find_b
+    callers : first_ ≡ caller
+    callers =
+      one_owner past first_ caller right
+        (subst (λ (n : ℕ). Happened (Owns first_ n) past) ids
+          (owns_what_it_dispatched past first_ left obeys (sent_was_dispatched past first_ left obeys sent)))
+        (owns_what_it_dispatched past caller right obeys (heard_or_not past caller right accepted))
+
+-- A row that is `Released` was never sent, and never will be.
+pub released_was_not_sent : (later past : List Move) (caller id : ℕ) (e : Entry) → Obeys (later ++ past)
+    → find id (at past).entries ≡ Some e → e.status ≡ Released → Happened (Sent caller id) (later ++ past) → ⊥
+released_was_not_sent later past caller id e obeys found gone sent = go (row_later later past id e found)
+  where
+    go : StillThere id e (at (later ++ past)) → ⊥
+    go (z, there, became) =
+      let same : z ≡ e = became.1 (ap is_final gone) in
+      (sent_is_never_released (later ++ past) caller id z obeys sent there).1
+        (ap (λ (r : Entry). r.status) same ∙ gone)
+
+-- Of two rows under one key, dispatched or not, one is `Released`, and that one was never sent and never will be.
+pub two_rows_one_unsent : (key : Request) (later past : List Move) (left right : ℕ) (a b : Entry)
+    → Obeys (later ++ past) → left ≢ right
+    → find left (at past).entries ≡ Some a → find right (at past).entries ≡ Some b
+    → same_key key a ≡ true → same_key key b ≡ true
+    → ((a.status ≡ Released) × ((caller : ℕ) → Happened (Sent caller left) (later ++ past) → ⊥))
+      ⊎ ((b.status ≡ Released) × ((caller : ℕ) → Happened (Sent caller right) (later ++ past) → ⊥))
+two_rows_one_unsent key later past left right a b obeys differ find_a find_b key_a key_b =
+    go (gone_or a.status) (gone_or b.status)
+  where
+    gone_or : (status : Status) → (status ≡ Released) ⊎ (status ≢ Released)
+    gone_or Reserved = inr (λ h. absurd (cc only h))
+    gone_or Dispatched = inr (λ h. absurd (cc only h))
+    gone_or (Unresolved _) = inr (λ h. absurd (cc only h))
+    gone_or (Settled _) = inr (λ h. absurd (cc only h))
+    gone_or Released = inl refl
+    gone_or OperatorReleased = inr (λ h. absurd (cc only h))
+    in_run : (id : ℕ) (e : Entry) → find id (at past).entries ≡ Some e
+        → find id (run empty (ops_in past)).entries ≡ Some e
+    in_run id e found = sym (ap (λ (l : Ledger). find id l.entries) (at_is past)) ∙ found
+    Goal : Type 0
+    Goal =
+      ((a.status ≡ Released) × ((caller : ℕ) → Happened (Sent caller left) (later ++ past) → ⊥))
+        ⊎ ((b.status ≡ Released) × ((caller : ℕ) → Happened (Sent caller right) (later ++ past) → ⊥))
+    go : (a.status ≡ Released) ⊎ (a.status ≢ Released) → (b.status ≡ Released) ⊎ (b.status ≢ Released) → Goal
+    go (inl gone) _ = inl (gone, λ caller sent. released_was_not_sent later past caller left a obeys find_a gone sent)
+    go _ (inl gone) = inr (gone, λ caller sent. released_was_not_sent later past caller right b obeys find_b gone sent)
+    go (inr lives_a) (inr lives_b) =
+      let same : a ≡ b =
+          one_hold_per_key key (ops_in past) left right a b (in_run left a find_a) (in_run right b find_b) key_a key_b
+            lives_a lives_b in
+      absurd (differ (sym (find_is left (at past).entries a find_a) ∙ ap (λ (e : Entry). e.request) same
+        ∙ find_is right (at past).entries b find_b))
+
+-- ---- The rule can be kept
+
+-- A caller whose hold is given and whose `Dispatch` is accepted may send its request.
+pub a_call_obeys : (caller : ℕ) (request : Request) (limits : Limits) (window : Window) (now : ℕ) (row : Entry)
+    → Gives empty request limits window now
+    → (apply (at (Does caller true (Holds request limits window now) ∷ [])) request.request Dispatch).1 ≡ Ok row
+    → Obeys (Sends caller request.request ∷ Does caller true (Applies request.request Dispatch)
+        ∷ Does caller true (Holds request limits window now) ∷ [])
+a_call_obeys caller request limits window now row given ok =
+    ( (inl (row, refl, ok), no_release, not_yet)
+    , (inl (request, limits, window, now, refl, refl, given), (tt, tt)) )
+  where
+    Before : List Move
+    Before =
+      Does caller true (Applies request.request Dispatch) ∷ Does caller true (Holds request limits window now) ∷ []
+    no_release : Happened (Let_go caller request.request) Before → ⊥
+    no_release (inl (inl (_, is))) = absurd (cc only is)
+    no_release (inl (inr is)) = absurd (cc only is)
+    no_release (inr (inl (inl (_, is)))) = absurd (cc only is)
+    no_release (inr (inl (inr is))) = absurd (cc only is)
+    no_release (inr (inr h)) = absurd h
+    not_yet : Happened (Sent caller request.request) Before → ⊥
+    not_yet (inl is) = absurd (cc only is)
+    not_yet (inr (inl is)) = absurd (cc only is)
+    not_yet (inr (inr h)) = absurd h

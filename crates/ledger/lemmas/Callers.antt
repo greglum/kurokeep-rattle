@@ -1,0 +1,232 @@
+-- What a history of moves says about the rows: who owns one, who dispatched it, and what can release it.
+
+from Rattle.ledger.specs.Callers use Accepted, Dispatched_by, Does, Happened, Loses, Move, Owns, Sends, at, ops_in
+from Rattle.ledger.specs.Operations use
+    apply, drop_stale, empty, find, hold, is_reserved, map_rows, new_entry, put, suspend, suspend_own, suspended,
+    totals_after
+from Rattle.ledger.specs.Runs use
+    Applies, Holds, Op, Reconciles, ReconcilesAll, Registers, ReleasesStale, after_op, run
+from Rattle.ledger.specs.Steps use after, status_after, step
+from Rattle.ledger.specs.Lemmas.Attempts use run-append
+from Rattle.ledger.specs.Lemmas.Balance use apply_ok
+from Rattle.ledger.specs.Lemmas.Cases use Done, HoldDone, apply_cases, fresh_is, hold_cases, step_ok
+from Rattle.ledger.specs.Lemmas.Dispatches use AllUnsent, unsent_found, unsent_run
+from Rattle.ledger.specs.Lemmas.History use StillThere, became_same, became_then, there_after_op
+from Rattle.ledger.specs.Lemmas.Once use fresh_row
+from Rattle.ledger.specs.Lemmas.Sound use drop_keeps, new_found, not_taken, own_keeps, suspend_keeps
+from Rattle.ledger.specs.Lemmas.Starts use signed_up, started
+from Rattle.ledger.specs.Lemmas.Sums use
+    KeepsRequest, eqb_is, find-append, find-map, find-put, find-put-other, find_is, in_some, test
+from Rattle.ledger.types use
+    Amount, Dispatch, Dispatched, Entry, Event, Ledger, MarkUnresolved, OperatorRelease, OperatorReleased,
+    OperatorSettle, Reason, Release, Released, Reserved, Settle, Settled, Status, Total, Unresolved
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- A history is a run
+
+pub at_is : (past : List Move) → at past ≡ run empty (ops_in past)
+at_is [] = refl
+at_is (Does _ _ op ∷ past) =
+    ap (λ (l : Ledger). after_op l op) (at_is past) ∙ sym (run-append empty (ops_in past) [ op ])
+at_is (Loses _ _ ∷ past) = at_is past
+at_is (Sends _ _ ∷ past) = at_is past
+
+pub unsent_at : (past : List Move) → AllUnsent (at past).entries
+unsent_at past = subst (λ (l : Ledger). AllUnsent l.entries) (sym (at_is past)) (unsent_run empty (ops_in past) tt)
+
+-- A row stays, whatever is done later.
+pub row_later : (later past : List Move) (id : ℕ) (e : Entry) → find id (at past).entries ≡ Some e
+    → StillThere id e (at (later ++ past))
+row_later [] past id e found = (e, found, became_same e)
+row_later (Does _ _ op ∷ later) past id e found = go (row_later later past id e found)
+  where
+    go : StillThere id e (at (later ++ past)) → StillThere id e (after_op (at (later ++ past)) op)
+    go (m, there, first_) = more (there_after_op (at (later ++ past)) op id m there)
+      where
+        more : StillThere id m (after_op (at (later ++ past)) op) → StillThere id e (after_op (at (later ++ past)) op)
+        more (z, there_z, then_) = (z, there_z, became_then e m z first_ then_)
+row_later (Loses _ _ ∷ later) past id e found = row_later later past id e found
+row_later (Sends _ _ ∷ later) past id e found = row_later later past id e found
+
+-- ---- Owners
+
+abbrev pub HasRow : (id : ℕ) → Ledger → Type 0
+HasRow id ledger = (e : Entry) × (find id ledger.entries ≡ Some e)
+
+-- A row that is owned is there.
+pub owned_row : (past : List Move) (caller id : ℕ) → Happened (Owns caller id) past → HasRow id (at past)
+owned_row [] _ _ h = absurd h
+owned_row (move ∷ past) caller id (inl (request, limits, window, now, is, same, (entry, given))) =
+    subst (λ (m : Move). HasRow id (at (m ∷ past))) (sym is)
+      (subst (λ (n : ℕ). HasRow n (hold (at past) request limits window now).0) same
+        (new_entry (at past) request window now, fresh_row (at past) request limits window now entry given))
+owned_row (move ∷ past) caller id (inr earlier) = go (owned_row past caller id earlier)
+  where
+    go : HasRow id (at past) → HasRow id (at (move ∷ past))
+    go (e, found) = more (row_later [ move ] past id e found)
+      where
+        more : StillThere id e (at (move ∷ past)) → HasRow id (at (move ∷ past))
+        more (z, there, _) = (z, there)
+
+-- A hold is never answered with `Fresh` for a row that is there.
+new_owner : (past : List Move) (caller id : ℕ) (move : Move) → Owns caller id past move → HasRow id (at past) → ⊥
+new_owner past caller id move (request, limits, window, now, _, same, (entry, given)) (e, found) =
+    absurd (cc only
+      ( not_taken (at past) request limits window now (fresh_is (at past) request limits window now entry given).0
+      , ap (λ (n : ℕ). find n (at past).entries) same, found ))
+
+-- So a row has one owner, for ever. This needs no rule for the callers.
+pub one_owner : (past : List Move) (left right id : ℕ) → Happened (Owns left id) past → Happened (Owns right id) past
+    → left ≡ right
+one_owner [] _ _ _ h _ = absurd h
+one_owner (move ∷ past) left right id (inl (_, _, _, _, is_left, _, _)) (inl (_, _, _, _, is_right, _, _)) =
+    cc only (is_left, is_right)
+one_owner (move ∷ past) left right id (inl now_) (inr earlier) =
+    absurd (new_owner past left id move now_ (owned_row past right id earlier))
+one_owner (move ∷ past) left right id (inr earlier) (inl now_) =
+    absurd (new_owner past right id move now_ (owned_row past left id earlier))
+one_owner (move ∷ past) left right id (inr a) (inr b) = one_owner past left right id a b
+
+-- ---- Rows that were dispatched
+
+pub just_dispatched : (ledger : Ledger) (id : ℕ) (row : Entry) → (apply ledger id Dispatch).1 ≡ Ok row
+    → (find id (apply ledger id Dispatch).0.entries ≡ Some row) × (row.dispatched ≡ true) × (row.status ≡ Dispatched)
+just_dispatched ledger id row ok = go (apply_ok ledger id Dispatch row ok)
+  where
+    go : (old : Entry) × (totals : List Total) × (find id ledger.entries ≡ Some old) × (step old Dispatch ≡ Ok row)
+          × (totals_after row row.status ledger.totals ≡ Some totals)
+          × ((apply ledger id Dispatch).0 ≡ record ledger { entries = put row ledger.entries; totals = totals })
+        → (find id (apply ledger id Dispatch).0.entries ≡ Some row) × (row.dispatched ≡ true)
+          × (row.status ≡ Dispatched)
+    go (old, totals, found, stepped, _, is) =
+      let new_is : row ≡ after old Dispatch = (step_ok old Dispatch row stepped).2 in
+      let id_is_ : row.request ≡ id = ap (λ (e : Entry). e.request) new_is ∙ find_is id ledger.entries old found in
+      ( ap (λ (l : Ledger). find id l.entries) is
+          ∙ ap (λ (n : ℕ). find n (put row ledger.entries)) (sym id_is_)
+          ∙ find-put row old ledger.entries (ap (λ (n : ℕ). find n ledger.entries) id_is_ ∙ found)
+      , ap (λ (e : Entry). e.dispatched) new_is
+      , ap (λ (e : Entry). e.status) new_is )
+
+abbrev pub SentRow : (id : ℕ) → Ledger → Type 0
+SentRow id ledger = (e : Entry) × (find id ledger.entries ≡ Some e) × (e.dispatched ≡ true)
+
+-- A row whose `Dispatch` was accepted says so for ever.
+pub dispatched_row : (past : List Move) (caller id : ℕ) → Happened (Dispatched_by caller id) past
+    → SentRow id (at past)
+dispatched_row [] _ _ h = absurd h
+dispatched_row (move ∷ past) caller id (inl (heard, row, is, ok)) =
+    subst (λ (m : Move). SentRow id (at (m ∷ past))) (sym is)
+      (row, (just_dispatched (at past) id row ok).0, (just_dispatched (at past) id row ok).1)
+dispatched_row (move ∷ past) caller id (inr earlier) = go (dispatched_row past caller id earlier)
+  where
+    go : SentRow id (at past) → SentRow id (at (move ∷ past))
+    go (e, found, sent) = more (row_later [ move ] past id e found)
+      where
+        more : StillThere id e (at (move ∷ past)) → SentRow id (at (move ∷ past))
+        more (z, there, became) = (z, there, became.2 sent)
+
+-- What is accepted and heard is accepted.
+pub heard_or_not : (past : List Move) (caller id : ℕ) → Happened (Accepted caller id) past
+    → Happened (Dispatched_by caller id) past
+heard_or_not [] _ _ h = absurd h
+heard_or_not (move ∷ past) caller id (inl (row, is, ok)) = inl (true, row, is, ok)
+heard_or_not (move ∷ past) caller id (inr earlier) = inr (heard_or_not past caller id earlier)
+
+-- ---- What can release a row that was dispatched
+
+released_by : (had : Amount) (event : Event) → status_after had event ≡ Released → event ≡ Release
+released_by had Dispatch h = absurd (cc only h)
+released_by had (Settle _) h = absurd (cc only h)
+released_by had Release _ = refl
+released_by had (MarkUnresolved _ _) h = absurd (cc only h)
+released_by had (OperatorSettle _) h = absurd (cc only h)
+released_by had OperatorRelease h = absurd (cc only h)
+
+suspended_release : (reason : Reason) (status : Status) → suspended reason status ≡ Released → status ≡ Released
+suspended_release reason Reserved h = absurd (cc only h)
+suspended_release reason Dispatched h = absurd (cc only h)
+suspended_release reason (Unresolved _) h = absurd (cc only h)
+suspended_release reason (Settled _) h = absurd (cc only h)
+suspended_release reason Released _ = refl
+suspended_release reason OperatorReleased h = absurd (cc only h)
+
+-- Only the event `Release` for this very row. Reconciling makes no row `Released`, and `release_stale` leaves a row
+-- alone that was dispatched.
+pub only_release_releases : (ledger : Ledger) (op : Op) (id : ℕ) (old new : Entry) → AllUnsent ledger.entries
+    → find id ledger.entries ≡ Some old → old.dispatched ≡ true → old.status ≢ Released
+    → find id (after_op ledger op).entries ≡ Some new → new.status ≡ Released → op ≡ Applies id Release
+only_release_releases ledger op id old new unsent found sent lives later gone = go op later
+  where
+    kept : (l : Ledger) → l ≡ ledger → find id l.entries ≡ Some new → ⊥
+    kept l same k =
+      let row : old ≡ new = cc only (sym found ∙ sym (ap (λ (x : Ledger). find id x.entries) same) ∙ k) in
+      lives (ap (λ (e : Entry). e.status) row ∙ gone)
+    mapped : (f : Entry → Entry) → KeepsRequest f → find id (map_rows f ledger.entries) ≡ Some new
+        → (f old).status ≡ Released
+    mapped f keeps k =
+      let row : f old ≡ new = cc only (sym (find-map f keeps id ledger.entries ∙ ap (in_some f) found) ∙ k) in
+      ap (λ (e : Entry). e.status) row ∙ gone
+    own : (t : Bool) (instance : ℕ) (reason : Reason) → (cond t (suspend reason old) old).status ≡ Released → ⊥
+    own true _ reason k = lives (suspended_release reason old.status k)
+    own false _ _ k = lives k
+    stale : (now age : ℕ) (r : Bool) → is_reserved old.status ≡ r
+        → (cond (cond r (ltb (old.held_at + age) now) false) (record old { status = Released }) old).status ≡ Released
+        → ⊥
+    stale now age true is _ = absurd (cc only (sym sent ∙ unsent_found id ledger.entries old unsent found is))
+    stale now age false _ k = lives k
+    taken : (request : ℕ) (event : Event) → find id (apply ledger request event).0.entries ≡ Some new
+        → Done ledger request event (apply ledger request event).0 → Applies request event ≡ Applies id Release
+    taken request event k (o, n, totals, there, stepped, _, is) = which (test (eqb id n.request))
+      where
+        n_is : n ≡ after o event
+        n_is = (step_ok o event n stepped).2
+        id_n : n.request ≡ request
+        id_n = ap (λ (e : Entry). e.request) n_is ∙ find_is request ledger.entries o there
+        written : find id (put n ledger.entries) ≡ Some new
+        written = sym (ap (λ (l : Ledger). find id l.entries) is) ∙ k
+        which : (eqb id n.request ≡ true) ⊎ (eqb id n.request ≡ false) → Applies request event ≡ Applies id Release
+        which (inl same) =
+          let id_is_ : id ≡ n.request = eqb_is id n.request same in
+          let row : n ≡ new =
+              cc only (sym (find-put n o ledger.entries (new_found ledger request event o n there stepped))
+                ∙ ap (λ (x : ℕ). find x (put n ledger.entries)) (sym id_is_) ∙ written) in
+          let event_is : event ≡ Release =
+              released_by o.held event
+                (sym (ap (λ (e : Entry). e.status) n_is) ∙ ap (λ (e : Entry). e.status) row ∙ gone) in
+          ap (λ (x : ℕ). Applies x event) (sym (id_is_ ∙ id_n)) ∙ ap (Applies id) event_is
+        which (inr other) =
+          let row : old ≡ new = cc only (sym found ∙ sym (find-put-other n id ledger.entries other) ∙ written) in
+          absurd (lives (ap (λ (e : Entry). e.status) row ∙ gone))
+    go : (o : Op) → find id (after_op ledger o).entries ≡ Some new → o ≡ Applies id Release
+    go (Applies request event) k = split (apply_cases ledger request event)
+      where
+        split : ((apply ledger request event).0 ≡ ledger) ⊎ Done ledger request event (apply ledger request event).0
+            → Applies request event ≡ Applies id Release
+        split (inl same) = absurd (kept (apply ledger request event).0 same k)
+        split (inr done) = taken request event k done
+    go (Holds request limits window now) k = split (hold_cases ledger request limits window now)
+      where
+        split : ((hold ledger request limits window now).0 ≡ ledger) ⊎ HoldDone ledger request limits window now
+            → Holds request limits window now ≡ Applies id Release
+        split (inl same) = absurd (kept (hold ledger request limits window now).0 same k)
+        split (inr (_, is, _)) =
+          let row : old ≡ new =
+              cc only (sym (find-append id ledger.entries old found (new_entry ledger request window now))
+                ∙ sym (ap (λ (l : Ledger). find id l.entries) is) ∙ k) in
+          absurd (lives (ap (λ (e : Entry). e.status) row ∙ gone))
+    go (Reconciles instance reason) k =
+      absurd (own (eqb old.instance instance) instance reason
+        (mapped (suspend_own instance reason) (own_keeps instance reason) k))
+    go (ReconcilesAll instance reason) k =
+      absurd (started (λ l. find id l.entries ≡ Some new → ⊥) instance reason ledger (λ h. kept ledger refl h)
+        (λ h. lives (suspended_release reason old.status (mapped (suspend reason) (suspend_keeps reason) h))) k)
+    go (Registers instance) k =
+      absurd (signed_up (λ l. find id l.entries ≡ Some new → ⊥) instance ledger (λ h. kept ledger refl h)
+        (λ h. kept ledger refl h) k)
+    go (ReleasesStale now age) k =
+      absurd (stale now age (is_reserved old.status) refl (mapped (drop_stale now age) (drop_keeps now age) k))

@@ -1,0 +1,103 @@
+-- Who may dispatch, release and send: the rule for the code that calls the ledger. No contract mentions this.
+
+from Rattle.ledger.specs.Operations use apply, empty
+from Rattle.ledger.specs.Runs use
+    Applies, Gives, Holds, Op, Reconciles, ReconcilesAll, Registers, ReleasesStale, after_op
+from Rattle.ledger.types use
+    Dispatch, Entry, Event, Ledger, Limits, MarkUnresolved, OperatorRelease, OperatorSettle, Release, Request, Settle,
+    StepError, Window
+from RattleGenerated.Prelude use Bool, Err, List, Ok, [], true, ℕ, ⊤, ◌++◌, ◌∷◌, ◌≡◌, ◌⊎◌
+
+-- What the callers of one ledger do. A caller is one task of the gateway, not a whole gateway.
+pub data Move : Type 0 where
+  -- An operation is committed. `heard` says whether its answer reached the caller.
+  Does : (caller : ℕ) → (heard : Bool) → Op → Move
+  -- An operation was sent, and never committed. The caller can't tell this from `Does` with an answer that is lost.
+  Loses : (caller : ℕ) → Op → Move
+  -- The caller gives the request to a connection. From here on, some of it may reach the vendor.
+  Sends : (caller request : ℕ) → Move
+
+-- A history is a list of moves, the newest first. This is the ledger that it leads to.
+abbrev pub at : List Move → Ledger
+at [] = empty
+at (Does _ _ op ∷ past) = after_op (at past) op
+at (Loses _ _ ∷ past) = at past
+at (Sends _ _ ∷ past) = at past
+
+abbrev pub ops_in : List Move → List Op
+ops_in [] = []
+ops_in (Does _ _ op ∷ past) = ops_in past ++ [ op ]
+ops_in (Loses _ _ ∷ past) = ops_in past
+ops_in (Sends _ _ ∷ past) = ops_in past
+
+-- Something is true of a move in the history, and of what came before that move.
+abbrev pub Happened : (List Move → Move → Type 0) → List Move → Type 0
+Happened _ [] = ⊥
+Happened What (move ∷ past) = What past move ⊎ Happened What past
+
+-- ---- What a caller did
+
+-- The caller owns a row: its own hold was answered with `Fresh`, and it heard that.
+abbrev pub Owns : (caller request : ℕ) → List Move → Move → Type 0
+Owns caller id past move =
+  (request : Request) × (limits : Limits) × (window : Window) × (now : ℕ)
+    × (move ≡ Does caller true (Holds request limits window now)) × (request.request ≡ id)
+    × Gives (at past) request limits window now
+
+-- Its `Dispatch` was accepted, whether it heard that or not.
+abbrev pub Dispatched_by : (caller request : ℕ) → List Move → Move → Type 0
+Dispatched_by caller id past move =
+  (heard : Bool) × (row : Entry) × (move ≡ Does caller heard (Applies id Dispatch))
+    × ((apply (at past) id Dispatch).1 ≡ Ok row)
+
+-- Its `Dispatch` was accepted, and it heard that.
+abbrev pub Accepted : (caller request : ℕ) → List Move → Move → Type 0
+Accepted caller id past move =
+  (row : Entry) × (move ≡ Does caller true (Applies id Dispatch)) × ((apply (at past) id Dispatch).1 ≡ Ok row)
+
+-- Its `Dispatch` was refused, and it heard that.
+abbrev pub Refused : (caller request : ℕ) → List Move → Move → Type 0
+Refused caller id past move =
+  (error : StepError) × (move ≡ Does caller true (Applies id Dispatch)) × ((apply (at past) id Dispatch).1 ≡ Err error)
+
+-- It sent a `Release`, whatever became of it.
+abbrev pub Let_go : (caller request : ℕ) → List Move → Move → Type 0
+Let_go caller id past move =
+  ((heard : Bool) × (move ≡ Does caller heard (Applies id Release))) ⊎ (move ≡ Loses caller (Applies id Release))
+
+-- It gave the request to a connection.
+abbrev pub Sent : (caller request : ℕ) → List Move → Move → Type 0
+Sent caller id past move = move ≡ Sends caller id
+
+-- ---- The rule
+
+-- `Dispatch` and `Release` are only for the owner of the row. It never releases a row that it sent, and never after it
+-- heard that its `Dispatch` was refused. The other events are for anyone.
+abbrev pub May_apply : (caller request : ℕ) → Event → List Move → Type 0
+May_apply caller id Dispatch past = Happened (Owns caller id) past
+May_apply caller id Release past =
+  Happened (Owns caller id) past × (Happened (Sent caller id) past → ⊥) × (Happened (Refused caller id) past → ⊥)
+May_apply _ _ (Settle _) _ = ⊤
+May_apply _ _ (MarkUnresolved _ _) _ = ⊤
+May_apply _ _ (OperatorSettle _) _ = ⊤
+May_apply _ _ OperatorRelease _ = ⊤
+
+abbrev pub May_do : (caller : ℕ) → Op → List Move → Type 0
+May_do caller (Applies id event) past = May_apply caller id event past
+May_do _ (Holds _ _ _ _) _ = ⊤
+May_do _ (Reconciles _ _) _ = ⊤
+May_do _ (ReconcilesAll _ _) _ = ⊤
+May_do _ (Registers _) _ = ⊤
+May_do _ (ReleasesStale _ _) _ = ⊤
+
+-- A request is sent once, by a caller that heard that its `Dispatch` was accepted and that sent no `Release`.
+abbrev pub May : Move → List Move → Type 0
+May (Does caller _ op) past = May_do caller op past
+May (Loses caller op) past = May_do caller op past
+May (Sends caller id) past =
+  Happened (Accepted caller id) past × (Happened (Let_go caller id) past → ⊥) × (Happened (Sent caller id) past → ⊥)
+
+-- Every move of the history keeps to the rule.
+abbrev pub Obeys : List Move → Type 0
+Obeys [] = ⊤
+Obeys (move ∷ past) = May move past × Obeys past
