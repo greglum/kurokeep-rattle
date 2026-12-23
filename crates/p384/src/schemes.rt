@@ -1,0 +1,199 @@
+//! Decoding of points, key agreement and signature verification.
+
+use crate::bytes::{below, load, load_most, same, store};
+use crate::field;
+use crate::montgomery::Element;
+use crate::point::{add, affine_x, is_infinity, multiply, B};
+use crate::scalar;
+
+const THREE: Element = (
+    0xffff_fffd_0000_0003,
+    0x0000_0002_ffff_ffff,
+    0x0000_0000_0000_0003,
+    0x0000_0000_0000_0000,
+    0x0000_0000_0000_0000,
+    0x0000_0000_0000_0000,
+);
+
+/// The base point G, as the field holds it.
+const BASE_X: Element = (
+    0x3dd0_7566_49c0_b528,
+    0x20e3_78e2_a0d6_ce38,
+    0x879c_3afc_541b_4d6e,
+    0x6454_8684_59a3_0eff,
+    0x812f_f723_614e_de2b,
+    0x4d3a_adc2_299e_1513,
+);
+const BASE_Y: Element = (
+    0x2304_3dad_4b03_a4fe,
+    0xa1bf_a8bf_7bb4_a9ac,
+    0x8bad_e756_2e83_b050,
+    0xc6c3_5219_68f4_ffd9,
+    0xdd80_0226_3969_a840,
+    0x2b78_abc2_5a15_c5e9,
+);
+
+const P: Element = (
+    0x0000_0000_ffff_ffff,
+    0xffff_ffff_0000_0000,
+    0xffff_ffff_ffff_fffe,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+);
+
+const N: Element = (
+    0xecec_196a_ccc5_2973,
+    0x581a_0db2_48b0_a77a,
+    0xc763_4d81_f437_2ddf,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+);
+
+/// Whether y * y = x * (x * x - 3) + b.
+#[total]
+fn on_curve(x: Element, y: Element) -> bool
+    ensures { result ≡ specs.on_curve (specs.value x) (specs.value y) }
+{
+    let u = field::enter(x);
+    let v = field::enter(y);
+    let left = field::mul(v, v);
+    let square = field::mul(u, u);
+    let less = field::sub(square, THREE);
+    let product = field::mul(u, less);
+    let right = field::add(product, B);
+    let a = field::leave(left);
+    let b = field::leave(right);
+    same(a, b)
+}
+
+/// Whether the bytes are a point in SEC 1's uncompressed form. This returns early.
+#[total]
+fn is_point(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.is_point bytes.now }
+{
+    if bytes.len() != 97 {
+        return false;
+    }
+    let form = bytes[0] == 4;
+    let x = load(bytes, 1);
+    let y = load(bytes, 49);
+    let small_x = below(x, P);
+    let small_y = below(y, P);
+    let on = on_curve(x, y);
+    form && small_x && small_y && on
+}
+
+/// SEC 1, section 2.3.4: the coordinates of a point in uncompressed form (0x04, X, Y), each as
+/// six words, the lowest first. Refused are another length or first byte, a coordinate that is
+/// not below p, and a point that is not on the curve. This returns early, so the bytes must be
+/// public.
+#[total]
+pub fn decode_point(bytes: &[u8]) -> Option<(Element, Element)>
+    ensures { specs.decoded result ≡ specs.decode_point bytes.now }
+{
+    if !is_point(bytes) {
+        return None;
+    }
+    let x = load(bytes, 1);
+    let y = load(bytes, 49);
+    Some((x, y))
+}
+
+/// SP 800-56A, section 5.7.1.2: the x coordinate of private * peer, 48 bytes, the highest first.
+/// `None` if `peer` is no point of the curve, or the product is the point at infinity.
+///
+/// This branches on the public `peer`. For the private scalar it does the same steps whatever its
+/// value, and only tells whether the product is the point at infinity.
+#[total]
+pub fn ecdh(private: &[u8; 48], peer: &[u8]) -> Option<[u8; 48]>
+    ensures { result ≡ specs.ecdh private.now peer.now }
+{
+    if !is_point(peer) {
+        return None;
+    }
+    let x = field::enter(load(peer, 1));
+    let y = field::enter(load(peer, 49));
+    let product = multiply(private, x, y);
+    let shared = store(affine_x(product));
+    if is_infinity(product) {
+        return None;
+    }
+    Some(shared)
+}
+
+/// Whether r and s sign the hash e for the public key (x, y): FIPS 186-5, section 6.4.2, steps 3
+/// to 9.
+#[total]
+fn accepts(e: Element, r: Element, s: Element, x: Element, y: Element) -> bool
+    requires {
+        specs.on_curve (specs.value x) (specs.value y) ≡ true
+            × specs.value x < specs.p × specs.value y < specs.p
+    }
+    ensures {
+        result ≡ specs.accepts (specs.value e) (specs.value r) (specs.value s) (specs.value x) (specs.value y)
+    }
+{
+    let w = scalar::inverse(scalar::enter(s));
+    let u1 = store(scalar::leave(scalar::mul(scalar::enter(e), w)));
+    let u2 = store(scalar::leave(scalar::mul(scalar::enter(r), w)));
+    let left = multiply(&u1, BASE_X, BASE_Y);
+    let right = multiply(&u2, field::enter(x), field::enter(y));
+    let sum = add(left, right);
+    let x1 = scalar::leave(scalar::enter(affine_x(sum)));
+    let equal = same(x1, r);
+    let none = is_infinity(sum);
+    !none && equal
+}
+
+/// Whether a number is from 1 to n - 1.
+#[total]
+fn in_range(r: Element) -> bool
+    ensures { result ≡ specs.in_range (specs.value r) }
+{
+    let some = below((0, 0, 0, 0, 0, 0), r);
+    let small = below(r, N);
+    some && small
+}
+
+/// ECDSA verification: FIPS 186-5, section 6.4.2. The key is a point in uncompressed form, and r
+/// and s are 48 bytes each, the highest first.
+///
+/// The digest is the hash of the message, of any length. As the standard says, its leftmost 384
+/// bits are used, or all of it if it is shorter: 48 bytes (SHA-384) and 32 bytes (SHA-256) are used
+/// whole, and of 64 bytes (SHA-512) the first 48. It is for the caller to make sure that the bytes
+/// are the output of a hash that the signature's algorithm allows: a digest that is too short, or
+/// empty, is not refused here.
+///
+/// All that goes in is public, so this returns early and its time depends on its inputs.
+#[total]
+pub fn verify(public: &[u8], digest: &[u8], r: &[u8; 48], s: &[u8; 48]) -> bool
+    ensures { result ≡ specs.verify public.now digest.now r.now s.now }
+{
+    if !is_point(public) {
+        return false;
+    }
+    let first = load(r, 0);
+    let second = load(s, 0);
+    if !in_range(first) {
+        return false;
+    }
+    if !in_range(second) {
+        return false;
+    }
+    let e = load_most(digest);
+    let x = load(public, 1);
+    let y = load(public, 49);
+    accepts(e, first, second, x, y)
+}
+
+/// The same for a message, whose hash is SHA-384. A message is below 2 ^ 125 bytes, which
+/// every slice is: see `sha512::digest384`.
+#[total]
+pub fn verify_message(public: &[u8], message: &[u8], r: &[u8; 48], s: &[u8; 48]) -> bool
+    ensures { result ≡ specs.verify_message public.now message.now r.now s.now }
+{
+    let digest = sha512::digest384(message);
+    verify(public, &digest, r, s)
+}

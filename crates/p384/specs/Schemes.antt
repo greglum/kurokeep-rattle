@@ -1,0 +1,77 @@
+-- Decoding of points, key agreement and signature verification, on lists of bytes.
+
+from Rattle.p384.specs.Field use inverse_mod, mul_mod, n, p
+from Rattle.p384.specs.Curve use Point, add, base, multiply, on_curve
+from Rattle.sha512.specs use sha384
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next, written_next
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, length-append, lengths, replicate, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+-- SEC 1, section 2.3.4, for an uncompressed point: 97 bytes, which are 0x04, X and Y, with X and Y
+-- below p and on the curve.
+unfoldable pub x_part : List ℕ → ℕ
+x_part bytes = of_big_endian (take 48 (drop 1 bytes))
+
+unfoldable pub y_part : List ℕ → ℕ
+y_part bytes = of_big_endian (take 48 (drop 49 bytes))
+
+unfoldable pub is_point : List ℕ → Bool
+is_point bytes =
+    eqb (length bytes) 97 && eqb (get_or bytes 0 0) 4 && ltb (x_part bytes) p && ltb (y_part bytes) p
+      && on_curve (x_part bytes) (y_part bytes)
+
+unfoldable pub decode_point : List ℕ → Option (ℕ × ℕ)
+decode_point bytes = cond (is_point bytes) (Some (x_part bytes, y_part bytes)) None
+
+unfoldable pub x_of : Point → Option ℕ
+x_of Point.infinity = None
+x_of (Point.at x y) = Some x
+
+-- SP 800-56A, section 5.7.1.2: the x of private * peer. The cofactor of P-384 is 1.
+unfoldable pub ecdh : (private peer : List ℕ) → Option (List ℕ)
+ecdh private peer = elim (decode_point peer) [
+  | None ↦ None
+  | Some q ↦ elim (x_of (multiply (of_big_endian private) (Point.at q.0 q.1))) [
+    | None ↦ None
+    | Some x ↦ Some (big_endian 48 x)
+  ]
+]
+
+-- FIPS 186-5, section 6.4.2, step 2: e is made of the leftmost min(384, 8 * length) bits of the hash, since n
+-- has 384 bits. In bytes, the highest first, these are the first 48, or all if there are no more.
+-- `Lemmas/Digest.antt` proves that this is the standard's number for both cases.
+unfoldable pub hash_number : List ℕ → ℕ
+hash_number digest = of_big_endian (take 48 digest)
+
+-- FIPS 186-5, section 6.4.2, steps 3 to 9.
+unfoldable pub accepts : (e r s x y : ℕ) → Bool
+accepts e r s x y =
+    let w = inverse_mod n s in
+    let point = add (multiply (mul_mod n e w) base) (multiply (mul_mod n r w) (Point.at x y)) in
+    elim (x_of point) [ None ↦ false | Some x1 ↦ eqb (x1 % n) r ]
+
+-- Step 1: r and s are from 1 to n - 1.
+unfoldable pub in_range : ℕ → Bool
+in_range r = ltb 0 r && ltb r n
+
+-- A digest may have any length.
+unfoldable pub verify : (public digest r s : List ℕ) → Bool
+verify public digest r s = elim (decode_point public) [
+  | None ↦ false
+  | Some q ↦ in_range (of_big_endian r) && in_range (of_big_endian s)
+      && accepts (hash_number digest) (of_big_endian r) (of_big_endian s) q.0 q.1
+]
+
+-- FIPS 186-5, section 6.4.2 as a whole, with SHA-384 as the hash.
+unfoldable pub verify_message : (public message r s : List ℕ) → Bool
+verify_message public message r s = verify public (sha384 message) r s

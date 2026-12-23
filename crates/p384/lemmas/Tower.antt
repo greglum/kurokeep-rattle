@@ -1,0 +1,239 @@
+-- Polynomials over GF(p) in the coordinates of several points of the curve, to compute with.
+--
+-- An element of level suc k is a(x) + c(x) * y in the point (x, y) of that level, whose
+-- coefficients are elements of level k. The curve's equation replaces y * y. So an identity
+-- between points of the curve is proved by computing that a difference is 0.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌
+from native.Bool use eqb
+from native.Nat use add-mod, mod-mod, mul-mod
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from Rattle.p384.specs.Curve use b
+from Rattle.p384.specs.Field use p
+
+-- ---- Lists of coefficients, the constant first
+
+abbrev pub add_list : {A : Type 0} → (A → A → A) → List A → List A → List A
+add_list f [] cs = cs
+add_list f (a ∷ r) [] = a ∷ r
+add_list f (a ∷ r) (c ∷ cs) = f a c ∷ add_list f r cs
+
+abbrev pub each : {A : Type 0} → (A → A) → List A → List A
+each f [] = []
+each f (a ∷ r) = f a ∷ each f r
+
+abbrev pub mul_list : {A : Type 0} → A → (A → A → A) → (A → A → A) → List A → List A → List A
+mul_list z f g [] cs = []
+mul_list z f g (a ∷ r) [] = []
+mul_list z f g (a ∷ r) (c ∷ cs) = add_list f (each (g a) (c ∷ cs)) (z ∷ mul_list z f g r (c ∷ cs))
+
+abbrev pub all_list : {A : Type 0} → (A → Bool) → List A → Bool
+all_list f [] = true
+all_list f (a ∷ r) = f a && all_list f r
+
+-- Times x ^ 3 - 3 * x + b.
+abbrev pub cubic_list : {A : Type 0} → A → (A → A → A) → (ℕ → A → A) → List A → List A
+cubic_list z f s [] = []
+cubic_list z f s (a ∷ r) =
+    add_list f (z ∷ z ∷ z ∷ a ∷ r) (add_list f (z ∷ each (s (p - 3)) (a ∷ r)) (each (s b) (a ∷ r)))
+
+-- ---- Elements
+
+abbrev pub El : ℕ → Type 0
+El zero = ℕ
+El (suc k) = List (El k) × List (El k)
+
+abbrev pub nil : (k : ℕ) → El k
+nil zero = 0
+nil (suc k) = ([], [])
+
+abbrev pub plus : (k : ℕ) → El k → El k → El k
+plus zero a c = (a + c) % p
+plus (suc k) a c = (add_list (plus k) a.0 c.0, add_list (plus k) a.1 c.1)
+
+abbrev pub scale : (k : ℕ) → ℕ → El k → El k
+scale zero n a = n * a % p
+scale (suc k) n a = (each (scale k n) a.0, each (scale k n) a.1)
+
+abbrev pub times : (k : ℕ) → El k → El k → El k
+times zero a c = a * c % p
+times (suc k) a c =
+    let mul = mul_list (nil k) (plus k) (times k) in
+    (add_list (plus k) (mul a.0 c.0) (cubic_list (nil k) (plus k) (scale k) (mul a.1 c.1)),
+      add_list (plus k) (mul a.0 c.1) (mul a.1 c.0))
+
+abbrev pub minus : (k : ℕ) → El k → El k → El k
+minus k a c = plus k a (scale k (p - 1) c)
+
+abbrev pub is_nil : (k : ℕ) → El k → Bool
+is_nil zero a = eqb (a % p) 0
+is_nil (suc k) a = all_list (is_nil k) a.0 && all_list (is_nil k) a.1
+
+abbrev pub number : (k : ℕ) → ℕ → El k
+number zero n = n
+number (suc k) n = ([ number k n ], [])
+
+-- The coordinates of point i, which is below k.
+abbrev pub var_x : (k i : ℕ) → El k
+var_x zero i = 0
+var_x (suc k) i = elim (eqb i k) [ true ↦ ([ nil k, number k 1 ], []) | false ↦ ([ var_x k i ], []) ]
+
+abbrev pub var_y : (k i : ℕ) → El k
+var_y zero i = 0
+var_y (suc k) i = elim (eqb i k) [ true ↦ ([], [ number k 1 ]) | false ↦ ([ var_y k i ], []) ]
+
+-- ---- Values
+
+abbrev pub Env : Type 0
+Env = ℕ → ℕ × ℕ
+
+abbrev pub horner : {A : Type 0} → (A → ℕ) → ℕ → List A → ℕ
+horner e x [] = 0
+horner e x (a ∷ r) = e a + x * horner e x r
+
+abbrev pub val : (k : ℕ) → Env → El k → ℕ
+val zero ρ a = a
+val (suc k) ρ a = horner (val k ρ) (ρ k).0 a.0 + (ρ k).1 * horner (val k ρ) (ρ k).0 a.1
+
+abbrev pub IsPoint : ℕ × ℕ → Type 0
+IsPoint q = q.1 * q.1 % p ≡ (q.0 * q.0 * q.0 + (p - 3) * q.0 + b) % p
+
+-- ---- Congruence
+
+abbrev pub Same : ℕ → ℕ → Type 0
+Same a c = a % p ≡ c % p
+
+pub same_add : (a a' c c' : ℕ) → Same a a' → Same c c' → Same (a + c) (a' + c')
+same_add a a' c c' e f = add-mod a c p ∙ ap (λ z. (z + c % p) % p) e ∙ ap (λ z. (a' % p + z) % p) f ∙ sym (add-mod a' c' p)
+
+pub same_mul : (a a' c c' : ℕ) → Same a a' → Same c c' → Same (a * c) (a' * c')
+same_mul a a' c c' e f = mul-mod a c p ∙ ap (λ z. z * (c % p) % p) e ∙ ap (λ z. a' % p * z % p) f ∙ sym (mul-mod a' c' p)
+
+pub same_num : (a c : ℕ) → a ≡ c → Same a c
+same_num a c e = ap (λ z. z % p) e
+
+-- ---- Each operation on lists has its value
+
+mod _ {A : Type 0} (e : A → ℕ) (x : ℕ) where
+  val_add_list : (f : A → A → A) → ((a c : A) → Same (e (f a c)) (e a + e c))
+      → (r cs : List A) → Same (horner e x (add_list f r cs)) (horner e x r + horner e x cs)
+  val_add_list f h [] cs = ap (λ z. z % p) (omega)
+  val_add_list f h (a ∷ r) [] = ap (λ z. z % p) (omega)
+  val_add_list f h (a ∷ r) (c ∷ cs) =
+      same_add _ _ _ _ (h a c) (same_mul x x _ _ refl (val_add_list f h r cs)) ∙ ap (λ z. z % p) (omega)
+
+  val_each : (f : A → A) (n : ℕ) → ((a : A) → Same (e (f a)) (n * e a))
+      → (r : List A) → Same (horner e x (each f r)) (n * horner e x r)
+  val_each f n h [] = same_num 0 (n * 0) (omega)
+  val_each f n h (a ∷ r) =
+      same_add _ _ _ _ (h a) (same_mul x x _ _ refl (val_each f n h r)) ∙ ap (λ z. z % p) (omega)
+
+  val_mul_list : (z : A) (f g : A → A → A) → e z ≡ 0 → ((a c : A) → Same (e (f a c)) (e a + e c))
+      → ((a c : A) → Same (e (g a c)) (e a * e c))
+      → (r cs : List A) → Same (horner e x (mul_list z f g r cs)) (horner e x r * horner e x cs)
+  val_mul_list z f g none h k [] cs = same_num 0 (0 * horner e x cs) (omega)
+  val_mul_list z f g none h k (a ∷ r) [] = same_num 0 (horner e x (a ∷ r) * 0) (omega)
+  val_mul_list z f g none h k (a ∷ r) (c ∷ cs) =
+      let l = c ∷ cs in
+      val_add_list f h (each (g a) l) (z ∷ mul_list z f g r l)
+        ∙ same_add _ _ _ _ (val_each (g a) (e a) (k a) l)
+          (same_add _ 0 _ _ (same_num _ 0 none) (same_mul x x _ _ refl (val_mul_list z f g none h k r l)))
+        ∙ ap (λ z. z % p) (omega)
+
+  val_cubic_list : (z : A) (f : A → A → A) (s : ℕ → A → A) → e z ≡ 0
+      → ((a c : A) → Same (e (f a c)) (e a + e c)) → ((n : ℕ) (a : A) → Same (e (s n a)) (n * e a))
+      → (r : List A) → Same (horner e x (cubic_list z f s r)) ((x * x * x + (p - 3) * x + b) * horner e x r)
+  val_cubic_list z f s none h k [] = same_num 0 ((x * x * x + (p - 3) * x + b) * 0) (omega)
+  val_cubic_list z f s none h k (a ∷ r) =
+      let l = a ∷ r in
+      let v = horner e x l in
+      let shift : horner e x (z ∷ z ∷ z ∷ l) ≡ x * x * x * v =
+        ap (λ n. n + x * (n + x * (n + x * v))) none ∙ omega in
+      let one : Same (horner e x (z ∷ each (s (p - 3)) l)) (x * ((p - 3) * v)) =
+        same_add _ 0 _ _ (same_num _ 0 none) (same_mul x x _ _ refl (val_each (s (p - 3)) (p - 3) (k (p - 3)) l))
+          ∙ ap (λ z. z % p) (omega) in
+      let low = z ∷ each (s (p - 3)) l in
+      val_add_list f h (z ∷ z ∷ z ∷ l) (add_list f low (each (s b) l))
+        ∙ same_add _ _ _ _ (same_num _ _ shift)
+          (val_add_list f h low (each (s b) l) ∙ same_add _ _ _ _ one (val_each (s b) b (k b) l))
+        ∙ ap (λ z. z % p) (omega)
+
+-- ---- Each operation on elements has its value
+
+pub val_nil : (k : ℕ) (ρ : Env) → val k ρ (nil k) ≡ 0
+val_nil zero ρ = refl
+val_nil (suc k) ρ = omega
+
+pub val_plus : (k : ℕ) (ρ : Env) (a c : El k) → Same (val k ρ (plus k a c)) (val k ρ a + val k ρ c)
+val_plus zero ρ a c = mod-mod (a + c) p
+val_plus (suc k) ρ a c =
+    let x = (ρ k).0 in
+    let y = (ρ k).1 in
+    let part = val_add_list (val k ρ) x (plus k) (val_plus k ρ) in
+    same_add _ _ _ _ (part a.0 c.0) (same_mul y y _ _ refl (part a.1 c.1)) ∙ ap (λ z. z % p) (omega)
+
+pub val_scale : (k : ℕ) (ρ : Env) (n : ℕ) (a : El k) → Same (val k ρ (scale k n a)) (n * val k ρ a)
+val_scale zero ρ n a = mod-mod (n * a) p
+val_scale (suc k) ρ n a =
+    let x = (ρ k).0 in
+    let y = (ρ k).1 in
+    let part = val_each (val k ρ) x (scale k n) n (val_scale k ρ n) in
+    same_add _ _ _ _ (part a.0) (same_mul y y _ _ refl (part a.1)) ∙ ap (λ z. z % p) (omega)
+
+abbrev pub AllPoints : Env → Type 0
+AllPoints ρ = (i : ℕ) → IsPoint (ρ i)
+
+-- (A + C * y) * (D + E * y), where y * y is the cubic's value w.
+split : (A C D E y w : ℕ) → Same (y * y) w
+    → Same (A * D + w * (C * E) + y * (A * E + C * D)) ((A + y * C) * (D + y * E))
+split A C D E y w point =
+    same_add _ _ (y * (A * E + C * D)) (y * (A * E + C * D)) (same_add (A * D) (A * D) _ _ refl (same_mul w (y * y) (C * E) (C * E) (sym point) refl))
+        refl
+      ∙ ap (λ z. z % p) (omega)
+
+pub val_times : (k : ℕ) (ρ : Env) → AllPoints ρ → (a c : El k)
+    → Same (val k ρ (times k a c)) (val k ρ a * val k ρ c)
+val_times zero ρ points a c = mod-mod (a * c) p
+val_times (suc k) ρ points a c =
+    let x = (ρ k).0 in
+    let y = (ρ k).1 in
+    let e = val k ρ in
+    let mul = mul_list (nil k) (plus k) (times k) in
+    let sum = val_add_list e x (plus k) (val_plus k ρ) in
+    let part = val_mul_list e x (nil k) (plus k) (times k) (val_nil k ρ) (val_plus k ρ) (val_times k ρ points) in
+    let w = x * x * x + (p - 3) * x + b in
+    let bent = val_cubic_list e x (nil k) (plus k) (scale k) (val_nil k ρ) (val_plus k ρ) (val_scale k ρ) in
+    let first : Same (horner e x (times (suc k) a c).0)
+        (horner e x a.0 * horner e x c.0 + w * (horner e x a.1 * horner e x c.1)) =
+      sum _ _ ∙ same_add _ _ _ _ (part a.0 c.0) (bent _ ∙ same_mul w w _ _ refl (part a.1 c.1)) in
+    let second : Same (horner e x (times (suc k) a c).1)
+        (horner e x a.0 * horner e x c.1 + horner e x a.1 * horner e x c.0) =
+      sum _ _ ∙ same_add _ _ _ _ (part a.0 c.1) (part a.1 c.0) in
+    same_add _ _ _ _ first (same_mul y y _ _ refl second)
+      ∙ split (horner e x a.0) (horner e x a.1) (horner e x c.0) (horner e x c.1) y w (points k)
+
+pub and_true : (a c : Bool) → a && c ≡ true → (a ≡ true) × (c ≡ true)
+and_true true c h = (refl, h)
+and_true false c h = absurd (false≢true h)
+
+all_nil : {A : Type 0} (e : A → ℕ) (x : ℕ) (f : A → Bool) → ((a : A) → f a ≡ true → Same (e a) 0)
+    → (r : List A) → all_list f r ≡ true → Same (horner e x r) 0
+all_nil e x f h [] t = refl
+all_nil e x f h (a ∷ r) t =
+    let (first, rest) = and_true (f a) (all_list f r) t in
+    same_add _ 0 _ (x * 0) (h a first) (same_mul x x _ 0 refl (all_nil e x f h r rest)) ∙ same_num (0 + x * 0) 0 (omega)
+
+pub val_is_nil : (k : ℕ) (ρ : Env) (a : El k) → is_nil k a ≡ true → Same (val k ρ a) 0
+val_is_nil zero ρ a t = grind
+val_is_nil (suc k) ρ a t =
+    let x = (ρ k).0 in
+    let y = (ρ k).1 in
+    let (first, second) = and_true (all_list (is_nil k) a.0) (all_list (is_nil k) a.1) t in
+    let part = all_nil (val k ρ) x (is_nil k) (val_is_nil k ρ) in
+    same_add _ 0 _ (y * 0) (part a.0 first) (same_mul y y _ 0 refl (part a.1 second)) ∙ same_num (0 + y * 0) 0 (omega)
+
+pub val_number : (k : ℕ) (ρ : Env) (n : ℕ) → val k ρ (number k n) ≡ n
+val_number zero ρ n = refl
+val_number (suc k) ρ n = omega (val_number k ρ n)

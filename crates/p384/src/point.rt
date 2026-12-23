@@ -1,0 +1,177 @@
+//! Points of the curve as triples (X, Y, Z), which stand for (X / Z, Y / Z), and for the point at
+//! infinity if Z is 0.
+//!
+//! Addition is algorithm 4 of IACR ePrint 2015/1060, "Complete addition formulas for prime
+//! order elliptic curves" (2016). It is right for all pairs of points: equal ones, opposite ones
+//! and the one at infinity. So nothing here has a case to branch on.
+
+use crate::bytes::same;
+use crate::field;
+use crate::field::ONE;
+use crate::montgomery::{select, Element};
+
+pub type Triple = (Element, Element, Element);
+
+/// The curve's coefficient b.
+pub const B: Element = (
+    0x0811_8871_9d41_2dcc,
+    0xf729_add8_7a4c_32ec,
+    0x77f2_209b_1920_022e,
+    0xe337_4bee_9493_8ae2,
+    0xb62b_21f4_1f02_2094,
+    0xcd08_114b_604f_bff9,
+);
+
+/// `a + a + a`.
+#[total]
+fn thrice(a: Element) -> Element
+    ensures {
+        specs.field_value result
+            ≡ specs.add_mod specs.p (specs.add_mod specs.p (specs.field_value a) (specs.field_value a)) (specs.field_value a)
+    }
+{
+    let twice = field::add(a, a);
+    field::add(twice, a)
+}
+
+/// `(a + b) * (c + d) - (s + t)`.
+#[total]
+fn mixed(a: Element, b: Element, c: Element, d: Element, s: Element, t: Element) -> Element
+    ensures {
+        specs.field_value result
+            ≡ specs.sub_mod specs.p
+                (specs.mul_mod specs.p
+                    (specs.add_mod specs.p (specs.field_value a) (specs.field_value b))
+                    (specs.add_mod specs.p (specs.field_value c) (specs.field_value d)))
+                (specs.add_mod specs.p (specs.field_value s) (specs.field_value t))
+    }
+{
+    let left = field::add(a, b);
+    let right = field::add(c, d);
+    let product = field::mul(left, right);
+    let both = field::add(s, t);
+    field::sub(product, both)
+}
+
+/// `a * b - c * d`.
+#[total]
+fn products_less(a: Element, b: Element, c: Element, d: Element) -> Element
+    ensures {
+        specs.field_value result
+            ≡ specs.sub_mod specs.p
+                (specs.mul_mod specs.p (specs.field_value a) (specs.field_value b))
+                (specs.mul_mod specs.p (specs.field_value c) (specs.field_value d))
+    }
+{
+    let first = field::mul(a, b);
+    let second = field::mul(c, d);
+    field::sub(first, second)
+}
+
+/// `a * b + c * d`.
+#[total]
+fn products_plus(a: Element, b: Element, c: Element, d: Element) -> Element
+    ensures {
+        specs.field_value result
+            ≡ specs.add_mod specs.p
+                (specs.mul_mod specs.p (specs.field_value a) (specs.field_value b))
+                (specs.mul_mod specs.p (specs.field_value c) (specs.field_value d))
+    }
+{
+    let first = field::mul(a, b);
+    let second = field::mul(c, d);
+    field::add(first, second)
+}
+
+/// The sum of any two points.
+#[total]
+pub fn add(p: Triple, q: Triple) -> Triple
+    ensures {
+        specs.coordinates result ≡ specs.complete_sum (specs.coordinates p) (specs.coordinates q)
+    }
+{
+    let t0 = field::mul(p.0, q.0);
+    let t1 = field::mul(p.1, q.1);
+    let t2 = field::mul(p.2, q.2);
+    let xy = mixed(p.0, p.1, q.0, q.1, t0, t1);
+    let yz = mixed(p.1, p.2, q.1, q.2, t1, t2);
+    let xz = mixed(p.0, p.2, q.0, q.2, t0, t2);
+    let b2 = field::mul(B, t2);
+    let u = field::sub(xz, b2);
+    let u3 = thrice(u);
+    let low = field::sub(t1, u3);
+    let high = field::add(t1, u3);
+    let z3 = thrice(t2);
+    let bx = field::mul(B, xz);
+    let v0 = field::sub(bx, z3);
+    let v = field::sub(v0, t0);
+    let v3 = thrice(v);
+    let x3 = thrice(t0);
+    let w = field::sub(x3, z3);
+    let x = products_less(xy, high, yz, v3);
+    let y = products_plus(high, low, w, v3);
+    let z = products_plus(yz, low, xy, w);
+    (x, y, z)
+}
+
+/// `q` if `choice` is 1, and `p` if it is 0.
+#[total]
+fn select_triple(choice: u64, p: Triple, q: Triple) -> Triple
+    requires { choice ≤ 1 }
+    ensures { specs.coordinates result ≡ cond (eqb choice 1) (specs.coordinates q) (specs.coordinates p) }
+{
+    let x = select(choice, p.0, q.0);
+    let y = select(choice, p.1, q.1);
+    let z = select(choice, p.2, q.2);
+    (x, y, z)
+}
+
+/// Bit 383 - i of a scalar, where `i` is no secret.
+#[total]
+fn scalar_bit(k: &[u8; 48], i: usize) -> u64
+    requires { i < 384 }
+    ensures { result ≡ specs.of_big_endian k.now / 2 ^ (383 - i) % 2 }
+{
+    ((k[i / 8] >> (7 - i % 8)) % 2) as u64
+}
+
+/// The multiple by k of the point (x, y): 384 times a doubling, an addition and a choice between
+/// the two results. Nothing branches on a bit of k or uses one as an index.
+#[total]
+pub fn multiply(k: &[u8; 48], x: Element, y: Element) -> Triple
+    requires { specs.on_curve (specs.field_value x) (specs.field_value y) ≡ true }
+    ensures {
+        specs.Holds result
+            (specs.multiply (specs.of_big_endian k.now) (specs.affine (specs.field_value x) (specs.field_value y)))
+    }
+{
+    let mut r = ((0, 0, 0, 0, 0, 0), ONE, (0, 0, 0, 0, 0, 0));
+    for i in 0..384usize {
+        let doubled = add(r, r);
+        let more = add(doubled, (x, y, ONE));
+        let bit = scalar_bit(k, i);
+        r = select_triple(bit, doubled, more);
+    }
+    r
+}
+
+/// X / Z, as the six words that are the number.
+#[total]
+pub fn affine_x(t: Triple) -> Element
+    ensures {
+        specs.value result
+            ≡ specs.mul_mod specs.p (specs.field_value t.0) (specs.inverse_mod specs.p (specs.field_value t.2))
+    }
+{
+    let i = field::inverse(t.2);
+    let x = field::mul(t.0, i);
+    field::leave(x)
+}
+
+#[total]
+pub fn is_infinity(t: Triple) -> bool
+    ensures { result ≡ eqb (specs.field_value t.2) 0 }
+{
+    let z = field::leave(t.2);
+    same(z, (0, 0, 0, 0, 0, 0))
+}

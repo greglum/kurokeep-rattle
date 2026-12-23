@@ -1,0 +1,154 @@
+//! Arithmetic modulo the prime p of the field. See `montgomery` for how a number is held.
+
+use crate::montgomery::{fold, multiply, reduce, select, Element};
+use std::hint::black_box;
+
+const MODULUS: Element = (
+    0x0000_0000_ffff_ffff,
+    0xffff_ffff_0000_0000,
+    0xffff_ffff_ffff_fffe,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+);
+
+/// 2 ^ 384 less the modulus.
+const GAP: Element = (
+    0xffff_ffff_0000_0001,
+    0x0000_0000_ffff_ffff,
+    0x0000_0000_0000_0001,
+    0x0000_0000_0000_0000,
+    0x0000_0000_0000_0000,
+    0x0000_0000_0000_0000,
+);
+
+/// The negated inverse of the modulus's lowest word, modulo 2 ^ 64.
+const INVERSE: u64 = 0x0000_0001_0000_0001;
+
+/// 2 ^ 768 modulo the modulus, which brings a number into Montgomery's form.
+const SCALE: Element = (
+    0xffff_fffe_0000_0001,
+    0x0000_0002_0000_0000,
+    0xffff_fffe_0000_0000,
+    0x0000_0002_0000_0000,
+    0x0000_0000_0000_0001,
+    0x0000_0000_0000_0000,
+);
+
+/// The number 1.
+pub const ONE: Element = (
+    0xffff_ffff_0000_0001,
+    0x0000_0000_ffff_ffff,
+    0x0000_0000_0000_0001,
+    0x0000_0000_0000_0000,
+    0x0000_0000_0000_0000,
+    0x0000_0000_0000_0000,
+);
+
+/// The modulus less 2: the exponent of the inverse, by words of 64 bits, the highest first.
+const EXPONENT: [u64; 6] = [
+    0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_fffe, 0xffff_ffff_0000_0000, 0x0000_0000_ffff_fffd,
+];
+
+#[total]
+pub fn mul(a: Element, b: Element) -> Element
+    ensures {
+        specs.field_value result ≡ specs.mul_mod specs.p (specs.field_value a) (specs.field_value b)
+    }
+{
+    multiply(a, b, MODULUS, GAP, INVERSE)
+}
+
+/// The number that six words are.
+#[total]
+pub fn enter(a: Element) -> Element
+    ensures { specs.field_value result ≡ specs.value a % specs.p }
+{
+    multiply(a, SCALE, MODULUS, GAP, INVERSE)
+}
+
+/// The six words that are the number, below the modulus.
+#[total]
+pub fn leave(a: Element) -> Element
+    ensures { specs.value result ≡ specs.field_value a }
+{
+    reduce(multiply(a, (1, 0, 0, 0, 0, 0), MODULUS, GAP, INVERSE), MODULUS, GAP, INVERSE)
+}
+
+/// Bit 383 - i of the exponent.
+#[total]
+fn exponent_bit(i: usize) -> u64
+    requires { i < 384 }
+    ensures { result ≡ (specs.p - 2) / 2 ^ (383 - i) % 2 }
+{
+    (EXPONENT[i / 64] >> (63 - i % 64)) % 2
+}
+
+/// `z ^ (m - 2)`, by 384 squarings. The steps are the same for every z.
+#[total]
+pub fn inverse(z: Element) -> Element
+    ensures { specs.field_value result ≡ specs.inverse_mod specs.p (specs.field_value z) }
+{
+    let mut r = ONE;
+    for i in 0..384usize {
+        let square = mul(r, r);
+        let more = mul(square, z);
+        let bit = exponent_bit(i);
+        r = select(bit, square, more);
+    }
+    r
+}
+
+#[total]
+pub fn add(a: Element, b: Element) -> Element
+    ensures {
+        specs.field_value result ≡ specs.add_mod specs.p (specs.field_value a) (specs.field_value b)
+    }
+{
+    let (r0, c0) = a.0.carrying_add(b.0, false);
+    let (r1, c1) = a.1.carrying_add(b.1, c0);
+    let (r2, c2) = a.2.carrying_add(b.2, c1);
+    let (r3, c3) = a.3.carrying_add(b.3, c2);
+    let (r4, c4) = a.4.carrying_add(b.4, c3);
+    let (r5, c5) = a.5.carrying_add(b.5, c4);
+    let (s, d) = fold((r0, r1, r2, r3, r4, r5), c5 as u64, GAP);
+    let (t, _) = fold(s, d, GAP);
+    t
+}
+
+/// `r - top * gap`, and what is borrowed. `black_box` asks the compiler not to turn the mask into
+/// a branch.
+#[total]
+fn unfold(r: Element, top: u64) -> (Element, u64)
+    requires { top ≤ 1 }
+    ensures {
+        specs.value result.0 + top * (2 ^ 384 - specs.p) ≡ specs.value r + result.1 * 2 ^ 384
+    }
+{
+    let mask = black_box(top.wrapping_neg());
+    let (r0, c0) = r.0.borrowing_sub(GAP.0 & mask, false);
+    let (r1, c1) = r.1.borrowing_sub(GAP.1 & mask, c0);
+    let (r2, c2) = r.2.borrowing_sub(GAP.2 & mask, c1);
+    let (r3, c3) = r.3.borrowing_sub(GAP.3 & mask, c2);
+    let (r4, c4) = r.4.borrowing_sub(GAP.4 & mask, c3);
+    let (r5, c5) = r.5.borrowing_sub(GAP.5 & mask, c4);
+    ((r0, r1, r2, r3, r4, r5), c5 as u64)
+}
+
+#[total]
+pub fn sub(a: Element, b: Element) -> Element
+    ensures {
+        specs.field_value result ≡ specs.sub_mod specs.p (specs.field_value a) (specs.field_value b)
+    }
+{
+    let (r0, c0) = a.0.borrowing_sub(b.0, false);
+    let (r1, c1) = a.1.borrowing_sub(b.1, c0);
+    let (r2, c2) = a.2.borrowing_sub(b.2, c1);
+    let (r3, c3) = a.3.borrowing_sub(b.3, c2);
+    let (r4, c4) = a.4.borrowing_sub(b.4, c3);
+    let (r5, c5) = a.5.borrowing_sub(b.5, c4);
+    let (s, d) = unfold((r0, r1, r2, r3, r4, r5), c5 as u64);
+    let (t, _) = unfold(s, d);
+    t
+}
