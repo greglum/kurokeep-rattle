@@ -140,7 +140,16 @@ def resource_row(state):
         put("resources", ("model", state > 3, ["sql", "vector", "model"][(state - 1) % 3]))
 
 
-def tool_rows(app, app_else, person, crew, row):
+# What fits easily: the length of the text, depth, nodes and full size.
+SMALL, NO_NOTES = (2, 0, 1, 2), (None, None, None, None)
+# The hash that was approved, and the one of the definition.
+HASHES = [
+    (None, "new"), ("old", "new"), ("", "new"), ("ne", "new"), ("newer", "new"), ("new", "new"), ("", ""), (None, ""),
+]  # fmt: skip
+
+
+def tool_grants(app, app_else, person, crew, guild, in_guild):
+    """`crew` and `guild` are two groups with the same grant on the tool. `app_else` is for another tool."""
     put("app_mcp_tool_grants", ("shop", "files", "read"), ("desk", "spare", "read"))
     put("user_mcp_tool_grants", (PERSON, "files", "write"), (OTHER, "files", "read"), (PERSON, "spare", "read"))
     put("group_mcp_tool_grants", ("night", "files", "write"))
@@ -152,19 +161,49 @@ def tool_rows(app, app_else, person, crew, row):
         put("user_mcp_tool_grants", (PERSON, "files", "read"))
     if crew:
         put("group_mcp_tool_grants", ("crew", "files", "read"))
-    enabled, approved, removed, was, schema, notes = digits((row or 1) - 1, 2, 2, 2, 3, 2, 3)
+    if guild:
+        put("group_mcp_tool_grants", ("guild", "files", "read"))
+    if in_guild:
+        put("group_members", ("guild", PERSON))
+
+
+def other_tools(enabled):
     put("mcp_upstreams", ("files", enabled), ("spare", 1))
-    good = (2, None, "new", 1, "new", 0)
+    good = (*SMALL, *NO_NOTES, "new", 1, "new", 0)
     put("mcp_upstream_tools", ("files", "write", *good), ("spare", "read", *good))
+
+
+def tool_row(row):
+    """0 is no row. All sizes are at their caps, or the schema has one value too many."""
+    enabled, approved, removed, hashes, wide = digits((row or 1) - 1, 2, 2, 2, 8, 2)
+    other_tools(enabled)
     if row:
-        sizes = (65536 + schema, [None, 8192, 8193][notes])
-        hash_then = [None, "old", "new"][was]
-        put("mcp_upstream_tools", ("files", "read", *sizes, "new", approved, hash_then, removed))
+        was, now = HASHES[hashes]
+        sizes = (131072, 32, 20000 + wide, 65536, 16384, 32, 20000, 8192)
+        put("mcp_upstream_tools", ("files", "read", *sizes, now, approved, was, removed))
+
+
+def measured(state, stored_cap, full_cap):
+    """Four sizes, each of four, and at last what could not be counted. A size that is the most a number holds is one
+    that SQLite can't take, so the largest that it can stands for it."""
+    if state > 255:
+        return 2, 0, 1, None
+    each = digits(state, 4, 4, 4, 4)
+    stored, depth, nodes, full = (
+        [0, cap, cap + 1, LATEST][digit] for digit, cap in zip(each, (stored_cap, 32, 20000, full_cap))
+    )
+    return stored, depth, nodes, full
 
 
 def key_row(revoked, expiry):
     end = [None, EARLIEST, NOW - 1, NOW, NOW + 1, LATEST][expiry]
     put("api_keys", (KEY, "prefix", "secret", "desk", PERSON, 1 if revoked else None, end))
+
+
+# As in `every_state_of_a_key`: all that is needed, by the person's own grants.
+ALL = 0b101001
+# The row of a tool that can be called: the upstream is enabled, the tool is approved, and the hashes are the same.
+GOOD_TOOL = 1 + sum([1, 2, 0, 8 * 5, 0])
 
 
 # ---- Decisions that many states share
@@ -183,10 +222,11 @@ def on_resource(grants, state, operation):
 
 @lru_cache(maxsize=None)
 def on_tool(grants, row):
-    bits = digits(grants, *[2] * 7)
+    bits = digits(grants, *[2] * 9)
     person_and_app(ENABLED, ENABLED)
     around(*bits[:3])
-    tool_rows(*bits[3:], row)
+    tool_grants(*bits[3:])
+    tool_row(row)
     key_row(0, 0)
     return ref.app_access(PERSON, "desk"), ref.tool_found(PERSON, "desk", "files", "read", KEY, NOW)
 
@@ -210,8 +250,8 @@ def every_state_of_a_key():
     for n in range(3 * 4 * 4 * 4 * 2 * 6 * 2 * 3):
         *key, scoped, grants = digits(n, 3, 4, 4, 4, 2, 6, 2, 3)
         refused = of_key(*key)
-        may_open, decision = on_resource([0, 1, 0b101001][grants], 6, CHAT)
-        _, found = on_tool([0, 1, 0b101001][grants], 1 + sum([1, 2, 0, 16, 0, 0]))
+        may_open, decision = on_resource([0, 1, ALL][grants], 6, CHAT)
+        _, found = on_tool([0, 1, ALL][grants], GOOD_TOOL)
         chat.gateway(refused or ref.gateway_use(scoped, CHAT, decision), CHAT)
         chat_mcp.mcp(refused or ref.mcp_use(may_open, scoped, CHAT, decision), CHAT)
         tool.mcp(refused or ref.mcp_tool(may_open, scoped, found), "mcp.call")
@@ -240,13 +280,14 @@ def every_use_in_a_session():
 
 
 def every_state_of_a_session():
-    """The person, the app, three grants, and the row of the model: none, disabled or enabled."""
+    """The person, the app, three bits of access, the grants of the app, the person and a group, and the row of the
+    model: none, disabled or enabled."""
     tally = Tally()
-    for n in range(4 * 4 * 2 * 2 * 2 * 3):
-        person, app, opens, granted, may, state = digits(n, 4, 4, 2, 2, 2, 3)
+    for n in range(4 * 4 * 8 * 2 * 2 * 2 * 3):
+        person, app, access, granted, may, crew, state = digits(n, 4, 4, 8, 2, 2, 2, 3)
         person_and_app(person, app)
-        around(opens, 0, 0)
-        resource_grants(CHAT, granted, 0, may, 0, 0, 0)
+        around(*digits(access, 2, 2, 2))
+        resource_grants(CHAT, granted, 0, may, 0, 0, crew)
         resource_row([0, 3, 6][state])
         in_session = ref.signed_in(PERSON)
         tally.session(ref.resource_decision(PERSON, "desk", "model", CHAT) if in_session else "Unauthenticated")
@@ -254,13 +295,77 @@ def every_state_of_a_session():
 
 
 def every_call_of_a_tool():
-    """Seven bits of grants, 145 states of the row, and the scope."""
+    """Nine bits of grants, 129 states of the row, and the scope."""
     tally = Tally()
-    for n in range(128 * 145 * 2):
-        grants, row, scoped = digits(n, 128, 145, 2)
+    for n in range(512 * 129 * 2):
+        grants, row, scoped = digits(n, 512, 129, 2)
         may_open, found = on_tool(grants, row)
         tally.mcp(ref.mcp_tool(may_open, scoped, found), "mcp.call")
     return (tally,)
+
+
+def every_size_of_a_tool():
+    """257 sizes of the schema and as many of the annotations, each with the other one missing, small or not counted.
+    A schema that is missing is none: that column is never NULL, so it is not counted."""
+    tally = Tally()
+    unknown = measured(256, 0, 0)
+    for n in range(2 * 3 * 257):
+        side, other, state = digits(n, 2, 3, 257)
+        if side:
+            schema, notes = [unknown, SMALL, unknown][other], measured(state, 16384, 8192)
+        else:
+            schema, notes = measured(state, 131072, 65536), [NO_NOTES, SMALL, unknown][other]
+        person_and_app(ENABLED, ENABLED)
+        around(1, 0, 0)
+        tool_grants(1, 0, 1, 0, 0, 0)
+        other_tools(1)
+        put("mcp_upstream_tools", ("files", "read", *schema, *notes, "new", 1, "new", 0))
+        key_row(0, 0)
+        found = ref.tool_found(PERSON, "desk", "files", "read", KEY, NOW)
+        tally.mcp(ref.mcp_tool(1, 1, found), "mcp.call")
+    return (tally,)
+
+
+def every_moment():
+    """Six ends of the key, six moments by the clock of the program, and six by that of the store."""
+    chat, chat_mcp, tool = Tally(), Tally(), Tally()
+    moments = [EARLIEST, NOW - 2, NOW - 1, NOW, NOW + 1, LATEST]
+    for n in range(6 * 6 * 6):
+        expiry, program, store = digits(n, 6, 6, 6)
+        person_and_app(ENABLED, ENABLED)
+        around(1, 0, 0)
+        resource_grants(CHAT, 1, 0, 1, 0, 0, 0)
+        resource_row(6)
+        tool_grants(1, 0, 1, 0, 0, 0)
+        tool_row(GOOD_TOOL)
+        key_row(0, expiry)
+        refused = ref.key_layer("management", "prefix", "secret", moments[program])
+        decision = ref.resource_decision(PERSON, "desk", "model", CHAT)
+        found = ref.tool_found(PERSON, "desk", "files", "read", KEY, moments[store])
+        chat.gateway(refused or ref.gateway_use(1, CHAT, decision), CHAT)
+        chat_mcp.mcp(refused or ref.mcp_use(1, 1, CHAT, decision), CHAT)
+        tool.mcp(refused or ref.mcp_tool(1, 1, found), "mcp.call")
+    return chat, chat_mcp, tool
+
+
+def every_list_of_scopes():
+    """Every set of scopes, from none to all, once and written twice, and the seven operations with all grants. On `/mcp`
+    the last one is the call of a tool."""
+    gateway, mcp = Tally(), Tally()
+    for n in range(128 * 2 * 7):
+        chosen, twice, index = digits(n, 128, 2, 7)
+        scopes = [name for name, there in zip(OPERATIONS, digits(chosen, *[2] * 7)) if there] * (1 + twice)
+        operation = OPERATIONS[index]
+        scoped = operation in scopes
+        state = {"sql": 4, "vector": 5}.get(ref.KIND_OF[operation], 6)
+        may_open, decision = on_resource(ALL, state, operation)
+        gateway.gateway(ref.gateway_use(scoped, operation, decision), operation)
+        if operation == "mcp.call":
+            may_open, found = on_tool(ALL, GOOD_TOOL)
+            mcp.mcp(ref.mcp_tool(may_open, scoped, found), operation)
+        else:
+            mcp.mcp(ref.mcp_use(may_open, scoped, operation, decision), operation)
+    return gateway, mcp
 
 
 def every_way_into_an_app():
@@ -279,7 +384,7 @@ def every_way_into_an_app():
 
 SWEEPS = [
     every_state_of_a_key, every_use_of_a_resource, every_use_in_a_session, every_state_of_a_session,
-    every_call_of_a_tool, every_way_into_an_app,
+    every_call_of_a_tool, every_size_of_a_tool, every_moment, every_list_of_scopes, every_way_into_an_app,
 ]  # fmt: skip
 
 

@@ -1,7 +1,11 @@
-//! How many rows there may be, and how many one decision looks at.
+//! How many rows there may be, how long their texts, and how much one decision looks at.
 
+use super::states::call;
 use super::*;
-use crate::decide::{decide, decide_session};
+use crate::decide::{decide, decide_access, decide_session};
+
+const PROGRAM: ProgramTime = ProgramTime { at: NOW };
+const STORE: StoreTime = StoreTime { at: NOW };
 
 fn members(count: usize) -> Vec<Member> {
     let mut out = Vec::new();
@@ -11,69 +15,170 @@ fn members(count: usize) -> Vec<Member> {
     out
 }
 
-/// Each list at its cap, and one over it.
+fn long(count: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for _ in 0..count {
+        out.push(b'a');
+    }
+    out
+}
+
+/// All four functions say why there is no answer, or all four answer.
+fn stops(facts: &Facts, wanted: Option<OverCap>) -> bool {
+    let decided = match authorize(Surface::Gateway, facts, &holder(), &chat(), PROGRAM, STORE) {
+        Ok(_) => None,
+        Err(why) => Some(why),
+    };
+    let asked = match authorize_session(facts, PERSON, APP, MODEL, Operation::ModelGenerate) {
+        Ok(_) => None,
+        Err(why) => Some(why),
+    };
+    let checked = match check_key(facts, &holder(), PROGRAM) {
+        Ok(_) => None,
+        Err(why) => Some(why),
+    };
+    let opened = match has_app_access(facts, PERSON, APP) {
+        Ok(_) => None,
+        Err(why) => Some(why),
+    };
+    over_cap(facts) == wanted && decided == wanted && asked == wanted && checked == wanted && opened == wanted
+}
+
+const MANY: Option<OverCap> = Some(OverCap::TooManyRows);
+const LONG: Option<OverCap> = Some(OverCap::LongText);
+
+fn plain_tool() -> Tool {
+    Tool {
+        upstream: text(b"files"),
+        name: text(b"read"),
+        upstream_enabled: true,
+        approved: true,
+        removed: false,
+        approved_hash: None,
+        definition_hash: text(b"new"),
+        schema: Measured::Json { stored_bytes: 2, depth: 0, nodes: 1, full_bytes: 2 },
+        annotations: Annotations::Absent,
+    }
+}
+
+/// Each list at its cap, and one over it. The facts would allow the request, so nothing but the cap stops it.
 #[test]
-fn the_caps_are_exact() {
+fn the_caps_on_rows_are_exact() {
     let mut facts = working();
     facts.members = members(512);
-    assert!(rows_fit(&facts));
+    assert!(stops(&facts, None));
     facts.members = members(513);
-    assert!(!rows_fit(&facts));
+    assert!(stops(&facts, MANY));
 
     let mut facts = working();
     while facts.grants.len() < 4096 {
         facts.grants.push(Grant::Publisher { principal: PERSON, app: text(APP) });
     }
-    assert!(rows_fit(&facts));
+    assert!(stops(&facts, None));
     facts.grants.push(Grant::Publisher { principal: PERSON, app: text(APP) });
-    assert!(!rows_fit(&facts));
+    assert!(stops(&facts, MANY));
 
     let mut facts = working();
     while facts.resources.len() < 16 {
         facts.resources.push(Resource { id: text(MODEL), kind: Kind::Model, enabled: true });
     }
-    assert!(rows_fit(&facts));
+    assert!(stops(&facts, None));
     facts.resources.push(Resource { id: text(MODEL), kind: Kind::Model, enabled: true });
-    assert!(!rows_fit(&facts));
+    assert!(stops(&facts, MANY));
 
     let mut facts = working();
-    let mut key = usual_key();
-    while key.scopes.len() < 64 {
-        key.scopes.push(Operation::ModelEmbed);
+    while facts.tools.len() < 16 {
+        facts.tools.push(plain_tool());
     }
-    facts.key = Some(key);
-    assert!(rows_fit(&facts));
-    let mut key = usual_key();
-    while key.scopes.len() < 65 {
-        key.scopes.push(Operation::ModelEmbed);
+    assert!(stops(&facts, None));
+    facts.tools.push(plain_tool());
+    assert!(stops(&facts, MANY));
+
+    for (count, wanted) in [(64usize, None), (65usize, MANY)] {
+        let mut facts = working();
+        let mut key = usual_key();
+        while key.scopes.len() < count {
+            key.scopes.push(Operation::ModelEmbed);
+        }
+        facts.key = Some(key);
+        assert!(stops(&facts, wanted));
     }
-    facts.key = Some(key);
-    assert!(!rows_fit(&facts));
 }
 
-#[test]
-fn the_cap_on_tools_is_exact() {
+fn with_grant(grant: Grant) -> Facts {
     let mut facts = working();
-    while facts.tools.len() < 17 {
-        assert!(rows_fit(&facts));
-        facts.tools.push(Tool {
-            upstream: text(b"files"),
-            name: text(b"read"),
-            upstream_enabled: true,
-            approved: true,
-            removed: false,
-            approved_hash: None,
-            definition_hash: text(b"new"),
-            schema_bytes: 2,
-            annotations: Annotations::Absent,
-        });
+    facts.grants.push(grant);
+    facts
+}
+
+/// An id at 40 bytes and at 41, in every place that has one.
+#[test]
+fn the_cap_on_ids_is_exact() {
+    for (count, wanted) in [(40usize, None), (41usize, LONG)] {
+        let embed = Operation::ModelEmbed;
+        let mut facts = working();
+        let mut key = usual_key();
+        key.app = long(count);
+        facts.key = Some(key);
+        assert!(stops(&facts, wanted));
+        let mut facts = working();
+        facts.app = Some(App { id: long(count), enabled: true });
+        assert!(stops(&facts, wanted));
+        let mut facts = working();
+        facts.members.push(Member { group: long(count), principal: PERSON });
+        assert!(stops(&facts, wanted));
+        let mut facts = working();
+        facts.resources.push(Resource { id: long(count), kind: Kind::Model, enabled: true });
+        assert!(stops(&facts, wanted));
+        let mut facts = working();
+        let mut tool = plain_tool();
+        tool.upstream = long(count);
+        facts.tools.push(tool);
+        assert!(stops(&facts, wanted));
+
+        assert!(stops(&with_grant(Grant::UserApp { principal: 7, app: long(count) }), wanted));
+        assert!(stops(&with_grant(Grant::GroupApp { group: long(count), app: text(APP) }), wanted));
+        assert!(stops(&with_grant(Grant::GroupApp { group: text(b"crew"), app: long(count) }), wanted));
+        assert!(stops(&with_grant(Grant::Publisher { principal: 7, app: long(count) }), wanted));
+        assert!(stops(&with_grant(Grant::AppResource { app: long(count), target: chat() }), wanted));
+        assert!(stops(&with_grant(Grant::AppResource { app: text(APP), target: on(&long(count), embed) }), wanted));
+        assert!(stops(&with_grant(Grant::UserResource { principal: 7, target: on(&long(count), embed) }), wanted));
+        assert!(stops(&with_grant(Grant::GroupResource { group: long(count), target: chat() }), wanted));
+        assert!(stops(&with_grant(Grant::UserResource { principal: 7, target: call(&long(count), b"read") }), wanted));
     }
-    assert!(!rows_fit(&facts));
+}
+
+/// The name of a tool at 128 bytes and at 129, and each hash at 64 and at 65.
+#[test]
+fn the_caps_on_names_and_hashes_are_exact() {
+    for (name, hash, wanted) in [(128usize, 64usize, None), (129usize, 64usize, LONG), (128usize, 65usize, LONG)] {
+        let mut facts = working();
+        let mut tool = plain_tool();
+        tool.name = long(name);
+        tool.definition_hash = long(hash);
+        facts.tools.push(tool);
+        assert!(stops(&facts, wanted));
+        let mut facts = working();
+        let mut tool = plain_tool();
+        tool.name = long(name);
+        tool.approved_hash = Some(long(hash));
+        facts.tools.push(tool);
+        assert!(stops(&facts, wanted));
+    }
+    assert!(stops(&with_grant(Grant::UserResource { principal: 7, target: call(b"files", &long(128)) }), None));
+    assert!(stops(&with_grant(Grant::UserResource { principal: 7, target: call(b"files", &long(129)) }), LONG));
+}
+
+/// What the request itself names has no cap here. A long id is only one that nobody has a grant on.
+#[test]
+fn a_long_id_in_the_request_is_refused_like_any_other() {
+    let target = on(&long(1000), Operation::ModelGenerate);
+    assert!(is_denied(decide_at(Surface::Gateway, &working(), &holder(), &target, NOW), Reason::UngrantedTarget));
 }
 
 /// Everything comes through one group, and each match is the last of its list. 2 scopes. For the access to the app 1
 /// grant and 3 memberships. 2 grants, twice, for the app's grant. 3 grants and 3 memberships for the person's. 2
-/// resources. The proofs only bound the count, so this is what sees a row that is not counted.
+/// resources.
 #[test]
 fn the_rows_are_counted() {
     let mut facts = working();
@@ -91,12 +196,15 @@ fn the_rows_are_counted() {
     let embed = on(MODEL, Operation::ModelEmbed);
     for surface in [Surface::Gateway, Surface::Mcp] {
         let mut work: u64 = 0;
-        assert!(is_allowed(decide(surface, &facts, &holder(), &embed, NOW, &mut work)));
+        assert!(is_allowed(decide(surface, &facts, &holder(), &embed, PROGRAM, STORE, &mut work)));
         assert!(work == 2 + 4 + 2 + 2 + 6 + 2);
     }
     let mut work: u64 = 0;
     assert!(decide_session(&facts, PERSON, APP, &embed, &mut work) == SessionDecision::Permit);
     assert!(work == 4 + 2 + 2 + 6 + 2);
+    let mut work: u64 = 0;
+    assert!(decide_access(&facts, PERSON, APP, &mut work));
+    assert!(work == 4);
 }
 
 /// A grant of a group costs its own row and every membership, if the person is not in the group.
@@ -110,7 +218,8 @@ fn grants_of_groups_cost_their_memberships() {
     facts.grants = grants;
     facts.members = members(7);
     let mut work: u64 = 0;
-    assert!(is_denied(decide(Surface::Mcp, &facts, &holder(), &chat(), NOW, &mut work), Reason::NoAppAccess));
+    let decision = decide(Surface::Mcp, &facts, &holder(), &chat(), PROGRAM, STORE, &mut work);
+    assert!(is_denied(decision, Reason::NoAppAccess));
     assert!(work == 5 * (1 + 7));
 }
 
@@ -121,16 +230,11 @@ fn a_call_counts_its_tools() {
     let mut key = usual_key();
     key.scopes.push(Operation::McpCall);
     facts.key = Some(key);
-    let read = Target::Call { upstream: text(b"files"), tool: text(b"read") };
-    facts.grants.push(Grant::AppResource {
-        app: text(APP),
-        target: Target::Call { upstream: text(b"files"), tool: text(b"read") },
-    });
-    facts.grants.push(Grant::UserResource {
-        principal: PERSON,
-        target: Target::Call { upstream: text(b"files"), tool: text(b"read") },
-    });
+    let read = call(b"files", b"read");
+    facts.grants.push(Grant::AppResource { app: text(APP), target: call(b"files", b"read") });
+    facts.grants.push(Grant::UserResource { principal: PERSON, target: call(b"files", b"read") });
     let mut work: u64 = 0;
-    assert!(is_denied(decide(Surface::Mcp, &facts, &holder(), &read, NOW, &mut work), Reason::Unavailable));
+    let decision = decide(Surface::Mcp, &facts, &holder(), &read, PROGRAM, STORE, &mut work);
+    assert!(is_denied(decision, Reason::Unavailable));
     assert!(work == 1 + 3 + 4 + 4 + 5);
 }

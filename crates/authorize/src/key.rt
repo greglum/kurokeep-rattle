@@ -1,0 +1,140 @@
+//! The checks on the key alone, and on the rows of the principal and the app.
+
+use crate::matching::same;
+use crate::{App, Caller, Facts, Key, KeyExpiry, Principal, ProgramTime, Reason, RequestOrigin, StoreTime, Target};
+
+#[total]
+fn principal_there(row: &Option<Principal>, who: u128) -> bool
+    ensures { result ≡ specs.principal_there row.now who }
+{
+    let Some(principal) = row else { return false };
+    principal.id == who
+}
+
+#[total]
+pub fn principal_enabled(row: &Option<Principal>, who: u128) -> bool
+    ensures { result ≡ specs.principal_enabled row.now who }
+{
+    let Some(principal) = row else { return false };
+    if principal.id == who {
+        return principal.enabled;
+    }
+    false
+}
+
+#[total]
+fn app_there(row: &Option<App>, id: &[u8]) -> bool
+    ensures { result ≡ specs.app_there row.now id.now }
+{
+    let Some(app) = row else { return false };
+    same(&app.id, id)
+}
+
+#[total]
+pub fn app_enabled(row: &Option<App>, id: &[u8]) -> bool
+    ensures { result ≡ specs.app_enabled row.now id.now }
+{
+    let Some(app) = row else { return false };
+    if same(&app.id, id) {
+        return app.enabled;
+    }
+    false
+}
+
+#[total]
+fn is_known(facts: &Facts, key: &Key, id: u128) -> bool
+    ensures { result ≡ specs.is_known facts.now key.now id }
+{
+    if key.id == id {
+        if principal_there(&facts.principal, key.principal) {
+            return app_there(&facts.app, &key.app);
+        }
+        return false;
+    }
+    false
+}
+
+/// Whether the key still works at this time, by whichever clock.
+#[total]
+fn is_current(expiry: KeyExpiry, at: i64) -> bool
+    ensures { result ≡ specs.is_current expiry at }
+{
+    match expiry {
+        KeyExpiry::Never => return true,
+        KeyExpiry::At(end) => return at < end,
+    }
+}
+
+/// For a call to a tool: whether the key still works by the clock of the store. Nothing else asks that clock.
+#[total]
+pub fn is_live_in_store(expiry: KeyExpiry, target: &Target, store: StoreTime) -> bool
+    ensures { result ≡ specs.is_live_in_store expiry target.now store.at }
+{
+    match target {
+        Target::Operate { resource: _, operation: _ } => return true,
+        Target::Call { upstream: _, tool: _ } => return is_current(expiry, store.at),
+    }
+}
+
+/// Whether requests with a key are served on the origin at all.
+#[total]
+fn takes_keys(origin: &RequestOrigin) -> bool
+    ensures { result ≡ specs.takes_keys origin.now }
+{
+    match origin {
+        RequestOrigin::Management => return true,
+        RequestOrigin::OfApp(_) => return true,
+        RequestOrigin::Preview => return false,
+    }
+}
+
+#[total]
+fn fits_origin(origin: &RequestOrigin, app: &[u8]) -> bool
+    ensures { result ≡ specs.fits_origin origin.now app.now }
+{
+    match origin {
+        RequestOrigin::Management => return true,
+        RequestOrigin::OfApp(id) => return same(id, app),
+        RequestOrigin::Preview => return false,
+    }
+}
+
+/// The checks on the key itself.
+#[total]
+pub fn key_refusal(facts: &Facts, key: &Key, caller: &Caller, program: ProgramTime) -> Option<Reason>
+    ensures { result ≡ specs.key_refusal facts.now key.now caller.now program.at }
+{
+    if !takes_keys(&caller.origin) {
+        return Some(Reason::PreviewOrigin);
+    }
+    if !is_known(facts, key, caller.key) {
+        return Some(Reason::UnknownKey);
+    }
+    if key.revoked {
+        return Some(Reason::RevokedKey);
+    }
+    if !is_current(key.expiry, program.at) {
+        return Some(Reason::ExpiredKey);
+    }
+    if !principal_enabled(&facts.principal, key.principal) {
+        return Some(Reason::DisabledPrincipal);
+    }
+    if !app_enabled(&facts.app, &key.app) {
+        return Some(Reason::DisabledApp);
+    }
+    if !fits_origin(&caller.origin, &key.app) {
+        return Some(Reason::WrongOrigin);
+    }
+    None
+}
+
+/// The reason if there is no row for the key.
+#[total]
+pub fn without_key(caller: &Caller) -> Reason
+    ensures { result ≡ specs.without_key caller.now }
+{
+    if takes_keys(&caller.origin) {
+        return Reason::UnknownKey;
+    }
+    Reason::PreviewOrigin
+}

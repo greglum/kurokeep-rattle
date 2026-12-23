@@ -1,0 +1,122 @@
+//! What the sweeps keep of the answers: a checksum over everything that a caller sees, and how often each answer came.
+//! `Tally` in `oracle/sweeps.py` is the same.
+
+use super::*;
+
+/// The counts are `Allow` first, then the answers in the order of the type.
+#[derive(Drop)]
+pub struct Tally {
+    sum: u64,
+    counts: [u32; 16],
+}
+
+pub fn new_tally() -> Tally {
+    Tally { sum: 0, counts: [0; 16] }
+}
+
+fn place(answer: Answer) -> usize {
+    match answer {
+        Answer::NotFound => 1,
+        Answer::InvalidApiKey => 2,
+        Answer::ApiKeyRevoked => 3,
+        Answer::ApiKeyExpired => 4,
+        Answer::PrincipalDisabled => 5,
+        Answer::AppDisabled => 6,
+        Answer::OriginMismatch => 7,
+        Answer::Unauthenticated => 8,
+        Answer::Forbidden => 9,
+        Answer::ForbiddenScope => 10,
+        Answer::ForbiddenAppGrant => 11,
+        Answer::ForbiddenUserGrant => 12,
+        Answer::ForbiddenResource => 13,
+        Answer::AppRefused => 14,
+        Answer::UnknownTool => 15,
+        // No decision has this answer.
+        Answer::ServiceUnavailable => panic!(),
+    }
+}
+
+fn came(tally: &mut Tally, place: usize) {
+    if place < 16 {
+        tally.counts[place] = tally.counts[place].wrapping_add(1);
+    }
+}
+
+fn number(tally: &mut Tally, value: u64) {
+    tally.sum = tally.sum.wrapping_mul(31).wrapping_add(value).wrapping_add(1);
+}
+
+fn words(tally: &mut Tally, bytes: &[u8]) {
+    for &byte in bytes {
+        number(tally, byte as u64);
+    }
+}
+
+fn allowed(tally: &mut Tally) {
+    came(tally, 0);
+    number(tally, 0);
+}
+
+/// Status, code and message.
+pub fn on_gateway(tally: &mut Tally, decision: Decision, operation: Operation) {
+    let Decision::Deny(reason) = decision else { return allowed(tally) };
+    let answer = gateway_answer(reason);
+    came(tally, place(answer));
+    let Some(status) = http_status(answer) else { panic!() };
+    number(tally, status as u64);
+    words(tally, &code(answer));
+    words(tally, &message(Surface::Gateway, answer, operation));
+}
+
+/// Status, the code of the error, the code in `data` if the key is refused, and message, for one way to speak. The code
+/// is below zero, and counts without its sign.
+fn in_era(tally: &mut Tally, era: McpEra, answer: Answer, operation: Operation) {
+    let status = mcp_status(answer);
+    number(tally, status as u64);
+    let Some(rpc) = mcp_code(era, answer) else { return number(tally, 0) };
+    number(tally, 0i64.wrapping_sub(rpc) as u64);
+    if status != 200 {
+        words(tally, &code(answer));
+    }
+    words(tally, &message(Surface::Mcp, answer, operation));
+}
+
+pub fn on_mcp(tally: &mut Tally, target: &Target, decision: Decision, operation: Operation) {
+    let Decision::Deny(reason) = decision else { return allowed(tally) };
+    let answer = mcp_answer(target, reason);
+    came(tally, place(answer));
+    in_era(tally, McpEra::Legacy, answer, operation);
+    in_era(tally, McpEra::Modern, answer, operation);
+}
+
+/// Status, code, and which hint.
+pub fn in_session(tally: &mut Tally, decision: SessionDecision) {
+    let SessionDecision::Refuse(reason) = decision else { return allowed(tally) };
+    let answer = session_answer(reason);
+    came(tally, place(answer));
+    let Some(status) = http_status(answer) else { panic!() };
+    number(tally, status as u64);
+    words(tally, &code(answer));
+    let hint = match answer {
+        Answer::ForbiddenAppGrant => 1,
+        Answer::ForbiddenUserGrant => 2,
+        Answer::ForbiddenResource => 3,
+        _ => 0,
+    };
+    number(tally, hint);
+}
+
+/// Whether the person may open the app. If not, it counts as `Forbidden`.
+pub fn on_access(tally: &mut Tally, open: bool) {
+    if open {
+        came(tally, 0);
+        number(tally, 1);
+    } else {
+        came(tally, 9);
+        number(tally, 0);
+    }
+}
+
+pub fn is_as_expected(tally: &Tally, sum: u64, counts: [u32; 16]) -> bool {
+    tally.sum == sum && tally.counts == counts
+}

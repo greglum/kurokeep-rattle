@@ -7,8 +7,10 @@ in Rust. Each rule below names the lines it was taken from, at revision bc347fc9
 What the translation changes in the SQL:
 - `$1` is `?1`, and `now()` is a parameter, so that a run is always the same.
 - The columns that only label a decision are gone, and so are the page and the pin on the connection of a tool.
-- A definition is stored as its size. The statement for tools also has two rough caps on the size as text, 131,072 and
-  16,384. They only keep a row that is far too large from being read, and the exact caps are checked here.
+- A definition is stored as its sizes: `*_text` is the length of `jsonb::text`, which the statement for tools asks for
+  itself. Depth, nodes and full size are what the Rust checks count, as in `measure.py`. A full size of NULL is one that
+  could not be counted. A value without a text is not there at all.
+- The clock of the program is the parameter `program`, and `now()` in a statement is `store`.
 """
 
 import sqlite3
@@ -25,8 +27,9 @@ SCHEMA = """
     CREATE TABLE user_resource_grants (principal_id, resource_id, operation);
     CREATE TABLE group_resource_grants (group_id, resource_id, operation);
     CREATE TABLE mcp_upstreams (id, enabled);
-    CREATE TABLE mcp_upstream_tools (upstream_id, tool_name, schema_bytes, annotations_bytes, definition_sha256,
-                                     approved, approved_sha256, removed_upstream);
+    CREATE TABLE mcp_upstream_tools (upstream_id, tool_name, schema_text, schema_depth, schema_nodes, schema_full,
+                                     notes_text, notes_depth, notes_nodes, notes_full, definition_sha256, approved,
+                                     approved_sha256, removed_upstream);
     CREATE TABLE app_mcp_tool_grants (app_id, upstream_id, tool_name);
     CREATE TABLE user_mcp_tool_grants (principal_id, upstream_id, tool_name);
     CREATE TABLE group_mcp_tool_grants (group_id, upstream_id, tool_name);
@@ -89,7 +92,7 @@ APP_ACCESS = """
 
 # resources/src/mcp/upstream_tools.rs 77 to 104.
 TOOL = """
-    SELECT t.schema_bytes, t.annotations_bytes
+    SELECT t.schema_depth, t.schema_nodes, t.schema_full, t.notes_text, t.notes_depth, t.notes_nodes, t.notes_full
       FROM mcp_upstream_tools t
       JOIN mcp_upstreams u ON u.id = t.upstream_id AND u.enabled
       JOIN principals p ON p.id = ?1 AND p.disabled_at IS NULL
@@ -99,6 +102,8 @@ TOOL = """
       JOIN app_mcp_tool_grants ag
         ON ag.app_id = a.id AND ag.upstream_id = t.upstream_id AND ag.tool_name = t.tool_name
      WHERE t.approved AND NOT t.removed_upstream AND t.approved_sha256 = t.definition_sha256
+       AND t.schema_text <= 131072
+       AND (t.notes_text IS NULL OR t.notes_text <= 16384)
        AND (EXISTS (SELECT 1 FROM user_app_access ua WHERE ua.app_id = a.id AND ua.principal_id = ?1)
             OR EXISTS (SELECT 1 FROM group_members gm
                          JOIN group_app_access ga ON ga.group_id = gm.group_id
@@ -147,7 +152,7 @@ def put(table, *rows):
 # ---- The decisions. Each gives the name of the answer, or `Allow`.
 
 
-def key_layer(origin, prefix, secret_hash, now):
+def key_layer(origin, prefix, secret_hash, program):
     """access/src/api_key_auth.rs 192 to 339. `origin` is `management`, `preview`, or a pair of `app` and its id."""
     if origin == "preview":  # 192
         return "NotFound"
@@ -159,7 +164,7 @@ def key_layer(origin, prefix, secret_hash, now):
         return "InvalidApiKey"
     if revoked_at is not None:  # 277
         return "ApiKeyRevoked"
-    if expires_at is not None and expires_at <= now:  # 289
+    if expires_at is not None and expires_at <= program:  # 289
         return "ApiKeyExpired"
     if principal_disabled:  # 301
         return "PrincipalDisabled"
@@ -197,13 +202,18 @@ def signed_in(principal):
     return bool(db.execute("SELECT 1 FROM principals WHERE id = ?1 AND disabled_at IS NULL", (principal,)).fetchone())
 
 
-def tool_found(principal, app, upstream, tool, key, now):
+def fits(depth, nodes, full, max_bytes):
+    """resources/src/mcp/schema_check/validate.rs 73 to 98, and schema_check.rs 21 and 22 for the two limits."""
+    return full is not None and depth <= 32 and nodes <= 20_000 and full <= max_bytes
+
+
+def tool_found(principal, app, upstream, tool, key, store):
     """resources/src/mcp/upstream_tools.rs 77 to 104, and the exact caps: 50 to 57, 170, and schema_check.rs 24, 26."""
-    rows = db.execute(TOOL, (principal, app, f"upstream__{upstream}__{tool}", key, now)).fetchall()
+    rows = db.execute(TOOL, (principal, app, f"upstream__{upstream}__{tool}", key, store)).fetchall()
     if len(rows) != 1:
         return False
-    schema_bytes, annotations_bytes = rows[0]
-    return schema_bytes <= 64 << 10 and (annotations_bytes is None or annotations_bytes <= 8 << 10)
+    *schema, notes_text, notes_depth, notes_nodes, notes_full = rows[0]
+    return fits(*schema, 64 << 10) and (notes_text is None or fits(notes_depth, notes_nodes, notes_full, 8 << 10))
 
 
 # The last word of a decision on each surface, after the checks on the key.

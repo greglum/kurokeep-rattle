@@ -3,115 +3,16 @@
 //! that the tests expect. They are a checksum over everything that a caller sees, and how often each answer came.
 
 use super::states::{
-    FILES, READ, around, call, digit, end, grant_bits, grant_resource, grant_tool, key_with, nth, origin, put_resource,
-    put_tool, yes,
+    FILES, READ, around, call, digit, end, good_tool, grant_bits, grant_resource, grant_tool, key_with, measured,
+    moment, nth, origin, put_resource, put_tool, yes,
 };
+use super::tally::{in_session, is_as_expected, new_tally, on_access, on_gateway, on_mcp};
 use super::*;
 
-/// The checksum, and the counts: `Allow` first, then the answers in the order of the type.
-#[derive(Drop)]
-struct Tally {
-    sum: u64,
-    counts: [u32; 16],
-}
-
-fn new_tally() -> Tally {
-    Tally { sum: 0, counts: [0; 16] }
-}
-
-fn place(answer: Answer) -> usize {
-    match answer {
-        Answer::NotFound => 1,
-        Answer::InvalidApiKey => 2,
-        Answer::ApiKeyRevoked => 3,
-        Answer::ApiKeyExpired => 4,
-        Answer::PrincipalDisabled => 5,
-        Answer::AppDisabled => 6,
-        Answer::OriginMismatch => 7,
-        Answer::Unauthenticated => 8,
-        Answer::Forbidden => 9,
-        Answer::ForbiddenScope => 10,
-        Answer::ForbiddenAppGrant => 11,
-        Answer::ForbiddenUserGrant => 12,
-        Answer::ForbiddenResource => 13,
-        Answer::AppRefused => 14,
-        Answer::UnknownTool => 15,
-    }
-}
-
-fn came(tally: &mut Tally, place: usize) {
-    if place < 16 {
-        tally.counts[place] = tally.counts[place].wrapping_add(1);
-    }
-}
-
-fn number(tally: &mut Tally, value: u64) {
-    tally.sum = tally.sum.wrapping_mul(31).wrapping_add(value).wrapping_add(1);
-}
-
-fn words(tally: &mut Tally, bytes: &[u8]) {
-    for &byte in bytes {
-        number(tally, byte as u64);
-    }
-}
-
-fn allowed(tally: &mut Tally) {
-    came(tally, 0);
-    number(tally, 0);
-}
-
-/// Status, code and message.
-fn on_gateway(tally: &mut Tally, decision: Decision, operation: Operation) {
-    let Decision::Deny(reason) = decision else { return allowed(tally) };
-    let answer = gateway_answer(reason);
-    came(tally, place(answer));
-    let Some(status) = http_status(answer) else { panic!() };
-    number(tally, status as u64);
-    words(tally, &code(answer));
-    words(tally, &message(Surface::Gateway, answer, operation));
-}
-
-/// Status, the code of the error, the code in `data` if the key is refused, and message, for one way to speak. The code
-/// is below zero, and counts without its sign.
-fn in_era(tally: &mut Tally, era: McpEra, answer: Answer, operation: Operation) {
-    let status = mcp_status(answer);
-    number(tally, status as u64);
-    let Some(rpc) = mcp_code(era, answer) else { return number(tally, 0) };
-    number(tally, 0i64.wrapping_sub(rpc) as u64);
-    if status != 200 {
-        words(tally, &code(answer));
-    }
-    words(tally, &message(Surface::Mcp, answer, operation));
-}
-
-fn on_mcp(tally: &mut Tally, target: &Target, decision: Decision, operation: Operation) {
-    let Decision::Deny(reason) = decision else { return allowed(tally) };
-    let answer = mcp_answer(target, reason);
-    came(tally, place(answer));
-    in_era(tally, McpEra::Legacy, answer, operation);
-    in_era(tally, McpEra::Modern, answer, operation);
-}
-
-/// Status, code, and which hint.
-fn in_session(tally: &mut Tally, decision: SessionDecision) {
-    let SessionDecision::Refuse(reason) = decision else { return allowed(tally) };
-    let answer = session_answer(reason);
-    came(tally, place(answer));
-    let Some(status) = http_status(answer) else { panic!() };
-    number(tally, status as u64);
-    words(tally, &code(answer));
-    let hint = match answer {
-        Answer::ForbiddenAppGrant => 1,
-        Answer::ForbiddenUserGrant => 2,
-        Answer::ForbiddenResource => 3,
-        _ => 0,
-    };
-    number(tally, hint);
-}
-
-fn is_as_expected(tally: &Tally, sum: u64, counts: [u32; 16]) -> bool {
-    tally.sum == sum && tally.counts == counts
-}
+/// All that is needed, by the person's own grants.
+const ALL: u32 = 41;
+/// The row of a tool that can be called.
+const GOOD_TOOL: u32 = 44;
 
 /// 13,824 states, three times: the row of the key and whether the secret fits, the origin, the person, the app, a
 /// revoked key, six ends, the scope, and the grants.
@@ -149,7 +50,7 @@ fn every_state_of_a_key() {
         let mut grants = bits;
         let mut facts = around(&mut grants, person_state, app_state);
         grant_tool(&mut facts, &mut grants);
-        put_tool(&mut facts, 20);
+        put_tool(&mut facts, GOOD_TOOL);
         if key > 0 {
             let mut row = key_with(scoped, Operation::McpCall);
             row.revoked = revoked;
@@ -227,45 +128,42 @@ fn every_use_in_a_session() {
     ));
 }
 
-/// 384 states: the person, the app, three grants, and the row of the model.
+/// 3,072 states: the person, the app, three bits of access, the grants of the app, the person and a group, and the row
+/// of the model.
 #[test]
 fn every_state_of_a_session() {
     let mut tally = new_tally();
     let generate = Operation::ModelGenerate;
-    for state in 0..384u32 {
+    for state in 0..3072u32 {
         let mut n = state;
         let person_state = digit(&mut n, 4);
         let app_state = digit(&mut n, 4);
-        let mut opens = digit(&mut n, 2);
-        let mut facts = around(&mut opens, person_state, app_state);
-        let app_may = yes(&mut n);
-        let person_may = yes(&mut n);
-        let mut grants = match (app_may, person_may) {
-            (false, false) => 0,
-            (true, false) => 1,
-            (false, true) => 4,
-            (true, true) => 5,
-        };
+        let mut access = digit(&mut n, 8);
+        let mut facts = around(&mut access, person_state, app_state);
+        let app_may = if yes(&mut n) { 1 } else { 0 };
+        let person_may = if yes(&mut n) { 4 } else { 0 };
+        let crew_may = if yes(&mut n) { 32 } else { 0 };
+        let mut grants: u32 = app_may | person_may | crew_may;
         grant_resource(&mut facts, &mut grants, generate);
         put_resource(&mut facts, if n < 3 { 3 * n } else { 0 });
         in_session(&mut tally, ask(&facts, PERSON, APP, MODEL, generate));
     }
     assert!(is_as_expected(
         &tally,
-        213233758102857874,
-        [1, 0, 0, 0, 0, 0, 0, 0, 288, 90, 0, 0, 3, 2, 0, 0]
+        91599519988901670,
+        [13, 0, 0, 0, 0, 0, 0, 0, 2304, 708, 0, 0, 21, 26, 0, 0]
     ));
 }
 
-/// 37,120 states: seven bits of grants, 145 states of the row, and the scope.
+/// 132,096 states: nine bits of grants, 129 states of the row, and the scope.
 #[test]
 fn every_call_of_a_tool() {
     let mut tally = new_tally();
     let read = call(FILES, READ);
-    for state in 0..37120u32 {
+    for state in 0..132096u32 {
         let mut n = state;
-        let mut grants = digit(&mut n, 128);
-        let row = digit(&mut n, 145);
+        let mut grants = digit(&mut n, 512);
+        let row = digit(&mut n, 129);
         let mut facts = around(&mut grants, 3, 3);
         grant_tool(&mut facts, &mut grants);
         put_tool(&mut facts, row);
@@ -274,8 +172,160 @@ fn every_call_of_a_tool() {
     }
     assert!(is_as_expected(
         &tally,
-        14606621173919487360,
-        [52, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 13920, 23148]
+        17411853329692643200,
+        [236, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 49536, 82324]
+    ));
+}
+
+/// Facts in which the person may call the tool and chat with the model, by their own grants. There is no key yet, and
+/// no row for the tool.
+fn all_granted() -> Facts {
+    let mut grants = ALL;
+    let mut facts = around(&mut grants, 3, 3);
+    grant_resource(&mut facts, &mut grants, Operation::ModelGenerate);
+    put_resource(&mut facts, 6);
+    let mut grants = ALL / 8;
+    grant_tool(&mut facts, &mut grants);
+    facts
+}
+
+/// 1,542 states: 257 sizes of the schema and as many of the annotations, each with the other one missing, small or not
+/// measured. A schema can't be missing, so then it is not measured.
+#[test]
+fn every_size_of_a_tool() {
+    let mut tally = new_tally();
+    let read = call(FILES, READ);
+    let small = Measured::Json { stored_bytes: 2, depth: 0, nodes: 1, full_bytes: 2 };
+    for state in 0..1542u32 {
+        let mut n = state;
+        let notes = yes(&mut n);
+        let other = digit(&mut n, 3);
+        let mut tool = good_tool(FILES, READ, true);
+        if notes {
+            tool.schema = if other == 1 { small } else { Measured::Unknown };
+            tool.annotations = Annotations::Present(measured(n, 16384, 8192));
+        } else {
+            tool.schema = measured(n, 131072, 65536);
+            tool.annotations = match other {
+                0 => Annotations::Absent,
+                1 => Annotations::Present(small),
+                _ => Annotations::Present(Measured::Unknown),
+            };
+        }
+        let mut facts = all_granted();
+        facts.tools.push(tool);
+        facts.key = Some(key_with(true, Operation::McpCall));
+        on_mcp(&mut tally, &read, decide_at(Surface::Mcp, &facts, &holder(), &read, NOW), Operation::McpCall);
+    }
+    assert!(is_as_expected(
+        &tally,
+        1325674951948742976,
+        [48, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1494]
+    ));
+}
+
+/// 216 states, three times: six ends of the key, six moments by the clock of the program, and six by that of the store.
+#[test]
+fn every_moment() {
+    let mut chat_on_gateway = new_tally();
+    let mut chat_on_mcp = new_tally();
+    let mut tool_on_mcp = new_tally();
+    let generate = Operation::ModelGenerate;
+    let read = call(FILES, READ);
+    for state in 0..216u32 {
+        let mut n = state;
+        let mut row = key_with(true, generate);
+        row.expiry = end(digit(&mut n, 6));
+        let program = moment(digit(&mut n, 6));
+        let store = moment(n);
+        let mut facts = all_granted();
+        put_tool(&mut facts, GOOD_TOOL);
+        facts.key = Some(row);
+        let gateway = decide_by(Surface::Gateway, &facts, &holder(), &chat(), program, store);
+        on_gateway(&mut chat_on_gateway, gateway, generate);
+        let mcp = decide_by(Surface::Mcp, &facts, &holder(), &chat(), program, store);
+        on_mcp(&mut chat_on_mcp, &chat(), mcp, generate);
+        let tool = decide_by(Surface::Mcp, &facts, &holder(), &read, program, store);
+        on_mcp(&mut tool_on_mcp, &read, tool, Operation::McpCall);
+    }
+    assert!(is_as_expected(
+        &chat_on_gateway,
+        15710019341959220952,
+        [120, 0, 0, 0, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    ));
+    assert!(is_as_expected(
+        &chat_on_mcp,
+        9868936750285682944,
+        [120, 0, 0, 0, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    ));
+    assert!(is_as_expected(
+        &tool_on_mcp,
+        16958235219062769184,
+        [90, 0, 0, 0, 96, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 30]
+    ));
+}
+
+/// The operations of the set with this number, once or twice over.
+fn scopes_of(chosen: u32, twice: bool) -> Vec<Operation> {
+    let mut scopes = Vec::new();
+    for round in 0..2u32 {
+        let mut bits = chosen;
+        for index in 0..7u32 {
+            if yes(&mut bits) {
+                if round == 0 || twice {
+                    scopes.push(nth(index));
+                }
+            }
+        }
+    }
+    scopes
+}
+
+/// 1,792 states on both interfaces: every set of scopes, from none to all, once and written twice, and the seven
+/// operations with all grants. On `/mcp` the last one is the call of a tool.
+#[test]
+fn every_list_of_scopes() {
+    let mut gateway = new_tally();
+    let mut mcp = new_tally();
+    let read = call(FILES, READ);
+    for state in 0..1792u32 {
+        let mut n = state;
+        let chosen = digit(&mut n, 128);
+        let twice = yes(&mut n);
+        let operation = nth(n);
+        let mut grants = ALL;
+        let mut facts = around(&mut grants, 3, 3);
+        grant_resource(&mut facts, &mut grants, operation);
+        let kind = match operation {
+            Operation::SqlQuery => 4,
+            Operation::VectorSearch => 5,
+            Operation::SearchQuery => 5,
+            _ => 6,
+        };
+        put_resource(&mut facts, kind);
+        let mut grants = ALL / 8;
+        grant_tool(&mut facts, &mut grants);
+        put_tool(&mut facts, GOOD_TOOL);
+        let mut row = key_with(true, operation);
+        row.scopes = scopes_of(chosen, twice);
+        facts.key = Some(row);
+        let target = on(MODEL, operation);
+        on_gateway(&mut gateway, decide_at(Surface::Gateway, &facts, &holder(), &target, NOW), operation);
+        if operation == Operation::McpCall {
+            on_mcp(&mut mcp, &read, decide_at(Surface::Mcp, &facts, &holder(), &read, NOW), operation);
+        } else {
+            on_mcp(&mut mcp, &target, decide_at(Surface::Mcp, &facts, &holder(), &target, NOW), operation);
+        }
+    }
+    assert!(is_as_expected(
+        &gateway,
+        11084152167877054336,
+        [640, 0, 0, 0, 0, 0, 0, 0, 0, 128, 1024, 0, 0, 0, 0, 0]
+    ));
+    assert!(is_as_expected(
+        &mcp,
+        13591026673720150528,
+        [768, 0, 0, 0, 0, 0, 0, 0, 0, 0, 896, 0, 0, 0, 0, 128]
     ));
 }
 
@@ -288,13 +338,7 @@ fn every_way_into_an_app() {
         let mut access = digit(&mut n, 8);
         let person_state = digit(&mut n, 4);
         let facts = around(&mut access, person_state, n);
-        if opens(&facts, PERSON, APP) {
-            came(&mut tally, 0);
-            number(&mut tally, 1);
-        } else {
-            came(&mut tally, 9);
-            number(&mut tally, 0);
-        }
+        on_access(&mut tally, opens(&facts, PERSON, APP));
     }
     assert!(is_as_expected(
         &tally,

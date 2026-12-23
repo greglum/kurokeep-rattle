@@ -1,9 +1,9 @@
 -- A tool can be called exactly if every one of its conditions holds.
 
 from Rattle.authorize.specs.Lemmas.Steps use and_true, at_most, both_true, same_bytes_is, same_bytes_yes, within
-from Rattle.authorize.specs.Tools use annotations_fit, can_be_called, is_as_approved
-from Rattle.authorize.specs.Written use AnnotationsFit, CanBeCalled
-from Rattle.authorize.types use Absent, Annotations, Bytes, Tool
+from Rattle.authorize.specs.Tools use annotations_fit, can_be_called, is_as_approved, is_within
+from Rattle.authorize.specs.Written use AnnotationsFit, CanBeCalled, IsWithin
+from Rattle.authorize.types use Absent, Annotations, Json, Measured, Present, Tool, Unknown
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -20,9 +20,27 @@ approved_iff (Some hash) current =
     ( λ h. ap (λ (x : List ℕ). Some x) (same_bytes_is hash current h)
     , λ h. let same : hash ≡ current = cc only h in same_bytes_yes hash current same )
 
+-- What was measured is within the caps exactly if each of its four numbers is.
+pub within_iff : (value : Measured) (stored_cap full_cap : ℕ)
+    → (is_within value stored_cap full_cap ≡ true) ↔ IsWithin value stored_cap full_cap
+within_iff Unknown stored_cap full_cap = (λ h. absurd (cc only h), λ h. absurd h)
+within_iff (Json stored_bytes depth nodes full_bytes) stored_cap full_cap =
+    ( λ h.
+        let a = and_true (leb stored_bytes stored_cap) (leb depth 32 && (leb nodes 20000 && leb full_bytes full_cap)) h in
+        let b = and_true (leb depth 32) (leb nodes 20000 && leb full_bytes full_cap) a.1 in
+        let c = and_true (leb nodes 20000) (leb full_bytes full_cap) b.1 in
+        ( within stored_bytes stored_cap a.0, within depth 32 b.0, within nodes 20000 c.0
+        , within full_bytes full_cap c.1 )
+    , λ h.
+        both_true (leb stored_bytes stored_cap) (leb depth 32 && (leb nodes 20000 && leb full_bytes full_cap))
+          (at_most stored_bytes stored_cap h.0)
+          (both_true (leb depth 32) (leb nodes 20000 && leb full_bytes full_cap) (at_most depth 32 h.1)
+            (both_true (leb nodes 20000) (leb full_bytes full_cap) (at_most nodes 20000 h.2)
+              (at_most full_bytes full_cap h.3))) )
+
 fit_iff : (a : Annotations) → (annotations_fit a ≡ true) ↔ AnnotationsFit a
 fit_iff Absent = (λ _. tt, λ _. refl)
-fit_iff (Bytes size) = (within size 8192, at_most size 8192)
+fit_iff (Present value) = within_iff value 16384 8192
 
 not_true : (b : Bool) → not b ≡ true → b ≡ false
 not_true true h = absurd (cc only h)
@@ -33,8 +51,10 @@ called_iff tool = (forth, back)
   where
     same : Bool
     same = is_as_approved tool.approved_hash tool.definition_hash
+    schema : Bool
+    schema = is_within tool.schema 131072 65536
     rest3 : Bool
-    rest3 = leb tool.schema_bytes 65536 && annotations_fit tool.annotations
+    rest3 = schema && annotations_fit tool.annotations
     rest2 : Bool
     rest2 = same && rest3
     rest1 : Bool
@@ -45,14 +65,21 @@ called_iff tool = (forth, back)
         let b = and_true tool.approved rest1 a.1 in
         let c = and_true (not tool.removed) rest2 b.1 in
         let d = and_true same rest3 c.1 in
-        let e = and_true (leb tool.schema_bytes 65536) (annotations_fit tool.annotations) d.1 in
+        let e = and_true schema (annotations_fit tool.annotations) d.1 in
         ( a.0, b.0, not_true tool.removed c.0, (approved_iff tool.approved_hash tool.definition_hash).0 d.0
-        , within tool.schema_bytes 65536 e.0, (fit_iff tool.annotations).0 e.1 )
+        , (within_iff tool.schema 131072 65536).0 e.0, (fit_iff tool.annotations).0 e.1 )
     back : CanBeCalled tool → can_be_called tool ≡ true
     back h =
         both_true tool.upstream_enabled (tool.approved && rest1) h.0
           (both_true tool.approved rest1 h.1
             (both_true (not tool.removed) rest2 (ap (λ (b : Bool). not b) h.2)
               (both_true same rest3 ((approved_iff tool.approved_hash tool.definition_hash).1 h.3)
-                (both_true (leb tool.schema_bytes 65536) (annotations_fit tool.annotations)
-                  (at_most tool.schema_bytes 65536 h.4) ((fit_iff tool.annotations).1 h.5)))))
+                (both_true schema (annotations_fit tool.annotations)
+                  ((within_iff tool.schema 131072 65536).1 h.4) ((fit_iff tool.annotations).1 h.5)))))
+
+-- What was not measured refuses the tool, in the schema and in the annotations.
+pub unmeasured_is_refused : (tool : Tool) → (tool.schema ≡ Unknown) ⊎ (tool.annotations ≡ Present Unknown)
+    → CanBeCalled tool → ⊥
+unmeasured_is_refused tool (inl is) all =
+    subst (λ (value : Measured). IsWithin value 131072 65536) is all.4
+unmeasured_is_refused tool (inr is) all = subst (λ (a : Annotations). AnnotationsFit a) is all.5

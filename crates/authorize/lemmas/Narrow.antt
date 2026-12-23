@@ -2,18 +2,18 @@
 
 from Rattle.authorize.specs.Basics use In
 from Rattle.authorize.specs.Decide use
-    authorize, authorize_session, authorize_with, check, check_key, check_with, entry_order, first_failing, grant_order,
-    has_app_access, key_check, key_order, session_refusal, session_verdict, verdict
+    Times, check, decision, decision_with, entry_order, first_failing, grant_order, key_check, key_order, key_verdict,
+    key_verdict_with, session_decision, verdict
 from Rattle.authorize.specs.Lemmas.Decided use all_hold, allow_iff, session_allow_iff
 from Rattle.authorize.specs.Lemmas.Exact use exact
 from Rattle.authorize.specs.Lemmas.Order use all_pass, none_fails, stays_first
 from Rattle.authorize.specs.Matching use serves
-from Rattle.authorize.specs.Written use HasNeededScope, Holds, UseAllowed
+from Rattle.authorize.specs.Written use HasNeededScope, Holds, IsReady, LiveInStore, UseAllowed
 from Rattle.authorize.types use
-    Allow, Caller, Decision, Deny, DisabledApp, DisabledPrincipal, ExpiredKey, Facts, Gateway, Grant, Key, Kind, Mcp,
-    McpCall, MissingAppGrant, MissingScope, MissingUserGrant, Model, ModelDecide, NoAppAccess, Operate, Operation, Permit,
-    PreviewOrigin, Publisher, Reason, RevokedKey, SessionDecision, Sql, Surface, Target, Unavailable, UngrantedTarget,
-    UnknownKey, Vector, WrongOrigin
+    Allow, Caller, Decision, Deny, DisabledApp, DisabledPrincipal, ExpiredKey, Facts, Gateway, Key, Kind, Mcp, McpCall,
+    MissingAppGrant, MissingScope, MissingUserGrant, Model, ModelDecide, NoAppAccess, Operate, Operation, Permit,
+    PreviewOrigin, Reason, RevokedKey, SessionDecision, Sql, Surface, Target, Unavailable, UngrantedTarget, UnknownKey,
+    Vector, WrongOrigin
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -22,8 +22,8 @@ from RattleGenerated.Prelude use
 from std.List use append-nil, append_assoc
 from std.Path use ap, subst, sym, ◌∙◌
 
-key_passes : (x : Reason) (facts : Facts) (key : Key) (caller : Caller) (target : Target) (now : ℤ)
-    → Holds x facts key caller target now → key_check x facts key caller now ≡ true
+key_passes : (x : Reason) (facts : Facts) (key : Key) (caller : Caller) (target : Target) (now : Times)
+    → Holds x facts key caller target now → key_check x facts key caller now.program ≡ true
 key_passes PreviewOrigin facts key caller target now = (exact PreviewOrigin facts key caller target now).1
 key_passes UnknownKey facts key caller target now = (exact UnknownKey facts key caller target now).1
 key_passes RevokedKey facts key caller target now = (exact RevokedKey facts key caller target now).1
@@ -38,33 +38,36 @@ key_passes MissingAppGrant facts key caller target now = λ _. refl
 key_passes MissingUserGrant facts key caller target now = λ _. refl
 key_passes Unavailable facts key caller target now = λ _. refl
 
--- A request with a key is allowed exactly if the key itself passes, the key has the scope, and the principal could do
--- the same in the app without a key. This is the same on every interface that takes a key.
+-- A request with a key is allowed exactly if the key itself passes, the key has the scope, the principal could do the
+-- same in the app without a key, and for a tool the key also works by the clock of the store. This is the same on every
+-- interface that takes a key.
 pub key_and_scope_and_grants : (surface : Surface) (facts : Facts) (key : Key) (caller : Caller) (target : Target)
-    (now : ℤ)
+    (now : Times)
     → facts.key ≡ Some key
-    → (authorize surface facts caller target now ≡ Allow)
-      ↔ ((check_key facts caller now ≡ None) × HasNeededScope key target
-        × UseAllowed facts key.principal key.app target)
+    → (decision surface facts caller target now ≡ Allow)
+      ↔ ((key_verdict facts caller now.program ≡ None) × HasNeededScope key target
+        × UseAllowed facts key.principal key.app target × LiveInStore key.expiry target now.store)
 key_and_scope_and_grants surface facts key caller target now at = (forth, back)
   where
-    checked : check_key facts caller now ≡ first_failing (λ x. key_check x facts key caller now) key_order
-    checked = ap (λ (o : Option Key). check_with o facts caller now) at
-    forth : authorize surface facts caller target now ≡ Allow
-        → (check_key facts caller now ≡ None) × HasNeededScope key target
-          × UseAllowed facts key.principal key.app target
+    checked : key_verdict facts caller now.program
+        ≡ first_failing (λ x. key_check x facts key caller now.program) key_order
+    checked = ap (λ (o : Option Key). key_verdict_with o facts caller now.program) at
+    forth : decision surface facts caller target now ≡ Allow
+        → (key_verdict facts caller now.program ≡ None) × HasNeededScope key target
+          × UseAllowed facts key.principal key.app target × LiveInStore key.expiry target now.store
     forth h =
         let holds = all_hold facts key caller target now at ((allow_iff surface facts caller target now).0 h) in
-        ( checked ∙ all_pass (λ x. key_check x facts key caller now) key_order
+        ( checked ∙ all_pass (λ x. key_check x facts key caller now.program) key_order
               (λ x _. key_passes x facts key caller target now (holds x))
         , holds MissingScope
         , ( holds DisabledPrincipal, holds DisabledApp, holds NoAppAccess, holds MissingAppGrant
-          , holds MissingUserGrant, holds Unavailable ) )
-    back : (check_key facts caller now ≡ None) × HasNeededScope key target
-          × UseAllowed facts key.principal key.app target
-        → authorize surface facts caller target now ≡ Allow
-    back (passed, scoped, does) =
-        let p : Reason → Bool = λ x. key_check x facts key caller now in
+          , holds MissingUserGrant, (holds Unavailable).0 )
+        , (holds Unavailable).1 )
+    back : (key_verdict facts caller now.program ≡ None) × HasNeededScope key target
+          × UseAllowed facts key.principal key.app target × LiveInStore key.expiry target now.store
+        → decision surface facts caller target now ≡ Allow
+    back (passed, scoped, does, live) =
+        let p : Reason → Bool = λ x. key_check x facts key caller now.program in
         let ok = none_fails p key_order (sym checked ∙ passed) in
         (allow_iff surface facts caller target now).1
           ( key, at
@@ -73,25 +76,25 @@ key_and_scope_and_grants surface facts key caller target now at = (forth, back)
           , (exact ExpiredKey facts key caller target now).0 (ok ExpiredKey (inr (inr (inr (inl refl)))))
           , (exact WrongOrigin facts key caller target now).0
               (ok WrongOrigin (inr (inr (inr (inr (inr (inr (inl refl))))))))
-          , scoped, does )
+          , scoped, does, live )
 
 -- So no list of scopes makes a key do more with a resource than its principal may in a session.
 pub scopes_add_nothing : (surface : Surface) (facts : Facts) (key : Key) (caller : Caller) (resource : List ℕ)
-    (operation : Operation) (now : ℤ)
-    → facts.key ≡ Some key → authorize surface facts caller (Operate resource operation) now ≡ Allow
-    → authorize_session facts key.principal key.app resource operation ≡ Permit
+    (operation : Operation) (now : Times)
+    → facts.key ≡ Some key → decision surface facts caller (Operate resource operation) now ≡ Allow
+    → session_decision facts key.principal key.app resource operation ≡ Permit
 scopes_add_nothing surface facts key caller resource operation now at h =
     (session_allow_iff facts key.principal key.app resource operation).1
       ((key_and_scope_and_grants surface facts key caller (Operate resource operation) now at).0 h).2
 
--- A key that `check_key` refuses is refused for every target on every interface, and for the same reason.
-pub key_refused_for_every_target : (surface : Surface) (facts : Facts) (caller : Caller) (target : Target) (now : ℤ)
+-- A key that is refused by itself is refused for every target on every interface, and for the same reason.
+pub key_refused_for_every_target : (surface : Surface) (facts : Facts) (caller : Caller) (target : Target) (now : Times)
     (x : Reason)
-    → check_key facts caller now ≡ Some x → authorize surface facts caller target now ≡ Deny x
+    → key_verdict facts caller now.program ≡ Some x → decision surface facts caller target now ≡ Deny x
 key_refused_for_every_target surface facts caller target now x = go facts.key
   where
-    go : (o : Option Key) → check_with o facts caller now ≡ Some x
-        → authorize_with surface o facts caller target now ≡ Deny x
+    go : (o : Option Key) → key_verdict_with o facts caller now.program ≡ Some x
+        → decision_with surface o facts caller target now ≡ Deny x
     go None h = ap verdict h
     go (Some key) h =
         ap verdict
@@ -100,8 +103,8 @@ key_refused_for_every_target surface facts caller target now x = go facts.key
 -- ---- What is never allowed
 
 -- `model.decide` is for a signed-in person, whatever scopes the row of the key lists.
-pub no_key_decides : (surface : Surface) (facts : Facts) (caller : Caller) (resource : List ℕ) (now : ℤ)
-    → authorize surface facts caller (Operate resource ModelDecide) now ≡ Allow → ⊥
+pub no_key_decides : (surface : Surface) (facts : Facts) (caller : Caller) (resource : List ℕ) (now : Times)
+    → decision surface facts caller (Operate resource ModelDecide) now ≡ Allow → ⊥
 no_key_decides surface facts caller resource now h =
     let all = (allow_iff surface facts caller (Operate resource ModelDecide) now).0 h in
     let for_keys : false ≡ true = all.6.0 in
@@ -112,35 +115,15 @@ serves_no_call Sql h = cc only h
 serves_no_call Vector h = cc only h
 serves_no_call Model h = cc only h
 
--- `mcp.call` is for tools: no grant makes a resource carry it out.
+never_ready : (facts : Facts) (id : List ℕ) → IsReady facts (Operate id McpCall) → ⊥
+never_ready facts id ready = serves_no_call ready.0.kind ready.4
+
+-- `mcp.call` is for tools: no grant makes a resource carry it out, neither in a session nor for a key.
 pub no_call_on_a_resource : (facts : Facts) (who : ℕ) (app id : List ℕ)
-    → authorize_session facts who app id McpCall ≡ Permit → ⊥
-no_call_on_a_resource facts who app id h =
-    let ready = ((session_allow_iff facts who app id McpCall).0 h).5 in
-    serves_no_call ready.0.kind ready.4
+    → session_decision facts who app id McpCall ≡ Permit → ⊥
+no_call_on_a_resource facts who app id h = never_ready facts id ((session_allow_iff facts who app id McpCall).0 h).5
 
--- A publisher grant changes no decision.
-pub publishers_get_nothing : (facts : Facts) (principal : ℕ) (published : List ℕ) (who : ℕ) (app resource : List ℕ)
-    (operation : Operation)
-    → authorize_session (record facts { grants = Publisher principal published ∷ facts.grants }) who app resource
-        operation
-      ≡ authorize_session facts who app resource operation
-publishers_get_nothing facts principal published who app resource operation = refl
-
-pub publishers_open_nothing : (facts : Facts) (principal : ℕ) (published : List ℕ) (who : ℕ) (app : List ℕ)
-    → has_app_access (record facts { grants = Publisher principal published ∷ facts.grants }) who app
-      ≡ has_app_access facts who app
-publishers_open_nothing facts principal published who app = refl
-
-pub publishers_get_nothing-key : (surface : Surface) (facts : Facts) (principal : ℕ) (published : List ℕ)
-    (caller : Caller) (target : Target) (now : ℤ)
-    → authorize surface (record facts { grants = Publisher principal published ∷ facts.grants }) caller target now
-      ≡ authorize surface facts caller target now
-publishers_get_nothing-key surface facts principal published caller target now = go surface facts.key
-  where
-    go : (s : Surface) (o : Option Key)
-        → authorize_with s o (record facts { grants = Publisher principal published ∷ facts.grants }) caller target now
-          ≡ authorize_with s o facts caller target now
-    go s None = refl
-    go Gateway (Some key) = refl
-    go Mcp (Some key) = refl
+pub no_call_on_a_resource-key : (surface : Surface) (facts : Facts) (caller : Caller) (id : List ℕ) (now : Times)
+    → decision surface facts caller (Operate id McpCall) now ≡ Allow → ⊥
+no_call_on_a_resource-key surface facts caller id now h =
+    never_ready facts id ((allow_iff surface facts caller (Operate id McpCall) now).0 h).7.5

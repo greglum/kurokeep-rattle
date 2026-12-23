@@ -1,0 +1,104 @@
+-- The two clocks: which decision needs which, and what a difference between them can change.
+
+from Rattle.authorize.specs.Decide use
+    Times, check, decision, decision_with, first_failing, is_current, is_live_in_store, order, times, verdict
+from Rattle.authorize.specs.Lemmas.Decided use allow_iff
+from Rattle.authorize.specs.Lemmas.Order use Agree, agreeing, same_until
+from Rattle.authorize.specs.Matching use is_ready
+from Rattle.authorize.specs.Written use Current, LiveInStore
+from Rattle.authorize.types use
+    Allow, At, Call, Caller, DisabledApp, DisabledPrincipal, ExpiredKey, Facts, Gateway, Key, KeyExpiry, Mcp,
+    MissingAppGrant, MissingScope, MissingUserGrant, Never, NoAppAccess, Operate, Operation, PreviewOrigin, Reason,
+    RevokedKey, Surface, Target, Unavailable, UngrantedTarget, UnknownKey, WrongOrigin
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from RattleIntegers.Integer use ltb_ℤ
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- For a resource, the clock of the store is never asked.
+pub resources_ignore_the_store : (surface : Surface) (facts : Facts) (caller : Caller) (resource : List ℕ)
+    (operation : Operation) (program store other : ℤ)
+    → decision surface facts caller (Operate resource operation) (times program store)
+      ≡ decision surface facts caller (Operate resource operation) (times program other)
+resources_ignore_the_store surface facts caller resource operation program store other = go surface facts.key
+  where
+    go : (s : Surface) (o : Option Key)
+        → decision_with s o facts caller (Operate resource operation) (times program store)
+          ≡ decision_with s o facts caller (Operate resource operation) (times program other)
+    go s None = refl
+    go Gateway (Some key) = refl
+    go Mcp (Some key) = refl
+
+earlier : (expiry : KeyExpiry) (at before : ℤ) → before ≤ℤ at → is_current expiry at ≡ true
+    → is_current expiry before ≡ true
+earlier Never at before less h = refl
+earlier (At end) at before less h = grind only (less, h)
+
+live : (expiry : KeyExpiry) (target : Target) (program store : ℤ) → store ≤ℤ program → is_current expiry program ≡ true
+    → is_live_in_store expiry target store ≡ true
+live expiry (Operate resource operation) program store less h = refl
+live expiry (Call upstream tool) program store less h = earlier expiry program store less h
+
+-- A clock of the store that is not ahead of the one of the program changes nothing: every decision is the one that a
+-- single clock would give. So only a store that is ahead can refuse more, and none allows more.
+pub one_clock_is_enough : (surface : Surface) (facts : Facts) (caller : Caller) (target : Target) (program store : ℤ)
+    → store ≤ℤ program
+    → decision surface facts caller target (times program store)
+      ≡ decision surface facts caller target (times program program)
+one_clock_is_enough surface facts caller target program store less = go facts.key
+  where
+    go : (o : Option Key)
+        → decision_with surface o facts caller target (times program store)
+          ≡ decision_with surface o facts caller target (times program program)
+    go None = refl
+    go (Some key) = ap verdict (by_end (is_current key.expiry program) refl surface)
+      where
+        p : Reason → Bool
+        p x = check x facts key caller target (times program store)
+        q : Reason → Bool
+        q x = check x facts key caller target (times program program)
+        by_end : (b : Bool) → is_current key.expiry program ≡ b → (s : Surface)
+            → first_failing p (order s) ≡ first_failing q (order s)
+        by_end true works s = agreeing p q (order s) (all_same s)
+          where
+            ready : p Unavailable ≡ q Unavailable
+            ready =
+                ap (λ (b : Bool). is_ready facts.resources facts.tools target && b)
+                  (live key.expiry target program store less works
+                    ∙ sym (live key.expiry target program program (grind) works))
+            all_same : (s : Surface) → Agree p q (order s)
+            all_same Gateway =
+                (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (ready, tt)))))))))))))
+            all_same Mcp =
+                (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (refl, (ready, tt)))))))))))))
+        by_end false over Gateway =
+            same_until p q [ PreviewOrigin, UnknownKey, RevokedKey ]
+              [ DisabledPrincipal, DisabledApp, WrongOrigin, MissingScope, NoAppAccess, UngrantedTarget,
+                MissingAppGrant, MissingUserGrant, Unavailable ]
+              ExpiredKey over over (refl, (refl, (refl, tt)))
+        by_end false over Mcp =
+            same_until p q [ PreviewOrigin, UnknownKey, RevokedKey ]
+              [ DisabledPrincipal, DisabledApp, WrongOrigin, NoAppAccess, MissingScope, UngrantedTarget,
+                MissingAppGrant, MissingUserGrant, Unavailable ]
+              ExpiredKey over over (refl, (refl, (refl, tt)))
+
+-- With the same facts, what is allowed at a time was allowed at every time before, by both clocks. So a key that is
+-- refused because it has expired never works again by waiting.
+pub later_allows_no_more : (surface : Surface) (facts : Facts) (caller : Caller) (target : Target) (now later : Times)
+    → now.program ≤ℤ later.program → now.store ≤ℤ later.store
+    → decision surface facts caller target later ≡ Allow → decision surface facts caller target now ≡ Allow
+later_allows_no_more surface facts caller target now later less less_in_store h =
+    let all = (allow_iff surface facts caller target later).0 h in
+    (allow_iff surface facts caller target now).1
+      ( all.0, all.1, all.2, all.3, sooner all.0.expiry now.program later.program less all.4
+      , all.5, all.6, all.7, still all.0.expiry target all.8 )
+  where
+    sooner : (expiry : KeyExpiry) (at after : ℤ) → at ≤ℤ after → Current expiry after → Current expiry at
+    sooner expiry at after up works end is = let before : after <ℤ end = works end is in grind only (up, before)
+    still : (expiry : KeyExpiry) (t : Target) → LiveInStore expiry t later.store → LiveInStore expiry t now.store
+    still expiry (Operate resource operation) works = tt
+    still expiry (Call upstream tool) works = sooner expiry now.store later.store less_in_store works

@@ -1,33 +1,116 @@
--- How many rows a decision may look at, and how many there may be.
+-- How many rows and scopes a decision looks at: exactly, and at most.
 
-from Rattle.authorize.types use Facts, Key
-from RattleGenerated.Prelude use Bool, None, Option, Some, leb, length, ℕ, ◌&&◌, ◌*◌, ◌+◌
+from Rattle.authorize.specs.Basics use looked, same_bytes
+from Rattle.authorize.specs.Caps use scope_count
+from Rattle.authorize.specs.Decide use
+    app_enabled, entry_refusal, has_needed_scope, key_refusal, principal_enabled
+from Rattle.authorize.specs.Matching use
+    app_knows, app_may, can_open, carries_out, is_this_member, is_this_tool, lets_app, lets_person, names_thing, needed,
+    opens, person_may, same_operation, same_target
+from Rattle.authorize.specs.Scopes use is_for_keys
+from Rattle.authorize.types use
+    Call, Caller, Facts, Gateway, Grant, GroupApp, GroupResource, Key, Mcp, Member, Operate, Operation, Resource,
+    Surface, Target, Tool
+from RattleGenerated.Prelude use List, None, Option, Some, cond, length, ℕ, ℤ, ◌*◌, ◌+◌
+
+-- ---- One search
+
+abbrev pub scope_work : List Operation → Operation → ℕ
+scope_work scopes wanted = looked (λ scope. same_operation scope wanted) (λ _. 0) scopes
+
+abbrev pub member_work : List Member → (group : List ℕ) → (who : ℕ) → ℕ
+member_work members group who = looked (is_this_member group who) (λ _. 0) members
+
+-- Only the grant of a group looks at the memberships, and only if the rest of it fits.
+abbrev pub opens_work : List Member → (who : ℕ) → (app : List ℕ) → Grant → ℕ
+opens_work members who app (GroupApp group granted) = cond (same_bytes granted app) (member_work members group who) 0
+opens_work members who app _ = 0
+
+abbrev pub open_work : List Member → List Grant → (who : ℕ) → (app : List ℕ) → ℕ
+open_work members grants who app = looked (opens members who app) (opens_work members who app) grants
+
+abbrev pub knows_work : List Grant → (app : List ℕ) → Target → ℕ
+knows_work grants app target = looked (names_thing app target) (λ _. 0) grants
+
+abbrev pub app_work : List Grant → (app : List ℕ) → Target → ℕ
+app_work grants app target = looked (lets_app app target) (λ _. 0) grants
+
+abbrev pub lets_work : List Member → (who : ℕ) → Target → Grant → ℕ
+lets_work members who target (GroupResource group granted) =
+  cond (same_target granted target) (member_work members group who) 0
+lets_work members who target _ = 0
+
+abbrev pub person_work : List Member → List Grant → (who : ℕ) → Target → ℕ
+person_work members grants who target = looked (lets_person members who target) (lets_work members who target) grants
+
+abbrev pub resource_work : List Resource → (id : List ℕ) → Operation → ℕ
+resource_work resources id operation = looked (carries_out id operation) (λ _. 0) resources
+
+abbrev pub tool_work : List Tool → (upstream name : List ℕ) → ℕ
+tool_work tools upstream name = looked (is_this_tool upstream name) (λ _. 0) tools
+
+abbrev pub ready_work : List Resource → List Tool → Target → ℕ
+ready_work resources tools (Operate resource operation) = resource_work resources resource operation
+ready_work resources tools (Call upstream tool) = tool_work tools upstream tool
+
+-- ---- One decision. A check that is not made looks at nothing.
+
+abbrev pub needed_work : Key → Target → ℕ
+needed_work key target = cond (is_for_keys (needed target)) (scope_work key.scopes (needed target)) 0
+
+abbrev pub entry_work : Surface → Facts → Key → Target → ℕ
+entry_work Gateway facts key target =
+  needed_work key target
+    + cond (has_needed_scope key target) (open_work facts.members facts.grants key.principal key.app) 0
+entry_work Mcp facts key target =
+  open_work facts.members facts.grants key.principal key.app
+    + cond (can_open facts.members facts.grants key.principal key.app) (needed_work key target) 0
+
+abbrev pub grant_work : Facts → (who : ℕ) → (app : List ℕ) → Target → ℕ
+grant_work facts who app target =
+  knows_work facts.grants app target
+    + cond (app_knows facts.grants app target)
+      (app_work facts.grants app target
+        + cond (app_may facts.grants app target)
+          (person_work facts.members facts.grants who target
+            + cond (person_may facts.members facts.grants who target)
+              (ready_work facts.resources facts.tools target) 0) 0) 0
+
+-- Nothing once a check has failed.
+abbrev pub if_passed : {R : Type 0} → (failed : Option R) → ℕ → ℕ
+if_passed None work = work
+if_passed (Some reason) work = 0
+
+abbrev pub decision_work_with : Surface → Option Key → Facts → Caller → Target → (program : ℤ) → ℕ
+decision_work_with surface None facts caller target program = 0
+decision_work_with surface (Some key) facts caller target program =
+  if_passed (key_refusal facts key caller program)
+    (entry_work surface facts key target
+      + if_passed (entry_refusal surface facts key target) (grant_work facts key.principal key.app target))
+
+abbrev pub decision_work : Surface → Facts → Caller → Target → (program : ℤ) → ℕ
+decision_work surface facts caller target program = decision_work_with surface facts.key facts caller target program
+
+abbrev pub access_work : Facts → (who : ℕ) → (app : List ℕ) → ℕ
+access_work facts who app =
+  cond (principal_enabled facts.principal who)
+    (cond (app_enabled facts.app app) (open_work facts.members facts.grants who app) 0) 0
+
+abbrev pub session_work : Facts → (who : ℕ) → (app : List ℕ) → Target → ℕ
+session_work facts who app target =
+  cond (principal_enabled facts.principal who)
+    (cond (app_enabled facts.app app)
+      (open_work facts.members facts.grants who app
+        + cond (can_open facts.members facts.grants who app) (grant_work facts who app target) 0) 0) 0
+
+-- ---- At most
 
 -- Each grant once, and for each of them every membership.
-abbrev pub search_work : (grants members : ℕ) → ℕ
-search_work grants members = grants * (1 + members)
+abbrev pub search_bound : (grants members : ℕ) → ℕ
+search_bound grants members = grants * (1 + members)
 
-abbrev pub entry_work : Facts → Key → ℕ
-entry_work facts key = length key.scopes + search_work (length facts.grants) (length facts.members)
-
-abbrev pub grant_work : Facts → ℕ
-grant_work facts =
-  length facts.grants + length facts.grants + search_work (length facts.grants) (length facts.members)
-    + (length facts.resources + length facts.tools)
-
-abbrev pub scope_count : Option Key → ℕ
-scope_count None = 0
-scope_count (Some key) = length key.scopes
-
--- What one decision looks at, at most.
+-- What one decision looks at, at most: S scopes, G grants, M memberships, R resources and T tools.
 abbrev pub work_bound : Facts → ℕ
 work_bound facts =
-  scope_count facts.key + search_work (length facts.grants) (length facts.members) + grant_work facts
-
--- ---- How many rows there may be
-
-abbrev pub rows_fit : Facts → Bool
-rows_fit facts =
-  leb (length facts.members) 512
-    && (leb (length facts.grants) 4096
-      && (leb (length facts.resources) 16 && (leb (length facts.tools) 16 && leb (scope_count facts.key) 64)))
+  scope_count facts.key + 2 * search_bound (length facts.grants) (length facts.members) + 2 * length facts.grants
+    + length facts.resources + length facts.tools

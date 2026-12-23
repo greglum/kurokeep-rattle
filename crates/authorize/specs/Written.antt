@@ -1,17 +1,60 @@
 -- What has to hold for a request to be allowed, as statements. `lemmas/Decided.antt` proves that `Decide.antt`
 -- computes exactly this.
 
-from Rattle.authorize.specs.Basics use In
+from Rattle.authorize.specs.Basics use Every, In
+from Rattle.authorize.specs.Caps use scope_count
+from Rattle.authorize.specs.Decide use Times
 from Rattle.authorize.specs.Matching use needed, serves
 from Rattle.authorize.specs.Scopes use is_for_keys
 from Rattle.authorize.types use
-    Absent, Annotations, App, AppLacksGrant, AppOff, AppResource, At, Bytes, Call, Caller, DisabledApp,
-    DisabledPrincipal, ExpiredKey, Facts, Gateway, GroupApp, GroupResource, Key, KeyExpiry, Management, Mcp, Member,
-    MissingAppGrant, MissingScope, MissingUserGrant, Never, NoAccess, NoAppAccess, OfApp, Operate, Operation,
-    PersonLacksGrant, PersonOff, Preview, PreviewOrigin, Principal, Reason, RequestOrigin, Resource, ResourceOff,
-    RevokedKey, SessionReason, Surface, Target, Tool, Unavailable, UngrantedResource, UngrantedTarget, UnknownKey,
-    UserApp, UserResource, WrongOrigin
-from RattleGenerated.Prelude use List, Option, Some, false, true, ℕ, ℤ, ⊤, ◌<◌, ◌<ℤ◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+    Absent, Annotations, App, AppLacksGrant, AppOff, AppResource, At, Call, Caller, DisabledApp, DisabledPrincipal,
+    ExpiredKey, Facts, Gateway, Grant, GroupApp, GroupResource, Json, Key, KeyExpiry, Management, Mcp, Measured,
+    Member, MissingAppGrant, MissingScope, MissingUserGrant, Never, NoAccess, NoAppAccess, OfApp, Operate, Operation,
+    PersonLacksGrant, PersonOff, Present, Preview, PreviewOrigin, Principal, Publisher, Reason, RequestOrigin, Resource,
+    ResourceOff, RevokedKey, SessionReason, Surface, Target, Tool, Unavailable, UngrantedResource, UngrantedTarget,
+    Unknown, UnknownKey, UserApp, UserResource, WrongOrigin
+from RattleGenerated.Prelude use
+    List, Option, Some, false, length, true, ℕ, ℤ, ⊤, ◌<◌, ◌<ℤ◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+
+-- ---- Facts that one decision may look at
+
+abbrev pub TargetFits : Target → Type 0
+TargetFits (Operate resource operation) = length resource ≤ 40
+TargetFits (Call upstream tool) = (length upstream ≤ 40) × (length tool ≤ 128)
+
+abbrev pub GrantFits : Grant → Type 0
+GrantFits (UserApp principal app) = length app ≤ 40
+GrantFits (GroupApp group app) = (length group ≤ 40) × (length app ≤ 40)
+GrantFits (Publisher principal app) = length app ≤ 40
+GrantFits (AppResource app target) = (length app ≤ 40) × TargetFits target
+GrantFits (UserResource principal target) = TargetFits target
+GrantFits (GroupResource group target) = (length group ≤ 40) × TargetFits target
+
+abbrev pub ToolFits : Tool → Type 0
+ToolFits tool =
+  (length tool.upstream ≤ 40) × (length tool.name ≤ 128) × (length tool.definition_hash ≤ 64)
+    × ((hash : List ℕ) → tool.approved_hash ≡ Some hash → length hash ≤ 64)
+
+-- Few enough rows.
+abbrev pub CountsFit : Facts → Type 0
+CountsFit facts =
+  (length facts.members ≤ 512) × (length facts.grants ≤ 4096) × (length facts.resources ≤ 16)
+    × (length facts.tools ≤ 16) × (scope_count facts.key ≤ 64)
+
+-- And no text in them that is too long.
+abbrev pub TextsFit : Facts → Type 0
+TextsFit facts =
+  ((key : Key) → facts.key ≡ Some key → length key.app ≤ 40)
+    × ((app : App) → facts.app ≡ Some app → length app.id ≤ 40)
+    × Every (λ (member : Member). length member.group ≤ 40) facts.members
+    × Every GrantFits facts.grants
+    × Every (λ (resource : Resource). length resource.id ≤ 40) facts.resources
+    × Every ToolFits facts.tools
+
+abbrev pub FactsFit : Facts → Type 0
+FactsFit facts = CountsFit facts × TextsFit facts
+
+-- ---- What the rows say
 
 abbrev pub IsMember : Facts → (group : List ℕ) → (who : ℕ) → Type 0
 IsMember facts group who =
@@ -35,16 +78,23 @@ PersonMay facts who target =
   In (UserResource who target) facts.grants
     ⊎ ((group : List ℕ) × In (GroupResource group target) facts.grants × IsMember facts group who)
 
+-- A JSON value that was measured, is not too large, is at most 32 deep and has at most 20,000 values.
+abbrev pub IsWithin : Measured → (stored_cap full_cap : ℕ) → Type 0
+IsWithin Unknown stored_cap full_cap = ⊥
+IsWithin (Json stored_bytes depth nodes full_bytes) stored_cap full_cap =
+  (stored_bytes ≤ stored_cap) × (depth ≤ 32) × (nodes ≤ 20000) × (full_bytes ≤ full_cap)
+
 abbrev pub AnnotationsFit : Annotations → Type 0
 AnnotationsFit Absent = ⊤
-AnnotationsFit (Bytes size) = size ≤ 8192
+AnnotationsFit (Present value) = IsWithin value 16384 8192
 
 -- The upstream is enabled and still lists the tool, the tool is approved with the definition that it has now, and that
--- definition is not too large.
+-- definition is within its limits.
 abbrev pub CanBeCalled : Tool → Type 0
 CanBeCalled tool =
   (tool.upstream_enabled ≡ true) × (tool.approved ≡ true) × (tool.removed ≡ false)
-    × (tool.approved_hash ≡ Some tool.definition_hash) × (tool.schema_bytes ≤ 65536) × AnnotationsFit tool.annotations
+    × (tool.approved_hash ≡ Some tool.definition_hash) × IsWithin tool.schema 131072 65536
+    × AnnotationsFit tool.annotations
 
 abbrev pub IsReady : Facts → Target → Type 0
 IsReady facts (Operate id operation) =
@@ -67,8 +117,13 @@ abbrev pub AppEnabled : Facts → (id : List ℕ) → Type 0
 AppEnabled facts id = (row : App) × (facts.app ≡ Some row) × (row.id ≡ id) × (row.enabled ≡ true)
 
 -- The key works at this time.
-abbrev pub Current : KeyExpiry → (now : ℤ) → Type 0
-Current expiry now = (end : ℤ) → expiry ≡ At end → now <ℤ end
+abbrev pub Current : KeyExpiry → (at : ℤ) → Type 0
+Current expiry at = (end : ℤ) → expiry ≡ At end → at <ℤ end
+
+-- For a call to a tool, the key also works by the clock of the store.
+abbrev pub LiveInStore : KeyExpiry → Target → (store : ℤ) → Type 0
+LiveInStore expiry (Operate resource operation) store = ⊤
+LiveInStore expiry (Call upstream tool) store = Current expiry store
 
 -- The request came to the management origin, or to the origin of this app.
 abbrev pub FitsOrigin : RequestOrigin → (app : List ℕ) → Type 0
@@ -90,12 +145,12 @@ UseHolds PersonLacksGrant facts who app target = PersonMay facts who target
 UseHolds ResourceOff facts who app target = IsReady facts target
 
 -- For a request with a key.
-abbrev pub Holds : Reason → Facts → Key → Caller → Target → (now : ℤ) → Type 0
+abbrev pub Holds : Reason → Facts → Key → Caller → Target → (now : Times) → Type 0
 Holds PreviewOrigin facts key caller target now = caller.origin ≢ Preview
 Holds UnknownKey facts key caller target now =
   (key.id ≡ caller.key) × PrincipalThere facts key.principal × AppThere facts key.app
 Holds RevokedKey facts key caller target now = key.revoked ≡ false
-Holds ExpiredKey facts key caller target now = Current key.expiry now
+Holds ExpiredKey facts key caller target now = Current key.expiry now.program
 Holds DisabledPrincipal facts key caller target now = PrincipalEnabled facts key.principal
 Holds DisabledApp facts key caller target now = AppEnabled facts key.app
 Holds WrongOrigin facts key caller target now = FitsOrigin caller.origin key.app
@@ -104,7 +159,7 @@ Holds NoAppAccess facts key caller target now = CanOpen facts key.principal key.
 Holds UngrantedTarget facts key caller target now = AppKnows facts key.app target
 Holds MissingAppGrant facts key caller target now = In (AppResource key.app target) facts.grants
 Holds MissingUserGrant facts key caller target now = PersonMay facts key.principal target
-Holds Unavailable facts key caller target now = IsReady facts target
+Holds Unavailable facts key caller target now = IsReady facts target × LiveInStore key.expiry target now.store
 
 -- ---- The place of each reason in the order of the checks
 
@@ -147,18 +202,19 @@ UseAllowed facts who app target =
     × IsReady facts target
 
 -- The key is there, is the one that the caller has, and works at this time and on this origin for an enabled principal
--- in an enabled app. The app, the scopes of the key, and the principal all have what the target needs. This is the same
--- on every interface that takes a key.
-abbrev pub Allowed : Facts → Caller → Target → (now : ℤ) → Type 0
+-- in an enabled app. The app, the scopes of the key, and the principal all have what the target needs. For a tool, the
+-- key also works by the clock of the store. This is the same on every interface that takes a key.
+abbrev pub Allowed : Facts → Caller → Target → (now : Times) → Type 0
 Allowed facts caller target now =
   (key : Key) × (facts.key ≡ Some key) × (key.id ≡ caller.key) × (key.revoked ≡ false)
-    × Current key.expiry now
+    × Current key.expiry now.program
     × FitsOrigin caller.origin key.app
     × HasNeededScope key target
     × UseAllowed facts key.principal key.app target
+    × LiveInStore key.expiry target now.store
 
 -- The condition of this reason does not hold, and those of all reasons before it do.
-abbrev pub DeniedFor : Surface → Reason → Facts → Key → Caller → Target → (now : ℤ) → Type 0
+abbrev pub DeniedFor : Surface → Reason → Facts → Key → Caller → Target → (now : Times) → Type 0
 DeniedFor surface x facts key caller target now =
   ((y : Reason) → place surface y < place surface x → Holds y facts key caller target now)
     × (Holds x facts key caller target now → ⊥)

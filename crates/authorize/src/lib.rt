@@ -1,11 +1,13 @@
 //! The one decision on whether a request may use a resource. It does no IO and reads no clock: the facts, the request
-//! and the time are arguments, and the answer is `Allow` or one reason. `specs/` holds the definitions.
+//! and the times are arguments, and the answer is `Allow` or one reason. `specs/` holds the definitions.
 
 #![targets("x86_64-linux")]
 
 mod answers;
+mod caps;
 mod decide;
 mod grant_text;
+mod key;
 mod matching;
 mod names;
 mod rows;
@@ -14,7 +16,8 @@ mod tools;
 mod words;
 
 pub use answers::{gateway_answer, http_status, mcp_answer, mcp_code, mcp_status, session_answer};
-pub use decide::{authorize, authorize_session, check_key, has_app_access, rows_fit};
+pub use caps::over_cap;
+pub use decide::{authorize, authorize_session, check_key, has_app_access};
 pub use grant_text::{is_valid_id, parse_grant, print_grant};
 pub use matching::serves;
 pub use names::{operation_name, parse_operation};
@@ -73,8 +76,21 @@ pub enum Grant {
 pub enum KeyExpiry {
     /// The store says that the key has no end.
     Never,
-    /// In the same unit as `now`. The key works before this moment, and not at it.
+    /// In the same unit as the two clocks. The key works before this moment, and not at it.
     At(i64),
+}
+
+/// What the clock of this program says. The checks on the key use it.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct ProgramTime {
+    pub at: i64,
+}
+
+/// What the clock of the store says, read together with the facts. The key of a call to a tool is checked against it
+/// once more.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct StoreTime {
+    pub at: i64,
 }
 
 /// The row of an API key. Its secret has been checked before: this crate never sees it.
@@ -116,13 +132,29 @@ pub struct Resource {
     pub enabled: bool,
 }
 
+/// What was measured of a stored JSON value. The limits are in this crate, and the README says how to count.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Measured {
+    /// It could not be measured, or the count went over what a number holds. This fits no limit.
+    Unknown,
+    Json {
+        /// The length of the text that the store writes for it.
+        stored_bytes: u64,
+        /// How deep its values are nested. A value with none inside has 0.
+        depth: u64,
+        /// How many values it has, with itself and without the names of fields.
+        nodes: u64,
+        /// The length of its shortest text, with every number written out in full.
+        full_bytes: u64,
+    },
+}
+
 /// The annotations of a tool.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum Annotations {
-    /// The store says that the tool has none.
+    /// The store says that the tool has none. A stored JSON `null` is `Present`.
     Absent,
-    /// Their size, counted like `Tool.schema_bytes`.
-    Bytes(u64),
+    Present(Measured),
 }
 
 /// The row of a tool, and whether its upstream is enabled.
@@ -138,8 +170,8 @@ pub struct Tool {
     pub approved_hash: Option<Vec<u8>>,
     /// The hash of the definition that the tool has now.
     pub definition_hash: Vec<u8>,
-    /// The size of the input schema, with every number written out in full.
-    pub schema_bytes: u64,
+    /// The input schema.
+    pub schema: Measured,
     pub annotations: Annotations,
 }
 
@@ -153,6 +185,16 @@ pub struct Facts {
     pub grants: Vec<Grant>,
     pub resources: Vec<Resource>,
     pub tools: Vec<Tool>,
+}
+
+/// Why there is no decision: the facts are more than one decision looks at. Nothing is allowed then. Answer
+/// `Answer::ServiceUnavailable`, as if the store could not be read.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum OverCap {
+    /// More than 512 memberships, 4,096 grants, 16 resources, 16 tools or 64 scopes.
+    TooManyRows,
+    /// An id of more than 40 bytes, the name of a tool of more than 128, or a hash of more than 64.
+    LongText,
 }
 
 /// Which of the origins of the gateway a request came to. A host that is none of them is refused before this.
@@ -206,7 +248,8 @@ pub enum Reason {
     MissingAppGrant,
     /// Neither the principal nor a group of theirs has the grant.
     MissingUserGrant,
-    /// No enabled resource of the right kind has this id, or the tool can't be called as it is now.
+    /// No enabled resource of the right kind has this id, or the tool can't be called as it is now. For a tool also
+    /// that the key has ended by the clock of the store, though not by that of the program.
     Unavailable,
 }
 
@@ -268,6 +311,8 @@ pub enum Answer {
     AppRefused,
     /// Only on `/mcp`: the same for every tool that can't be called, whether it exists or not.
     UnknownTool,
+    /// For no reason of a refusal: the facts are over a cap, or could not be read.
+    ServiceUnavailable,
 }
 
 /// The two ways to speak MCP. A request in the way of revision `2026-07-28` is modern, and all others are legacy.

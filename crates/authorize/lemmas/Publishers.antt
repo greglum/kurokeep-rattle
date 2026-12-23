@@ -1,0 +1,108 @@
+-- The right to publish releases of an app allows no request, wherever its row is among the grants.
+
+from Rattle.authorize.specs.Basics use any
+from Rattle.authorize.specs.Decide use
+    Times, app_enabled, app_opens, check, decision, decision_with, first_failing, order, principal_enabled,
+    session_decision, session_order, session_verdict, use_check, verdict
+from Rattle.authorize.specs.Lemmas.Order use agree_all, agreeing
+from Rattle.authorize.specs.Matching use can_open, lets_app, lets_person, names_thing, opens
+from Rattle.authorize.types use
+    AppLacksGrant, AppOff, Caller, DisabledApp, DisabledPrincipal, ExpiredKey, Facts, Grant, Key, MissingAppGrant,
+    MissingScope, MissingUserGrant, NoAccess, NoAppAccess, Operate, Operation, PersonLacksGrant, PersonOff,
+    PreviewOrigin, Publisher, Reason, ResourceOff, RevokedKey, SessionReason, Surface, Target, Unavailable,
+    UngrantedResource, UngrantedTarget, UnknownKey, WrongOrigin
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- A row that does not pass the test can be left out.
+left_out : {A : Type 0} (test : A → Bool) (before after : List A) (x : A) → test x ≡ false
+    → any test (before ++ (x ∷ after)) ≡ any test (before ++ after)
+left_out test [] after x fails = ap (λ (b : Bool). b || any test after) fails
+left_out test (y ∷ ys) after x fails = ap (λ (b : Bool). test y || b) (left_out test ys after x fails)
+
+-- The facts with these rows as their grants.
+abbrev pub granting : Facts → List Grant → Facts
+granting facts rows = record facts { grants = rows }
+
+use_alike : (facts : Facts) (before after : List Grant) (principal : ℕ) (published : List ℕ) (who : ℕ) (app : List ℕ)
+    (target : Target) (x : SessionReason)
+    → use_check x (granting facts (before ++ (Publisher principal published ∷ after))) who app target
+      ≡ use_check x (granting facts (before ++ after)) who app target
+use_alike facts before after principal published who app target PersonOff = refl
+use_alike facts before after principal published who app target AppOff = refl
+use_alike facts before after principal published who app target NoAccess =
+    left_out (opens facts.members who app) before after (Publisher principal published) refl
+use_alike facts before after principal published who app target UngrantedResource =
+    left_out (names_thing app target) before after (Publisher principal published) refl
+use_alike facts before after principal published who app target AppLacksGrant =
+    left_out (lets_app app target) before after (Publisher principal published) refl
+use_alike facts before after principal published who app target PersonLacksGrant =
+    left_out (lets_person facts.members who target) before after (Publisher principal published) refl
+use_alike facts before after principal published who app target ResourceOff = refl
+
+-- In a session.
+pub publishers_get_nothing : (facts : Facts) (before after : List Grant) (principal : ℕ) (published : List ℕ) (who : ℕ)
+    (app resource : List ℕ) (operation : Operation)
+    → session_decision (granting facts (before ++ (Publisher principal published ∷ after))) who app resource operation
+      ≡ session_decision (granting facts (before ++ after)) who app resource operation
+publishers_get_nothing facts before after principal published who app resource operation =
+    ap session_verdict (agreeing p q session_order (agree_all p q session_order same))
+  where
+    p : SessionReason → Bool
+    p x =
+        use_check x (granting facts (before ++ (Publisher principal published ∷ after))) who app
+          (Operate resource operation)
+    q : SessionReason → Bool
+    q x = use_check x (granting facts (before ++ after)) who app (Operate resource operation)
+    same : (x : SessionReason) → p x ≡ q x
+    same = use_alike facts before after principal published who app (Operate resource operation)
+
+-- For the access to an app.
+pub publishers_open_nothing : (facts : Facts) (before after : List Grant) (principal : ℕ) (published : List ℕ) (who : ℕ)
+    (app : List ℕ)
+    → app_opens (granting facts (before ++ (Publisher principal published ∷ after))) who app
+      ≡ app_opens (granting facts (before ++ after)) who app
+publishers_open_nothing facts before after principal published who app =
+    ap (λ (b : Bool). principal_enabled facts.principal who && (app_enabled facts.app app && b))
+      (left_out (opens facts.members who app) before after (Publisher principal published) refl)
+
+-- With a key.
+pub publishers_get_nothing-key : (surface : Surface) (facts : Facts) (before after : List Grant) (principal : ℕ)
+    (published : List ℕ) (caller : Caller) (target : Target) (now : Times)
+    → decision surface (granting facts (before ++ (Publisher principal published ∷ after))) caller target now
+      ≡ decision surface (granting facts (before ++ after)) caller target now
+publishers_get_nothing-key surface facts before after principal published caller target now = go facts.key
+  where
+    more : Facts
+    more = granting facts (before ++ (Publisher principal published ∷ after))
+    fewer : Facts
+    fewer = granting facts (before ++ after)
+    go : (o : Option Key) → decision_with surface o more caller target now ≡ decision_with surface o fewer caller target now
+    go None = refl
+    go (Some key) = ap verdict (agreeing p q (order surface) (agree_all p q (order surface) same))
+      where
+        p : Reason → Bool
+        p x = check x more key caller target now
+        q : Reason → Bool
+        q x = check x fewer key caller target now
+        used : (x : SessionReason) → use_check x more key.principal key.app target ≡ use_check x fewer key.principal key.app target
+        used = use_alike facts before after principal published key.principal key.app target
+        same : (x : Reason) → p x ≡ q x
+        same PreviewOrigin = refl
+        same UnknownKey = refl
+        same RevokedKey = refl
+        same ExpiredKey = refl
+        same DisabledPrincipal = refl
+        same DisabledApp = refl
+        same WrongOrigin = refl
+        same MissingScope = refl
+        same NoAppAccess = used NoAccess
+        same UngrantedTarget = used UngrantedResource
+        same MissingAppGrant = used AppLacksGrant
+        same MissingUserGrant = used PersonLacksGrant
+        same Unavailable = refl

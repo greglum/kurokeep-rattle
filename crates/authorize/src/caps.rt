@@ -1,0 +1,232 @@
+//! How much one decision may be given to look at. Facts over a cap are refused before anything in them is compared.
+
+use crate::{App, Facts, Grant, Key, Member, OverCap, Resource, Target, Tool};
+
+/// An id of an app, a group, a resource or an upstream.
+#[total]
+fn id_fits(id: &[u8]) -> bool
+    ensures { result ≡ specs.id_fits id.now }
+{
+    id.len() <= 40
+}
+
+/// The name of a tool.
+#[total]
+fn name_fits(name: &[u8]) -> bool
+    ensures { result ≡ specs.name_fits name.now }
+{
+    name.len() <= 128
+}
+
+/// SHA-256 in hexadecimal digits.
+#[total]
+fn hash_fits(hash: &[u8]) -> bool
+    ensures { result ≡ specs.hash_fits hash.now }
+{
+    hash.len() <= 64
+}
+
+#[total]
+fn approved_fits(approved: &Option<Vec<u8>>) -> bool
+    ensures { result ≡ specs.approved_fits approved.now }
+{
+    let Some(hash) = approved else { return true };
+    hash_fits(hash)
+}
+
+#[total]
+fn target_fits(target: &Target) -> bool
+    ensures { result ≡ specs.target_fits target.now }
+{
+    match target {
+        Target::Operate { resource, operation: _ } => return id_fits(resource),
+        Target::Call { upstream, tool } => {
+            if id_fits(upstream) {
+                return name_fits(tool);
+            }
+            return false;
+        }
+    }
+}
+
+#[total]
+fn grant_fits(grant: &Grant) -> bool
+    ensures { result ≡ specs.grant_fits grant.now }
+{
+    match grant {
+        Grant::UserApp { principal: _, app } => return id_fits(app),
+        Grant::GroupApp { group, app } => {
+            if id_fits(group) {
+                return id_fits(app);
+            }
+            return false;
+        }
+        Grant::Publisher { principal: _, app } => return id_fits(app),
+        Grant::AppResource { app, target } => {
+            if id_fits(app) {
+                return target_fits(target);
+            }
+            return false;
+        }
+        Grant::UserResource { principal: _, target } => return target_fits(target),
+        Grant::GroupResource { group, target } => {
+            if id_fits(group) {
+                return target_fits(target);
+            }
+            return false;
+        }
+    }
+}
+
+#[total]
+fn tool_fits(tool: &Tool) -> bool
+    ensures { result ≡ specs.tool_fits tool.now }
+{
+    if !id_fits(&tool.upstream) {
+        return false;
+    }
+    if !name_fits(&tool.name) {
+        return false;
+    }
+    if !hash_fits(&tool.definition_hash) {
+        return false;
+    }
+    approved_fits(&tool.approved_hash)
+}
+
+#[total]
+fn members_fit(members: &[Member]) -> bool
+    ensures { result ≡ specs.members_fit members.now }
+{
+    let mut i: usize = 0;
+    while i < members.len() {
+        if !id_fits(&members[i].group) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+#[total]
+fn grants_fit(grants: &[Grant]) -> bool
+    ensures { result ≡ specs.grants_fit grants.now }
+{
+    let mut i: usize = 0;
+    while i < grants.len() {
+        if !grant_fits(&grants[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+#[total]
+fn resources_fit(resources: &[Resource]) -> bool
+    ensures { result ≡ specs.resources_fit resources.now }
+{
+    let mut i: usize = 0;
+    while i < resources.len() {
+        if !id_fits(&resources[i].id) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+#[total]
+fn tools_fit(tools: &[Tool]) -> bool
+    ensures { result ≡ specs.tools_fit tools.now }
+{
+    let mut i: usize = 0;
+    while i < tools.len() {
+        if !tool_fits(&tools[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+#[total]
+fn key_fits(row: &Option<Key>) -> bool
+    ensures { result ≡ specs.key_fits row.now }
+{
+    let Some(key) = row else { return true };
+    id_fits(&key.app)
+}
+
+#[total]
+fn app_fits(row: &Option<App>) -> bool
+    ensures { result ≡ specs.app_fits row.now }
+{
+    let Some(app) = row else { return true };
+    id_fits(&app.id)
+}
+
+#[total]
+fn scope_count(row: &Option<Key>) -> usize
+    ensures { result ≡ specs.scope_count row.now }
+{
+    let Some(key) = row else { return 0 };
+    key.scopes.len()
+}
+
+/// Whether there are few enough rows.
+#[total]
+fn counts_fit(facts: &Facts) -> bool
+    ensures { result ≡ specs.counts_fit facts.now }
+{
+    if facts.members.len() > 512 {
+        return false;
+    }
+    if facts.grants.len() > 4096 {
+        return false;
+    }
+    if facts.resources.len() > 16 {
+        return false;
+    }
+    if facts.tools.len() > 16 {
+        return false;
+    }
+    scope_count(&facts.key) <= 64
+}
+
+/// Whether every text in the rows is short enough. This looks at each row once.
+#[total]
+fn texts_fit(facts: &Facts) -> bool
+    ensures { result ≡ specs.texts_fit facts.now }
+{
+    if !key_fits(&facts.key) {
+        return false;
+    }
+    if !app_fits(&facts.app) {
+        return false;
+    }
+    if !members_fit(&facts.members) {
+        return false;
+    }
+    if !grants_fit(&facts.grants) {
+        return false;
+    }
+    if !resources_fit(&facts.resources) {
+        return false;
+    }
+    tools_fit(&facts.tools)
+}
+
+/// Why the facts are too much for one decision, or `None` if they are not. The functions that decide ask this first.
+#[total]
+pub fn over_cap(facts: &Facts) -> Option<OverCap>
+    ensures { result ≡ specs.over_cap facts.now }
+{
+    if !counts_fit(facts) {
+        return Some(OverCap::TooManyRows);
+    }
+    if !texts_fit(facts) {
+        return Some(OverCap::LongText);
+    }
+    None
+}
