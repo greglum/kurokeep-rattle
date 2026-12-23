@@ -1,0 +1,125 @@
+-- Extensions, certificate entries and whole messages: a decoder gives `m` exactly if its input is what `m` is written as.
+-- Each has two theorems. `-written` is for any `m` whose fields fit in their vectors. `-sound` is for a list of bytes,
+-- as any `&[u8]` is, and says that the fields fit.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.tls13.specs.Extensions use extension, extension_list, extension_of, extensions_of
+from Rattle.tls13.specs.Hello use hello, hello_of
+from Rattle.tls13.specs.Lemmas.Lists use Bytes, Each, ReadsBack, WritesBack, list-sound, list-written
+from Rattle.tls13.specs.Lemmas.Reading use entry-shrinks, extension-shrinks
+from Rattle.tls13.specs.Lemmas.Steps use cond_none, cond_some, then_is, then_some
+from Rattle.tls13.specs.Lemmas.Written use
+    sound-1, sound-2, sound-3, split-sound, split-written, vector-sound-1, vector-sound-2, vector-sound-3, vector-written-1,
+    vector-written-2, vector-written-3, written-1, written-2, written-3
+from Rattle.tls13.specs.Messages use
+    certificate_of, certificate_parts, certificate_verify_of, entry, entry_list, entry_of, signed_parts
+from Rattle.tls13.specs.Reading use Slice, all, all_of, number, ref, split, then, vector, vector_of
+from Rattle.tls13.specs.Records use is_empty
+from Rattle.tls13.types use Entry, Extension, HelloFields, Signed
+from native.List use length-append
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub empty_is : (xs : List ℕ) → is_empty xs ≡ true → xs ≡ []
+empty_is [] _ = refl
+empty_is (_ ∷ _) h = absurd (cc only h)
+
+some_is : (xs : List ℕ) → is_empty xs ≡ false → 1 ≤ length xs
+some_is [] h = absurd (cc only h)
+some_is (_ ∷ xs) _ = omega
+
+filled : (xs : List ℕ) → 1 ≤ length xs → is_empty xs ≡ false
+filled [] h = absurd (omega only h)
+filled (_ ∷ _) _ = refl
+
+-- ---- Extensions
+
+abbrev pub ExtensionFits : Extension → Type 0
+ExtensionFits x = (x.number < 65536) × (length x.content.now < 65536)
+
+extension-back : ReadsBack extension extension_of ExtensionFits
+unfolding extension
+extension-back x rest (number_fits, content_fits) =
+    let content = vector_of 2 x.content.now in
+    ap (λ l. extension l) (append_assoc (big_endian 2 x.number) content rest)
+      ∙ then_is (number 2 (big_endian 2 x.number ++ (content ++ rest))) _ (x.number, ref (content ++ rest))
+          (written-2 x.number (content ++ rest) number_fits)
+      ∙ then_is (vector 2 (content ++ rest)) _ (x.content, ref rest) (vector-written-2 x.content.now rest content_fits)
+
+extension-from : WritesBack extension extension_of ExtensionFits
+unfolding extension
+extension-from input it bytes h =
+    let (type, first, next) = then_some (number 2 input) _ it h in
+    let (small, front, after) = sound-2 input type bytes first in
+    let (content, second, is) = then_some (vector 2 type.1.now) _ it next in
+    let (short, back, _, rest) = vector-sound-2 type.1.now content after second in
+    let made : Extension × Slice = (record { number = type.0; content = content.0 }, content.1) in
+    let same : made ≡ it = cc only is in
+    subst (λ (it : Extension × Slice). ExtensionFits it.0 × (input ≡ extension_of it.0 ++ it.1.now) × Bytes it.1.now) same
+      ((small, short),
+        front ∙ ap (λ l. big_endian 2 type.0 ++ l) back
+          ∙ sym (append_assoc (big_endian 2 type.0) (vector_of 2 content.0.now) content.1.now),
+        rest)
+
+extension-long : (x : Extension) → 1 ≤ length (extension_of x)
+extension-long x = omega
+
+pub extensions-written : (list : List Extension) → Each ExtensionFits list → extension_list (extensions_of list) ≡ Some list
+unfolding extension_list
+extensions-written list fits =
+    list-written extension extension_of ExtensionFits extension-shrinks extension-back extension-long list fits
+
+pub extensions-sound : (input : List ℕ) (list : List Extension) → Bytes input → extension_list input ≡ Some list
+    → Each ExtensionFits list × (input ≡ extensions_of list)
+unfolding extension_list
+extensions-sound input list bytes h = list-sound extension extension_of ExtensionFits extension-from input list bytes h
+
+-- ---- Certificate
+
+abbrev pub EntryFits : Entry → Type 0
+EntryFits x = (1 ≤ length x.certificate.now) × (length x.certificate.now < 16777216) × (length x.extensions.now < 65536)
+
+entry-back : ReadsBack entry entry_of EntryFits
+unfolding entry
+entry-back x rest (some, certificate_fits, list_fits) =
+    let front = vector_of 3 x.certificate.now in
+    let list = vector_of 2 x.extensions.now in
+    ap (λ l. entry l) (append_assoc front list rest)
+      ∙ then_is (vector 3 (front ++ (list ++ rest))) _ (x.certificate, ref (list ++ rest))
+          (vector-written-3 x.certificate.now (list ++ rest) certificate_fits)
+      ∙ ap (λ b. cond b None (then (vector 2 (list ++ rest)) (λ l. Some (record { certificate = x.certificate; extensions = l.0 }, l.1))))
+          (filled x.certificate.now some)
+      ∙ then_is (vector 2 (list ++ rest)) _ (x.extensions, ref rest) (vector-written-2 x.extensions.now rest list_fits)
+
+entry-from : WritesBack entry entry_of EntryFits
+unfolding entry
+entry-from input it bytes h =
+    let (certificate, first, next) = then_some (vector 3 input) _ it h in
+    let (small, front, _, after) = vector-sound-3 input certificate bytes first in
+    let (some, inside) = cond_none (is_empty certificate.0.now) _ it next in
+    let (list, second, is) = then_some (vector 2 certificate.1.now) _ it inside in
+    let (short, back, _, rest) = vector-sound-2 certificate.1.now list after second in
+    let made : Entry × Slice = (record { certificate = certificate.0; extensions = list.0 }, list.1) in
+    let same : made ≡ it = cc only is in
+    subst (λ (it : Entry × Slice). EntryFits it.0 × (input ≡ entry_of it.0 ++ it.1.now) × Bytes it.1.now) same
+      ((some_is certificate.0.now some, small, short),
+        front ∙ ap (λ l. vector_of 3 certificate.0.now ++ l) back
+          ∙ sym (append_assoc (vector_of 3 certificate.0.now) (vector_of 2 list.0.now) list.1.now),
+        rest)
+
+entry-long : (x : Entry) → 1 ≤ length (entry_of x)
+entry-long x = omega
+
+pub entries-written : (list : List Entry) → Each EntryFits list → entry_list (all_of entry_of list) ≡ Some list
+unfolding entry_list
+entries-written list fits = list-written entry entry_of EntryFits entry-shrinks entry-back entry-long list fits
+
+pub entries-sound : (input : List ℕ) (list : List Entry) → Bytes input → entry_list input ≡ Some list
+    → Each EntryFits list × (input ≡ all_of entry_of list)
+unfolding entry_list
+entries-sound input list bytes h = list-sound entry entry_of EntryFits entry-from input list bytes h

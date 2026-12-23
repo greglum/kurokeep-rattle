@@ -1,0 +1,220 @@
+-- The protection of records: RFC 8446, sections 5.1 to 5.5.
+--
+-- A record is a list of bytes. The AEAD algorithms are those of the aes_gcm and chacha20poly1305 crates.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.aes_gcm.specs.Aes use aes128, aes256
+from Rattle.aes_gcm.specs.Gcm use seal as gcm_seal, unseal as gcm_unseal
+from Rattle.chacha20poly1305.specs.Aead use seal as chacha_seal, unseal as chacha_unseal
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.kdf.specs use xor_bytes
+from Rattle.tls13.types use AlertDescription, ContentType, Header, Keys, RecordType, Refused
+from RattleOwnership.References use RefValue
+from native.List use get_or, replicate
+
+-- ---- Section 5.1: the types and the limits
+
+-- ContentType, for what a protected record can hold.
+abbrev pub content_number : ContentType → ℕ
+content_number ContentType.Alert = 21
+content_number ContentType.Handshake = 22
+content_number ContentType.ApplicationData = 23
+
+-- What a fragment may have at most: 2^14 bytes.
+abbrev pub max_fragment : ℕ
+max_fragment = 16384
+
+-- Section 5.4: "the full encoded TLSInnerPlaintext MUST NOT exceed 2^14 + 1 octets".
+abbrev pub max_inner : ℕ
+max_inner = 16385
+
+-- Section 5.2: the length of a protected record "MUST NOT exceed 2^14 + 256 bytes".
+abbrev pub max_encrypted : ℕ
+max_encrypted = 16640
+
+abbrev pub is_empty : List ℕ → Bool
+is_empty [] = true
+is_empty (_ ∷ _) = false
+
+-- Sections 5.1 and 5.4: only application data may be sent in pieces of zero bytes.
+abbrev pub is_sendable : ContentType → List ℕ → Bool
+is_sendable ContentType.Alert content = not (is_empty content)
+is_sendable ContentType.Handshake content = not (is_empty content)
+is_sendable ContentType.ApplicationData _ = true
+
+-- ---- Section 5.3: the nonce
+
+abbrev pub iv_of : Keys → List ℕ
+iv_of (Keys.Aes128Gcm _ iv) = iv
+iv_of (Keys.Aes256Gcm _ iv) = iv
+iv_of (Keys.ChaCha20Poly1305 _ iv) = iv
+
+-- The sequence number in 8 bytes, the highest first, with zeros to its left up to the 12 bytes of the IV, xored
+-- with the static IV.
+abbrev pub nonce : (iv : List ℕ) (sequence : ℕ) → List ℕ
+nonce iv sequence = xor_bytes ([ 0, 0, 0, 0 ] ++ big_endian 8 sequence) iv
+
+-- No record is made or read with this sequence number, the last one that fits in 64 bits. So the number after a
+-- record that was made or read always fits too, and never wraps.
+abbrev pub sequence_end : ℕ
+sequence_end = 18446744073709551615
+
+-- ---- Section 5.2: the AEAD algorithms
+
+abbrev pub aead_seal : Keys → (nonce aad plaintext : List ℕ) → List ℕ
+aead_seal (Keys.Aes128Gcm key _) nonce aad plaintext = gcm_seal (aes128 key) nonce aad plaintext
+aead_seal (Keys.Aes256Gcm key _) nonce aad plaintext = gcm_seal (aes256 key) nonce aad plaintext
+aead_seal (Keys.ChaCha20Poly1305 key _) nonce aad plaintext = chacha_seal key nonce aad plaintext
+
+-- AEAD-Decrypt. `None` is its error.
+abbrev pub aead_unseal : Keys → (nonce aad encrypted : List ℕ) → Option (List ℕ)
+aead_unseal (Keys.Aes128Gcm key _) nonce aad encrypted = gcm_unseal (aes128 key) nonce aad encrypted
+aead_unseal (Keys.Aes256Gcm key _) nonce aad encrypted = gcm_unseal (aes256 key) nonce aad encrypted
+aead_unseal (Keys.ChaCha20Poly1305 key _) nonce aad encrypted = chacha_unseal key nonce aad encrypted
+
+-- ---- Section 5.2: TLSInnerPlaintext and TLSCiphertext
+
+-- The content, one byte for its type, and `padding` zeros.
+abbrev pub inner_plaintext : (content : List ℕ) (type padding : ℕ) → List ℕ
+inner_plaintext content type padding = content ++ [ type ] ++ replicate padding 0
+
+-- opaque_type 23, legacy_record_version 0x0303, and the length of the encrypted record.
+-- This is also the additional data.
+abbrev pub record_header : (size : ℕ) → List ℕ
+record_header size = [ 23, 3, 3 ] ++ big_endian 2 size
+
+-- The record that protects an inner plaintext. The AEAD adds 16 bytes.
+abbrev pub protected_record : Keys → (sequence : ℕ) (inner : List ℕ) → List ℕ
+protected_record keys sequence inner =
+  record_header (length inner + 16)
+    ++ aead_seal keys (nonce (iv_of keys) sequence) (record_header (length inner + 16)) inner
+
+-- What `protect` returns: a record without padding, or why there is none.
+unfoldable pub protect : Keys → (sequence : ℕ) → ContentType → (content : List ℕ) → Result (List ℕ) Refused
+protect keys sequence type content =
+  cond (leb sequence_end sequence) (Err Refused.SequenceEnded)
+    (cond (ltb max_fragment (length content)) (Err Refused.TooLong)
+      (cond (is_sendable type content)
+        (Ok (protected_record keys sequence (inner_plaintext content (content_number type) 0)))
+        (Err Refused.NoContent)))
+
+-- ---- Section 5.4: finding the content type
+
+-- The last byte that isn't zero, and what is before it. `None` if all bytes are zero, or there are none.
+abbrev pub before : (byte : ℕ) → Option (ℕ × List ℕ) → Option (ℕ × List ℕ)
+before byte (Some (type, content)) = Some (type, byte ∷ content)
+before byte None = cond (eqb byte 0) None (Some (byte, []))
+
+abbrev pub without_padding : List ℕ → Option (ℕ × List ℕ)
+without_padding [] = None
+without_padding (byte ∷ rest) = before byte (without_padding rest)
+
+-- The content, if its type may be in a protected record and the content isn't empty where it must not be.
+-- change_cipher_spec (20) is "unexpected_message" here (section 5), and so is a type that is unknown.
+abbrev pub typed : (type : ℕ) (content : List ℕ) → Result (ContentType × List ℕ) AlertDescription
+typed type content =
+  cond (eqb type 23) (Ok (ContentType.ApplicationData, content))
+    (cond (is_empty content) (Err AlertDescription.UnexpectedMessage)
+      (cond (eqb type 22) (Ok (ContentType.Handshake, content))
+        (cond (eqb type 21) (Ok (ContentType.Alert, content)) (Err AlertDescription.UnexpectedMessage))))
+
+abbrev pub typed_content : Option (ℕ × List ℕ) → Result (ContentType × List ℕ) AlertDescription
+typed_content None = Err AlertDescription.UnexpectedMessage
+typed_content (Some (type, content)) = typed type content
+
+abbrev pub read_inner : (inner : List ℕ) → Result (ContentType × List ℕ) AlertDescription
+read_inner inner = cond (ltb max_inner (length inner)) (Err AlertDescription.RecordOverflow) (typed_content (without_padding inner))
+
+abbrev pub read_opened : Option (List ℕ) → Result (ContentType × List ℕ) AlertDescription
+read_opened None = Err AlertDescription.BadRecordMac
+read_opened (Some inner) = read_inner inner
+
+-- ---- Section 5.2: reading a protected record
+
+-- The number in 2 bytes, the highest first.
+abbrev pub number16 : (high low : ℕ) → ℕ
+number16 high low = 256 * high + low
+
+-- Why the first 5 bytes can't be the header of the protected record that `received` is.
+unfoldable pub header_problem : (received : List ℕ) → Option AlertDescription
+header_problem received =
+  let size = number16 (get_or received 3 0) (get_or received 4 0) in
+  cond (ltb (length received) 5) (Some AlertDescription.DecodeError)
+    (cond (not (eqb (get_or received 0 0) 23)) (Some AlertDescription.UnexpectedMessage)
+      (cond (not (eqb (number16 (get_or received 1 0) (get_or received 2 0)) 0x0303)) (Some AlertDescription.DecodeError)
+        (cond (ltb max_encrypted size) (Some AlertDescription.RecordOverflow)
+          (cond (eqb (length received) (5 + size)) None (Some AlertDescription.DecodeError)))))
+
+unfoldable pub unprotect : Keys → (sequence : ℕ) (received : List ℕ) → Result (ContentType × List ℕ) AlertDescription
+unprotect keys sequence received =
+  cond (leb sequence_end sequence) (Err AlertDescription.InternalError)
+    (elim (header_problem received) [
+        Some alert ↦ Err alert
+      | None ↦ read_opened (aead_unseal keys (nonce (iv_of keys) sequence) (take 5 received) (drop 5 received))
+    ])
+
+-- ---- Section 5.1: the header of any record
+
+abbrev pub record_type : ℕ → Option RecordType
+record_type type =
+  cond (eqb type 20) (Some RecordType.ChangeCipherSpec)
+    (cond (eqb type 21) (Some RecordType.Alert)
+      (cond (eqb type 22) (Some RecordType.Handshake)
+        (cond (eqb type 23) (Some RecordType.ApplicationData) None)))
+
+abbrev pub header_of : (type : RecordType) (version size : ℕ) → Header
+header_of type version size = record { record_type = type; version = version; size = size }
+
+-- The size, if a record of this type may have it. Records of type 23 are protected.
+abbrev pub sized : (type : RecordType) (version size : ℕ) → Result Header AlertDescription
+sized RecordType.ApplicationData version size =
+  cond (ltb max_encrypted size) (Err AlertDescription.RecordOverflow) (Ok (header_of RecordType.ApplicationData version size))
+sized type version size =
+  cond (ltb max_fragment size) (Err AlertDescription.RecordOverflow)
+    (cond (eqb size 0) (Err AlertDescription.UnexpectedMessage) (Ok (header_of type version size)))
+
+-- `header` has 5 bytes: the type, the version and the length. The version "MUST be ignored for all purposes",
+-- so it is only handed on.
+abbrev pub read_header : (header : List ℕ) → Result Header AlertDescription
+read_header header =
+  elim (record_type (get_or header 0 0)) [
+      None ↦ Err AlertDescription.UnexpectedMessage
+    | Some type ↦ sized type (number16 (get_or header 1 0) (get_or header 2 0)) (number16 (get_or header 3 0) (get_or header 4 0))
+  ]
+
+abbrev pub type_number : RecordType → ℕ
+type_number RecordType.ChangeCipherSpec = 20
+type_number RecordType.Alert = 21
+type_number RecordType.Handshake = 22
+type_number RecordType.ApplicationData = 23
+
+-- TLSPlaintext, for a record that is sent before there are keys.
+abbrev pub plaintext_record : (type : RecordType) (version : ℕ) (fragment : List ℕ) → List ℕ
+plaintext_record type version fragment =
+  [ type_number type ] ++ big_endian 2 version ++ big_endian 2 (length fragment) ++ fragment
+
+-- ---- Section 5.5: how many records one key may protect
+
+-- "For AES-GCM, up to 2^24.5 full-size records". The number is 2^24.5 rounded down: `usage_limit-is` in
+-- lemmas/Records.antt has the squares. For ChaCha20-Poly1305 "the record sequence number would wrap before the
+-- safety limit is reached", so there the end of the sequence numbers is the limit.
+abbrev pub aes_gcm_records : ℕ
+aes_gcm_records = 23726566
+
+abbrev pub usage_limit : Keys → ℕ
+usage_limit (Keys.Aes128Gcm _ _) = aes_gcm_records
+usage_limit (Keys.Aes256Gcm _ _) = aes_gcm_records
+usage_limit (Keys.ChaCha20Poly1305 _ _) = sequence_end
+
+-- The next sequence number, if it may be used.
+abbrev pub next_sequence : ℕ → Option ℕ
+next_sequence sequence = cond (ltb (sequence + 1) sequence_end) (Some (sequence + 1)) None
+
+-- What the scan returns: the type and how many bytes the content has.
+abbrev pub Split : (inner : List ℕ) → Option (ℕ × ℕ) → Type 0
+Split inner None = without_padding inner ≡ None
+Split inner (Some (type, size)) = (without_padding inner ≡ Some (type, take size inner)) × (size < length inner)

@@ -1,0 +1,170 @@
+-- The messages of a server that hold little: what is accepted is exactly what the definitions of RFC 8446 write.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.tls13.specs.Extensions use extensions_of, extensions_problem, found
+from Rattle.tls13.specs.Lemmas.Exact use ExtensionFits, empty_is, extensions-sound, extensions-written
+from Rattle.tls13.specs.Lemmas.Frames use Passed, extensions-passed
+from Rattle.tls13.specs.Lemmas.Lists use Bytes, Each
+from Rattle.tls13.specs.Lemmas.Steps use cond_none, cond_true, equal_number, same_bytes_is, then_is, then_some
+from Rattle.tls13.specs.Lemmas.Written use
+    split-sound, split-written, vector-sound-1, vector-sound-2, vector-written-1, vector-written-2
+from Rattle.tls13.specs.Messages use
+    chosen_protocol, digest_size, encrypted_extensions, finished_problem, is_ticket, key_update, key_update_of,
+    ticket_extensions, whole_list
+from Rattle.tls13.specs.Reading use and_then, or_decode_error, ref, same_bytes, split, unless, vector, vector_of
+from Rattle.tls13.specs.Records use is_empty
+from Rattle.tls13.types use AlertDescription, Digest, Extension, Place, ServerSettings
+from std.List use append-nil
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- A list of extensions with its length, which is all of EncryptedExtensions
+
+abbrev pub ListFits : List Extension → Type 0
+ListFits list = Each ExtensionFits list × (length (extensions_of list) < 65536)
+
+pub whole-written : (list : List Extension) → ListFits list → whole_list (vector_of 2 (extensions_of list)) ≡ Some list
+unfolding whole_list
+whole-written list (each, short) =
+    let content = extensions_of list in
+    then_is (vector 2 (vector_of 2 content)) _ (ref content, ref [])
+      (ap (vector 2) (sym (append-nil (vector_of 2 content))) ∙ vector-written-2 content [] short)
+      ∙ extensions-written list each
+
+pub whole-sound : (body : List ℕ) (list : List Extension) → Bytes body → whole_list body ≡ Some list
+    → ListFits list × (body ≡ vector_of 2 (extensions_of list))
+unfolding whole_list
+whole-sound body list bytes h =
+    let (content, first, next) = then_some (vector 2 body) _ list h in
+    let (short, front, inside, _) = vector-sound-2 body content bytes first in
+    let (none, is) = cond_true (is_empty content.1.now) _ list next in
+    let (each, whole) = extensions-sound content.0.now list inside is in
+    let end : content.1.now ≡ [] = empty_is content.1.now none in
+    ((each, subst (λ l. length l < 65536) whole short),
+      front ∙ ap (λ l. vector_of 2 content.0.now ++ l) end ∙ append-nil (vector_of 2 content.0.now) ∙ ap (vector_of 2) whole)
+
+-- EncryptedExtensions that is accepted is the encoding of its extensions, which are all asked for and in their place.
+pub encrypted-accepted : (offered body : List ℕ) (it : ServerSettings) → Bytes body → encrypted_extensions offered body ≡ Ok it
+    → ListFits it.extensions × (body ≡ vector_of 2 (extensions_of it.extensions))
+      × Passed Place.InEncryptedExtensions offered it.extensions
+unfolding encrypted_extensions
+encrypted-accepted offered body it bytes h = from_list (whole_list body) refl h
+  where
+    from_choice : (list : List Extension) → whole_list body ≡ Some list
+        → extensions_problem Place.InEncryptedExtensions offered list ≡ None → (choice : Result Bool AlertDescription)
+        → and_then choice (λ http1. Ok (record { http1 = http1; extensions = list })) ≡ Ok it
+        → ListFits it.extensions × (body ≡ vector_of 2 (extensions_of it.extensions))
+          × Passed Place.InEncryptedExtensions offered it.extensions
+    from_choice list read clean (Err alert) e = absurd (cc only e)
+    from_choice list read clean (Ok http1) e =
+        let same : list ≡ it.extensions = cc only e in
+        let (fits, whole) = whole-sound body list bytes read in
+        subst (λ (list : List Extension). ListFits list × (body ≡ vector_of 2 (extensions_of list))
+            × Passed Place.InEncryptedExtensions offered list) same
+          (fits, whole, extensions-passed Place.InEncryptedExtensions offered list clean)
+    from_problem : (list : List Extension) → whole_list body ≡ Some list → (problem : Option AlertDescription)
+        → extensions_problem Place.InEncryptedExtensions offered list ≡ problem
+        → unless problem (and_then (chosen_protocol (found list 16)) (λ http1. Ok (record { http1 = http1; extensions = list }))) ≡ Ok it
+        → ListFits it.extensions × (body ≡ vector_of 2 (extensions_of it.extensions))
+          × Passed Place.InEncryptedExtensions offered it.extensions
+    from_problem list read (Some alert) _ e = absurd (cc only e)
+    from_problem list read None clean e = from_choice list read clean (chosen_protocol (found list 16)) e
+    from_list : (list : Option (List Extension)) → whole_list body ≡ list
+        → and_then (or_decode_error list) (λ list. unless (extensions_problem Place.InEncryptedExtensions offered list)
+            (and_then (chosen_protocol (found list 16)) (λ http1. Ok (record { http1 = http1; extensions = list })))) ≡ Ok it
+        → ListFits it.extensions × (body ≡ vector_of 2 (extensions_of it.extensions))
+          × Passed Place.InEncryptedExtensions offered it.extensions
+    from_list None _ e = absurd (cc only e)
+    from_list (Some list) read e =
+        from_problem list read (extensions_problem Place.InEncryptedExtensions offered list) refl e
+
+-- ---- NewSessionTicket
+
+-- The body: ticket_lifetime and ticket_age_add (8 bytes), ticket_nonce, ticket, extensions.
+abbrev pub ticket_of : (times nonce ticket : List ℕ) (list : List Extension) → List ℕ
+ticket_of times nonce ticket list = times ++ (vector_of 1 nonce ++ (vector_of 2 ticket ++ vector_of 2 (extensions_of list)))
+
+abbrev pub TicketFits : (times nonce ticket : List ℕ) (list : List Extension) → Type 0
+TicketFits times nonce ticket list =
+  (length times ≡ 8) × (length nonce < 256) × (is_empty ticket ≡ false) × (length ticket < 65536) × ListFits list
+
+pub ticket-written : (times nonce ticket : List ℕ) (list : List Extension) → TicketFits times nonce ticket list
+    → is_ticket (ticket_of times nonce ticket list) ≡ true
+unfolding is_ticket
+ticket-written times nonce ticket list (eight, nonce_fits, some, ticket_fits, list_fits) =
+    let last = vector_of 2 (extensions_of list) in
+    let more = vector_of 2 ticket ++ last in
+    let rest = vector_of 1 nonce ++ more in
+    let read : ticket_extensions (times ++ rest) ≡ Some list =
+        then_is (split 8 (times ++ rest)) _ (ref times, ref rest)
+          (ap (λ n. split n (times ++ rest)) (sym eight) ∙ split-written times rest)
+          ∙ then_is (vector 1 rest) _ (ref nonce, ref more) (vector-written-1 nonce more nonce_fits)
+          ∙ then_is (vector 2 more) _ (ref ticket, ref last) (vector-written-2 ticket last ticket_fits)
+          ∙ ap (λ b. cond b None (whole_list last)) some
+          ∙ whole-written list list_fits in
+    ap (λ (o : Option (List Extension)). elim o [ None ↦ false | Some _ ↦ true ]) read
+
+pub ticket-sound : (body : List ℕ) → Bytes body → is_ticket body ≡ true
+    → (times : List ℕ) × (nonce : List ℕ) × (ticket : List ℕ) × (list : List Extension)
+      × TicketFits times nonce ticket list × (body ≡ ticket_of times nonce ticket list)
+unfolding is_ticket
+ticket-sound body bytes h = go (ticket_extensions body) refl h
+  where
+    go : (read : Option (List Extension)) → ticket_extensions body ≡ read → elim read [ None ↦ false | Some _ ↦ true ] ≡ true
+        → (times : List ℕ) × (nonce : List ℕ) × (ticket : List ℕ) × (list : List Extension)
+          × TicketFits times nonce ticket list × (body ≡ ticket_of times nonce ticket list)
+    go None _ e = absurd (cc only e)
+    go (Some list) read _ =
+        let (times, is1, next1) = then_some (split 8 body) _ list read in
+        let (eight, front, bytes1) = split-sound 8 body times bytes is1 in
+        let (nonce, is2, next2) = then_some (vector 1 times.1.now) _ list next1 in
+        let (nonce_fits, middle, _, bytes2) = vector-sound-1 times.1.now nonce bytes1 is2 in
+        let (ticket, is3, next3) = then_some (vector 2 nonce.1.now) _ list next2 in
+        let (ticket_fits, back, _, bytes3) = vector-sound-2 nonce.1.now ticket bytes2 is3 in
+        let (some, is4) = cond_none (is_empty ticket.0.now) _ list next3 in
+        let (list_fits, end) = whole-sound ticket.1.now list bytes3 is4 in
+        (times.0.now, nonce.0.now, ticket.0.now, list, (eight, nonce_fits, some, ticket_fits, list_fits),
+          front ∙ ap (λ l. times.0.now ++ l)
+            (middle ∙ ap (λ l. vector_of 1 nonce.0.now ++ l) (back ∙ ap (λ l. vector_of 2 ticket.0.now ++ l) end)))
+
+-- ---- KeyUpdate
+
+pub key_update-written : (requested : Bool) → key_update (key_update_of requested) ≡ Ok requested
+unfolding key_update
+key_update-written true = refl
+key_update-written false = refl
+
+pub key_update-sound : (body : List ℕ) (requested : Bool) → key_update body ≡ Ok requested → body ≡ key_update_of requested
+unfolding key_update
+key_update-sound [] requested h = absurd (cc only h)
+key_update-sound (x ∷ []) requested h = go (eqb x 0) (eqb x 1) refl refl h
+  where
+    go : (none one : Bool) → eqb x 0 ≡ none → eqb x 1 ≡ one
+        → cond none (Ok false) (cond one (Ok true) (Err AlertDescription.IllegalParameter)) ≡ Ok requested
+        → (x ∷ []) ≡ key_update_of requested
+    go true one is _ e =
+        let no : false ≡ requested = cc only e in
+        (λ i. equal_number x 0 is i ∷ []) ∙ ap key_update_of no
+    go false true _ is e =
+        let yes : true ≡ requested = cc only e in
+        (λ i. equal_number x 1 is i ∷ []) ∙ ap key_update_of yes
+    go false false _ _ e = absurd (cc only e)
+key_update-sound (_ ∷ _ ∷ _) requested h = absurd (cc only h)
+
+-- ---- Finished
+
+-- Nothing is wrong only if the body is the verify_data that is expected. `expect` is the same, as a digest.
+pub finished-accepted : (expected body : List ℕ) (expect : Digest)
+    → finished_problem (same_bytes body expected) expect body ≡ None → body ≡ expected
+finished-accepted expected body expect h =
+    go (eqb (length body) (digest_size expect)) (same_bytes body expected) refl h
+  where
+    go : (long right : Bool) → same_bytes body expected ≡ right
+        → cond long (cond right None (Some AlertDescription.DecryptError)) (Some AlertDescription.DecodeError) ≡ None
+        → body ≡ expected
+    go true true is _ = same_bytes_is body expected is
+    go true false _ e = absurd (cc only e)
+    go false right _ e = absurd (cc only e)

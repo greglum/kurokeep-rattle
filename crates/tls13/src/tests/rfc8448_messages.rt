@@ -1,0 +1,160 @@
+//! Every message that the server sends in the traces of RFC 8448: `vectors/tls13/rfc8448.json`, ids
+//! rfc8448-sec3-simple-1rtt, rfc8448-sec5-hello-retry-request and rfc8448-sec7-compatibility-mode.
+
+use super::trace::*;
+use super::{body_of, bytes, heard, joined, secret};
+use crate::*;
+
+/// The extensions that the ClientHello of sections 3 and 7 has.
+const OFFERED: &[u16] = &[0, 65281, 10, 35, 51, 43, 13, 45, 28];
+
+// Section 3: the suite, and server_public_key.
+#[test]
+fn simple_server_hello() {
+    match server_hello(OFFERED, &[], &body_of(2, SERVER_HELLO)) {
+        Ok(Answer::Chosen(suite, key)) => {
+            assert!(suite == Suite::Aes128GcmSha256);
+            assert!(key.to_vec() == bytes(b"c9828876112095fe66762bdbf7c672e156d6cc253b833df1dd69b1b04e751f0f"));
+        }
+        _ => panic!(),
+    }
+}
+
+// The same message answers `client_hello` too.
+#[test]
+fn simple_server_hello_for_our_offers() {
+    assert!(server_hello(&client_offers(), &[], &body_of(2, SERVER_HELLO)).is_ok());
+}
+
+// Section 7: the server echoes legacy_session_id.
+#[test]
+fn compatibility_server_hello() {
+    let hello = body_of(2, b"020000760303e5dd5948c435f7a38f0f0130708dc322d9df09abd4838117c183a7bb6d994f2c20a80c165581a8e0d06c0018d54d3a06dd32cfd4051eb026fad3fd0ba99269e6ef130100002e00330024001d00203e30f0f4ba551afd62768341175f5265e4daf0c8841617aa4fafdd2142320c22002b00020304");
+    let session_id = bytes(b"a80c165581a8e0d06c0018d54d3a06dd32cfd4051eb026fad3fd0ba99269e6ef");
+    match server_hello(OFFERED, &session_id, &hello) {
+        Ok(Answer::Chosen(suite, key)) => {
+            assert!(suite == Suite::Aes128GcmSha256);
+            assert!(key.to_vec() == bytes(b"3e30f0f4ba551afd62768341175f5265e4daf0c8841617aa4fafdd2142320c22"));
+        }
+        _ => panic!(),
+    }
+    assert!(super::is_alert(server_hello(OFFERED, &[], &hello), AlertDescription::IllegalParameter));
+}
+
+// Section 5: a HelloRetryRequest that asks for secp256r1 (23) and has a cookie.
+#[test]
+fn retry() {
+    match server_hello(&[0, 65281, 10, 51, 43, 13, 45, 28], &[], &body_of(2, b"020000ac0303cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c001301000084003300020017002c0074007271dcd04bb88bc3189119398a00000000eefafc76c146b823b096f8aacad365dd0030953f4edf625636e5f21bb2e23fcc654b1b5b40318d10d137abcbb87574e36e8a1f025f7dfa5d6e50781b5eda4aa15b0c8be778257d16aa3030e9e7841dd9e4c0342267e8ca0caf571fb2b7cff0f934b0002b00020304")) {
+        Ok(Answer::Retry(suite, extensions)) => {
+            assert!(suite == Suite::Aes128GcmSha256);
+            assert!(extensions.len() == 3);
+            match found(&extensions, 51) {
+                Some(group) => assert!(group.to_vec() == [0, 23].to_vec()),
+                None => panic!(),
+            }
+            match found(&extensions, 44) {
+                Some(cookie) => assert!(cookie.len() == 116),
+                None => panic!(),
+            }
+        }
+        _ => panic!(),
+    }
+}
+
+// Section 5: the ServerHello after that has a key share for secp256r1, which this client never offers.
+#[test]
+fn share_of_another_group() {
+    let hello = body_of(2, b"020000770303bb341d847fd789c47c387172dc0c9bf147fccacb5043d86ca4c598d3ff571b9800130100004f003300450017004104583e054b7a66672ae020ad9d2686fcc85b5ad41a134a0f03ee72b893052bd85b4c8de6776f5b04ac07d83540eab3e3d9c547bc6528c4317d294686093a6cad7d002b00020304");
+    assert!(super::is_alert(server_hello(&[0, 65281, 10, 51, 43, 13, 45, 28], &[], &hello), AlertDescription::IllegalParameter));
+}
+
+// Section 3: supported_groups, record_size_limit and an empty server_name.
+#[test]
+fn settings() {
+    let body = body_of(8, ENCRYPTED_EXTENSIONS);
+    match encrypted_extensions(OFFERED, &body) {
+        Ok(settings) => {
+            assert!(!settings.http1);
+            assert!(settings.extensions.len() == 3);
+            match found(&settings.extensions, 28) {
+                Some(limit) => assert!(limit.to_vec() == [64, 1].to_vec()),
+                None => panic!(),
+            }
+        }
+        Err(_) => panic!(),
+    }
+    // `client_hello` doesn't offer record_size_limit.
+    assert!(super::is_alert(encrypted_extensions(&client_offers(), &body), AlertDescription::UnsupportedExtension));
+}
+
+// Section 3: one certificate of 432 bytes, without extensions.
+#[test]
+fn certificates() {
+    let body = body_of(11, SERVER_CERTIFICATE);
+    match certificate(OFFERED, &body) {
+        Ok(entries) => {
+            assert!(entries.len() == 1);
+            for entry in entries.iter() {
+                assert!(entry.certificate.len() == 432);
+                assert!(super::has_part(&body, &hex::encode(entry.certificate)));
+                assert!(entry.extensions.len() == 0);
+            }
+        }
+        Err(_) => panic!(),
+    }
+}
+
+// Section 3: rsa_pss_rsae_sha256 and 128 bytes.
+#[test]
+fn signature() {
+    match certificate_verify(&body_of(15, SERVER_CERTIFICATE_VERIFY)) {
+        Ok(signed) => {
+            assert!(signed.scheme == 0x0804);
+            assert!(signed.signature.to_vec() == bytes(b"5a747c5d88fa9bd2e55ab085a61015b7211f824cd484145ab3ff52f1fda8477b0b7abc90db78e2d33a5c141a078653fa6bef780c5ea248eeaaa785c4f394cab6d30bbe8d4859ee511f602957b15411ac027671459e46445c9ea58c181e818e95b8c3fb0bf3278409d3be152a3da5043e063dda65cdf5aea20d53dfacd42f74f3"));
+        }
+        Err(_) => panic!(),
+    }
+}
+
+#[test]
+fn server_finished() {
+    let traffic = secret(
+        Suite::Aes128GcmSha256,
+        b"b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38",
+    );
+    let transcript = heard(Suite::Aes128GcmSha256, &messages()[..TO_CERTIFICATE_VERIFY]);
+    let body = body_of(20, SERVER_FINISHED);
+    assert!(finished_problem(&traffic, &transcript, &body).is_none());
+    // Another bit, another message, and another length.
+    let wrong = super::first_changed(&body);
+    assert!(finished_problem(&traffic, &transcript, &wrong) == Some(AlertDescription::DecryptError));
+    let other = heard(Suite::Aes128GcmSha256, &messages()[..TO_SERVER_HELLO]);
+    assert!(finished_problem(&traffic, &other, &body) == Some(AlertDescription::DecryptError));
+    assert!(finished_problem(&traffic, &transcript, &joined(&body, &[0])) == Some(AlertDescription::DecodeError));
+    assert!(finished_problem(&traffic, &transcript, &[]) == Some(AlertDescription::DecodeError));
+}
+
+#[test]
+fn ticket() {
+    assert!(is_ticket(&body_of(4, NEW_SESSION_TICKET)));
+}
+
+// records[2] of section 3 has four messages, one after the other.
+#[test]
+fn the_flight_of_the_server() {
+    let flight = joined(
+        &joined(&bytes(ENCRYPTED_EXTENSIONS), &bytes(SERVER_CERTIFICATE)),
+        &joined(&bytes(SERVER_CERTIFICATE_VERIFY), &bytes(SERVER_FINISHED)),
+    );
+    let mut rest: &[u8] = &flight;
+    for &kind in [8u8, 11, 15, 20].iter() {
+        match next_message(rest) {
+            Ok(Some((message, after))) => {
+                assert!(message.kind == kind);
+                rest = after;
+            }
+            _ => panic!(),
+        }
+    }
+    assert!(rest.len() == 0);
+}

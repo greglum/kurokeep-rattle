@@ -1,0 +1,122 @@
+//! Extensions (RFC 8446, section 4.2). They stay parts of the input: the number, and the data as it is.
+
+use crate::read::{number16, vector16};
+use crate::{AlertDescription, Extension, Place};
+
+#[total]
+fn extension<'a>(input: &'a [u8]) -> Option<(Extension<'a>, &'a [u8])>
+    ensures { result ≡ specs.extension input.now }
+{
+    let Some((number, after)) = number16(input) else { return None };
+    let Some((content, rest)) = vector16(after) else { return None };
+    Some((Extension { number, content }, rest))
+}
+
+/// One extension after the other until nothing is left.
+#[total]
+pub(crate) fn extension_list<'a>(input: &'a [u8]) -> Option<Vec<Extension<'a>>>
+    ensures { result ≡ specs.extension_list input.now }
+{
+    let mut out = Vec::new();
+    let mut rest = input;
+    while rest.len() > 0 {
+        let Some((one, after)) = extension(rest) else { return None };
+        out.push(one);
+        rest = after;
+    }
+    Some(out)
+}
+
+/// The data of the first extension with this number.
+#[total]
+pub fn found<'a>(list: &[Extension<'a>], number: u16) -> Option<&'a [u8]>
+    ensures { result ≡ specs.found list.now number }
+{
+    let mut i: usize = 0;
+    while i < list.len() {
+        if list[i].number == number {
+            return Some(list[i].content);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[total]
+fn mentions(list: &[Extension], number: u16) -> bool
+    ensures { result ≡ specs.mentions list.now number }
+{
+    let mut i: usize = 0;
+    while i < list.len() {
+        if list[i].number == number {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[total]
+pub(crate) fn among(list: &[u16], number: u16) -> bool
+    ensures { result ≡ specs.among list.now number }
+{
+    let mut i: usize = 0;
+    while i < list.len() {
+        if list[i] == number {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// The table of section 4.2, for the messages that a server sends. And record_size_limit (28), RFC 8449.
+#[total]
+fn is_allowed(place: Place, number: u16) -> bool
+    ensures { result ≡ specs.among (specs.allowed place) number }
+{
+    match place {
+        Place::InServerHello => among(&[41, 43, 51], number),
+        Place::InRetry => among(&[43, 44, 51], number),
+        Place::InEncryptedExtensions => among(&[0, 1, 10, 14, 15, 16, 19, 20, 28, 42], number),
+        Place::InCertificate => among(&[5, 18], number),
+    }
+}
+
+/// Whether the client sent this extension, so that a server may answer it. A HelloRetryRequest may have a cookie (44)
+/// that nobody asked for.
+#[total]
+fn is_asked(place: Place, offered: &[u16], number: u16) -> bool
+    ensures { result ≡ specs.is_asked place offered.now number }
+{
+    match place {
+        Place::InRetry => number == 44 || among(offered, number),
+        _ => among(offered, number),
+    }
+}
+
+/// The alert for the first extension that must not be there: twice in the list, not asked for, or not allowed in this
+/// message.
+///
+/// An extension passes only if it was offered and doesn't come again. So the loop goes on for at most as many
+/// extensions as were offered, and the time is linear in the input.
+#[total]
+pub fn extensions_problem(place: Place, offered: &[u16], list: &[Extension]) -> Option<AlertDescription>
+    ensures { result ≡ specs.extensions_problem place offered.now list.now }
+{
+    let mut i: usize = 0;
+    while i < list.len() {
+        let number = list[i].number;
+        if mentions(&list[i + 1..], number) {
+            return Some(AlertDescription::IllegalParameter);
+        }
+        if !is_asked(place, offered, number) {
+            return Some(AlertDescription::UnsupportedExtension);
+        }
+        if !is_allowed(place, number) {
+            return Some(AlertDescription::IllegalParameter);
+        }
+        i += 1;
+    }
+    None
+}

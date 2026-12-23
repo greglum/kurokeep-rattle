@@ -1,0 +1,162 @@
+-- The frame of a handshake message, and what an accepted ServerHello must have been.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.tls13.specs.Extensions use allowed, among, extensions_problem, found, is_asked, mentions
+from Rattle.tls13.specs.Lemmas.Lists use Bytes
+from Rattle.tls13.specs.Lemmas.Steps use then_is, then_some
+from Rattle.tls13.specs.Lemmas.Written use sound-1, sound-3, split-sound, split-written, written-1, written-3
+from Rattle.tls13.specs.Messages use max_message, message_of, message_start, next_message
+from Rattle.tls13.specs.Reading use Slice, number, ref, split
+from Rattle.tls13.types use AlertDescription, Extension, Message, Place
+from native.List use length-append, take_left
+from std.List use append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The frame of a message
+
+pub message-written : (type : ℕ) (body rest : List ℕ) → type < 256 → length body ≤ max_message
+    → next_message (message_of type body ++ rest)
+      ≡ Ok (Some (record { kind = type; body = ref body; whole = ref (message_of type body) }, ref rest))
+unfolding next_message
+message-written type body rest type_fits small =
+    let input = message_of type body ++ rest in
+    let after_type = big_endian 3 (length body) ++ (body ++ rest) in
+    let shape : input ≡ big_endian 1 type ++ after_type =
+        (λ i. (let same : type ≡ type / 2 ^ (8 * 0) % 256 = omega in same i) ∷ append_assoc (big_endian 3 (length body)) body rest i) in
+    let start : message_start input ≡ Some (type, length body, ref (body ++ rest)) =
+        ap message_start shape
+          ∙ then_is (number 1 (big_endian 1 type ++ after_type)) _ (type, ref after_type) (written-1 type after_type type_fits)
+          ∙ then_is (number 3 after_type) _ (length body, ref (body ++ rest))
+              (written-3 (length body) (body ++ rest) (omega only small)) in
+    let fits : ltb max_message (length body) ≡ false = grind only small in
+    let size : length (message_of type body) ≡ 4 + length body = omega (length-append (big_endian 3 (length body)) body) in
+    let front : take (4 + length body) input ≡ message_of type body =
+        ap (λ n. take n input) (sym size) ∙ take_left (message_of type body) rest in
+    let done : Option (Slice × Slice) → Result (Option (Message × Slice)) AlertDescription = λ found. elim found [
+          None ↦ Ok None
+        | Some (inside, after) ↦
+          Ok (Some (record { kind = type; body = inside; whole = ref (take (4 + length body) input) }, after))
+        ] in
+    let next : Option (ℕ × ℕ × Slice) → Result (Option (Message × Slice)) AlertDescription = λ found. elim found [
+          None ↦ Ok None
+        | Some (kind, count, left) ↦
+          cond (ltb max_message count) (Err AlertDescription.IllegalParameter) (elim (split count left.now) [
+              None ↦ Ok None
+            | Some (inside, after) ↦
+              Ok (Some (record { kind = kind; body = inside; whole = ref (take (4 + count) input) }, after))
+          ])
+        ] in
+    ap next start
+      ∙ ap (λ b. cond b (Err AlertDescription.IllegalParameter) (done (split (length body) (body ++ rest)))) fits
+      ∙ ap done (split-written body rest)
+      ∙ (λ i. Ok (Some (record { kind = type; body = ref body; whole = ref (front i) }, ref rest)))
+
+abbrev Framed : Type 0
+Framed = Result (Option (Message × Slice)) AlertDescription
+
+abbrev arrived : Framed → Bool
+arrived (Err _) = false
+arrived (Ok None) = false
+arrived (Ok (Some _)) = true
+
+abbrev framed : (input : List ℕ) → Option (ℕ × ℕ × Slice) → Framed
+framed input None = Ok None
+framed input (Some (kind, count, left)) =
+  cond (ltb max_message count) (Err AlertDescription.IllegalParameter) (elim (split count left.now) [
+      None ↦ Ok None
+    | Some (inside, after) ↦
+      Ok (Some (record { kind = kind; body = inside; whole = ref (take (4 + count) input) }, after))
+  ])
+
+abbrev Framing : (input : List ℕ) (start : Option (ℕ × ℕ × Slice)) (it : Message × Slice) → Type 0
+Framing input start it =
+    (count : ℕ) × (left : Slice) × (start ≡ Some (it.0.kind, count, left)) × (count ≤ max_message)
+      × (split count left.now ≡ Some (it.0.body, it.1)) × (it.0.whole.now ≡ take (4 + count) input)
+
+framed_ok : (input : List ℕ) (start : Option (ℕ × ℕ × Slice)) (it : Message × Slice) → framed input start ≡ Ok (Some it)
+    → Framing input start it
+framed_ok input None it h = (let no : false ≡ true = ap arrived h in absurd (cc only no))
+framed_ok input (Some (kind, count, left)) it h = go (ltb max_message count) (split count left.now) refl refl h
+  where
+    go : (long : Bool) (found : Option (Slice × Slice)) → ltb max_message count ≡ long → split count left.now ≡ found
+        → cond {A = Framed} long (Err AlertDescription.IllegalParameter) (elim found [
+              None ↦ Ok None
+            | Some (inside, after) ↦
+              Ok (Some (record { kind = kind; body = inside; whole = ref (take (4 + count) input) }, after))
+          ]) ≡ Ok (Some it)
+        → Framing input (Some (kind, count, left)) it
+    go true found _ _ e = absurd (cc only e)
+    go false None _ _ e = (let no : false ≡ true = ap arrived e in absurd (cc only no))
+    go false (Some (inside, after)) short is e =
+        let made : Message × Slice = (record { kind = kind; body = inside; whole = ref (take (4 + count) input) }, after) in
+        let same : made ≡ it = cc only e in
+        (count, left, (λ i. Some ((same i).0.kind, count, left)), grind only short, is ∙ (λ i. Some ((same i).0.body, (same i).1)),
+          ap (λ (p : Message × Slice). p.0.whole.now) (sym same))
+
+pub message-sound : (input : List ℕ) (it : Message × Slice) → Bytes input → next_message input ≡ Ok (Some it)
+    → (it.0.kind < 256) × (length it.0.body.now ≤ max_message)
+      × (input ≡ message_of it.0.kind it.0.body.now ++ it.1.now) × (it.0.whole.now ≡ message_of it.0.kind it.0.body.now)
+unfolding next_message
+message-sound input it bytes h =
+    let (count, left, start, small, inside, whole) = framed_ok input (message_start input) it h in
+    let (type, is1, next) = then_some (number 1 input) _ (it.0.kind, count, left) start in
+    let (type_small, same1, bytes1) = sound-1 input type bytes is1 in
+    let (size, is2, last) = then_some (number 3 type.1.now) _ (it.0.kind, count, left) next in
+    let (_, same2, bytes2) = sound-3 type.1.now size bytes1 is2 in
+    let kinds : type.0 ≡ it.0.kind = cc only last in
+    let counts : size.0 ≡ count = cc only last in
+    let lefts : size.1 ≡ left = cc only last in
+    let (long, same3, _) = split-sound count left.now (it.0.body, it.1) (subst (λ (l : Slice). Bytes l.now) lefts bytes2) inside in
+    let body = it.0.body.now in
+    let byte : type.0 / 2 ^ (8 * 0) % 256 ≡ it.0.kind = omega only (kinds, type_small) in
+    let written : input ≡ message_of it.0.kind body ++ it.1.now =
+        same1 ∙ (λ i. byte i ∷ same2 i) ∙ (λ i. it.0.kind ∷ (big_endian 3 (counts i) ++ (lefts i).now))
+          ∙ (λ i. it.0.kind ∷ (big_endian 3 (sym long i) ++ same3 i))
+          ∙ (λ i. it.0.kind ∷ sym (append_assoc (big_endian 3 (length body)) body it.1.now) i) in
+    let total : length (message_of it.0.kind body) ≡ 4 + count = omega (length-append (big_endian 3 (length body)) body, long) in
+    (subst (λ n. n < 256) kinds type_small, subst (λ n. n ≤ max_message) (sym long) small, written,
+      whole ∙ (λ i. take (sym total i) (written i)) ∙ take_left (message_of it.0.kind body) it.1.now)
+
+-- ---- Extensions
+
+-- Each extension comes once, was asked for, and may be in this message.
+abbrev pub Passed : Place → (offered : List ℕ) → List Extension → Type 0
+Passed place offered [] = ⊤
+Passed place offered (x ∷ xs) =
+  (mentions xs x.number ≡ false) × (is_asked place offered x.number ≡ true) × (among (allowed place) x.number ≡ true)
+    × Passed place offered xs
+
+pub extensions-passed : (place : Place) (offered : List ℕ) (list : List Extension)
+    → extensions_problem place offered list ≡ None → Passed place offered list
+extensions-passed place offered [] _ = _
+extensions-passed place offered (x ∷ xs) h =
+    go (extensions-passed place offered xs) (mentions xs x.number) (is_asked place offered x.number)
+      (among (allowed place) x.number) refl refl refl h
+  where
+    go : (extensions_problem place offered xs ≡ None → Passed place offered xs) → (twice asked fine : Bool) → mentions xs x.number ≡ twice → is_asked place offered x.number ≡ asked
+        → among (allowed place) x.number ≡ fine
+        → cond twice (Some AlertDescription.IllegalParameter)
+            (cond asked (cond fine (extensions_problem place offered xs) (Some AlertDescription.IllegalParameter))
+              (Some AlertDescription.UnsupportedExtension)) ≡ None
+        → Passed place offered (x ∷ xs)
+    go more true asked fine _ _ _ e = absurd (cc only e)
+    go more false false fine _ _ _ e = absurd (cc only e)
+    go more false true false _ _ _ e = absurd (cc only e)
+    go more false true true once was may e = (once, was, may, more e)
+
+-- An extension that comes again later is refused, wherever the first one is.
+pub duplicate-refused : (place : Place) (offered : List ℕ) (before after : List Extension) (x : Extension)
+    → mentions after x.number ≡ true → extensions_problem place offered (before ++ (x ∷ after)) ≢ None
+duplicate-refused place offered [] after x again none =
+    absurd (cc only (again, (extensions-passed place offered (x ∷ after) none).0))
+duplicate-refused place offered (y ∷ before) after x again none =
+    duplicate-refused place offered before after x again (go (y ∷ (before ++ (x ∷ after))) none)
+  where
+    go : (list : List Extension) → extensions_problem place offered (y ∷ (before ++ (x ∷ after))) ≡ None
+        → extensions_problem place offered (before ++ (x ∷ after)) ≡ None
+    go _ e = grind only (e, extensions-passed place offered (y ∷ (before ++ (x ∷ after))) e)

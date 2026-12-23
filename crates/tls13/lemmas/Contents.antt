@@ -1,0 +1,104 @@
+-- What a server writes in the extensions that this client reads: what is accepted is exactly that encoding.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.tls13.specs.Hello use http_1_1, server_share, share_entry, version_problem
+from Rattle.tls13.specs.Lemmas.Exact use empty_is
+from Rattle.tls13.specs.Lemmas.Lists use Bytes
+from Rattle.tls13.specs.Lemmas.Steps use and_true, cond_some, cond_true, equal_number, same_bytes_is, then_some
+from Rattle.tls13.specs.Lemmas.Written use sound-2, vector-sound-1, vector-sound-2
+from Rattle.tls13.specs.Messages use chosen_protocol, protocol_name
+from Rattle.tls13.specs.Reading use Slice, and_then, number, or_decode_error, same_bytes, vector, vector_of
+from Rattle.tls13.specs.Records use is_empty
+from Rattle.tls13.types use AlertDescription
+from std.List use append-nil
+from std.Path use ap, subst, ◌∙◌
+
+-- ---- What an extension holds
+
+pub version-sound : (content : Slice) → version_problem (Some content) ≡ None → content.now ≡ [ 3, 4 ]
+version-sound content h = go (eqb (length content.now) 2) (same_bytes content.now [ 3, 4 ]) refl h
+  where
+    go : (two right : Bool) → same_bytes content.now [ 3, 4 ] ≡ right
+        → cond two (cond right None (Some AlertDescription.IllegalParameter)) (Some AlertDescription.DecodeError) ≡ None
+        → content.now ≡ [ 3, 4 ]
+    go true true is _ = same_bytes_is content.now [ 3, 4 ] is
+    go true false _ e = absurd (cc only e)
+    go false right _ e = absurd (cc only e)
+
+entry-sound : (content : List ℕ) (it : ℕ × Slice) → Bytes content → share_entry content ≡ Some it
+    → content ≡ big_endian 2 it.0 ++ vector_of 2 it.1.now
+entry-sound content it bytes h =
+    let (group, first, next) = then_some (number 2 content) _ it h in
+    let (_, front, after) = sound-2 content group bytes first in
+    let (key, second, last) = then_some (vector 2 group.1.now) _ it next in
+    let (_, back, _, _) = vector-sound-2 group.1.now key after second in
+    let made : ℕ × Slice = (group.0, key.0) in
+    let (none, is) = cond_some (is_empty key.1.now) made it last in
+    let end : key.1.now ≡ [] = empty_is key.1.now none in
+    subst (λ (it : ℕ × Slice). content ≡ big_endian 2 it.0 ++ vector_of 2 it.1.now) is
+      (front ∙ ap (λ l. big_endian 2 group.0 ++ l)
+        (back ∙ ap (λ l. vector_of 2 key.0.now ++ l) end ∙ append-nil (vector_of 2 key.0.now)))
+
+-- The key share of a server: one entry, for x25519 (29), with a key of 32 bytes.
+pub share-sound : (content key : Slice) → Bytes content.now → server_share (Some content) ≡ Ok key
+    → (content.now ≡ big_endian 2 29 ++ vector_of 2 key.now) × (length key.now ≡ 32)
+unfolding server_share
+share-sound content key bytes h = from_entry (share_entry content.now) refl h
+  where
+    from_test : (it : ℕ × Slice) → share_entry content.now ≡ Some it → (fine : Bool)
+        → (eqb it.0 29 && eqb (length it.1.now) 32) ≡ fine → cond fine (Ok it.1) (Err AlertDescription.IllegalParameter) ≡ Ok key
+        → (content.now ≡ big_endian 2 29 ++ vector_of 2 key.now) × (length key.now ≡ 32)
+    from_test it read false _ e = absurd (cc only e)
+    from_test it read true fine e =
+        let (group, long) = and_true (eqb it.0 29) (eqb (length it.1.now) 32) fine in
+        let same : it.1 ≡ key = cc only e in
+        subst (λ (key : Slice). (content.now ≡ big_endian 2 29 ++ vector_of 2 key.now) × (length key.now ≡ 32)) same
+          (entry-sound content.now it bytes read ∙ ap (λ n. big_endian 2 n ++ vector_of 2 it.1.now) (equal_number it.0 29 group),
+            equal_number (length it.1.now) 32 long)
+    from_entry : (read : Option (ℕ × Slice)) → share_entry content.now ≡ read
+        → and_then {A = ℕ × Slice} (or_decode_error read)
+            (λ it. cond (eqb it.0 29 && eqb (length it.1.now) 32) (Ok it.1) (Err AlertDescription.IllegalParameter)) ≡ Ok key
+        → (content.now ≡ big_endian 2 29 ++ vector_of 2 key.now) × (length key.now ≡ 32)
+    from_entry None _ e = absurd (cc only e)
+    from_entry (Some it) read e = from_test it read (eqb it.0 29 && eqb (length it.1.now) 32) refl e
+
+pub name-sound : (content : List ℕ) (name : Slice) → Bytes content → protocol_name content ≡ Some name
+    → content ≡ vector_of 2 (vector_of 1 name.now)
+unfolding protocol_name
+name-sound content name bytes h =
+    let (names, first, next) = then_some (vector 2 content) _ name h in
+    let (_, front, inside, _) = vector-sound-2 content names bytes first in
+    let (none, more) = cond_true (is_empty names.1.now) _ name next in
+    let (one, second, last) = then_some (vector 1 names.0.now) _ name more in
+    let (_, back, _, _) = vector-sound-1 names.0.now one inside second in
+    let (fine, is) = cond_some (is_empty one.1.now && not (is_empty one.0.now)) one.0 name last in
+    let (nothing, _) = and_true (is_empty one.1.now) (not (is_empty one.0.now)) fine in
+    let whole : names.0.now ≡ vector_of 1 one.0.now =
+        back ∙ ap (λ l. vector_of 1 one.0.now ++ l) (empty_is one.1.now nothing) ∙ append-nil (vector_of 1 one.0.now) in
+    subst (λ (name : Slice). content ≡ vector_of 2 (vector_of 1 name.now)) is
+      (front ∙ ap (λ l. vector_of 2 names.0.now ++ l) (empty_is names.1.now none) ∙ append-nil (vector_of 2 names.0.now)
+        ∙ ap (vector_of 2) whole)
+
+-- The answer to application_layer_protocol_negotiation that is accepted.
+pub protocol-sound : (content : Slice) → Bytes content.now → chosen_protocol (Some content) ≡ Ok true
+    → content.now ≡ vector_of 2 (vector_of 1 http_1_1)
+unfolding chosen_protocol
+protocol-sound content bytes h = go (protocol_name content.now) refl h
+  where
+    test : (name : Slice) → protocol_name content.now ≡ Some name → (right : Bool) → same_bytes name.now http_1_1 ≡ right
+        → cond right (Ok true) (Err AlertDescription.IllegalParameter) ≡ Ok true
+        → content.now ≡ vector_of 2 (vector_of 1 http_1_1)
+    test name read false _ e = absurd (cc only e)
+    test name read true is _ =
+        name-sound content.now name bytes read ∙ ap (λ l. vector_of 2 (vector_of 1 l)) (same_bytes_is name.now http_1_1 is)
+    go : (read : Option Slice) → protocol_name content.now ≡ read
+        → and_then (or_decode_error read)
+            (λ name. cond (same_bytes name.now http_1_1) (Ok true) (Err AlertDescription.IllegalParameter)) ≡ Ok true
+        → content.now ≡ vector_of 2 (vector_of 1 http_1_1)
+    go None _ e = absurd (cc only e)
+    go (Some name) read e = test name read (same_bytes name.now http_1_1) refl e

@@ -1,0 +1,66 @@
+-- Extensions: RFC 8446, section 4.2.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.tls13.specs.Reading use Slice, all, all_of, number, then, vector, vector_of
+from Rattle.tls13.types use AlertDescription, Extension, Place
+
+-- ---- One extension, and a list of them
+
+unfoldable pub extension : List ℕ → Option (Extension × Slice)
+extension input =
+  then (number 2 input) (λ type.
+    then (vector 2 type.1.now) (λ content. Some (record { number = type.0; content = content.0; }, content.1)))
+
+-- struct { ExtensionType extension_type; opaque extension_data<0..2^16-1>; } Extension;
+abbrev pub extension_of : Extension → List ℕ
+extension_of x = big_endian 2 x.number ++ vector_of 2 x.content.now
+
+unfoldable pub extension_list : List ℕ → Option (List Extension)
+extension_list input = all extension input
+
+abbrev pub extensions_of : List Extension → List ℕ
+extensions_of list = all_of extension_of list
+
+-- The data of the first extension with this number.
+abbrev pub found : List Extension → ℕ → Option Slice
+found [] number = None
+found (x ∷ xs) number = cond (eqb x.number number) (Some x.content) (found xs number)
+
+-- ---- Which extension may be where
+
+abbrev pub among : List ℕ → ℕ → Bool
+among [] number = false
+among (x ∷ xs) number = eqb x number || among xs number
+
+-- The table of section 4.2, for the messages that a server sends. And record_size_limit (28), which section 4 of
+-- RFC 8449 allows in EncryptedExtensions.
+abbrev pub allowed : Place → List ℕ
+allowed Place.InServerHello = [ 41, 43, 51 ]
+allowed Place.InRetry = [ 43, 44, 51 ]
+allowed Place.InEncryptedExtensions = [ 0, 1, 10, 14, 15, 16, 19, 20, 28, 42 ]
+allowed Place.InCertificate = [ 5, 18 ]
+
+-- "Implementations MUST NOT send extension responses if the remote endpoint did not send the corresponding
+-- extension requests, with the exception of the "cookie" extension in the HelloRetryRequest."
+abbrev pub is_asked : Place → (offered : List ℕ) → ℕ → Bool
+is_asked Place.InRetry offered number = eqb number 44 || among offered number
+is_asked _ offered number = among offered number
+
+abbrev pub mentions : List Extension → ℕ → Bool
+mentions [] number = false
+mentions (x ∷ xs) number = eqb x.number number || mentions xs number
+
+-- The first thing that is wrong. "There MUST NOT be more than one extension of the same type in a given extension
+-- block": the RFC names no alert for that, so it is "illegal_parameter", as for any field that is wrong otherwise.
+abbrev pub extensions_problem : Place → (offered : List ℕ) → List Extension → Option AlertDescription
+extensions_problem place offered [] = None
+extensions_problem place offered (x ∷ xs) =
+  cond (mentions xs x.number) (Some AlertDescription.IllegalParameter)
+    (cond (is_asked place offered x.number)
+      (cond (among (allowed place) x.number) (extensions_problem place offered xs) (Some AlertDescription.IllegalParameter))
+      (Some AlertDescription.UnsupportedExtension))

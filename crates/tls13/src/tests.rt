@@ -1,0 +1,142 @@
+//! Each file here says where its values come from. This one holds what they share.
+
+mod client_messages;
+mod computed_aes256;
+mod computed_chacha20;
+mod limits;
+mod refused;
+mod refused_hello;
+mod refused_messages;
+mod rfc8448_messages;
+mod rfc8448_records;
+mod rfc8448_retry;
+mod rfc8448_schedule;
+mod trace;
+
+use super::*;
+
+/// The bytes that hexadecimal text stands for.
+fn bytes(text: &[u8]) -> Vec<u8> {
+    hex::decode(text).unwrap()
+}
+
+/// The first bytes and then the last ones.
+fn joined(first: &[u8], last: &[u8]) -> Vec<u8> {
+    let mut out = first.to_vec();
+    for &byte in last {
+        out.push(byte);
+    }
+    out
+}
+
+/// These bytes, with the lowest bit of the first one changed.
+fn first_changed(bytes: &[u8]) -> Vec<u8> {
+    let mut out = bytes.to_vec();
+    if out.len() > 0 {
+        out[0] ^= 1;
+    }
+    out
+}
+
+fn secret(suite: Suite, text: &[u8]) -> Secret {
+    let bytes = bytes(text);
+    match suite {
+        Suite::Aes128GcmSha256 => Secret::Aes128(*bytes[..].as_array().unwrap()),
+        Suite::Aes256GcmSha384 => Secret::Aes256(*bytes[..].as_array().unwrap()),
+        Suite::ChaCha20Poly1305Sha256 => Secret::ChaCha20(*bytes[..].as_array().unwrap()),
+    }
+}
+
+fn is_secret(secret: &Secret, expect: &[u8]) -> bool {
+    match secret {
+        Secret::Aes128(value) => value.to_vec() == bytes(expect),
+        Secret::Aes256(value) => value.to_vec() == bytes(expect),
+        Secret::ChaCha20(value) => value.to_vec() == bytes(expect),
+    }
+}
+
+fn is_digest(digest: &Digest, expect: &[u8]) -> bool {
+    match digest {
+        Digest::Sha256(value) => value.to_vec() == bytes(expect),
+        Digest::Sha384(value) => value.to_vec() == bytes(expect),
+    }
+}
+
+fn are_keys(keys: &Keys, key: &[u8], iv: &[u8]) -> bool {
+    match keys {
+        Keys::Aes128Gcm(k, n) => k.to_vec() == bytes(key) && n.to_vec() == bytes(iv),
+        Keys::Aes256Gcm(k, n) => k.to_vec() == bytes(key) && n.to_vec() == bytes(iv),
+        Keys::ChaCha20Poly1305(k, n) => k.to_vec() == bytes(key) && n.to_vec() == bytes(iv),
+    }
+}
+
+/// The transcript hash of these messages.
+fn heard(suite: Suite, messages: &[&[u8]]) -> Digest {
+    let mut transcript = Transcript::new(suite);
+    for &message in messages {
+        transcript.add(&bytes(message));
+    }
+    transcript.current()
+}
+
+/// Whether `received` is opened to this content.
+fn opens(keys: &Keys, sequence: u64, received: &[u8], content_type: ContentType, content: &[u8]) -> bool {
+    match unprotect(keys, sequence, &bytes(received)) {
+        Ok((found, plaintext)) => found == content_type && plaintext == bytes(content),
+        Err(_) => false,
+    }
+}
+
+/// Whether `protect` makes exactly this record.
+fn makes(keys: &Keys, sequence: u64, content_type: ContentType, content: &[u8], expect: &[u8]) -> bool {
+    match protect(keys, sequence, content_type, &bytes(content)) {
+        Ok(made) => made == bytes(expect),
+        Err(_) => false,
+    }
+}
+
+/// Both of the above.
+fn agrees(keys: &Keys, sequence: u64, content_type: ContentType, content: &[u8], expect: &[u8]) -> bool {
+    opens(keys, sequence, expect, content_type, content) && makes(keys, sequence, content_type, content, expect)
+}
+
+/// Whether `received` is refused with this alert.
+fn refuses(keys: &Keys, sequence: u64, received: &[u8], alert: AlertDescription) -> bool {
+    match unprotect(keys, sequence, received) {
+        Ok(_) => false,
+        Err(found) => found == alert,
+    }
+}
+
+/// Whether this is the alert that ends the connection.
+fn is_alert<T: Drop>(result: Result<T, AlertDescription>, alert: AlertDescription) -> bool {
+    match result {
+        Ok(_) => false,
+        Err(found) => found == alert,
+    }
+}
+
+/// The body of the message with this type, if there is nothing after it.
+fn body_of(kind: u8, message: &[u8]) -> Vec<u8> {
+    match next_message(&bytes(message)) {
+        Ok(Some((found, rest))) => {
+            assert!(found.kind == kind);
+            assert!(found.whole.to_vec() == bytes(message));
+            assert!(rest.len() == 0);
+            found.body.to_vec()
+        }
+        _ => panic!(),
+    }
+}
+
+/// Whether `text`, in hexadecimal, is somewhere in `whole`.
+fn has_part(whole: &[u8], text: &[u8]) -> bool {
+    let part = bytes(text);
+    for start in 0..whole.len() {
+        let end = start + part.len();
+        if end <= whole.len() && whole[start..end].to_vec() == part {
+            return true;
+        }
+    }
+    false
+}

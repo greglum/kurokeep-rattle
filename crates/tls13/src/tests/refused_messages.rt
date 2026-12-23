@@ -1,0 +1,187 @@
+//! The other messages of a server that must be refused, and with which alert, and alerts. The rules are those of sections
+//! 4.2, 4.3.1, 4.4.2, 4.4.3, 4.6 and 6 of RFC 8446 and section 3.2 of RFC 7301.
+//!
+//! The messages with a wrong field are COMPUTED by the Python program that `refused_hello.rt` describes, or written by
+//! hand.
+
+use super::{body_of, bytes, is_alert, joined, trace};
+use crate::*;
+
+fn bad_settings(body: &[u8], alert: AlertDescription) -> bool {
+    is_alert(encrypted_extensions(&client_offers(), &bytes(body)), alert)
+}
+
+fn bad_certificate(body: &[u8], alert: AlertDescription) -> bool {
+    is_alert(certificate(&client_offers(), &bytes(body)), alert)
+}
+
+fn bad_signature(body: &[u8], alert: AlertDescription) -> bool {
+    is_alert(certificate_verify(&bytes(body)), alert)
+}
+
+fn chooses_http1(body: &[u8]) -> bool {
+    match encrypted_extensions(&client_offers(), &bytes(body)) {
+        Ok(settings) => settings.http1,
+        Err(_) => false,
+    }
+}
+
+#[test]
+fn protocols() {
+    assert!(chooses_http1(b"000f0010000b000908687474702f312e31"));
+    assert!(!chooses_http1(b"0000"));
+    // "h2", two names, no name, an empty name, and a byte too many.
+    assert!(bad_settings(b"0009001000050003026832", AlertDescription::IllegalParameter));
+    assert!(bad_settings(b"00120010000e000c08687474702f312e31026832", AlertDescription::DecodeError));
+    assert!(bad_settings(b"0006001000020000", AlertDescription::DecodeError));
+    assert!(bad_settings(b"000700100003000100", AlertDescription::DecodeError));
+    assert!(bad_settings(b"00100010000c000908687474702f312e3100", AlertDescription::DecodeError));
+}
+
+// key_share was offered but isn't for this message, early_data (42) was not offered, and server_name comes twice.
+#[test]
+fn settings() {
+    assert!(bad_settings(b"000400330000", AlertDescription::IllegalParameter));
+    assert!(bad_settings(b"0004002a0000", AlertDescription::UnsupportedExtension));
+    assert!(bad_settings(b"00080000000000000000", AlertDescription::IllegalParameter));
+    assert!(bad_settings(b"000000", AlertDescription::DecodeError));
+    assert!(bad_settings(b"00", AlertDescription::DecodeError));
+}
+
+#[test]
+fn certificates() {
+    // Two certificates are fine.
+    assert!(certificate(&client_offers(), &bytes(b"0000000c000001300000000001310000")).is_ok());
+    // A request context, no certificates, an empty certificate, and OCSP that nobody asked for.
+    assert!(bad_certificate(b"0101000006000001300000", AlertDescription::IllegalParameter));
+    assert!(bad_certificate(b"00000000", AlertDescription::DecodeError));
+    assert!(bad_certificate(b"000000050000000000", AlertDescription::DecodeError));
+    assert!(bad_certificate(b"0000000a00000130000400050000", AlertDescription::UnsupportedExtension));
+    assert!(bad_certificate(b"0000000700000130000100", AlertDescription::DecodeError));
+    assert!(bad_certificate(b"0000000600000130000000", AlertDescription::DecodeError));
+    // status_request (5) if it was offered, and twice.
+    let offered = [5u16];
+    assert!(certificate(&offered, &bytes(b"0000000b0000013000050005000101")).is_ok());
+    let twice = bytes(b"0000000e0000013000080005000000050000");
+    assert!(is_alert(certificate(&offered, &twice), AlertDescription::IllegalParameter));
+}
+
+// Section 4.4.3: rsa_pkcs1_sha256 is offered for certificates only. ecdsa_secp521r1_sha512 isn't offered.
+#[test]
+fn signatures() {
+    assert!(bad_signature(b"0401000101", AlertDescription::IllegalParameter));
+    assert!(bad_signature(b"0603000101", AlertDescription::IllegalParameter));
+    assert!(bad_signature(b"040300010100", AlertDescription::DecodeError));
+    assert!(bad_signature(b"0403", AlertDescription::DecodeError));
+    for &scheme in [0x0403u16, 0x0503, 0x0807, 0x0804, 0x0805, 0x0806].iter() {
+        let body = joined(&scheme.to_be_bytes(), &[0, 1, 7]);
+        assert!(certificate_verify(&body).is_ok());
+    }
+}
+
+#[test]
+fn cut_short_at_every_length() {
+    let settings = body_of(8, trace::ENCRYPTED_EXTENSIONS);
+    for size in 0..settings.len() {
+        let refused = encrypted_extensions(&[0, 10, 28], &settings[..size]);
+        assert!(is_alert(refused, AlertDescription::DecodeError));
+    }
+    let entries = body_of(11, trace::SERVER_CERTIFICATE);
+    for size in 0..entries.len() {
+        assert!(is_alert(certificate(&[], &entries[..size]), AlertDescription::DecodeError));
+    }
+    let signature = body_of(15, trace::SERVER_CERTIFICATE_VERIFY);
+    for size in 0..signature.len() {
+        assert!(is_alert(certificate_verify(&signature[..size]), AlertDescription::DecodeError));
+    }
+    let ticket = body_of(4, trace::NEW_SESSION_TICKET);
+    for size in 0..ticket.len() {
+        assert!(!is_ticket(&ticket[..size]));
+    }
+}
+
+#[test]
+fn a_byte_too_many() {
+    let settings = joined(&body_of(8, trace::ENCRYPTED_EXTENSIONS), &[0]);
+    assert!(is_alert(encrypted_extensions(&[0, 10, 28], &settings), AlertDescription::DecodeError));
+    let entries = joined(&body_of(11, trace::SERVER_CERTIFICATE), &[0]);
+    assert!(is_alert(certificate(&[], &entries), AlertDescription::DecodeError));
+    let signature = joined(&body_of(15, trace::SERVER_CERTIFICATE_VERIFY), &[0]);
+    assert!(is_alert(certificate_verify(&signature), AlertDescription::DecodeError));
+    assert!(!is_ticket(&joined(&body_of(4, trace::NEW_SESSION_TICKET), &[0])));
+}
+
+// Section 4.6.1: the nonce may be empty, the ticket may not. An extension that nobody knows is ignored.
+#[test]
+fn tickets() {
+    assert!(is_ticket(&bytes(b"0000000100000002000001020000")));
+    assert!(is_ticket(&bytes(b"000000010000000201010001020005fafa000107")));
+    assert!(!is_ticket(&bytes(b"0000000100000002010100000000")));
+}
+
+#[test]
+fn key_updates() {
+    assert!(key_update(&[0]) == Ok(false));
+    assert!(key_update(&[1]) == Ok(true));
+    assert!(key_update(&[2]) == Err(AlertDescription::IllegalParameter));
+    assert!(key_update(&[]) == Err(AlertDescription::DecodeError));
+    assert!(key_update(&[0, 0]) == Err(AlertDescription::DecodeError));
+}
+
+/// Whether more bytes are needed.
+fn waits(input: &[u8]) -> bool {
+    match next_message(input) {
+        Ok(None) => true,
+        _ => false,
+    }
+}
+
+#[test]
+fn frames() {
+    let hello = bytes(trace::SERVER_HELLO);
+    for size in 0..hello.len() {
+        assert!(waits(&hello[..size]));
+    }
+    // 2^17 bytes are waited for, one more is refused at once.
+    assert!(waits(&[11, 2, 0, 0]));
+    assert!(is_alert(next_message(&[11, 2, 0, 1]), AlertDescription::IllegalParameter));
+    // An empty body.
+    match next_message(&[5, 0, 0, 0, 9]) {
+        Ok(Some((message, rest))) => {
+            assert!(message.kind == 5);
+            assert!(message.body.len() == 0);
+            assert!(message.whole.to_vec() == [5, 0, 0, 0].to_vec());
+            assert!(rest.to_vec() == [9].to_vec());
+        }
+        _ => panic!(),
+    }
+}
+
+// The numbers are those of section 6 and appendix B.2.
+#[test]
+fn alerts() {
+    assert!(alert(AlertDescription::UnexpectedMessage) == [2, 10]);
+    assert!(alert(AlertDescription::BadRecordMac) == [2, 20]);
+    assert!(alert(AlertDescription::RecordOverflow) == [2, 22]);
+    assert!(alert(AlertDescription::IllegalParameter) == [2, 47]);
+    assert!(alert(AlertDescription::DecodeError) == [2, 50]);
+    assert!(alert(AlertDescription::DecryptError) == [2, 51]);
+    assert!(alert(AlertDescription::ProtocolVersion) == [2, 70]);
+    assert!(alert(AlertDescription::InternalError) == [2, 80]);
+    assert!(alert(AlertDescription::MissingExtension) == [2, 109]);
+    assert!(alert(AlertDescription::UnsupportedExtension) == [2, 110]);
+}
+
+// The level says nothing: close_notify (0) and user_canceled (90) are the only ones that aren't fatal.
+#[test]
+fn received_alerts() {
+    assert!(read_alert(&[1, 0]) == Ok((0, false)));
+    assert!(read_alert(&[2, 90]) == Ok((90, false)));
+    assert!(read_alert(&[1, 40]) == Ok((40, true)));
+    assert!(read_alert(&[2, 255]) == Ok((255, true)));
+    assert!(read_alert(&[2]) == Err(AlertDescription::DecodeError));
+    assert!(read_alert(&[2, 40, 0]) == Err(AlertDescription::DecodeError));
+    for description in 0..=255u8 {
+        assert!(is_fatal(description) == (description != 0 && description != 90));
+    }
+}

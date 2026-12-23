@@ -1,0 +1,152 @@
+//! The key schedule of RFC 8446, sections 7.1 to 7.3, and the Finished message of section 4.4.4.
+//!
+//! There are no pre-shared keys, so the early secret comes from a string of zeros, and there is no early data.
+//! A secret holds the suite that it belongs to, so the hash function and the sizes always fit. Where the RFC gives
+//! Derive-Secret some messages, these functions take the hash of the messages, which `Transcript` makes.
+//!
+//! Nothing here branches on a byte of a secret or uses one as an index.
+
+use crate::secrets::{digest_bytes, expand, expand_keys, extract_first, extract_next, finished_mac};
+use crate::{Digest, Keys, Secret, Suite};
+
+/// The Early Secret without a pre-shared key: HKDF-Extract(0, 0).
+#[total]
+pub fn early_secret(suite: Suite) -> Secret
+    ensures { result ≡ specs.held suite (specs.early_secret (specs.suite_hash suite)) }
+{
+    extract_first(suite)
+}
+
+/// The Handshake Secret, from the Early Secret and the secret that the key exchange gave.
+#[total]
+pub fn handshake_secret(early: &Secret, shared: &[u8]) -> Secret
+    ensures {
+        result
+            ≡ specs.held (specs.suite_of early.now)
+                (specs.handshake_secret (specs.hash_of early.now) (specs.secret_bytes early.now) shared.now)
+    }
+{
+    extract_next(early, shared)
+}
+
+/// The Master Secret, from the Handshake Secret.
+#[total]
+pub fn master_secret(handshake: &Secret) -> Secret
+    ensures {
+        result
+            ≡ specs.held (specs.suite_of handshake.now)
+                (specs.master_secret (specs.hash_of handshake.now) (specs.secret_bytes handshake.now))
+    }
+{
+    match handshake {
+        Secret::Aes256(_) => extract_next(handshake, &[0; 48]),
+        _ => extract_next(handshake, &[0; 32]),
+    }
+}
+
+/// client_handshake_traffic_secret, from the Handshake Secret and the hash of ClientHello to ServerHello.
+#[total]
+pub fn client_handshake_traffic_secret(handshake: &Secret, transcript: &Digest) -> Secret
+    ensures {
+        result ≡ specs.derived handshake.now specs.c_hs_traffic (specs.digest_bytes transcript.now)
+    }
+{
+    expand(handshake, b"c hs traffic", digest_bytes(transcript))
+}
+
+/// server_handshake_traffic_secret, from the Handshake Secret and the hash of ClientHello to ServerHello.
+#[total]
+pub fn server_handshake_traffic_secret(handshake: &Secret, transcript: &Digest) -> Secret
+    ensures {
+        result ≡ specs.derived handshake.now specs.s_hs_traffic (specs.digest_bytes transcript.now)
+    }
+{
+    expand(handshake, b"s hs traffic", digest_bytes(transcript))
+}
+
+/// client_application_traffic_secret_0, from the Master Secret and the hash of ClientHello to the server's
+/// Finished.
+#[total]
+pub fn client_application_traffic_secret(master: &Secret, transcript: &Digest) -> Secret
+    ensures {
+        result ≡ specs.derived master.now specs.c_ap_traffic (specs.digest_bytes transcript.now)
+    }
+{
+    expand(master, b"c ap traffic", digest_bytes(transcript))
+}
+
+/// server_application_traffic_secret_0, from the Master Secret and the hash of ClientHello to the server's
+/// Finished.
+#[total]
+pub fn server_application_traffic_secret(master: &Secret, transcript: &Digest) -> Secret
+    ensures {
+        result ≡ specs.derived master.now specs.s_ap_traffic (specs.digest_bytes transcript.now)
+    }
+{
+    expand(master, b"s ap traffic", digest_bytes(transcript))
+}
+
+/// exporter_master_secret, from the Master Secret and the hash of ClientHello to the server's Finished.
+#[total]
+pub fn exporter_master_secret(master: &Secret, transcript: &Digest) -> Secret
+    ensures {
+        result ≡ specs.derived master.now specs.exp_master (specs.digest_bytes transcript.now)
+    }
+{
+    expand(master, b"exp master", digest_bytes(transcript))
+}
+
+/// resumption_master_secret, from the Master Secret and the hash of ClientHello to the client's Finished. This
+/// client resumes nothing, so it is here only for completeness.
+#[total]
+pub fn resumption_master_secret(master: &Secret, transcript: &Digest) -> Secret
+    ensures {
+        result ≡ specs.derived master.now specs.res_master (specs.digest_bytes transcript.now)
+    }
+{
+    expand(master, b"res master", digest_bytes(transcript))
+}
+
+/// Section 7.2: the traffic secret after a key update.
+#[total]
+pub fn next_traffic_secret(traffic: &Secret) -> Secret
+    ensures { result ≡ specs.derived traffic.now specs.traffic_upd [] }
+{
+    expand(traffic, b"traffic upd", &[])
+}
+
+/// Section 7.3: the key and the IV that a traffic secret stands for.
+#[total]
+pub fn traffic_keys(traffic: &Secret) -> Keys
+    ensures { result ≡ specs.keys_for traffic.now }
+{
+    expand_keys(traffic)
+}
+
+/// Section 4.4.4: the `verify_data` of a Finished message. `traffic` is the handshake traffic secret of the side that
+/// sends the message, and `transcript` the hash of all messages before it.
+#[total]
+pub fn verify_data(traffic: &Secret, transcript: &Digest) -> Digest
+    ensures {
+        result
+            ≡ specs.digest_for (specs.hash_of traffic.now)
+                (specs.verify_data (specs.hash_of traffic.now) (specs.secret_bytes traffic.now)
+                    (specs.digest_bytes transcript.now))
+    }
+{
+    finished_mac(&expand(traffic, b"finished", &[]), digest_bytes(transcript))
+}
+
+/// Whether `received` is the `verify_data` that the Finished message has to have, all of it. The comparison reads all
+/// bytes, whatever they are.
+#[total]
+pub fn verify_finished(traffic: &Secret, transcript: &Digest, received: &[u8]) -> bool
+    ensures {
+        (result ≡ true)
+            ↔ (received.now
+                ≡ specs.verify_data (specs.hash_of traffic.now) (specs.secret_bytes traffic.now)
+                    (specs.digest_bytes transcript.now))
+    }
+{
+    ct::equal(received, digest_bytes(&verify_data(traffic, transcript)))
+}

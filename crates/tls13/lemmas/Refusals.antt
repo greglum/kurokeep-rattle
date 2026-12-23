@@ -1,0 +1,156 @@
+-- When a protected record is refused, and what an accepted one must have been: RFC 8446, sections 5.2 and 5.4.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.tls13.specs.Lemmas.Padding use without_padding-sound
+from Rattle.tls13.specs.Lemmas.Records use aead_unseal-sealed, length-aead_seal
+from Rattle.tls13.specs.Records use
+    aead_seal, aead_unseal, content_number, header_problem, inner_plaintext, is_empty, is_sendable, iv_of, max_inner, nonce,
+    number16, protected_record, read_inner, read_opened, record_header, sequence_end, typed, typed_content, unprotect,
+    without_padding
+from Rattle.tls13.types use AlertDescription, ContentType, Keys
+from native.List use get_elem?, take-append-drop
+from std.Path use ap, sym, ◌∙◌
+
+-- ---- The parts of an answer
+
+abbrev Answer : Type 0
+Answer = Result (ContentType × List ℕ) AlertDescription
+
+abbrev answer : (late : Bool) (problem : Option AlertDescription) (opened : Option (List ℕ)) → Answer
+answer late problem opened =
+  cond late (Err AlertDescription.InternalError) (elim problem [ Some alert ↦ Err alert | None ↦ read_opened opened ])
+
+unprotect_is : (keys : Keys) (sequence : ℕ) (received : List ℕ)
+    → unprotect keys sequence received
+      ≡ answer (leb sequence_end sequence) (header_problem received)
+          (aead_unseal keys (nonce (iv_of keys) sequence) (take 5 received) (drop 5 received))
+unfolding unprotect
+unprotect_is keys sequence received = refl
+
+answer_ok : (late : Bool) (problem : Option AlertDescription) (opened : Option (List ℕ)) (read : ContentType × List ℕ)
+    → answer late problem opened ≡ Ok read
+    → (inner : List ℕ) × (problem ≡ None) × (opened ≡ Some inner) × (read_inner inner ≡ Ok read)
+answer_ok true problem opened read is = absurd (cc only is)
+answer_ok false (Some alert) opened read is = absurd (cc only is)
+answer_ok false None None read is = absurd (cc only is)
+answer_ok false None (Some inner) read is = (inner, refl, refl, is)
+
+-- ---- The inner plaintext
+
+typed_ok : (number : ℕ) (inside : List ℕ) (type : ContentType) (content : List ℕ) → typed number inside ≡ Ok (type, content)
+    → (number ≡ content_number type) × (inside ≡ content) × (is_sendable type content ≡ true)
+typed_ok number inside type content is = grind
+
+found_ok : (found : Option (ℕ × List ℕ)) (type : ContentType) (content : List ℕ) → typed_content found ≡ Ok (type, content)
+    → (found ≡ Some (content_number type, content)) × (is_sendable type content ≡ true)
+found_ok None type content is = absurd (cc only is)
+found_ok (Some (number, inside)) type content is =
+    let (same, whole, fits) = typed_ok number inside type content is in
+    ((λ i. Some (same i, whole i)), fits)
+
+-- What is read from an inner plaintext writes back to it.
+pub read_inner-sound : (inner : List ℕ) (type : ContentType) (content : List ℕ) → read_inner inner ≡ Ok (type, content)
+    → (padding : ℕ) × (inner ≡ inner_plaintext content (content_number type) padding)
+      × (is_sendable type content ≡ true) × (length inner ≤ max_inner)
+read_inner-sound inner type content is =
+    let small : length inner ≤ max_inner = grind only is in
+    let typed_is : typed_content (without_padding inner) ≡ Ok (type, content) = grind only (is, small) in
+    let (found, fits) = found_ok (without_padding inner) type content typed_is in
+    let (padding, _, whole) = without_padding-sound inner (content_number type) content found in
+    (padding, whole, fits, small)
+
+typed_errors : (number : ℕ) (inside : List ℕ) → typed number inside ≢ Err AlertDescription.BadRecordMac
+typed_errors number inside is = grind
+
+found_errors : (found : Option (ℕ × List ℕ)) → typed_content found ≢ Err AlertDescription.BadRecordMac
+found_errors None is = absurd (cc only is)
+found_errors (Some (number, inside)) is = typed_errors number inside is
+
+read_errors : (inner : List ℕ) → read_inner inner ≢ Err AlertDescription.BadRecordMac
+read_errors inner is = found_errors (without_padding inner) grind
+
+-- ---- The whole record
+
+-- bad_record_mac exactly if the AEAD algorithm refuses the record, once its header is good.
+opened_mac : (opened : Option (List ℕ)) → (read_opened opened ≡ Err AlertDescription.BadRecordMac) ↔ (opened ≡ None)
+opened_mac None = ((λ _. refl), (λ _. refl))
+opened_mac (Some inner) = ((λ is. absurd (read_errors inner is)), (λ is. absurd (cc only is)))
+
+pub unprotect-good : (keys : Keys) (sequence : ℕ) (received : List ℕ) → sequence < sequence_end → header_problem received ≡ None
+    → unprotect keys sequence received
+      ≡ read_opened (aead_unseal keys (nonce (iv_of keys) sequence) (take 5 received) (drop 5 received))
+unprotect-good keys sequence received early good =
+    let opened = aead_unseal keys (nonce (iv_of keys) sequence) (take 5 received) (drop 5 received) in
+    let started : leb sequence_end sequence ≡ false = grind only early in
+    unprotect_is keys sequence received ∙ (λ i. answer (started i) (good i) opened)
+
+pub unprotect-mac : (keys : Keys) (sequence : ℕ) (received : List ℕ) → sequence < sequence_end → header_problem received ≡ None
+    → (unprotect keys sequence received ≡ Err AlertDescription.BadRecordMac)
+      ↔ (aead_unseal keys (nonce (iv_of keys) sequence) (take 5 received) (drop 5 received) ≡ None)
+unprotect-mac keys sequence received early good =
+    let opened = aead_unseal keys (nonce (iv_of keys) sequence) (take 5 received) (drop 5 received) in
+    let steps = unprotect-good keys sequence received early good in
+    let mac = opened_mac opened in
+    ((λ is. mac.0 (sym steps ∙ is)), (λ none. steps ∙ mac.1 none))
+
+abbrev Bytes : List ℕ → Type 0
+Bytes received = (k byte : ℕ) → get_elem? received k ≡ Some byte → byte < 256
+
+header_read : (a b c d e : ℕ) (rest : List ℕ) → header_problem (a ∷ b ∷ c ∷ d ∷ e ∷ rest) ≡ None
+    → (a ≡ 23) × (number16 b c ≡ 0x0303) × (length rest ≡ number16 d e)
+unfolding header_problem
+header_read a b c d e rest good = grind
+
+header_short : (received : List ℕ) → length received < 5 → header_problem received ≢ None
+unfolding header_problem
+header_short received short good = grind
+
+pair_of : (high low n : ℕ) → high < 256 → low < 256 → n ≡ number16 high low → [ high, low ] ≡ big_endian 2 n
+pair_of high low n first second is =
+    let front : high ≡ n / 256 % 256 = omega in
+    let back : low ≡ n % 256 = omega in
+    grind
+
+header_written : (received : List ℕ) → Bytes received → header_problem received ≡ None
+    → take 5 received ≡ record_header (length (drop 5 received))
+header_written [] _ good = absurd (header_short [] omega good)
+header_written (a ∷ []) _ good = absurd (header_short [ a ] omega good)
+header_written (a ∷ b ∷ []) _ good = absurd (header_short [ a, b ] omega good)
+header_written (a ∷ b ∷ c ∷ []) _ good = absurd (header_short [ a, b, c ] omega good)
+header_written (a ∷ b ∷ c ∷ d ∷ []) _ good = absurd (header_short [ a, b, c, d ] omega good)
+header_written (a ∷ b ∷ c ∷ d ∷ e ∷ rest) bytes good =
+    let (type, version, size) = header_read a b c d e rest good in
+    let third : c < 256 = bytes 2 c refl in
+    let second : b ≡ 3 = omega in
+    let last : c ≡ 3 = omega in
+    let sizes : [ d, e ] ≡ big_endian 2 (length rest) = pair_of d e (length rest) (bytes 3 d refl) (bytes 4 e refl) size in
+    (λ i. type i ∷ second i ∷ last i ∷ sizes i)
+
+-- A record that is accepted is the one that protects this content with these keys and this sequence number, with some
+-- padding. The items of `received` are bytes, as those of any `&[u8]` are.
+pub unprotect-sound : (keys : Keys) (sequence : ℕ) (received : List ℕ) (type : ContentType) (content : List ℕ) → Bytes received
+    → unprotect keys sequence received ≡ Ok (type, content)
+    → (padding : ℕ) × (received ≡ protected_record keys sequence (inner_plaintext content (content_number type) padding))
+      × (is_sendable type content ≡ true) × (length (inner_plaintext content (content_number type) padding) ≤ max_inner)
+unprotect-sound keys sequence received type content bytes is =
+    let iv = nonce (iv_of keys) sequence in
+    let header = take 5 received in
+    let body = drop 5 received in
+    let (inner, good, opened, read) =
+        answer_ok (leb sequence_end sequence) (header_problem received) (aead_unseal keys iv header body) (type, content)
+          (sym (unprotect_is keys sequence received) ∙ is) in
+    let (padding, whole, fits, small) = read_inner-sound inner type content read in
+    let sealed : body ≡ aead_seal keys iv header inner = aead_unseal-sealed keys iv header body inner opened in
+    let size : length body ≡ length inner + 16 = ap length sealed ∙ length-aead_seal keys iv header inner in
+    let head : header ≡ record_header (length inner + 16) = header_written received bytes good ∙ ap record_header size in
+    let written : received ≡ protected_record keys sequence inner =
+        sym (take-append-drop 5 received) ∙ ap (λ l. header ++ l) sealed
+          ∙ (λ i. head i ++ aead_seal keys iv (head i) inner) in
+    let short : length (inner_plaintext content (content_number type) padding) ≤ max_inner =
+        grind only (small, ap length whole) in
+    (padding, written ∙ ap (protected_record keys sequence) whole, fits, short)

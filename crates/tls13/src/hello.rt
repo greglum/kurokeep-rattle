@@ -1,0 +1,160 @@
+//! What a ServerHello says (RFC 8446, sections 4.1.3 and 4.1.4).
+
+use crate::extensions::{extension_list, extensions_problem, found};
+use crate::read::{number8, number16, same, split, vector8, vector16};
+use crate::secrets::bytes32;
+use crate::{AlertDescription, Answer, Extension, HelloFields, Place, Suite};
+
+/// The fields of a ServerHello or a HelloRetryRequest, from the body of the message. Nothing may follow them.
+#[total]
+fn hello<'a>(body: &'a [u8]) -> Option<HelloFields<'a>>
+    ensures { result ≡ specs.hello body.now }
+    ensures whole { (h : specs.Fields) → result ≡ Some h → length h.random.now ≡ 32 }
+{
+    let Some((version, rest)) = number16(body) else { return None };
+    let Some((random, rest)) = split(rest, 32) else { return None };
+    let Some((session_id, rest)) = vector8(rest) else { return None };
+    if session_id.len() > 32 {
+        return None;
+    }
+    let Some((suite, rest)) = number16(rest) else { return None };
+    let Some((compression, rest)) = number8(rest) else { return None };
+    let Some((list, rest)) = vector16(rest) else { return None };
+    if rest.len() != 0 {
+        return None;
+    }
+    let Some(extensions) = extension_list(list) else { return None };
+    Some(HelloFields { version, random, session_id, suite, compression, extensions })
+}
+
+/// Section B.4.
+#[total]
+fn suite_numbered(number: u16) -> Option<Suite>
+    ensures { result ≡ specs.suite_numbered number }
+{
+    if number == 0x1301 {
+        return Some(Suite::Aes128GcmSha256);
+    }
+    if number == 0x1302 {
+        return Some(Suite::Aes256GcmSha384);
+    }
+    if number == 0x1303 {
+        return Some(Suite::ChaCha20Poly1305Sha256);
+    }
+    None
+}
+
+/// Whether this is the random value of a HelloRetryRequest.
+#[total]
+fn is_retry(random: &[u8]) -> bool
+    ensures { result ≡ specs.same_bytes random.now specs.retry_random }
+{
+    same(
+        random,
+        &[
+            0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91, 0xC2, 0xA2,
+            0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
+        ],
+    )
+}
+
+/// Whether a server that knows TLS 1.3 says here that it was made to use an older version.
+#[total]
+fn is_downgrade(random: &[u8]) -> bool
+    requires { length random.now ≡ 32 }
+    ensures { result ≡ specs.is_downgrade random.now }
+{
+    let end = &random[24..];
+    same(end, &[0x44, 0x4F, 0x57, 0x4E, 0x47, 0x52, 0x44, 0x01])
+        || same(end, &[0x44, 0x4F, 0x57, 0x4E, 0x47, 0x52, 0x44, 0x00])
+}
+
+#[total]
+fn is_older(hello: &HelloFields) -> bool
+    ensures { result ≡ specs.is_older hello.now }
+{
+    hello.version != 0x0303 || found(&hello.extensions, 43).is_none()
+}
+
+#[total]
+fn version_problem(selected: Option<&[u8]>) -> Option<AlertDescription>
+    ensures { result ≡ specs.version_problem selected }
+{
+    let Some(content) = selected else { return Some(AlertDescription::ProtocolVersion) };
+    if content.len() != 2 {
+        return Some(AlertDescription::DecodeError);
+    }
+    if !same(content, &[3, 4]) {
+        return Some(AlertDescription::IllegalParameter);
+    }
+    None
+}
+
+/// What is wrong with a ServerHello or a HelloRetryRequest, apart from its suite and its key share.
+#[total]
+fn hello_problem(place: Place, offered: &[u16], session_id: &[u8], hello: &HelloFields) -> Option<AlertDescription>
+    requires { length hello.now.random.now ≡ 32 }
+    ensures { result ≡ specs.hello_problem place offered.now session_id.now hello.now }
+{
+    if is_older(hello) {
+        if is_downgrade(hello.random) {
+            return Some(AlertDescription::IllegalParameter);
+        }
+        return Some(AlertDescription::ProtocolVersion);
+    }
+    if let Some(alert) = extensions_problem(place, offered, &hello.extensions) {
+        return Some(alert);
+    }
+    if !same(hello.session_id, session_id) {
+        return Some(AlertDescription::IllegalParameter);
+    }
+    if hello.compression != 0 {
+        return Some(AlertDescription::IllegalParameter);
+    }
+    version_problem(found(&hello.extensions, 43))
+}
+
+/// Section 4.2.8: the server's public key for x25519, the only group that is offered.
+#[total]
+fn server_share<'a>(share: Option<&'a [u8]>) -> Result<&'a [u8], AlertDescription>
+    ensures { result ≡ specs.server_share share }
+    ensures whole { (key : specs.Slice) → result ≡ Ok key → length key.now ≡ 32 }
+{
+    let Some(content) = share else { return Err(AlertDescription::MissingExtension) };
+    let Some((group, rest)) = number16(content) else { return Err(AlertDescription::DecodeError) };
+    let Some((key, rest)) = vector16(rest) else { return Err(AlertDescription::DecodeError) };
+    if rest.len() != 0 {
+        return Err(AlertDescription::DecodeError);
+    }
+    if group != 29 {
+        return Err(AlertDescription::IllegalParameter);
+    }
+    if key.len() != 32 {
+        return Err(AlertDescription::IllegalParameter);
+    }
+    Ok(key)
+}
+
+/// The answer to a ClientHello, from the body of a ServerHello message, or the alert to send.
+///
+/// `offered` has the numbers of the extensions that the ClientHello had, and `session_id` is its legacy_session_id. For
+/// a ClientHello from `client_hello` the numbers are `client_offers()`.
+#[total]
+pub fn server_hello<'a>(offered: &[u16], session_id: &[u8], body: &'a [u8]) -> Result<Answer<'a>, AlertDescription>
+    ensures { result ≡ specs.server_hello offered.now session_id.now body.now }
+{
+    let Some(hello) = hello(body) else { return Err(AlertDescription::DecodeError) };
+    let retry = is_retry(hello.random);
+    let place = if retry { Place::InRetry } else { Place::InServerHello };
+    if let Some(alert) = hello_problem(place, offered, session_id, &hello) {
+        return Err(alert);
+    }
+    let Some(suite) = suite_numbered(hello.suite) else { return Err(AlertDescription::IllegalParameter) };
+    if retry {
+        return Ok(Answer::Retry(suite, hello.extensions));
+    }
+    match server_share(found(&hello.extensions, 51)) {
+        Ok(key) => Ok(Answer::Chosen(suite, bytes32(key))),
+        Err(alert) => Err(alert),
+    }
+}

@@ -1,0 +1,82 @@
+-- What a ServerHello must be to be accepted.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.tls13.specs.Extensions use extensions_problem, found
+from Rattle.tls13.specs.Hello use
+    answered, hello, hello_problem, is_downgrade, is_older, place_of, server_hello, suite_numbered, version_problem
+from Rattle.tls13.specs.Lemmas.Steps use same_bytes_is
+from Rattle.tls13.specs.Reading use and_then, or_decode_error, same_bytes, unless
+from Rattle.tls13.types use AlertDescription, Answer, HelloFields, Place, Suite
+from Rattle.tls13.specs.Lemmas.Frames use Passed, extensions-passed
+
+-- ---- ServerHello
+
+-- A server that knows TLS 1.3 but chose an older version is refused with "illegal_parameter".
+pub downgrade-refused : (offered session_id body : List ℕ) (h : HelloFields) → hello body ≡ Some h → is_older h ≡ true
+    → is_downgrade h.random.now ≡ true → server_hello offered session_id body ≡ Err AlertDescription.IllegalParameter
+unfolding server_hello hello_problem
+downgrade-refused offered session_id body h read older downgrade = grind
+
+problem_none : (place : Place) (offered session_id : List ℕ) (h : HelloFields) → hello_problem place offered session_id h ≡ None
+    → (is_older h ≡ false) × (extensions_problem place offered h.extensions ≡ None) × (h.session_id.now ≡ session_id)
+      × (h.compression ≡ 0) × (version_problem (found h.extensions 43) ≡ None)
+unfolding hello_problem
+problem_none place offered session_id h none =
+    go (is_older h) (is_downgrade h.random.now) (extensions_problem place offered h.extensions)
+      (same_bytes h.session_id.now session_id) (eqb h.compression 0) refl refl refl refl none
+  where
+    go : (older downgrade : Bool) (problem : Option AlertDescription) (echo plain : Bool) → is_older h ≡ older
+        → extensions_problem place offered h.extensions ≡ problem → same_bytes h.session_id.now session_id ≡ echo
+        → eqb h.compression 0 ≡ plain
+        → cond older
+            (cond downgrade (Some AlertDescription.IllegalParameter) (Some AlertDescription.ProtocolVersion))
+            (elim problem [
+                Some alert ↦ Some alert
+              | None ↦
+                cond echo (cond plain (version_problem (found h.extensions 43)) (Some AlertDescription.IllegalParameter))
+                  (Some AlertDescription.IllegalParameter)
+            ]) ≡ None
+        → (is_older h ≡ false) × (extensions_problem place offered h.extensions ≡ None) × (h.session_id.now ≡ session_id)
+          × (h.compression ≡ 0) × (version_problem (found h.extensions 43) ≡ None)
+    go true true problem echo plain _ _ _ _ e = absurd (cc only e)
+    go true false problem echo plain _ _ _ _ e = absurd (cc only e)
+    go false downgrade (Some alert) echo plain _ _ _ _ e = absurd (cc only e)
+    go false downgrade None false plain _ _ _ _ e = absurd (cc only e)
+    go false downgrade None true false _ _ _ _ e = absurd (cc only e)
+    go false downgrade None true true new clean echo plain e =
+        (new, clean, same_bytes_is h.session_id.now session_id echo, grind only plain, e)
+
+-- What an accepted ServerHello or HelloRetryRequest must be: TLS 1.3, with only extensions that were asked for and are
+-- in their place, the legacy_session_id that was sent, no compression, and one of the three suites.
+abbrev pub Accepted : (offered session_id body : List ℕ) (answer : Answer) → Type 0
+Accepted offered session_id body answer =
+  (h : HelloFields) × (suite : Suite) × (hello body ≡ Some h) × (is_older h ≡ false)
+    × Passed (place_of h) offered h.extensions × (h.session_id.now ≡ session_id) × (h.compression ≡ 0)
+    × (version_problem (found h.extensions 43) ≡ None) × (suite_numbered h.suite ≡ Some suite) × (answered h suite ≡ Ok answer)
+
+pub hello-accepted : (offered session_id body : List ℕ) (answer : Answer) → server_hello offered session_id body ≡ Ok answer
+    → Accepted offered session_id body answer
+unfolding server_hello
+hello-accepted offered session_id body answer is = from_fields (hello body) refl is
+  where
+    from_suite : (h : HelloFields) → hello body ≡ Some h → (problem : Option AlertDescription) (suite : Option Suite)
+        → hello_problem (place_of h) offered session_id h ≡ problem → suite_numbered h.suite ≡ suite
+        → unless problem (elim suite [ None ↦ Err AlertDescription.IllegalParameter | Some suite ↦ answered h suite ]) ≡ Ok answer
+        → Accepted offered session_id body answer
+    from_suite h read (Some alert) suite _ _ e = absurd (cc only e)
+    from_suite h read None None _ _ e = absurd (cc only e)
+    from_suite h read None (Some suite) fine numbered e =
+        let (new, clean, same, plain, version) = problem_none (place_of h) offered session_id h fine in
+        (h, suite, read, new, extensions-passed (place_of h) offered h.extensions clean, same, plain, version, numbered, e)
+    from_fields : (fields : Option HelloFields) → hello body ≡ fields
+        → and_then (or_decode_error fields) (λ h. unless (hello_problem (place_of h) offered session_id h)
+            (elim (suite_numbered h.suite) [ None ↦ Err AlertDescription.IllegalParameter | Some suite ↦ answered h suite ]))
+          ≡ Ok answer
+        → Accepted offered session_id body answer
+    from_fields None _ e = absurd (cc only e)
+    from_fields (Some h) read e =
+        from_suite h read (hello_problem (place_of h) offered session_id h) (suite_numbered h.suite) refl refl e

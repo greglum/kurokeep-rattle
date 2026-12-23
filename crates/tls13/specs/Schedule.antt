@@ -1,0 +1,172 @@
+-- The key schedule of RFC 8446, sections 7.1 to 7.3, and `verify_data` of section 4.4.4.
+--
+-- A secret, a key and a digest are lists of bytes. HKDF-Extract, HKDF-Expand-Label and HMAC are those of
+-- the kdf crate, and the hash functions are those of the sha256 and sha512 crates.
+--
+-- This is the schedule without a pre-shared key. So there is no binder key and no early traffic secret, and the early
+-- secret takes a string of zeros where the PSK would be.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use replicate
+from Rattle.kdf.specs use
+    hkdf_expand_label as expand_label256, hkdf_expand_label384 as expand_label384, hkdf_extract as extract256,
+    hkdf_extract384 as extract384, hmac as hmac256, hmac384 as mac384
+from Rattle.sha256.specs use sha256
+from Rattle.sha512.specs use sha384
+from Rattle.tls13.types use Digest, Keys, Secret, Suite
+
+-- ---- The hash function of a suite (section B.4)
+
+pub data Hash : Type 0 where
+  SHA256 : Hash
+  SHA384 : Hash
+
+abbrev pub suite_hash : Suite → Hash
+suite_hash Suite.Aes128GcmSha256 = SHA256
+suite_hash Suite.Aes256GcmSha384 = SHA384
+suite_hash Suite.ChaCha20Poly1305Sha256 = SHA256
+
+-- Hash.length
+abbrev pub hash_length : Hash → ℕ
+hash_length SHA256 = 32
+hash_length SHA384 = 48
+
+abbrev pub digest : Hash → List ℕ → List ℕ
+digest SHA256 message = sha256 message
+digest SHA384 message = sha384 message
+
+abbrev pub hmac : Hash → (key message : List ℕ) → List ℕ
+hmac SHA256 key message = hmac256 key message
+hmac SHA384 key message = mac384 key message
+
+abbrev pub hkdf_extract : Hash → (salt ikm : List ℕ) → List ℕ
+hkdf_extract SHA256 salt ikm = extract256 salt ikm
+hkdf_extract SHA384 salt ikm = extract384 salt ikm
+
+abbrev pub hkdf_expand_label : Hash → (secret label context : List ℕ) (size : ℕ) → List ℕ
+hkdf_expand_label SHA256 secret label context size = expand_label256 secret label context size
+hkdf_expand_label SHA384 secret label context size = expand_label384 secret label context size
+
+-- ---- The labels, in ASCII
+
+-- "derived"
+abbrev pub derived_label : List ℕ
+derived_label = [ 0x64, 0x65, 0x72, 0x69, 0x76, 0x65, 0x64 ]
+
+-- "c hs traffic", "s hs traffic", "c ap traffic", "s ap traffic"
+abbrev pub c_hs_traffic : List ℕ
+c_hs_traffic = [ 0x63, 0x20, 0x68, 0x73, 0x20, 0x74, 0x72, 0x61, 0x66, 0x66, 0x69, 0x63 ]
+
+abbrev pub s_hs_traffic : List ℕ
+s_hs_traffic = [ 0x73, 0x20, 0x68, 0x73, 0x20, 0x74, 0x72, 0x61, 0x66, 0x66, 0x69, 0x63 ]
+
+abbrev pub c_ap_traffic : List ℕ
+c_ap_traffic = [ 0x63, 0x20, 0x61, 0x70, 0x20, 0x74, 0x72, 0x61, 0x66, 0x66, 0x69, 0x63 ]
+
+abbrev pub s_ap_traffic : List ℕ
+s_ap_traffic = [ 0x73, 0x20, 0x61, 0x70, 0x20, 0x74, 0x72, 0x61, 0x66, 0x66, 0x69, 0x63 ]
+
+-- "exp master", "res master"
+abbrev pub exp_master : List ℕ
+exp_master = [ 0x65, 0x78, 0x70, 0x20, 0x6d, 0x61, 0x73, 0x74, 0x65, 0x72 ]
+
+abbrev pub res_master : List ℕ
+res_master = [ 0x72, 0x65, 0x73, 0x20, 0x6d, 0x61, 0x73, 0x74, 0x65, 0x72 ]
+
+-- "traffic upd", "key", "iv", "finished"
+abbrev pub traffic_upd : List ℕ
+traffic_upd = [ 0x74, 0x72, 0x61, 0x66, 0x66, 0x69, 0x63, 0x20, 0x75, 0x70, 0x64 ]
+
+abbrev pub key_label : List ℕ
+key_label = [ 0x6b, 0x65, 0x79 ]
+
+abbrev pub iv_label : List ℕ
+iv_label = [ 0x69, 0x76 ]
+
+abbrev pub finished_label : List ℕ
+finished_label = [ 0x66, 0x69, 0x6e, 0x69, 0x73, 0x68, 0x65, 0x64 ]
+
+-- ---- Section 7.1
+
+-- HKDF-Expand-Label(Secret, Label, Context, Hash.length)
+abbrev pub expand_whole : Hash → (secret label context : List ℕ) → List ℕ
+expand_whole hash secret label context = hkdf_expand_label hash secret label context (hash_length hash)
+
+-- Derive-Secret(Secret, Label, Messages) =
+--   HKDF-Expand-Label(Secret, Label, Transcript-Hash(Messages), Hash.length)
+abbrev pub derive_secret : Hash → (secret label messages : List ℕ) → List ℕ
+derive_secret hash secret label messages = expand_whole hash secret label (digest hash messages)
+
+-- "0" in the RFC's diagram: a string of Hash.length bytes set to zero.
+abbrev pub zeros : Hash → List ℕ
+zeros hash = replicate (hash_length hash) 0
+
+-- One step down the diagram: Derive-Secret(., "derived", "") is the salt of the next HKDF-Extract.
+abbrev pub next_secret : Hash → (secret input : List ℕ) → List ℕ
+next_secret hash secret input = hkdf_extract hash (derive_secret hash secret derived_label []) input
+
+abbrev pub early_secret : Hash → List ℕ
+early_secret hash = hkdf_extract hash (zeros hash) (zeros hash)
+
+abbrev pub handshake_secret : Hash → (early shared : List ℕ) → List ℕ
+handshake_secret hash early shared = next_secret hash early shared
+
+abbrev pub master_secret : Hash → (handshake : List ℕ) → List ℕ
+master_secret hash handshake = next_secret hash handshake (zeros hash)
+
+-- ---- Section 4.4.4. `transcript` is the hash of the messages before the Finished message.
+
+abbrev pub finished_key : Hash → (traffic : List ℕ) → List ℕ
+finished_key hash traffic = expand_whole hash traffic finished_label []
+
+abbrev pub verify_data : Hash → (traffic transcript : List ℕ) → List ℕ
+verify_data hash traffic transcript = hmac hash (finished_key hash traffic) transcript
+
+-- ---- What the code holds
+
+abbrev pub digest_bytes : Digest → List ℕ
+digest_bytes (Digest.Sha256 bytes) = bytes
+digest_bytes (Digest.Sha384 bytes) = bytes
+
+abbrev pub digest_for : Hash → List ℕ → Digest
+digest_for SHA256 bytes = Digest.Sha256 bytes
+digest_for SHA384 bytes = Digest.Sha384 bytes
+
+abbrev pub suite_of : Secret → Suite
+suite_of (Secret.Aes128 _) = Suite.Aes128GcmSha256
+suite_of (Secret.Aes256 _) = Suite.Aes256GcmSha384
+suite_of (Secret.ChaCha20 _) = Suite.ChaCha20Poly1305Sha256
+
+abbrev pub hash_of : Secret → Hash
+hash_of secret = suite_hash (suite_of secret)
+
+abbrev pub secret_bytes : Secret → List ℕ
+secret_bytes (Secret.Aes128 bytes) = bytes
+secret_bytes (Secret.Aes256 bytes) = bytes
+secret_bytes (Secret.ChaCha20 bytes) = bytes
+
+abbrev pub held : Suite → List ℕ → Secret
+held Suite.Aes128GcmSha256 bytes = Secret.Aes128 bytes
+held Suite.Aes256GcmSha384 bytes = Secret.Aes256 bytes
+held Suite.ChaCha20Poly1305Sha256 bytes = Secret.ChaCha20 bytes
+
+-- Derive-Secret for a secret of the same suite. `transcript` is Transcript-Hash(Messages), so if that is
+-- `digest (hash_of secret) messages`, the bytes are those of `derive_secret`.
+abbrev pub derived : (secret : Secret) (label transcript : List ℕ) → Secret
+derived secret label transcript =
+  held (suite_of secret) (expand_whole (hash_of secret) (secret_bytes secret) label transcript)
+
+-- Section 7.3: [sender]_write_key and [sender]_write_iv. The IV has 12 bytes, which is N_MIN of all three
+-- algorithms (section 5.3).
+abbrev pub keys_for : Secret → Keys
+keys_for (Secret.Aes128 traffic) =
+  Keys.Aes128Gcm (hkdf_expand_label SHA256 traffic key_label [] 16) (hkdf_expand_label SHA256 traffic iv_label [] 12)
+keys_for (Secret.Aes256 traffic) =
+  Keys.Aes256Gcm (hkdf_expand_label SHA384 traffic key_label [] 32) (hkdf_expand_label SHA384 traffic iv_label [] 12)
+keys_for (Secret.ChaCha20 traffic) =
+  Keys.ChaCha20Poly1305
+    (hkdf_expand_label SHA256 traffic key_label [] 32) (hkdf_expand_label SHA256 traffic iv_label [] 12)

@@ -1,0 +1,262 @@
+//! The other handshake messages of a server (RFC 8446, sections 4.3 to 4.6). Each decoder takes the body of one
+//! message, all of it, and gives parts of the input or the alert to send.
+
+use crate::extensions::{extension_list, extensions_problem, found};
+use crate::read::{number8, number16, number24, same, split, vector8, vector16, vector24};
+use crate::secrets::digest_bytes;
+use crate::{AlertDescription, Digest, Entry, Extension, Message, Place, Secret, ServerSettings, Signed, verify_data};
+
+/// Section 4: the first message in `input`, and what comes after it. `Ok(None)` says that some of it is missing.
+///
+/// A message of more than 2^17 bytes is refused as soon as its length is there, so a caller never has to keep more
+/// than 2^17 + 4 bytes of an incomplete message.
+#[total]
+pub fn next_message<'a>(input: &'a [u8]) -> Result<Option<(Message<'a>, &'a [u8])>, AlertDescription>
+    ensures { result ≡ specs.next_message input.now }
+{
+    let Some((kind, rest)) = number8(input) else { return Ok(None) };
+    let Some((size, rest)) = number24(rest) else { return Ok(None) };
+    if size > 131_072 {
+        return Err(AlertDescription::IllegalParameter);
+    }
+    let Some((body, after)) = split(rest, size) else { return Ok(None) };
+    Ok(Some((Message { kind, body, whole: &input[..4 + size] }, after)))
+}
+
+/// A list of extensions with its length, and nothing after it.
+#[total]
+fn whole_list<'a>(body: &'a [u8]) -> Option<Vec<Extension<'a>>>
+    ensures { result ≡ specs.whole_list body.now }
+{
+    let Some((list, rest)) = vector16(body) else { return None };
+    if rest.len() != 0 {
+        return None;
+    }
+    extension_list(list)
+}
+
+/// The one name in application_layer_protocol_negotiation.
+#[total]
+fn protocol_name<'a>(content: &'a [u8]) -> Option<&'a [u8]>
+    ensures { result ≡ specs.protocol_name content.now }
+{
+    let Some((names, rest)) = vector16(content) else { return None };
+    if rest.len() != 0 {
+        return None;
+    }
+    let Some((name, rest)) = vector8(names) else { return None };
+    if rest.len() != 0 {
+        return None;
+    }
+    if name.len() == 0 {
+        return None;
+    }
+    Some(name)
+}
+
+/// Whether the server chose "http/1.1", the only protocol that `client_hello` offers.
+#[total]
+fn chosen_protocol(content: Option<&[u8]>) -> Result<bool, AlertDescription>
+    ensures { result ≡ specs.chosen_protocol content }
+{
+    let Some(content) = content else { return Ok(false) };
+    let Some(name) = protocol_name(content) else { return Err(AlertDescription::DecodeError) };
+    if !same(name, b"http/1.1") {
+        return Err(AlertDescription::IllegalParameter);
+    }
+    Ok(true)
+}
+
+/// Section 4.3.1: EncryptedExtensions. `offered` has the numbers of the extensions that the ClientHello had.
+#[total]
+pub fn encrypted_extensions<'a>(offered: &[u16], body: &'a [u8]) -> Result<ServerSettings<'a>, AlertDescription>
+    ensures { result ≡ specs.encrypted_extensions offered.now body.now }
+{
+    let Some(extensions) = whole_list(body) else { return Err(AlertDescription::DecodeError) };
+    if let Some(alert) = extensions_problem(Place::InEncryptedExtensions, offered, &extensions) {
+        return Err(alert);
+    }
+    match chosen_protocol(found(&extensions, 16)) {
+        Ok(http1) => Ok(ServerSettings { http1, extensions }),
+        Err(alert) => Err(alert),
+    }
+}
+
+#[total]
+fn entry<'a>(input: &'a [u8]) -> Option<(Entry<'a>, &'a [u8])>
+    ensures { result ≡ specs.entry input.now }
+{
+    let Some((certificate, rest)) = vector24(input) else { return None };
+    if certificate.len() == 0 {
+        return None;
+    }
+    let Some((extensions, rest)) = vector16(rest) else { return None };
+    Some((Entry { certificate, extensions }, rest))
+}
+
+#[total]
+fn entry_list<'a>(input: &'a [u8]) -> Option<Vec<Entry<'a>>>
+    ensures { result ≡ specs.entry_list input.now }
+{
+    let mut out = Vec::new();
+    let mut rest = input;
+    while rest.len() > 0 {
+        let Some((one, after)) = entry(rest) else { return None };
+        out.push(one);
+        rest = after;
+    }
+    Some(out)
+}
+
+/// certificate_request_context and the entries.
+#[total]
+fn certificate_parts<'a>(body: &'a [u8]) -> Option<(&'a [u8], Vec<Entry<'a>>)>
+    ensures { result ≡ specs.certificate_parts body.now }
+{
+    let Some((context, rest)) = vector8(body) else { return None };
+    let Some((list, rest)) = vector24(rest) else { return None };
+    if rest.len() != 0 {
+        return None;
+    }
+    let Some(entries) = entry_list(list) else { return None };
+    Some((context, entries))
+}
+
+#[total]
+fn entry_problem(offered: &[u16], extensions: &[u8]) -> Option<AlertDescription>
+    ensures { result ≡ specs.entry_problem offered.now extensions.now }
+{
+    let Some(list) = extension_list(extensions) else { return Some(AlertDescription::DecodeError) };
+    extensions_problem(Place::InCertificate, offered, &list)
+}
+
+#[total]
+fn entries_problem(offered: &[u16], entries: &[Entry]) -> Option<AlertDescription>
+    ensures { result ≡ specs.entries_problem offered.now entries.now }
+{
+    let mut i: usize = 0;
+    while i < entries.len() {
+        if let Some(alert) = entry_problem(offered, entries[i].extensions) {
+            return Some(alert);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Section 4.4.2: Certificate. Nothing is asked of the certificates, which stay parts of the input.
+#[total]
+pub fn certificate<'a>(offered: &[u16], body: &'a [u8]) -> Result<Vec<Entry<'a>>, AlertDescription>
+    ensures { result ≡ specs.certificate offered.now body.now }
+{
+    let Some((context, entries)) = certificate_parts(body) else { return Err(AlertDescription::DecodeError) };
+    if context.len() != 0 {
+        return Err(AlertDescription::IllegalParameter);
+    }
+    if entries.len() == 0 {
+        return Err(AlertDescription::DecodeError);
+    }
+    if let Some(alert) = entries_problem(offered, &entries) {
+        return Err(alert);
+    }
+    Ok(entries)
+}
+
+#[total]
+fn signed_parts<'a>(body: &'a [u8]) -> Option<Signed<'a>>
+    ensures { result ≡ specs.signed_parts body.now }
+{
+    let Some((scheme, rest)) = number16(body) else { return None };
+    let Some((signature, rest)) = vector16(rest) else { return None };
+    if rest.len() != 0 {
+        return None;
+    }
+    Some(Signed { scheme, signature })
+}
+
+/// The schemes that may sign a handshake.
+#[total]
+fn signs_handshake(scheme: u16) -> bool
+    ensures { result ≡ specs.signs_handshake scheme }
+{
+    scheme == 0x0403
+        || scheme == 0x0503
+        || scheme == 0x0807
+        || scheme == 0x0804
+        || scheme == 0x0805
+        || scheme == 0x0806
+}
+
+/// Section 4.4.3: CertificateVerify, whose scheme is one of those that were offered for a handshake. The signature is
+/// not verified here: `signed_content` has the bytes that it has to be of.
+#[total]
+pub fn certificate_verify<'a>(body: &'a [u8]) -> Result<Signed<'a>, AlertDescription>
+    ensures { result ≡ specs.certificate_verify body.now }
+{
+    let Some(it) = signed_parts(body) else { return Err(AlertDescription::DecodeError) };
+    if !signs_handshake(it.scheme) {
+        return Err(AlertDescription::IllegalParameter);
+    }
+    Ok(it)
+}
+
+/// Section 4.4.4: what is wrong with the server's Finished. `traffic` is the server's handshake traffic secret, and
+/// `transcript` the hash of the messages up to the server's CertificateVerify.
+#[total]
+pub fn finished_problem(traffic: &Secret, transcript: &Digest, body: &[u8]) -> Option<AlertDescription>
+    ensures {
+        result
+            ≡ specs.finished_problem
+                (specs.same_bytes body.now
+                    (specs.verify_data (specs.hash_of traffic.now) (specs.secret_bytes traffic.now)
+                        (specs.digest_bytes transcript.now)))
+                (specs.digest_for (specs.hash_of traffic.now)
+                    (specs.verify_data (specs.hash_of traffic.now) (specs.secret_bytes traffic.now)
+                        (specs.digest_bytes transcript.now)))
+                body.now
+    }
+{
+    let expect = verify_data(traffic, transcript);
+    let size = match &expect {
+        Digest::Sha256(_) => 32usize,
+        Digest::Sha384(_) => 48usize,
+    };
+    if body.len() != size {
+        return Some(AlertDescription::DecodeError);
+    }
+    if !same(body, digest_bytes(&expect)) {
+        return Some(AlertDescription::DecryptError);
+    }
+    None
+}
+
+/// Section 4.6.1: whether this is a well-formed NewSessionTicket. This client doesn't use tickets.
+#[total]
+pub fn is_ticket(body: &[u8]) -> bool
+    ensures { result ≡ specs.is_ticket body.now }
+{
+    let Some((_, rest)) = split(body, 8) else { return false };
+    let Some((_, rest)) = vector8(rest) else { return false };
+    let Some((ticket, rest)) = vector16(rest) else { return false };
+    if ticket.len() == 0 {
+        return false;
+    }
+    whole_list(rest).is_some()
+}
+
+/// Section 4.6.3: whether this KeyUpdate asks for one in return.
+#[total]
+pub fn key_update(body: &[u8]) -> Result<bool, AlertDescription>
+    ensures { result ≡ specs.key_update body.now }
+{
+    if body.len() != 1 {
+        return Err(AlertDescription::DecodeError);
+    }
+    if body[0] == 0 {
+        return Ok(false);
+    }
+    if body[0] == 1 {
+        return Ok(true);
+    }
+    Err(AlertDescription::IllegalParameter)
+}

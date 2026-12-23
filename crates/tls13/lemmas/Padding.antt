@@ -1,0 +1,152 @@
+-- Finding the content type behind the padding: RFC 8446, section 5.4.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use take_next
+from Rattle.tls13.specs.Records use before, inner_plaintext, is_empty, without_padding
+from native.Bits use bit_and-two-pow-sub-one, bit_and_comm, bit_or-zero, zero-bit_and, zero-bit_or
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, length-append, length-replicate, length-take, replicate
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Zeros at the end
+
+zeros_only : (padding : ℕ) → without_padding (replicate padding 0) ≡ None
+unfolding replicate
+zeros_only zero = refl
+zeros_only (suc n) = ap (before 0) (zeros_only n)
+
+pub zeros_ignored : (inner : List ℕ) (padding : ℕ) → without_padding (inner ++ replicate padding 0) ≡ without_padding inner
+zeros_ignored [] padding = zeros_only padding
+zeros_ignored (byte ∷ rest) padding = ap (before byte) (zeros_ignored rest padding)
+
+pub not_zero : (byte : ℕ) → byte ≢ 0 → eqb byte 0 ≡ false
+not_zero byte marked = grind
+
+before_none : (byte : ℕ) → byte ≢ 0 → before byte None ≡ Some (byte, [])
+before_none byte marked = ap (λ b. cond b None (Some (byte, []))) (not_zero byte marked)
+
+suc_marked : (n : ℕ) → suc n ≢ 0
+suc_marked n h = absurd omega
+
+pub after_type : (content : List ℕ) (type : ℕ) → type ≢ 0 → without_padding (content ++ [ type ]) ≡ Some (type, content)
+after_type [] type marked = before_none type marked
+after_type (byte ∷ rest) type marked = ap (before byte) (after_type rest type marked)
+
+-- ---- The theorems
+
+-- What `protect` puts together is taken apart again, whatever the padding.
+pub without_padding-inner : (content : List ℕ) (type padding : ℕ) → type ≢ 0
+    → without_padding (inner_plaintext content type padding) ≡ Some (type, content)
+without_padding-inner content type padding marked =
+    zeros_ignored (content ++ [ type ]) padding ∙ after_type content type marked
+
+none_step : (byte : ℕ) (found : Option (ℕ × List ℕ)) → before byte found ≡ None → (byte ≡ 0) × (found ≡ None)
+none_step byte (Some (type, content)) none = absurd (cc only none)
+none_step zero None none = (refl, refl)
+none_step (suc n) None none = absurd (cc only (none, before_none (suc n) (suc_marked n)))
+
+-- Nothing is found exactly if there are only zeros. `zeros_only` is the other direction.
+pub without_padding-none : (inner : List ℕ) → without_padding inner ≡ None → inner ≡ replicate (length inner) 0
+unfolding replicate
+without_padding-none [] none = refl
+without_padding-none (byte ∷ rest) none =
+    let step = none_step byte (without_padding rest) none in
+    (λ i. step.0 i ∷ without_padding-none rest step.1 i)
+
+abbrev Sound : (inner : List ℕ) (type : ℕ) (content : List ℕ) → Type 0
+Sound inner type content = (padding : ℕ) × (type ≢ 0) × (inner ≡ inner_plaintext content type padding)
+
+sound_step : (byte : ℕ) (rest : List ℕ) (found : Option (ℕ × List ℕ)) (type : ℕ) (content : List ℕ)
+    → without_padding rest ≡ found → before byte found ≡ Some (type, content)
+    → ((t : ℕ) (c : List ℕ) → found ≡ Some (t, c) → Sound rest t c)
+    → Sound (byte ∷ rest) type content
+sound_step byte rest (Some (t, c)) type content _ is inside =
+    let types : t ≡ type = cc only is in
+    let contents : byte ∷ c ≡ content = cc only is in
+    let (padding, marked, whole) = inside t c refl in
+    (padding, (λ zero_type. marked (types ∙ zero_type)),
+      ap (λ l. byte ∷ l) whole ∙ (λ i. inner_plaintext (contents i) (types i) padding))
+sound_step zero rest None type content _ is inside = absurd (cc only is)
+sound_step (suc n) rest None type content none is inside =
+    let marked = suc_marked n in
+    let types : suc n ≡ type = cc only (is, before_none (suc n) marked) in
+    let contents : [] ≡ content = cc only (is, before_none (suc n) marked) in
+    (length rest, (λ zero_type. marked (types ∙ zero_type)),
+      ap (λ l. suc n ∷ l) (without_padding-none rest none)
+        ∙ (λ i. inner_plaintext (contents i) (types i) (length rest)))
+
+-- What was found writes back to the same bytes, with some number of zeros.
+pub without_padding-sound : (inner : List ℕ) (type : ℕ) (content : List ℕ) → without_padding inner ≡ Some (type, content)
+    → (padding : ℕ) × (type ≢ 0) × (inner ≡ inner_plaintext content type padding)
+without_padding-sound [] type content found = absurd (cc only found)
+without_padding-sound (byte ∷ rest) type content found =
+    sound_step byte rest (without_padding rest) type content refl found (λ t c is. without_padding-sound rest t c is)
+
+-- ---- Steps for the loop that reads every byte
+
+last_of : (inner : List ℕ) (n byte : ℕ) → get_elem? inner n ≡ Some byte → take (n + 1) inner ≡ take n inner ++ [ byte ]
+last_of inner n byte at = take_next inner n at
+
+step_zero : (inner : List ℕ) (n byte : ℕ) → get_elem? inner n ≡ Some byte → byte ≡ 0
+    → without_padding (take (n + 1) inner) ≡ without_padding (take n inner)
+unfolding replicate
+step_zero inner n byte at is_zero =
+    ap without_padding (last_of inner n byte at ∙ ap (λ b. take n inner ++ [ b ]) is_zero) ∙ zeros_ignored (take n inner) 1
+
+step_found : (inner : List ℕ) (n byte : ℕ) → get_elem? inner n ≡ Some byte → byte ≢ 0
+    → without_padding (take (n + 1) inner) ≡ Some (byte, take n inner)
+step_found inner n byte at marked = ap without_padding (last_of inner n byte at) ∙ after_type (take n inner) byte marked
+
+-- What the loop knows after `n` bytes: `kind` is the last of them that isn't zero, and `size` is its index. If there is
+-- none, `kind` is 0.
+abbrev pub Kept : (inner : List ℕ) (n kind size : ℕ) → Type 0
+Kept inner n kind size =
+  (kind < 256) × (kind ≡ 0 → without_padding (take n inner) ≡ None)
+    × (kind ≢ 0 → (without_padding (take n inner) ≡ Some (kind, take size inner)) × (size < n))
+
+pub kept_none : (inner : List ℕ) → Kept inner 0 0 0
+kept_none inner = (omega, (λ _. refl), (λ no. absurd (no refl)))
+
+pub kept_next : (inner : List ℕ) (n byte kind size next_kind next_size : ℕ) → get_elem? inner n ≡ Some byte → byte < 256
+    → Kept inner n kind size → next_kind ≡ cond (eqb ((byte + 255) / 256) 1) byte kind
+    → next_size ≡ cond (eqb ((byte + 255) / 256) 1) n size → Kept inner (n + 1) next_kind next_size
+kept_next inner n zero kind size next_kind next_size at _ (small, none, some) is_kind is_size =
+    let same = step_zero inner n 0 at refl in
+    subst (λ k. Kept inner (n + 1) k next_size) (sym is_kind)
+      (subst (λ s. Kept inner (n + 1) kind s) (sym is_size)
+        (small, (λ no. same ∙ none no), (λ yes. let (found, inside) = some yes in (same ∙ found, omega only inside))))
+kept_next inner n (suc b) kind size next_kind next_size at byte_small _ is_kind is_size =
+    let one : (suc b + 255) / 256 ≡ 1 = omega only byte_small in
+    let kinds : suc b ≡ next_kind = sym (is_kind ∙ ap (λ m. cond (eqb m 1) (suc b) kind) one) in
+    let sizes : n ≡ next_size = sym (is_size ∙ ap (λ m. cond (eqb m 1) n size) one) in
+    subst (λ k. Kept inner (n + 1) k next_size) kinds
+      (subst (λ s. Kept inner (n + 1) (suc b) s) sizes
+        (byte_small, (λ no. absurd (suc_marked b no)), (λ _. (step_found inner n (suc b) at (suc_marked b), omega))))
+
+-- ---- Masks
+
+pub selected : (bit value : ℕ) → bit < 2 → value < 2 ^ 64
+    → bit_and ((0 + 2 ^ 64 - bit) % 2 ^ 64) value ≡ cond (eqb bit 1) value 0
+selected zero value _ _ = zero-bit_and value
+selected (suc zero) value _ small = bit_and_comm (2 ^ 64 - 1) value ∙ bit_and-two-pow-sub-one 64 value ∙ omega
+selected (suc (suc _)) value few _ = absurd omega
+
+pub chosen : (bit new old : ℕ) → bit < 2
+    → bit_or (cond (eqb bit 1) new 0) (cond (eqb (1 - bit) 1) old 0) ≡ cond (eqb bit 1) new old
+chosen zero new old _ = zero-bit_or old
+chosen (suc zero) new old _ = bit_or-zero new
+chosen (suc (suc _)) new old few = absurd omega
+
+pub is_empty-length : (bytes : List ℕ) → is_empty bytes ≡ eqb (length bytes) 0
+is_empty-length [] = refl
+is_empty-length (byte ∷ rest) = grind
+
+-- An index fact, for definitions that read a byte with `get_or`.
+pub byte_at : (bytes : List ℕ) (i byte : ℕ) → get_elem? bytes i ≡ Some byte → get_or bytes i 0 ≡ byte
+byte_at [] i byte at = absurd (cc only at)
+byte_at (x ∷ rest) zero byte at = cc only at
+byte_at (x ∷ rest) (suc i) byte at = byte_at rest i byte at

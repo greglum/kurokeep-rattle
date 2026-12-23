@@ -1,0 +1,176 @@
+-- ClientHello and ServerHello: RFC 8446, sections 4.1.2 to 4.1.4.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.tls13.specs.Extensions use extension_list, extensions_of, extensions_problem, found
+from Rattle.tls13.specs.Reading use
+    Slice, and_then, number, or_decode_error, ref, same_bytes, split, then, unless, vector, vector_of
+from Rattle.tls13.specs.Records use is_empty
+from Rattle.tls13.types use AlertDescription, Answer, Extension, HelloFields, Place, Suite
+
+-- ---- The fields of a ServerHello
+
+abbrev pub Fields : Type 0
+Fields = HelloFields
+
+unfoldable pub hello : List ℕ → Option HelloFields
+hello body =
+  then (number 2 body) (λ version.
+    then (split 32 version.1.now) (λ random.
+      then (vector 1 random.1.now) (λ session.
+        cond (ltb 32 (length session.0.now)) None
+          (then (number 2 session.1.now) (λ suite.
+            then (number 1 suite.1.now) (λ compression.
+              then (vector 2 compression.1.now) (λ list.
+                cond (is_empty list.1.now)
+                  (then (extension_list list.0.now) (λ extensions.
+                    Some (record {
+                        version = version.0;
+                        random = random.0;
+                        session_id = session.0;
+                        suite = suite.0;
+                        compression = compression.0;
+                        extensions = extensions;
+                      })))
+                  None)))))))
+
+-- The body of the message with these fields.
+abbrev pub hello_of : HelloFields → List ℕ
+hello_of h =
+  big_endian 2 h.version ++ (h.random.now ++ (vector_of 1 h.session_id.now
+    ++ (big_endian 2 h.suite ++ (big_endian 1 h.compression ++ vector_of 2 (extensions_of h.extensions)))))
+
+-- ---- What the fields may be
+
+abbrev pub suite_number : Suite → ℕ
+suite_number Suite.Aes128GcmSha256 = 0x1301
+suite_number Suite.Aes256GcmSha384 = 0x1302
+suite_number Suite.ChaCha20Poly1305Sha256 = 0x1303
+
+abbrev pub suite_numbered : ℕ → Option Suite
+suite_numbered number =
+  cond (eqb number 0x1301) (Some Suite.Aes128GcmSha256)
+    (cond (eqb number 0x1302) (Some Suite.Aes256GcmSha384)
+      (cond (eqb number 0x1303) (Some Suite.ChaCha20Poly1305Sha256) None))
+
+-- The random value of a HelloRetryRequest: the SHA-256 of "HelloRetryRequest".
+abbrev pub retry_random : List ℕ
+retry_random =
+  [ 0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91, 0xC2, 0xA2, 0x11,
+    0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C ]
+
+-- "DOWNGRD" and then 1 or 0: how a server that knows TLS 1.3 says that it was made to use TLS 1.2, or less.
+abbrev pub is_downgrade : (random : List ℕ) → Bool
+is_downgrade random =
+  same_bytes (drop 24 random) [ 0x44, 0x4F, 0x57, 0x4E, 0x47, 0x52, 0x44, 0x01 ]
+    || same_bytes (drop 24 random) [ 0x44, 0x4F, 0x57, 0x4E, 0x47, 0x52, 0x44, 0x00 ]
+
+abbrev pub is_absent : Option Slice → Bool
+is_absent None = true
+is_absent (Some _) = false
+
+-- The server chose TLS 1.2 or less: legacy_version isn't 0x0303, or there is no supported_versions.
+abbrev pub is_older : HelloFields → Bool
+is_older h = not (eqb h.version 0x0303) || is_absent (found h.extensions 43)
+
+-- supported_versions: the selected version, which has to be 0x0304.
+abbrev pub version_problem : Option Slice → Option AlertDescription
+version_problem None = Some AlertDescription.ProtocolVersion
+version_problem (Some content) =
+  cond (eqb (length content.now) 2)
+    (cond (same_bytes content.now [ 3, 4 ]) None (Some AlertDescription.IllegalParameter))
+    (Some AlertDescription.DecodeError)
+
+-- What is asked of a ServerHello and of a HelloRetryRequest. session_id is what the ClientHello had there.
+unfoldable pub hello_problem : Place → (offered session_id : List ℕ) → HelloFields → Option AlertDescription
+hello_problem place offered session_id h =
+  cond (is_older h)
+    (cond (is_downgrade h.random.now) (Some AlertDescription.IllegalParameter) (Some AlertDescription.ProtocolVersion))
+    (elim (extensions_problem place offered h.extensions) [
+        Some alert ↦ Some alert
+      | None ↦
+        cond (same_bytes h.session_id.now session_id)
+          (cond (eqb h.compression 0) (version_problem (found h.extensions 43)) (Some AlertDescription.IllegalParameter))
+          (Some AlertDescription.IllegalParameter)
+    ])
+
+-- KeyShareEntry: the group and the key.
+abbrev pub share_entry : List ℕ → Option (ℕ × Slice)
+share_entry input =
+  then (number 2 input) (λ group.
+    then (vector 2 group.1.now) (λ key. cond (is_empty key.1.now) (Some (group.0, key.0)) None))
+
+-- key_share: the public key of the server, for x25519 (29), the only group that is offered.
+unfoldable pub server_share : Option Slice → Result Slice AlertDescription
+server_share None = Err AlertDescription.MissingExtension
+server_share (Some content) =
+  and_then {A = ℕ × Slice} (or_decode_error (share_entry content.now))
+    (λ it. cond (eqb it.0 29 && eqb (length it.1.now) 32) (Ok it.1) (Err AlertDescription.IllegalParameter))
+
+abbrev pub place_of : HelloFields → Place
+place_of h = cond (same_bytes h.random.now retry_random) Place.InRetry Place.InServerHello
+
+abbrev pub answered : HelloFields → Suite → Result Answer AlertDescription
+answered h suite =
+  cond (same_bytes h.random.now retry_random) (Ok (Answer.Retry suite h.extensions))
+    (and_then (server_share (found h.extensions 51)) (λ key. Ok (Answer.Chosen suite key.now)))
+
+unfoldable pub server_hello : (offered session_id body : List ℕ) → Result Answer AlertDescription
+server_hello offered session_id body =
+  and_then (or_decode_error (hello body)) (λ h.
+    unless (hello_problem (place_of h) offered session_id h)
+      (elim (suite_numbered h.suite) [
+          None ↦ Err AlertDescription.IllegalParameter
+        | Some suite ↦ answered h suite
+      ]))
+
+-- ---- ClientHello
+
+abbrev pub extension_with : (number : ℕ) (content : List ℕ) → List ℕ
+extension_with number content = big_endian 2 number ++ vector_of 2 content
+
+-- server_name (0), section 3 of RFC 6066: a list of one name, of the type host_name (0).
+abbrev pub server_name : (name : List ℕ) → List ℕ
+server_name name = extension_with 0 (vector_of 2 ([ 0 ] ++ vector_of 2 name))
+
+-- supported_versions (43): TLS 1.3 only.
+abbrev pub supported_versions : List ℕ
+supported_versions = extension_with 43 [ 2, 3, 4 ]
+
+-- supported_groups (10): x25519 (29) only.
+abbrev pub supported_groups : List ℕ
+supported_groups = extension_with 10 [ 0, 2, 0, 29 ]
+
+-- key_share (51): one, for x25519.
+abbrev pub key_share : (key : List ℕ) → List ℕ
+key_share key = extension_with 51 (vector_of 2 ([ 0, 29 ] ++ vector_of 2 key))
+
+-- signature_algorithms (13): ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384, ed25519, rsa_pss_rsae_sha256, _sha384 and
+-- _sha512, and for certificates only rsa_pkcs1_sha256, _sha384 and _sha512.
+abbrev pub signature_algorithms : List ℕ
+signature_algorithms = extension_with 13 (vector_of 2 [ 4, 3, 5, 3, 8, 7, 8, 4, 8, 5, 8, 6, 4, 1, 5, 1, 6, 1 ])
+
+-- application_layer_protocol_negotiation (16), RFC 7301: "http/1.1".
+abbrev pub http_1_1 : List ℕ
+http_1_1 = [ 0x68, 0x74, 0x74, 0x70, 0x2F, 0x31, 0x2E, 0x31 ]
+
+abbrev pub protocols : List ℕ
+protocols = extension_with 16 (vector_of 2 (vector_of 1 http_1_1))
+
+abbrev pub client_extensions : (name key : List ℕ) → List ℕ
+client_extensions name key =
+  server_name name ++ supported_versions ++ supported_groups ++ key_share key ++ signature_algorithms ++ protocols
+
+-- The body: legacy_version 0x0303, the random bytes, legacy_session_id, the suites, no compression, the extensions.
+abbrev pub client_hello_body : (random session_id name key : List ℕ) → List ℕ
+client_hello_body random session_id name key =
+  [ 3, 3 ] ++ random ++ vector_of 1 session_id ++ [ 0, 6, 0x13, 0x01, 0x13, 0x02, 0x13, 0x03 ] ++ [ 1, 0 ]
+    ++ vector_of 2 (client_extensions name key)
+
+-- The numbers of the extensions above.
+abbrev pub client_offers : List ℕ
+client_offers = [ 0, 43, 10, 51, 13, 16 ]

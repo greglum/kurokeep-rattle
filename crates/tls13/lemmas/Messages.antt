@@ -1,0 +1,166 @@
+-- Whole messages: a decoder gives `m` exactly if its input is what `m` is written as. As in Exact.antt, `-written` is
+-- for any `m` whose fields fit, and `-sound` for a list of bytes.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.tls13.specs.Extensions use extension_list, extensions_of
+from Rattle.tls13.specs.Hello use hello, hello_of
+from Rattle.tls13.specs.Lemmas.Exact use
+    EntryFits, ExtensionFits, empty_is, entries-sound, entries-written, extensions-sound, extensions-written
+from Rattle.tls13.specs.Lemmas.Lists use Bytes, Each
+from Rattle.tls13.specs.Lemmas.Steps use cond_none, cond_some, cond_true, then_is, then_some
+from Rattle.tls13.specs.Lemmas.Written use
+    sound-1, sound-2, sound-3, split-sound, split-written, vector-sound-1, vector-sound-2, vector-sound-3, vector-written-1,
+    vector-written-2, vector-written-3, written-1, written-2, written-3
+from Rattle.tls13.specs.Messages use
+    certificate_of, certificate_parts, certificate_verify_of, entry_list, entry_of, signed_parts
+from Rattle.tls13.specs.Reading use Slice, all_of, number, ref, split, then, vector, vector_of
+from Rattle.tls13.specs.Records use is_empty
+from Rattle.tls13.types use Entry, Extension, HelloFields, Signed
+from native.List use length-append
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- CertificateVerify
+
+abbrev pub SignedFits : Signed → Type 0
+SignedFits x = (x.scheme < 65536) × (length x.signature.now < 65536)
+
+pub signed-written : (x : Signed) → SignedFits x → signed_parts (certificate_verify_of x) ≡ Some x
+unfolding signed_parts
+signed-written x (scheme_fits, signature_fits) =
+    let signature = vector_of 2 x.signature.now in
+    then_is (number 2 (big_endian 2 x.scheme ++ signature)) _ (x.scheme, ref signature) (written-2 x.scheme signature scheme_fits)
+      ∙ then_is (vector 2 signature) _ (x.signature, ref [])
+          (ap (vector 2) (sym (append-nil signature)) ∙ vector-written-2 x.signature.now [] signature_fits)
+
+pub signed-sound : (body : List ℕ) (x : Signed) → Bytes body → signed_parts body ≡ Some x
+    → SignedFits x × (body ≡ certificate_verify_of x)
+unfolding signed_parts
+signed-sound body x bytes h =
+    let (scheme, first, next) = then_some (number 2 body) _ x h in
+    let (small, front, after) = sound-2 body scheme bytes first in
+    let (signature, second, last) = then_some (vector 2 scheme.1.now) _ x next in
+    let (short, back, _, _) = vector-sound-2 scheme.1.now signature after second in
+    let made : Signed = record { scheme = scheme.0; signature = signature.0 } in
+    let (none, is) = cond_some (is_empty signature.1.now) made x last in
+    let end : signature.1.now ≡ [] = empty_is signature.1.now none in
+    subst (λ (x : Signed). SignedFits x × (body ≡ certificate_verify_of x)) is
+      ((small, short),
+        front ∙ ap (λ l. big_endian 2 scheme.0 ++ l)
+          (back ∙ ap (λ l. vector_of 2 signature.0.now ++ l) end ∙ append-nil (vector_of 2 signature.0.now)))
+
+-- ---- Certificate
+
+abbrev pub CertificateFits : (context : Slice) → List Entry → Type 0
+CertificateFits context entries =
+  (length context.now < 256) × Each EntryFits entries × (length (all_of entry_of entries) < 16777216)
+
+pub certificate-written : (context : Slice) (entries : List Entry) → CertificateFits context entries
+    → certificate_parts (certificate_of context.now entries) ≡ Some (context, entries)
+unfolding certificate_parts
+certificate-written context entries (context_fits, each, list_fits) =
+    let content = all_of entry_of entries in
+    let list = vector_of 3 content in
+    then_is (vector 1 (vector_of 1 context.now ++ list)) _ (context, ref list) (vector-written-1 context.now list context_fits)
+      ∙ then_is (vector 3 list) _ (ref content, ref [])
+          (ap (vector 3) (sym (append-nil list)) ∙ vector-written-3 content [] list_fits)
+      ∙ then_is (entry_list content) (λ entries. Some (context, entries)) entries (entries-written entries each)
+
+pub certificate-sound : (body : List ℕ) (it : Slice × List Entry) → Bytes body → certificate_parts body ≡ Some it
+    → CertificateFits it.0 it.1 × (body ≡ certificate_of it.0.now it.1)
+unfolding certificate_parts
+certificate-sound body it bytes h =
+    let (context, first, next) = then_some (vector 1 body) _ it h in
+    let (small, front, _, after) = vector-sound-1 body context bytes first in
+    let (list, second, last) = then_some (vector 3 context.1.now) _ it next in
+    let (short, back, inside, _) = vector-sound-3 context.1.now list after second in
+    let (none, more) = cond_true (is_empty list.1.now) _ it last in
+    let (entries, third, is) = then_some (entry_list list.0.now) _ it more in
+    let (each, whole) = entries-sound list.0.now entries inside third in
+    let end : list.1.now ≡ [] = empty_is list.1.now none in
+    let same : (context.0, entries) ≡ it = cc only is in
+    subst (λ (it : Slice × List Entry). CertificateFits it.0 it.1 × (body ≡ certificate_of it.0.now it.1)) same
+      ((small, each, subst (λ l. length l < 16777216) whole short),
+        front ∙ ap (λ l. vector_of 1 context.0.now ++ l)
+          (back ∙ ap (λ l. vector_of 3 list.0.now ++ l) end ∙ append-nil (vector_of 3 list.0.now) ∙ ap (vector_of 3) whole))
+
+-- ---- ServerHello
+
+abbrev pub HelloFits : HelloFields → Type 0
+HelloFits h =
+  (h.version < 65536) × (length h.random.now ≡ 32) × (length h.session_id.now ≤ 32) × (h.suite < 65536)
+    × (h.compression < 256) × Each ExtensionFits h.extensions × (length (extensions_of h.extensions) < 65536)
+
+pub hello-written : (h : HelloFields) → HelloFits h → hello (hello_of h) ≡ Some h
+unfolding hello
+hello-written h (version_fits, random_fits, session_fits, suite_fits, compression_fits, each, list_fits) =
+    let content = extensions_of h.extensions in
+    let list = vector_of 2 content in
+    let from_compression = big_endian 1 h.compression ++ list in
+    let from_suite = big_endian 2 h.suite ++ from_compression in
+    let from_session = vector_of 1 h.session_id.now ++ from_suite in
+    let from_random = h.random.now ++ from_session in
+    let short : ltb 32 (length h.session_id.now) ≡ false = grind only session_fits in
+    let finish : (suite compression : ℕ) → List Extension → Option HelloFields = λ suite compression found.
+          Some (record {
+              version = h.version; random = h.random; session_id = h.session_id; suite = suite; compression = compression; extensions = found }) in
+    let at_list : (suite compression : ℕ) → Slice × Slice → Option HelloFields = λ suite compression it.
+          cond (is_empty it.1.now) (then (extension_list it.0.now) (finish suite compression)) None in
+    let at_compression : (suite : ℕ) → ℕ × Slice → Option HelloFields = λ suite it.
+          then (vector 2 it.1.now) (at_list suite it.0) in
+    let at_suite : ℕ × Slice → Option HelloFields = λ it. then (number 1 it.1.now) (at_compression it.0) in
+    then_is (number 2 (big_endian 2 h.version ++ from_random)) _ (h.version, ref from_random)
+        (written-2 h.version from_random version_fits)
+      ∙ then_is (split 32 from_random) _ (h.random, ref from_session)
+          (ap (λ n. split n from_random) (sym random_fits) ∙ split-written h.random.now from_session)
+      ∙ then_is (vector 1 from_session) _ (h.session_id, ref from_suite)
+          (vector-written-1 h.session_id.now from_suite (omega only session_fits))
+      ∙ ap (λ b. cond b None (then (number 2 from_suite) at_suite)) short
+      ∙ then_is (number 2 from_suite) at_suite (h.suite, ref from_compression) (written-2 h.suite from_compression suite_fits)
+      ∙ then_is (number 1 from_compression) (at_compression h.suite) (h.compression, ref list)
+          (written-1 h.compression list compression_fits)
+      ∙ then_is (vector 2 list) (at_list h.suite h.compression) (ref content, ref [])
+          (ap (vector 2) (sym (append-nil list)) ∙ vector-written-2 content [] list_fits)
+      ∙ then_is (extension_list content) (finish h.suite h.compression) h.extensions (extensions-written h.extensions each)
+
+pub hello-sound : (body : List ℕ) (h : HelloFields) → Bytes body → hello body ≡ Some h → HelloFits h × (body ≡ hello_of h)
+unfolding hello
+hello-sound body h bytes is =
+    let (version, is1, next1) = then_some (number 2 body) _ h is in
+    let (small1, same1, bytes1) = sound-2 body version bytes is1 in
+    let (random, is2, next2) = then_some (split 32 version.1.now) _ h next1 in
+    let (small2, same2, bytes2) = split-sound 32 version.1.now random bytes1 is2 in
+    let (session, is3, next3) = then_some (vector 1 random.1.now) _ h next2 in
+    let (_, same3, _, bytes3) = vector-sound-1 random.1.now session bytes2 is3 in
+    let (long, next4) = cond_none (ltb 32 (length session.0.now)) _ h next3 in
+    let small3 : length session.0.now ≤ 32 = grind only long in
+    let (suite, is4, next5) = then_some (number 2 session.1.now) _ h next4 in
+    let (small4, same4, bytes4) = sound-2 session.1.now suite bytes3 is4 in
+    let (compression, is5, next6) = then_some (number 1 suite.1.now) _ h next5 in
+    let (small5, same5, bytes5) = sound-1 suite.1.now compression bytes4 is5 in
+    let (list, is6, next7) = then_some (vector 2 compression.1.now) _ h next6 in
+    let (small6, same6, inside, _) = vector-sound-2 compression.1.now list bytes5 is6 in
+    let (none, next8) = cond_true (is_empty list.1.now) _ h next7 in
+    let (extensions, is7, last) = then_some (extension_list list.0.now) _ h next8 in
+    let (each, same7) = extensions-sound list.0.now extensions inside is7 in
+    let end : list.1.now ≡ [] = empty_is list.1.now none in
+    let made : HelloFields = record {
+        version = version.0;
+        random = random.0;
+        session_id = session.0;
+        suite = suite.0;
+        compression = compression.0;
+        extensions = extensions;
+      } in
+    let same : made ≡ h = cc only last in
+    subst (λ (h : HelloFields). HelloFits h × (body ≡ hello_of h)) same
+      ((small1, small2, small3, small4, small5, each, subst (λ l. length l < 65536) same7 small6),
+        same1 ∙ ap (λ l. big_endian 2 version.0 ++ l) (same2 ∙ ap (λ l. random.0.now ++ l)
+          (same3 ∙ ap (λ l. vector_of 1 session.0.now ++ l) (same4 ∙ ap (λ l. big_endian 2 suite.0 ++ l)
+            (same5 ∙ ap (λ l. big_endian 1 compression.0 ++ l) (same6 ∙ ap (λ l. vector_of 2 list.0.now ++ l) end
+              ∙ append-nil (vector_of 2 list.0.now) ∙ ap (vector_of 2) same7))))))

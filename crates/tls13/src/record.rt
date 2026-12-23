@@ -1,0 +1,344 @@
+//! The protection of records (RFC 8446, sections 5.1 to 5.5).
+//!
+//! A caller keeps one sequence number for each direction. It starts at 0 with each new key and goes up by one with
+//! each record, also with one that holds an alert.
+
+use std::hint::black_box;
+
+use crate::{AlertDescription, ContentType, Header, Keys, RecordType, Refused};
+
+#[total]
+pub(crate) fn append(out: &mut Vec<u8>, bytes: &[u8])
+    ensures { out.new ≡ out.old ++ bytes.now }
+{
+    for &byte in bytes {
+        out.push(byte);
+    }
+}
+
+/// Section 5.3: the nonce of a record.
+#[total]
+fn nonce(iv: &[u8; 12], sequence: u64) -> [u8; 12]
+    ensures { result ≡ specs.nonce iv.now sequence }
+{
+    let s = sequence.to_be_bytes();
+    let zero = 0u8;
+    [
+        zero ^ iv[0],
+        zero ^ iv[1],
+        zero ^ iv[2],
+        zero ^ iv[3],
+        s[0] ^ iv[4],
+        s[1] ^ iv[5],
+        s[2] ^ iv[6],
+        s[3] ^ iv[7],
+        s[4] ^ iv[8],
+        s[5] ^ iv[9],
+        s[6] ^ iv[10],
+        s[7] ^ iv[11],
+    ]
+}
+
+/// AEAD-Encrypt.
+#[total]
+fn seal(keys: &Keys, sequence: u64, aad: &[u8], plaintext: &[u8]) -> Vec<u8>
+    requires { length aad.now ≤ 5 × length plaintext.now ≤ specs.max_inner }
+    ensures { result ≡ specs.aead_seal keys.now (specs.nonce (specs.iv_of keys.now) sequence) aad.now plaintext.now }
+{
+    match keys {
+        Keys::Aes128Gcm(key, iv) => aes_gcm::seal128(key, &nonce(iv, sequence), aad, plaintext),
+        Keys::Aes256Gcm(key, iv) => aes_gcm::seal256(key, &nonce(iv, sequence), aad, plaintext),
+        Keys::ChaCha20Poly1305(key, iv) => chacha20poly1305::seal(key, &nonce(iv, sequence), aad, plaintext),
+    }
+}
+
+/// AEAD-Decrypt. It decrypts nothing if the tag is wrong.
+#[total]
+fn open(keys: &Keys, sequence: u64, aad: &[u8], encrypted: &[u8]) -> Option<Vec<u8>>
+    requires { length aad.now ≤ 5 × length encrypted.now ≤ specs.max_encrypted }
+    ensures { result ≡ specs.aead_unseal keys.now (specs.nonce (specs.iv_of keys.now) sequence) aad.now encrypted.now }
+{
+    match keys {
+        Keys::Aes128Gcm(key, iv) => aes_gcm::open128(key, &nonce(iv, sequence), aad, encrypted),
+        Keys::Aes256Gcm(key, iv) => aes_gcm::open256(key, &nonce(iv, sequence), aad, encrypted),
+        Keys::ChaCha20Poly1305(key, iv) => chacha20poly1305::open(key, &nonce(iv, sequence), aad, encrypted),
+    }
+}
+
+/// The byte that stands for a content type.
+#[total]
+fn content_number(content_type: ContentType) -> u8
+    ensures { result ≡ specs.content_number content_type }
+{
+    match content_type {
+        ContentType::Alert => 21,
+        ContentType::Handshake => 22,
+        ContentType::ApplicationData => 23,
+    }
+}
+
+/// The header of a protected record, which is also its additional data.
+#[total]
+fn protected_header(size: usize) -> [u8; 5]
+    requires { size ≤ specs.max_encrypted }
+    ensures { result ≡ specs.record_header size }
+{
+    let bytes = (size as u16).to_be_bytes();
+    [23, 3, 3, bytes[0], bytes[1]]
+}
+
+/// Whether content of this type may have this many bytes at least.
+#[total]
+fn is_sendable(content_type: ContentType, content: &[u8]) -> bool
+    ensures { result ≡ specs.is_sendable content_type content.now }
+{
+    match content_type {
+        ContentType::Alert => content.len() != 0,
+        ContentType::Handshake => content.len() != 0,
+        ContentType::ApplicationData => true,
+    }
+}
+
+/// Section 5.2: one protected record, with its header and without padding. `sequence` must not have been used with
+/// these keys before.
+#[total]
+pub fn protect(
+    keys: &Keys,
+    sequence: u64,
+    content_type: ContentType,
+    content: &[u8],
+) -> Result<Vec<u8>, Refused>
+    ensures { result ≡ specs.protect keys.now sequence content_type content.now }
+{
+    if sequence >= 18_446_744_073_709_551_615 {
+        return Err(Refused::SequenceEnded);
+    }
+    if content.len() > 16_384 {
+        return Err(Refused::TooLong);
+    }
+    if !is_sendable(content_type, content) {
+        return Err(Refused::NoContent);
+    }
+    let mut inner = Vec::with_capacity(content.len() + 1);
+    append(&mut inner, content);
+    inner.push(content_number(content_type));
+    let header = protected_header(inner.len() + 16);
+    let sealed = seal(keys, sequence, &header, &inner);
+    let mut record = Vec::with_capacity(inner.len() + 21);
+    append(&mut record, &header);
+    append(&mut record, &sealed);
+    Ok(record)
+}
+
+/// `value` if `bit` is 1, and 0 if it is 0. `black_box` keeps the compiler from turning the mask into a branch.
+#[total]
+fn select(bit: u64, value: u64) -> u64
+    requires { bit < 2 }
+    ensures { result ≡ cond (eqb bit 1) value 0 }
+{
+    let mask = black_box(0u64.wrapping_sub(bit));
+    mask & value
+}
+
+/// `new` if `bit` is 1, and `old` if it is 0.
+#[total]
+fn choose(bit: u64, new: u64, old: u64) -> u64
+    requires { bit < 2 }
+    ensures { result ≡ cond (eqb bit 1) new old }
+{
+    select(bit, new) | select(1 - bit, old)
+}
+
+/// Section 5.4: how many bytes are before the last one that isn't zero, and that byte. This reads every byte and
+/// takes the same steps for each, so that the time doesn't show how much padding there was.
+#[total]
+fn without_padding(inner: &[u8]) -> Option<(u8, usize)>
+    ensures { specs.Split inner.now result }
+{
+    let mut kind: u64 = 0;
+    let mut size: u64 = 0;
+    let mut i: usize = 0;
+    while i < inner.len() {
+        let byte = inner[i] as u64;
+        // 1 if the byte isn't zero, and 0 if it is
+        let marked = (byte + 255) >> 8;
+        kind = choose(marked, byte, kind);
+        size = choose(marked, i as u64, size);
+        i += 1;
+    }
+    if kind == 0 {
+        return None;
+    }
+    Some((kind as u8, size as usize))
+}
+
+/// Whether the first 5 bytes are the header of a protected record that takes all of `received`, or which alert to
+/// send.
+#[total]
+fn header_problem(received: &[u8]) -> Option<AlertDescription>
+    ensures { result ≡ specs.header_problem received.now }
+{
+    if received.len() < 5 {
+        return Some(AlertDescription::DecodeError);
+    }
+    if received[0] != 23 {
+        return Some(AlertDescription::UnexpectedMessage);
+    }
+    if 256 * (received[1] as usize) + received[2] as usize != 0x0303 {
+        return Some(AlertDescription::DecodeError);
+    }
+    let size = 256 * (received[3] as usize) + received[4] as usize;
+    if size > 16_640 {
+        return Some(AlertDescription::RecordOverflow);
+    }
+    if received.len() != 5 + size {
+        return Some(AlertDescription::DecodeError);
+    }
+    None
+}
+
+/// Section 5.4: the content of a decrypted record and its type.
+#[total]
+fn read_inner(mut inner: Vec<u8>) -> Result<(ContentType, Vec<u8>), AlertDescription>
+    ensures { result ≡ specs.read_inner inner }
+{
+    if inner.len() > 16_385 {
+        return Err(AlertDescription::RecordOverflow);
+    }
+    let Some((byte, size)) = without_padding(&inner) else { return Err(AlertDescription::UnexpectedMessage) };
+    inner.truncate(size);
+    if byte == 23 {
+        return Ok((ContentType::ApplicationData, inner));
+    }
+    if inner.len() == 0 {
+        return Err(AlertDescription::UnexpectedMessage);
+    }
+    if byte == 22 {
+        return Ok((ContentType::Handshake, inner));
+    }
+    if byte == 21 {
+        return Ok((ContentType::Alert, inner));
+    }
+    Err(AlertDescription::UnexpectedMessage)
+}
+
+/// Section 5.2: the type and the content of one protected record, given with its header. An error is the alert to
+/// send, and comes with no part of the plaintext.
+#[total]
+pub fn unprotect(keys: &Keys, sequence: u64, received: &[u8]) -> Result<(ContentType, Vec<u8>), AlertDescription>
+    ensures { result ≡ specs.unprotect keys.now sequence received.now }
+{
+    if sequence >= 18_446_744_073_709_551_615 {
+        return Err(AlertDescription::InternalError);
+    }
+    if let Some(alert) = header_problem(received) {
+        return Err(alert);
+    }
+    let Some(inner) = open(keys, sequence, &received[..5], &received[5..]) else { return Err(AlertDescription::BadRecordMac) };
+    read_inner(inner)
+}
+
+#[total]
+fn record_type(byte: u8) -> Option<RecordType>
+    ensures { result ≡ specs.record_type byte }
+{
+    if byte == 20 {
+        return Some(RecordType::ChangeCipherSpec);
+    }
+    if byte == 21 {
+        return Some(RecordType::Alert);
+    }
+    if byte == 22 {
+        return Some(RecordType::Handshake);
+    }
+    if byte == 23 {
+        return Some(RecordType::ApplicationData);
+    }
+    None
+}
+
+#[total]
+fn sized(record_type: RecordType, version: u16, size: usize) -> Result<Header, AlertDescription>
+    ensures { result ≡ specs.sized record_type version size }
+{
+    match record_type {
+        RecordType::ApplicationData => {
+            if size > 16_640 {
+                return Err(AlertDescription::RecordOverflow);
+            }
+            Ok(Header { record_type, version, size })
+        }
+        _ => {
+            if size > 16_384 {
+                return Err(AlertDescription::RecordOverflow);
+            }
+            if size == 0 {
+                return Err(AlertDescription::UnexpectedMessage);
+            }
+            Ok(Header { record_type, version, size })
+        }
+    }
+}
+
+/// Section 5.1: the header of any record. So a reader knows how many bytes come next before it reads them, and
+/// that they are at most 2^14 + 256.
+#[total]
+pub fn parse_header(header: &[u8; 5]) -> Result<Header, AlertDescription>
+    ensures { result ≡ specs.read_header header.now }
+{
+    let Some(record_type) = record_type(header[0]) else { return Err(AlertDescription::UnexpectedMessage) };
+    let version = 256 * (header[1] as u16) + header[2] as u16;
+    let size = 256 * (header[3] as usize) + header[4] as usize;
+    sized(record_type, version, size)
+}
+
+/// Section 5.1: a record that is sent before there are keys. The first ClientHello has the version 0x0301, and
+/// everything later 0x0303. `None` if the fragment is empty or has more than 2^14 bytes.
+#[total]
+pub fn plaintext_record(record_type: RecordType, version: u16, fragment: &[u8]) -> Option<Vec<u8>>
+    ensures {
+        result
+            ≡ cond (leb 1 (length fragment.now) && leb (length fragment.now) specs.max_fragment)
+                (Some (specs.plaintext_record record_type version fragment.now)) None
+    }
+{
+    if fragment.len() < 1 {
+        return None;
+    }
+    if fragment.len() > 16_384 {
+        return None;
+    }
+    let mut record = Vec::with_capacity(fragment.len() + 5);
+    record.push(match record_type {
+        RecordType::ChangeCipherSpec => 20,
+        RecordType::Alert => 21,
+        RecordType::Handshake => 22,
+        RecordType::ApplicationData => 23,
+    });
+    append(&mut record, &version.to_be_bytes());
+    append(&mut record, &(fragment.len() as u16).to_be_bytes());
+    append(&mut record, fragment);
+    Some(record)
+}
+
+/// Section 5.5: how many records these keys should protect at most. Change them before that (section 4.6.3).
+#[total]
+pub fn usage_limit(keys: &Keys) -> u64
+    ensures { result ≡ specs.usage_limit keys.now }
+{
+    match keys {
+        Keys::ChaCha20Poly1305(_, _) => 18_446_744_073_709_551_615,
+        _ => 23_726_566,
+    }
+}
+
+/// The sequence number of the next record, or `None` if there is none left and the keys have to be changed.
+#[total]
+pub fn next_sequence(sequence: u64) -> Option<u64>
+    ensures { result ≡ specs.next_sequence sequence }
+{
+    if sequence >= 18_446_744_073_709_551_614 {
+        return None;
+    }
+    Some(sequence + 1)
+}

@@ -1,0 +1,86 @@
+-- The pieces that a message is made of: RFC 8446, sections 3.3 and 3.4. A number has a fixed count of bytes, the
+-- highest first. A vector is its length in bytes, as such a number, and then its content.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.tls13.types use AlertDescription
+from RattleOwnership.References use RefValue
+from native.List use get_or
+
+-- A part of the input, as the code holds it: a reference to these bytes.
+abbrev pub Slice : Type 0
+Slice = RefValue (List ℕ)
+
+abbrev pub ref : List ℕ → Slice
+ref bytes = record { now = bytes }
+
+-- ---- One step after the other
+
+abbrev pub then : {A B : Type 0} → Option A → (A → Option B) → Option B
+then None next = None
+then (Some a) next = next a
+
+abbrev pub and_then : {A B E : Type 0} → Result A E → (A → Result B E) → Result B E
+and_then (Err e) next = Err e
+and_then (Ok a) next = next a
+
+-- What can't be read is "decode_error" (section 6.2).
+abbrev pub or_decode_error : {A : Type 0} → Option A → Result A AlertDescription
+or_decode_error None = Err AlertDescription.DecodeError
+or_decode_error (Some a) = Ok a
+
+-- The alert, if there is a reason for one.
+abbrev pub unless : {A : Type 0} → Option AlertDescription → Result A AlertDescription → Result A AlertDescription
+unless (Some alert) next = Err alert
+unless None next = next
+
+abbrev pub same_bytes : List ℕ → List ℕ → Bool
+same_bytes [] [] = true
+same_bytes [] (_ ∷ _) = false
+same_bytes (_ ∷ _) [] = false
+same_bytes (x ∷ xs) (y ∷ ys) = eqb x y && same_bytes xs ys
+
+-- ---- Reading. Each gives what it read and what is left.
+
+abbrev pub split : ℕ → List ℕ → Option (Slice × Slice)
+split size input = cond (leb size (length input)) (Some (ref (take size input), ref (drop size input))) None
+
+-- The number in the first 1, 2 or 3 bytes.
+abbrev pub value : (count : ℕ) → List ℕ → ℕ
+value zero _ = 0
+value (suc zero) input = get_or input 0 0
+value (suc (suc zero)) input = 256 * get_or input 0 0 + get_or input 1 0
+value (suc (suc (suc _))) input = 65536 * get_or input 0 0 + 256 * get_or input 1 0 + get_or input 2 0
+
+abbrev pub number : (count : ℕ) → List ℕ → Option (ℕ × Slice)
+number count input = cond (leb count (length input)) (Some (value count input, ref (drop count input))) None
+
+unfoldable pub vector : (count : ℕ) → List ℕ → Option (Slice × Slice)
+vector count input = then (number count input) (λ size. split size.0 size.1.now)
+
+-- ---- Writing
+
+-- The vector with this content.
+abbrev pub vector_of : (count : ℕ) (content : List ℕ) → List ℕ
+vector_of count content = big_endian count (length content) ++ content
+
+-- ---- One item after the other until nothing is left
+
+abbrev pub many : {A : Type 0} → (item : List ℕ → Option (A × Slice)) → (input : List ℕ) → (fuel : ℕ) → Option (List A)
+many item [] _ = Some []
+many item (_ ∷ _) zero = None
+many item (first ∷ rest) (suc fuel) =
+  then (item (first ∷ rest)) (λ it. then (many item it.1.now fuel) (λ more. Some (it.0 ∷ more)))
+
+-- An item has at least one byte, so this is often enough.
+abbrev pub all : {A : Type 0} → (item : List ℕ → Option (A × Slice)) → List ℕ → Option (List A)
+all item input = many item input (length input)
+
+-- What a list of items is written as.
+abbrev pub all_of : {A : Type 0} → (write : A → List ℕ) → List A → List ℕ
+all_of write [] = []
+all_of write (x ∷ xs) = write x ++ all_of write xs

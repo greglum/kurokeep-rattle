@@ -1,0 +1,169 @@
+-- Numbers, vectors, extensions and entries: what was written is read back, and what is read writes back to the same
+-- bytes. The second holds for a list of bytes, as any `&[u8]` is.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.tls13.specs.Extensions use extension, extension_list, extension_of, extensions_of
+from Rattle.tls13.specs.Lemmas.Lists use Bytes, Each, ReadsBack, WritesBack, list-sound, list-written
+from Rattle.tls13.specs.Lemmas.Reading use bytes_drop, bytes_take, entry-shrinks, extension-shrinks
+from Rattle.tls13.specs.Lemmas.Steps use cond_none, cond_some, then_is, then_some
+from Rattle.tls13.specs.Messages use entry, entry_list, entry_of
+from Rattle.tls13.specs.Reading use Slice, all, all_of, number, ref, split, then, value, vector, vector_of
+from Rattle.tls13.specs.Records use is_empty
+from Rattle.tls13.types use Entry, Extension
+from native.List use drop_left, get_elem?, get_or, length-append, length-take_of_le, take-append-drop, take_left
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Numbers
+
+number-is : (count : ℕ) (input : List ℕ) → count ≤ length input
+    → number count input ≡ Some (value count input, ref (drop count input))
+number-is count input enough =
+    let yes : leb count (length input) ≡ true = grind only enough in
+    ap (λ b. cond b (Some (value count input, ref (drop count input))) None) yes
+
+pub written-1 : (n : ℕ) (rest : List ℕ) → n < 256 → number 1 (big_endian 1 n ++ rest) ≡ Some (n, ref rest)
+written-1 n rest small =
+    let some : 1 ≤ length (big_endian 1 n ++ rest) = omega in
+    let same : n / 2 ^ (8 * 0) % 256 ≡ n = omega in
+    number-is 1 (big_endian 1 n ++ rest) some ∙ (λ i. Some (same i, ref rest))
+
+pub written-2 : (n : ℕ) (rest : List ℕ) → n < 65536 → number 2 (big_endian 2 n ++ rest) ≡ Some (n, ref rest)
+written-2 n rest small =
+    let some : 2 ≤ length (big_endian 2 n ++ rest) = omega in
+    let same : 256 * (n / 2 ^ (8 * 1) % 256) + n / 2 ^ (8 * 0) % 256 ≡ n = omega in
+    number-is 2 (big_endian 2 n ++ rest) some ∙ (λ i. Some (same i, ref rest))
+
+pub written-3 : (n : ℕ) (rest : List ℕ) → n < 16777216 → number 3 (big_endian 3 n ++ rest) ≡ Some (n, ref rest)
+written-3 n rest small =
+    let some : 3 ≤ length (big_endian 3 n ++ rest) = omega in
+    let same : 65536 * (n / 2 ^ (8 * 2) % 256) + 256 * (n / 2 ^ (8 * 1) % 256) + n / 2 ^ (8 * 0) % 256 ≡ n = omega in
+    number-is 3 (big_endian 3 n ++ rest) some ∙ (λ i. Some (same i, ref rest))
+
+short-none : (count : ℕ) (input : List ℕ) (it : ℕ × Slice) → length input < count → number count input ≢ Some it
+short-none count input it short h =
+    let (enough, _) = cond_some (leb count (length input)) (value count input, ref (drop count input)) it h in
+    grind only (enough, short)
+
+-- A number is below 256 ^ count, and writes back.
+abbrev NumberSound : (count bound : ℕ) → Type 0
+NumberSound count bound =
+  (input : List ℕ) (it : ℕ × Slice) → Bytes input → number count input ≡ Some it
+    → (it.0 < bound) × (input ≡ big_endian count it.0 ++ it.1.now) × Bytes it.1.now
+
+pub sound-1 : NumberSound 1 256
+sound-1 [] it bytes h = absurd (short-none 1 [] it omega h)
+sound-1 (a ∷ rest) it bytes h =
+    let (_, is) = cond_some (leb 1 (length (a ∷ rest))) (a, ref rest) it h in
+    let first : a < 256 = bytes 0 a refl in
+    let front : a ≡ a / 2 ^ (8 * 0) % 256 = omega in
+    subst (λ (it : ℕ × Slice). (it.0 < 256) × (a ∷ rest ≡ big_endian 1 it.0 ++ it.1.now) × Bytes it.1.now) is
+      (first, (λ i. front i ∷ rest), bytes_drop 1 (a ∷ rest) bytes)
+
+pub sound-2 : NumberSound 2 65536
+sound-2 [] it bytes h = absurd (short-none 2 [] it omega h)
+sound-2 (x ∷ []) it bytes h = absurd (short-none 2 (x ∷ []) it omega h)
+sound-2 (a ∷ b ∷ rest) it bytes h =
+    let n = 256 * a + b in
+    let (_, is) = cond_some (leb 2 (length (a ∷ b ∷ rest))) (n, ref rest) it h in
+    let first : a < 256 = bytes 0 a refl in
+    let second : b < 256 = bytes 1 b refl in
+    let high : a ≡ n / 2 ^ (8 * 1) % 256 = omega in
+    let low : b ≡ n / 2 ^ (8 * 0) % 256 = omega in
+    let small : n < 65536 = omega in
+    subst (λ (it : ℕ × Slice). (it.0 < 65536) × (a ∷ b ∷ rest ≡ big_endian 2 it.0 ++ it.1.now) × Bytes it.1.now) is
+      (small, (λ i. high i ∷ low i ∷ rest), bytes_drop 2 (a ∷ b ∷ rest) bytes)
+
+pub sound-3 : NumberSound 3 16777216
+sound-3 [] it bytes h = absurd (short-none 3 [] it omega h)
+sound-3 (x ∷ []) it bytes h = absurd (short-none 3 (x ∷ []) it omega h)
+sound-3 (x ∷ y ∷ []) it bytes h = absurd (short-none 3 (x ∷ y ∷ []) it omega h)
+sound-3 (a ∷ b ∷ c ∷ rest) it bytes h =
+    let n = 65536 * a + 256 * b + c in
+    let (_, is) = cond_some (leb 3 (length (a ∷ b ∷ c ∷ rest))) (n, ref rest) it h in
+    let first : a < 256 = bytes 0 a refl in
+    let second : b < 256 = bytes 1 b refl in
+    let third : c < 256 = bytes 2 c refl in
+    let high : a ≡ n / 2 ^ (8 * 2) % 256 = omega in
+    let middle : b ≡ n / 2 ^ (8 * 1) % 256 = omega in
+    let low : c ≡ n / 2 ^ (8 * 0) % 256 = omega in
+    let small : n < 16777216 = omega in
+    subst (λ (it : ℕ × Slice). (it.0 < 16777216) × (a ∷ b ∷ c ∷ rest ≡ big_endian 3 it.0 ++ it.1.now) × Bytes it.1.now) is
+      (small, (λ i. high i ∷ middle i ∷ low i ∷ rest), bytes_drop 3 (a ∷ b ∷ c ∷ rest) bytes)
+
+-- ---- Pieces of a known size
+
+pub split-written : (content rest : List ℕ) → split (length content) (content ++ rest) ≡ Some (ref content, ref rest)
+split-written content rest =
+    let size = length-append content rest in
+    let enough : leb (length content) (length (content ++ rest)) ≡ true = grind only size in
+    ap (λ b. cond b (Some (ref (take (length content) (content ++ rest)), ref (drop (length content) (content ++ rest)))) None)
+        enough
+      ∙ (λ i. Some (ref (take_left content rest i), ref (drop_left content rest i)))
+
+pub split-sound : (size : ℕ) (input : List ℕ) (it : Slice × Slice) → Bytes input → split size input ≡ Some it
+    → (length it.0.now ≡ size) × (input ≡ it.0.now ++ it.1.now) × Bytes it.1.now
+split-sound size input it bytes h =
+    let (enough, is) = cond_some (leb size (length input)) (ref (take size input), ref (drop size input)) it h in
+    let fits : size ≤ length input = grind only enough in
+    subst (λ (it : Slice × Slice). (length it.0.now ≡ size) × (input ≡ it.0.now ++ it.1.now) × Bytes it.1.now) is
+      (length-take_of_le size input fits, sym (take-append-drop size input), bytes_drop size input bytes)
+
+-- ---- Vectors
+
+vector-back : (count : ℕ) (content rest : List ℕ)
+    → number count (big_endian count (length content) ++ (content ++ rest)) ≡ Some (length content, ref (content ++ rest))
+    → vector count (vector_of count content ++ rest) ≡ Some (ref content, ref rest)
+unfolding vector
+vector-back count content rest first =
+    let size = big_endian count (length content) in
+    ap (λ l. then (number count l) (λ size. split size.0 size.1.now)) (append_assoc size content rest)
+      ∙ then_is (number count (size ++ (content ++ rest))) (λ size. split size.0 size.1.now) (length content, ref (content ++ rest))
+          first
+      ∙ split-written content rest
+
+pub vector-written-1 : (content rest : List ℕ) → length content < 256
+    → vector 1 (vector_of 1 content ++ rest) ≡ Some (ref content, ref rest)
+vector-written-1 content rest small = vector-back 1 content rest (written-1 (length content) (content ++ rest) small)
+
+pub vector-written-2 : (content rest : List ℕ) → length content < 65536
+    → vector 2 (vector_of 2 content ++ rest) ≡ Some (ref content, ref rest)
+vector-written-2 content rest small = vector-back 2 content rest (written-2 (length content) (content ++ rest) small)
+
+pub vector-written-3 : (content rest : List ℕ) → length content < 16777216
+    → vector 3 (vector_of 3 content ++ rest) ≡ Some (ref content, ref rest)
+vector-written-3 content rest small = vector-back 3 content rest (written-3 (length content) (content ++ rest) small)
+
+abbrev pub VectorSound : (count bound : ℕ) → Type 0
+VectorSound count bound =
+  (input : List ℕ) (it : Slice × Slice) → Bytes input → vector count input ≡ Some it
+    → (length it.0.now < bound) × (input ≡ vector_of count it.0.now ++ it.1.now) × Bytes it.0.now × Bytes it.1.now
+
+vector-from : (count bound : ℕ) → NumberSound count bound → VectorSound count bound
+unfolding vector
+vector-from count bound sound input it bytes h =
+    let (size, first, next) = then_some (number count input) _ it h in
+    let (small, front, rest) = sound input size bytes first in
+    let (long, back, after) = split-sound size.0 size.1.now it rest next in
+    let content = it.0.now in
+    let (_, is) = cond_some (leb size.0 (length size.1.now)) (ref (take size.0 size.1.now), ref (drop size.0 size.1.now)) it next in
+    let bytes_content : Bytes content =
+        subst (λ (it : Slice × Slice). Bytes it.0.now) is (bytes_take size.0 size.1.now rest) in
+    let written : input ≡ vector_of count content ++ it.1.now =
+        front ∙ (λ i. big_endian count (sym long i) ++ back i)
+          ∙ sym (append_assoc (big_endian count (length content)) content it.1.now) in
+    (subst (λ n. n < bound) (sym long) small, written, bytes_content, after)
+
+pub vector-sound-1 : VectorSound 1 256
+vector-sound-1 = vector-from 1 256 sound-1
+
+pub vector-sound-2 : VectorSound 2 65536
+vector-sound-2 = vector-from 2 65536 sound-2
+
+pub vector-sound-3 : VectorSound 3 16777216
+vector-sound-3 = vector-from 3 16777216 sound-3

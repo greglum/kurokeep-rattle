@@ -1,0 +1,116 @@
+//! Records that must be refused, and with which alert. The rules are those of RFC 8446, sections 5.1 to 5.4.
+//!
+//! The good record is records[5] of rfc8448-sec3-simple-1rtt in `vectors/tls13/rfc8448.json`. The records with a
+//! malformed inner plaintext are COMPUTED with the Python program that `computed_aes256.rt` describes, because
+//! `protect` can't make them.
+
+use super::{agrees, bytes, refuses, secret};
+use crate::*;
+
+const GOOD: &[u8] = b"1703030043a23f7054b62c94d0affafe8228ba55cbefacea42f914aa66bcab3f2b9819a8a5b46b395bd54a9a20441e2b62974e1f5a6292a2977014bd1e3deae63aeebb21694915e4";
+
+fn keys() -> Keys {
+    traffic_keys(&secret(
+        Suite::Aes128GcmSha256,
+        b"9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5",
+    ))
+}
+
+#[test]
+fn the_good_record() {
+    assert!(agrees(
+        &keys(),
+        0,
+        ContentType::ApplicationData,
+        b"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f3031",
+        GOOD,
+    ));
+}
+
+// One bit less or more in any byte. In the header the alert says what is wrong there.
+#[test]
+fn any_flipped_bit() {
+    let keys = keys();
+    let good = bytes(GOOD);
+    for i in 0..good.len() {
+        for bit in 0..8u32 {
+            let mut wrong = good.clone();
+            wrong[i] ^= 1u8 << bit;
+            let alert = if i == 0 {
+                AlertDescription::UnexpectedMessage
+            } else if i == 3 && bit == 7 {
+                AlertDescription::RecordOverflow
+            } else if i < 5 {
+                AlertDescription::DecodeError
+            } else {
+                AlertDescription::BadRecordMac
+            };
+            assert!(refuses(&keys, 0, &wrong, alert));
+        }
+    }
+}
+
+#[test]
+fn wrong_sequence_number() {
+    assert!(refuses(&keys(), 1, &bytes(GOOD), AlertDescription::BadRecordMac));
+    assert!(refuses(&keys(), 1 << 63, &bytes(GOOD), AlertDescription::BadRecordMac));
+}
+
+#[test]
+fn other_keys() {
+    let other = traffic_keys(&next_traffic_secret(&secret(
+        Suite::Aes128GcmSha256,
+        b"9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5",
+    )));
+    assert!(refuses(&other, 0, &bytes(GOOD), AlertDescription::BadRecordMac));
+}
+
+#[test]
+fn cut_short_at_every_length() {
+    let keys = keys();
+    let good = bytes(GOOD);
+    for size in 0..good.len() {
+        assert!(refuses(&keys, 0, &good[..size], AlertDescription::DecodeError));
+    }
+}
+
+#[test]
+fn a_byte_too_many() {
+    let mut long = bytes(GOOD);
+    long.push(0);
+    assert!(refuses(&keys(), 0, &long, AlertDescription::DecodeError));
+}
+
+// Section 5.4: "If a receiving implementation does not find a non-zero octet in the cleartext".
+#[test]
+fn only_zeros() {
+    assert!(refuses(&keys(), 0, &bytes(b"1703030010d55393296669be0020b9a25c1231fbc7"), AlertDescription::UnexpectedMessage));
+    assert!(refuses(&keys(), 0, &bytes(b"1703030011a21c7bff9158c5c3e670034f955f9171b0"), AlertDescription::UnexpectedMessage));
+    assert!(refuses(
+        &keys(),
+        0,
+        &bytes(b"1703030024a23e7257b22992d7a7f3f48924b75bc4ffbdf851c5c4ade79080ece4b474fbb71b5a1aa8"),
+        AlertDescription::UnexpectedMessage,
+    ));
+}
+
+// Section 5.4: handshake messages and alerts of zero bytes, with and without padding.
+#[test]
+fn no_content() {
+    assert!(refuses(&keys(), 0, &bytes(b"1703030011b46395bbd80915f0773eb72354ff09138e"), AlertDescription::UnexpectedMessage));
+    assert!(refuses(&keys(), 0, &bytes(b"1703030013b73e7206d30e5feba476d910458b267fd80965"), AlertDescription::UnexpectedMessage));
+}
+
+// Section 5: change_cipher_spec must not be protected. 24 is no type of TLS 1.3 (section B.1).
+#[test]
+fn other_types() {
+    assert!(refuses(&keys(), 0, &bytes(b"1703030012a32a7d9f273edff2c5d1d99acc9fac4fb9d6"), AlertDescription::UnexpectedMessage));
+    assert!(refuses(&keys(), 0, &bytes(b"1703030012a32633ecbecf9399f2ec32d44ae22cc4554b"), AlertDescription::UnexpectedMessage));
+}
+
+// Section 5.2: AEAD-Decrypt needs its tag.
+#[test]
+fn shorter_than_a_tag() {
+    assert!(refuses(&keys(), 0, &[23, 3, 3, 0, 0], AlertDescription::BadRecordMac));
+    assert!(refuses(&keys(), 0, &[23, 3, 3, 0, 2, 7, 7], AlertDescription::BadRecordMac));
+}

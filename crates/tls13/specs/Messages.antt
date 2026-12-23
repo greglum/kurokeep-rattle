@@ -1,0 +1,224 @@
+-- The other handshake messages of a server (RFC 8446, sections 4, 4.3 to 4.6), and alerts (section 6).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.tls13.specs.Extensions use extension_list, extensions_problem, found
+from Rattle.tls13.specs.Hello use http_1_1
+from Rattle.tls13.specs.Reading use
+    Slice, all, all_of, and_then, number, or_decode_error, ref, same_bytes, split, then, unless, vector, vector_of
+from Rattle.tls13.specs.Records use is_empty
+from Rattle.tls13.specs.Schedule use digest_bytes
+from Rattle.tls13.types use AlertDescription, Digest, Entry, Extension, Message, Place, ServerSettings, Signed, Suite
+from native.List use replicate
+
+-- ---- Section 4: the frame of every message, its type and its length
+
+-- More than this is refused. The RFC allows 2^24 - 1 and says nothing about a limit; this one is of this crate.
+abbrev pub max_message : ℕ
+max_message = 131072
+
+abbrev pub message_of : (type : ℕ) (body : List ℕ) → List ℕ
+message_of type body = [ type ] ++ vector_of 3 body
+
+-- The type, the length, and what is after them.
+abbrev pub message_start : (input : List ℕ) → Option (ℕ × ℕ × Slice)
+message_start input = then (number 1 input) (λ type. then (number 3 type.1.now) (λ size. Some (type.0, size.0, size.1)))
+
+-- The first message, and what is after it. `Ok None` if some of it is missing, unless it is too long.
+unfoldable pub next_message : (input : List ℕ) → Result (Option (Message × Slice)) AlertDescription
+next_message input =
+  elim (message_start input) [
+      None ↦ Ok None
+    | Some (type, size, rest) ↦
+      cond (ltb max_message size) (Err AlertDescription.IllegalParameter)
+        (elim (split size rest.now) [
+            None ↦ Ok None
+          | Some (body, after) ↦ Ok (Some (record { kind = type; body = body; whole = ref (take (4 + size) input) }, after))
+        ])
+  ]
+
+-- ---- Section 4.3.1: EncryptedExtensions
+
+unfoldable pub whole_list : List ℕ → Option (List Extension)
+whole_list body =
+  then (vector 2 body) (λ list. cond (is_empty list.1.now) (extension_list list.0.now) None)
+
+-- The one protocol name in the answer of a server (section 3.1 of RFC 7301).
+unfoldable pub protocol_name : List ℕ → Option Slice
+protocol_name content =
+  then (vector 2 content) (λ names.
+    cond (is_empty names.1.now)
+      (then (vector 1 names.0.now) (λ name. cond (is_empty name.1.now && not (is_empty name.0.now)) (Some name.0) None))
+      None)
+
+-- Whether the server chose "http/1.1". Any other name is one that the client didn't offer.
+unfoldable pub chosen_protocol : Option Slice → Result Bool AlertDescription
+chosen_protocol None = Ok false
+chosen_protocol (Some content) =
+  and_then (or_decode_error (protocol_name content.now))
+    (λ name. cond (same_bytes name.now http_1_1) (Ok true) (Err AlertDescription.IllegalParameter))
+
+unfoldable pub encrypted_extensions : (offered body : List ℕ) → Result ServerSettings AlertDescription
+encrypted_extensions offered body =
+  and_then (or_decode_error (whole_list body)) (λ list.
+    unless (extensions_problem Place.InEncryptedExtensions offered list)
+      (and_then (chosen_protocol (found list 16)) (λ http1. Ok (record { http1 = http1; extensions = list }))))
+
+-- ---- Section 4.4.2: Certificate
+
+-- struct { opaque cert_data<1..2^24-1>; Extension extensions<0..2^16-1>; } CertificateEntry;
+unfoldable pub entry : List ℕ → Option (Entry × Slice)
+entry input =
+  then (vector 3 input) (λ certificate.
+    cond (is_empty certificate.0.now) None
+      (then (vector 2 certificate.1.now) (λ list. Some (record { certificate = certificate.0; extensions = list.0 }, list.1))))
+
+abbrev pub entry_of : Entry → List ℕ
+entry_of x = vector_of 3 x.certificate.now ++ vector_of 2 x.extensions.now
+
+unfoldable pub entry_list : List ℕ → Option (List Entry)
+entry_list input = all entry input
+
+-- The body: certificate_request_context, and the entries.
+abbrev pub certificate_of : (context : List ℕ) (entries : List Entry) → List ℕ
+certificate_of context entries = vector_of 1 context ++ vector_of 3 (all_of entry_of entries)
+
+unfoldable pub certificate_parts : List ℕ → Option (Slice × List Entry)
+certificate_parts body =
+  then (vector 1 body) (λ context.
+    then (vector 3 context.1.now) (λ list.
+      cond (is_empty list.1.now) (then (entry_list list.0.now) (λ entries. Some (context.0, entries))) None))
+
+-- The first thing that is wrong with the extensions of the entries.
+unfoldable pub entry_problem : (offered : List ℕ) → (extensions : List ℕ) → Option AlertDescription
+entry_problem offered extensions =
+  elim (extension_list extensions) [
+      None ↦ Some AlertDescription.DecodeError
+    | Some list ↦ extensions_problem Place.InCertificate offered list
+  ]
+
+abbrev pub entries_problem : (offered : List ℕ) → List Entry → Option AlertDescription
+entries_problem offered [] = None
+entries_problem offered (x ∷ xs) =
+  elim (entry_problem offered x.extensions.now) [ Some alert ↦ Some alert | None ↦ entries_problem offered xs ]
+
+-- For a server the context "SHALL be zero length", and an empty list of certificates is "decode_error" (4.4.2.4).
+unfoldable pub certificate : (offered body : List ℕ) → Result (List Entry) AlertDescription
+certificate offered body =
+  and_then (or_decode_error (certificate_parts body)) (λ it.
+    cond (is_empty it.0.now)
+      (cond (eqb (length it.1) 0) (Err AlertDescription.DecodeError)
+        (unless (entries_problem offered it.1) (Ok it.1)))
+      (Err AlertDescription.IllegalParameter))
+
+-- ---- Section 4.4.3: CertificateVerify
+
+-- What signs a handshake: the schemes that the ClientHello offers, without those of PKCS #1 v1.5, which are only for
+-- certificates.
+abbrev pub signs_handshake : ℕ → Bool
+signs_handshake scheme =
+  eqb scheme 0x0403 || (eqb scheme 0x0503 || (eqb scheme 0x0807
+    || (eqb scheme 0x0804 || (eqb scheme 0x0805 || eqb scheme 0x0806))))
+
+-- The body: the scheme and the signature.
+abbrev pub certificate_verify_of : Signed → List ℕ
+certificate_verify_of x = big_endian 2 x.scheme ++ vector_of 2 x.signature.now
+
+unfoldable pub signed_parts : List ℕ → Option Signed
+signed_parts body =
+  then (number 2 body) (λ scheme.
+    then (vector 2 scheme.1.now) (λ signature.
+      cond (is_empty signature.1.now) (Some (record { scheme = scheme.0; signature = signature.0 })) None))
+
+unfoldable pub certificate_verify : List ℕ → Result Signed AlertDescription
+certificate_verify body =
+  and_then (or_decode_error (signed_parts body))
+    (λ it. cond (signs_handshake it.scheme) (Ok it) (Err AlertDescription.IllegalParameter))
+
+-- "TLS 1.3, server CertificateVerify"
+abbrev pub server_context : List ℕ
+server_context =
+  [ 0x54, 0x4C, 0x53, 0x20, 0x31, 0x2E, 0x33, 0x2C, 0x20, 0x73, 0x65, 0x72, 0x76, 0x65, 0x72, 0x20, 0x43, 0x65, 0x72,
+    0x74, 0x69, 0x66, 0x69, 0x63, 0x61, 0x74, 0x65, 0x56, 0x65, 0x72, 0x69, 0x66, 0x79 ]
+
+-- What the server signs: 64 spaces, the context string, a zero byte and the transcript hash.
+abbrev pub signed_content : (transcript : List ℕ) → List ℕ
+signed_content transcript = ((replicate 64 0x20 ++ server_context) ++ [ 0 ]) ++ transcript
+
+-- ---- Section 4.4.4: Finished
+
+abbrev pub digest_size : Digest → ℕ
+digest_size (Digest.Sha256 _) = 32
+digest_size (Digest.Sha384 _) = 48
+
+-- A Finished has as many bytes as the hash function makes, so another count can't be read.
+abbrev pub finished_problem : (right : Bool) (expect : Digest) (body : List ℕ) → Option AlertDescription
+finished_problem right expect body =
+  cond (eqb (length body) (digest_size expect)) (cond right None (Some AlertDescription.DecryptError))
+    (Some AlertDescription.DecodeError)
+
+-- ---- Section 4.6.1: NewSessionTicket. It is read to see that it is well formed, and then ignored.
+
+-- ticket_lifetime and ticket_age_add take 8 bytes. The nonce may be empty, the ticket may not.
+abbrev pub ticket_extensions : List ℕ → Option (List Extension)
+ticket_extensions body =
+  then (split 8 body) (λ times.
+    then (vector 1 times.1.now) (λ nonce.
+      then (vector 2 nonce.1.now) (λ ticket.
+        cond (is_empty ticket.0.now) None (whole_list ticket.1.now))))
+
+unfoldable pub is_ticket : List ℕ → Bool
+is_ticket body =
+  elim (ticket_extensions body) [
+      None ↦ false
+    | Some _ ↦ true
+  ]
+
+-- ---- Section 4.6.3: KeyUpdate
+
+abbrev pub key_update_of : (requested : Bool) → List ℕ
+key_update_of requested = [ cond requested 1 0 ]
+
+-- Whether the server asks for a KeyUpdate in return.
+unfoldable pub key_update : List ℕ → Result Bool AlertDescription
+key_update [] = Err AlertDescription.DecodeError
+key_update (x ∷ []) =
+  cond (eqb x 0) (Ok false) (cond (eqb x 1) (Ok true) (Err AlertDescription.IllegalParameter))
+key_update (_ ∷ _ ∷ _) = Err AlertDescription.DecodeError
+
+-- ---- Section 6: alerts
+
+abbrev pub alert_number : AlertDescription → ℕ
+alert_number AlertDescription.UnexpectedMessage = 10
+alert_number AlertDescription.BadRecordMac = 20
+alert_number AlertDescription.RecordOverflow = 22
+alert_number AlertDescription.IllegalParameter = 47
+alert_number AlertDescription.DecodeError = 50
+alert_number AlertDescription.DecryptError = 51
+alert_number AlertDescription.ProtocolVersion = 70
+alert_number AlertDescription.InternalError = 80
+alert_number AlertDescription.MissingExtension = 109
+alert_number AlertDescription.UnsupportedExtension = 110
+
+-- Level fatal (2), and the description.
+abbrev pub alert_of : AlertDescription → List ℕ
+alert_of alert = [ 2, alert_number alert ]
+
+-- The description in an alert that was received. "All the alerts listed in Section 6.2 MUST be sent with
+-- AlertLevel=fatal and MUST be treated as error alerts when received regardless of the AlertLevel in the message.
+-- Unknown Alert types MUST be treated as error alerts." So only close_notify (0) and user_canceled (90) aren't fatal.
+abbrev pub is_fatal : (description : ℕ) → Bool
+is_fatal description = not (eqb description 0 || eqb description 90)
+
+abbrev pub read_alert : List ℕ → Result (ℕ × Bool) AlertDescription
+read_alert content =
+  cond (eqb (length content) 2)
+    (elim (number 1 (drop 1 content)) [
+        None ↦ Err AlertDescription.DecodeError
+      | Some description ↦ Ok (description.0, is_fatal description.0)
+    ])
+    (Err AlertDescription.DecodeError)

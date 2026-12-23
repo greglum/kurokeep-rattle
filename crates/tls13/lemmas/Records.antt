@@ -1,0 +1,155 @@
+-- What reading a protected record gives: RFC 8446, sections 5.2 to 5.5.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.aes_gcm.specs.Aes use aes128, aes256
+from Rattle.aes_gcm.specs.Gcm use encrypt as gcm_encrypt, inc32, initial_counter, seal as gcm_seal, tag as gcm_tag
+from Rattle.aes_gcm.specs.Lemmas.Opening use
+    length-gctr, length-tag as gcm_length-tag, unseal-seal as gcm_unseal-seal, unseal-sealed as gcm_unseal-sealed
+from Rattle.chacha20poly1305.specs.Aead use seal as chacha_seal, tag as chacha_tag
+from Rattle.chacha20poly1305.specs.Chacha20 use encrypt as chacha_encrypt, key_stream
+from Rattle.chacha20poly1305.specs.Lemmas.Opening use
+    length-tag as chacha_length-tag, unseal-seal as chacha_unseal-seal, unseal-sealed as chacha_unseal-sealed
+from Rattle.chacha20poly1305.specs.Lemmas.Streams use length-xor_stream
+from Rattle.core.specs.Numbers.Bits use big_endian
+from Rattle.tls13.specs.Lemmas.Padding use without_padding-inner, without_padding-sound
+from Rattle.tls13.specs.Records use
+    aead_seal, aead_unseal, aes_gcm_records, content_number, header_problem, inner_plaintext, is_empty, is_sendable,
+    iv_of, max_encrypted, max_fragment, max_inner, nonce, number16, protect, protected_record, read_inner, read_opened,
+    record_header, sequence_end, typed, typed_content, unprotect, without_padding
+from Rattle.tls13.types use AlertDescription, ContentType, Keys, Refused
+from native.List use drop_left, get_elem?, get_or, length-append, length-replicate, replicate, take-append-drop, take_left
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+-- ---- The AEAD algorithms
+
+gcm_length : (ciph : List ℕ → List ℕ) (iv aad plaintext : List ℕ)
+    → length (gcm_seal ciph iv aad plaintext) ≡ length plaintext + 16
+unfolding gcm_seal gcm_encrypt
+gcm_length ciph iv aad plaintext =
+    let ciphertext = gcm_encrypt ciph iv plaintext in
+    length-append ciphertext (gcm_tag ciph iv aad ciphertext)
+      ∙ (λ i. length-gctr ciph (inc32 (initial_counter iv)) plaintext i + gcm_length-tag ciph iv aad ciphertext i)
+
+chacha_length : (key iv aad plaintext : List ℕ) → length (chacha_seal key iv aad plaintext) ≡ length plaintext + 16
+unfolding chacha_seal chacha_encrypt
+chacha_length key iv aad plaintext =
+    let ciphertext = chacha_encrypt key 1 iv plaintext in
+    length-append ciphertext (chacha_tag key iv aad ciphertext)
+      ∙ (λ i. length-xor_stream (key_stream key 1 iv) 0 plaintext i + chacha_length-tag key iv aad ciphertext i)
+
+pub length-aead_seal : (keys : Keys) (iv aad plaintext : List ℕ)
+    → length (aead_seal keys iv aad plaintext) ≡ length plaintext + 16
+length-aead_seal (Keys.Aes128Gcm key _) iv aad plaintext = gcm_length (aes128 key) iv aad plaintext
+length-aead_seal (Keys.Aes256Gcm key _) iv aad plaintext = gcm_length (aes256 key) iv aad plaintext
+length-aead_seal (Keys.ChaCha20Poly1305 key _) iv aad plaintext = chacha_length key iv aad plaintext
+
+pub aead_unseal-seal : (keys : Keys) (iv aad plaintext : List ℕ)
+    → aead_unseal keys iv aad (aead_seal keys iv aad plaintext) ≡ Some plaintext
+aead_unseal-seal (Keys.Aes128Gcm key _) iv aad plaintext = gcm_unseal-seal (aes128 key) iv aad plaintext
+aead_unseal-seal (Keys.Aes256Gcm key _) iv aad plaintext = gcm_unseal-seal (aes256 key) iv aad plaintext
+aead_unseal-seal (Keys.ChaCha20Poly1305 key _) iv aad plaintext = chacha_unseal-seal key iv aad plaintext
+
+pub aead_unseal-sealed : (keys : Keys) (iv aad encrypted plaintext : List ℕ)
+    → aead_unseal keys iv aad encrypted ≡ Some plaintext → encrypted ≡ aead_seal keys iv aad plaintext
+aead_unseal-sealed (Keys.Aes128Gcm key _) iv aad encrypted plaintext is =
+    gcm_unseal-sealed (aes128 key) iv aad encrypted plaintext is
+aead_unseal-sealed (Keys.Aes256Gcm key _) iv aad encrypted plaintext is =
+    gcm_unseal-sealed (aes256 key) iv aad encrypted plaintext is
+aead_unseal-sealed (Keys.ChaCha20Poly1305 key _) iv aad encrypted plaintext is =
+    chacha_unseal-sealed key iv aad encrypted plaintext is
+
+-- ---- The header
+
+-- A record whose header is good has the header, and at most 2^14 + 256 bytes after it.
+pub header_fits : (received : List ℕ) → header_problem received ≡ None → (5 ≤ length received) × (length received ≤ 16645)
+unfolding header_problem
+header_fits received good = grind
+
+number16-big_endian : (n : ℕ) → n < 65536 → number16 (n / 256 % 256) (n % 256) ≡ n
+number16-big_endian n small = omega
+
+pub header_good : (body : List ℕ) → length body ≤ max_encrypted → header_problem (record_header (length body) ++ body) ≡ None
+unfolding header_problem
+header_good body small =
+    let size = number16-big_endian (length body) omega in
+    grind
+
+-- ---- Reading what was written
+
+inner_length : (content : List ℕ) (type padding : ℕ) → length (inner_plaintext content type padding) ≡ length content + 1 + padding
+inner_length content type padding = grind (length-append, length-replicate)
+
+type_marked : (type : ContentType) → content_number type ≢ 0
+type_marked ContentType.Alert is = absurd (cc only is)
+type_marked ContentType.Handshake is = absurd (cc only is)
+type_marked ContentType.ApplicationData is = absurd (cc only is)
+
+typed_number : (type : ContentType) (content : List ℕ) → is_sendable type content ≡ true
+    → typed (content_number type) content ≡ Ok (type, content)
+typed_number ContentType.Alert content fits = grind
+typed_number ContentType.Handshake content fits = grind
+typed_number ContentType.ApplicationData content _ = refl
+
+read_inner-inner : (type : ContentType) (content : List ℕ) (padding : ℕ)
+    → is_sendable type content ≡ true → length content + 1 + padding ≤ max_inner
+    → read_inner (inner_plaintext content (content_number type) padding) ≡ Ok (type, content)
+read_inner-inner type content padding fits small =
+    let inner = inner_plaintext content (content_number type) padding in
+    let size : ltb max_inner (length inner) ≡ false = grind only (inner_length content (content_number type) padding, small) in
+    ap (λ b. cond b (Err AlertDescription.RecordOverflow) (typed_content (without_padding inner))) size
+      ∙ ap typed_content (without_padding-inner content (content_number type) padding (type_marked type))
+      ∙ typed_number type content fits
+
+-- Reading a whole record, step by step.
+unprotect_steps : (keys : Keys) (sequence : ℕ) (inner : List ℕ) → sequence < sequence_end → length inner ≤ max_inner
+    → unprotect keys sequence (protected_record keys sequence inner) ≡ read_inner inner
+unfolding unprotect
+unprotect_steps keys sequence inner early small =
+    let iv = nonce (iv_of keys) sequence in
+    let header = record_header (length inner + 16) in
+    let body = aead_seal keys iv header inner in
+    let size : length body ≡ length inner + 16 = length-aead_seal keys iv header inner in
+    let good : header_problem (header ++ body) ≡ None =
+        ap (λ n. header_problem (record_header n ++ body)) (sym size) ∙ header_good body omega in
+    let started : leb sequence_end sequence ≡ false = grind only early in
+    ap (λ b. cond b (Err AlertDescription.InternalError) (elim (header_problem (header ++ body)) [
+          Some alert ↦ Err alert
+        | None ↦ read_opened (aead_unseal keys iv (take 5 (header ++ body)) (drop 5 (header ++ body)))
+        ])) started
+      ∙ ap (λ p. elim p [
+          Some alert ↦ Err alert
+        | None ↦ read_opened (aead_unseal keys iv (take 5 (header ++ body)) (drop 5 (header ++ body)))
+        ]) good
+      ∙ (λ i. read_opened (aead_unseal keys iv (take_left header body i) (drop_left header body i)))
+      ∙ ap read_opened (aead_unseal-seal keys iv header inner)
+
+-- A record with any padding that fits is read back: the type and the content, without the padding.
+pub unprotect-protected : (keys : Keys) (sequence : ℕ) (type : ContentType) (content : List ℕ) (padding : ℕ)
+    → sequence < sequence_end → is_sendable type content ≡ true → length content + 1 + padding ≤ max_inner
+    → unprotect keys sequence (protected_record keys sequence (inner_plaintext content (content_number type) padding))
+      ≡ Ok (type, content)
+unprotect-protected keys sequence type content padding early fits small =
+    let size = inner_length content (content_number type) padding in
+    unprotect_steps keys sequence (inner_plaintext content (content_number type) padding) early omega
+      ∙ read_inner-inner type content padding fits small
+
+-- What `protect` made is read back by `unprotect` with the same keys and sequence number.
+pub unprotect-protect : (keys : Keys) (sequence : ℕ) (type : ContentType) (content made : List ℕ)
+    → protect keys sequence type content ≡ Ok made → unprotect keys sequence made ≡ Ok (type, content)
+unfolding protect
+unprotect-protect keys sequence type content made is =
+    let early : sequence < sequence_end = grind only is in
+    let small : length content ≤ max_fragment = grind only is in
+    let fits : is_sendable type content ≡ true = grind only is in
+    let whole : protected_record keys sequence (inner_plaintext content (content_number type) 0) ≡ made = grind only is in
+    ap (unprotect keys sequence) (sym whole) ∙ unprotect-protected keys sequence type content 0 early fits omega
+
+-- 2^24.5 is between this number and the next: the square of 2^24.5 is 2^49.
+pub usage_limit-is : (aes_gcm_records * aes_gcm_records ≤ 562949953421312)
+    × (562949953421312 < (aes_gcm_records + 1) * (aes_gcm_records + 1))
+usage_limit-is = (grind, grind)
