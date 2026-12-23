@@ -1,0 +1,146 @@
+-- Readings of an element: there is at most one, and it writes back to the bytes that it was read from.
+
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], drop, false, length, refl, take, true, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from native.List use drop_left, get_elem?, length-append, length-take, take-append-drop, take_left
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, ◌∙◌
+from Rattle.der.specs.Elements use Element, Tlv, encode_length, encode_tlv, is_tag
+from Rattle.der.specs.Lemmas.Lengths use same_length, split_off
+
+-- ---- The two theorems
+
+-- The bytes, with the length on its own.
+pub opened : (input : List ℕ) (tag : ℕ) (value rest : List ℕ) → Tlv input tag value rest
+    → input ≡ tag ∷ (encode_length (length value) ++ (value ++ rest))
+opened input tag value rest h =
+    h.2 ∙ ap (λ l. tag ∷ l) (append_assoc (encode_length (length value)) value rest)
+
+-- Determinism: some bytes have at most one reading.
+pub tlv-unique : (input : List ℕ) (t u : ℕ) (v w r s : List ℕ)
+    → Tlv input t v r → Tlv input u w s
+    → (t ≡ u) × (v ≡ w) × (r ≡ s)
+tlv-unique input t u v w r s one other =
+    let whole :
+        t ∷ (encode_length (length v) ++ (v ++ r)) ≡ u ∷ (encode_length (length w) ++ (w ++ s)) =
+      sym (opened input t v r one) ∙ opened input u w s other in
+    let tags : t ≡ u = cc only whole in
+    let after : encode_length (length v) ++ (v ++ r) ≡ encode_length (length w) ++ (w ++ s) =
+      ap (drop 1) whole in
+    let (sizes, parts) = same_length (length v) (length w) (v ++ r) (w ++ s) one.1 other.1 after in
+    let values : v ≡ w =
+      sym (take_left v r) ∙ ap (λ n. take n (v ++ r)) sizes ∙ ap (take (length w)) parts ∙ take_left w s in
+    let rests : r ≡ s =
+      sym (drop_left v r) ∙ ap (λ n. drop n (v ++ r)) sizes ∙ ap (drop (length w)) parts ∙ drop_left w s in
+    (tags, values, rests)
+
+-- The converse: what was read writes back to the same bytes.
+pub tlv-encodes : (input : List ℕ) (tag : ℕ) (value rest : List ℕ) → Tlv input tag value rest
+    → encode_tlv tag value ++ rest ≡ input
+tlv-encodes input tag value rest h = sym h.2
+
+-- And what is written can be read.
+pub encoded-reads : (tag : ℕ) (value rest : List ℕ) → is_tag tag ≡ true → length value < 16777216
+    → Tlv (encode_tlv tag value ++ rest) tag value rest
+encoded-reads tag value rest tagged small = (tagged, small, refl)
+
+-- No element is the start of a longer one.
+pub element-unique : (input v w r s : List ℕ)
+    → Element v → input ≡ v ++ r → Element w → input ≡ w ++ s
+    → (v ≡ w) × (r ≡ s)
+element-unique input v w r s (t, a, one) left (u, b, other) right =
+    let first : Tlv input t a r =
+      (one.0, one.1, left ∙ ap (λ l. l ++ r) (one.2 ∙ append-nil (encode_tlv t a))) in
+    let second : Tlv input u b s =
+      (other.0, other.1, right ∙ ap (λ l. l ++ s) (other.2 ∙ append-nil (encode_tlv u b))) in
+    let same = tlv-unique input t u a b r s first second in
+    (one.2 ∙ append-nil (encode_tlv t a)
+      ∙ (λ i. encode_tlv (same.0 i) (same.1 i))
+      ∙ sym (other.2 ∙ append-nil (encode_tlv u b)), same.2)
+
+-- ---- Steps for the readers
+
+pub after_tag : (input : List ℕ) (tag : ℕ) (value rest : List ℕ) → Tlv input tag value rest
+    → drop 1 input ≡ encode_length (length value) ++ (value ++ rest)
+after_tag input tag value rest h = ap (drop 1) (opened input tag value rest h)
+
+pub too_short : (input : List ℕ) (tag : ℕ) (value rest : List ℕ) (n size : ℕ) → Tlv input tag value rest
+    → n < 16777216 → take size (drop 1 input) ≡ encode_length n
+    → length (drop size (drop 1 input)) < n → ⊥
+too_short input tag value rest n size h small is_length short =
+    let (sizes, bodies) = same_length n (length value) (drop size (drop 1 input)) (value ++ rest) small h.1
+        (sym (split_off size (encode_length n) (drop 1 input) is_length) ∙ after_tag input tag value rest h) in
+    let long : length (drop size (drop 1 input)) ≡ length value + length rest =
+      ap length bodies ∙ length-append value rest in
+    omega only (sizes, long, short)
+
+pub makes_tlv : (input : List ℕ) (tag n size : ℕ)
+    → get_elem? input 0 ≡ Some tag → is_tag tag ≡ true
+    → n < 16777216 → take size (drop 1 input) ≡ encode_length n
+    → n ≤ length (drop size (drop 1 input))
+    → Tlv input tag (take n (drop size (drop 1 input))) (drop n (drop size (drop 1 input)))
+makes_tlv input tag n size at tagged small is_length enough =
+    let body = drop size (drop 1 input) in
+    let sized : length (take n body) ≡ n = length-take n body ∙ omega only enough in
+    (tagged, omega only (sized, small),
+      drop_next input 0 at
+        ∙ ap (λ l. tag ∷ l)
+          (split_off size (encode_length n) (drop 1 input) is_length
+            ∙ ap (λ l. encode_length n ++ l) (sym (take-append-drop n body))
+            ∙ sym (append_assoc (encode_length n) (take n body) (drop n body))
+            ∙ ap (λ k. (encode_length k ++ take n body) ++ drop n body) (sym sized)))
+
+-- ---- One element, with its tag and its length
+
+pub cut_element : (input : List ℕ) (tag : ℕ) (value rest : List ℕ) (size : ℕ) → Tlv input tag value rest
+    → size ≡ length input - length rest
+    → Element (take size input) × (input ≡ take size input ++ rest)
+cut_element input tag value rest size h is_size =
+    let element = encode_tlv tag value in
+    let long : length input ≡ length element + length rest = ap length h.2 ∙ length-append element rest in
+    let exact : size ≡ length element = omega only (is_size, long) in
+    let front : take size input ≡ element =
+      ap (λ n. take n input) exact ∙ ap (take (length element)) h.2 ∙ take_left element rest in
+    ((tag, value, (h.0, h.1, front ∙ sym (append-nil element))), h.2 ∙ ap (λ l. l ++ rest) (sym front))
+
+pub element_reads : (input element rest : List ℕ) → Element element → input ≡ element ++ rest
+    → (tag : ℕ) × (value : List ℕ) × Tlv input tag value rest
+element_reads input element rest (tag, value, whole) front =
+    (tag, value, (whole.0, whole.1, front ∙ ap (λ l. l ++ rest) (whole.2 ∙ append-nil (encode_tlv tag value))))
+
+-- ---- Readers that also test the value
+
+-- If the value fails a test, then no reading passes it.
+pub test_fails : (test : List ℕ → Bool) (input : List ℕ) (tag : ℕ) (value rest : List ℕ) → Tlv input tag value rest
+    → test value ≡ false
+    → (other after : List ℕ) → Tlv input tag other after → test other ≡ true → ⊥
+test_fails test input tag value rest h bad other after g good =
+    let same : value ≡ other = (tlv-unique input tag tag value other rest after h g).1 in
+    let clash : false ≡ true = sym bad ∙ ap test same ∙ good in
+    cc only clash
+
+-- The same reading of other names for the value and the rest.
+pub moved : (input : List ℕ) (tag : ℕ) (v w r s : List ℕ) → v ≡ w → r ≡ s → Tlv input tag w s → Tlv input tag v r
+moved input tag v w r s value rest h =
+    let size : length v ≡ length w = ap length value in
+    (h.0, omega only (size, h.1), h.2 ∙ (λ i. encode_tlv tag (sym value i) ++ sym rest i))
+
+-- ---- Two elements in one
+
+pub element_size : (tag : ℕ) (value : List ℕ)
+    → length (encode_tlv tag value) ≡ suc (length (encode_length (length value)) + length value)
+element_size tag value = ap suc (length-append (encode_length (length value)) value)
+
+-- If an element holds two others, they can be read one after the other.
+pub two_parts : (input inner : List ℕ) (outer tag : ℕ) (a b : List ℕ) → is_tag tag ≡ true
+    → Tlv input outer inner [] → Tlv input outer (encode_tlv tag a ++ encode_tlv tag b) []
+    → Tlv inner tag a (encode_tlv tag b) × Tlv (encode_tlv tag b) tag b []
+two_parts input inner outer tag a b tagged h g =
+    let same = (tlv-unique input outer outer inner (encode_tlv tag a ++ encode_tlv tag b) [] [] h g).1 in
+    let whole = length-append (encode_tlv tag a) (encode_tlv tag b) in
+    let first = element_size tag a in
+    let second = element_size tag b in
+    ((tagged, omega only (g.1, whole, first, second), same),
+      (tagged, omega only (g.1, whole, first, second), sym (append-nil (encode_tlv tag b))))

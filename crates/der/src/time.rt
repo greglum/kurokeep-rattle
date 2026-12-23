@@ -1,0 +1,215 @@
+//! UTCTime and GeneralizedTime, only in the forms that RFC 5280, section 4.1.2.5, allows in a certificate.
+//!
+//! A time is the count of seconds since the start of the year 0 in the Gregorian calendar, so no time is
+//! negative. Take `UNIX_EPOCH` away to count from 1970.
+
+use crate::tlv::expect;
+
+/// The time of 1 January 1970, 00:00:00 UTC.
+pub const UNIX_EPOCH: u64 = 62_167_219_200;
+
+#[total]
+fn is_leap(year: u64) -> bool
+    ensures { result ≡ specs.is_leap year }
+{
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+#[total]
+fn days_in_month(year: u64, month: u64) -> u64
+    ensures { result ≡ specs.days_in_month year month }
+    ensures bound { result ≤ 31 }
+{
+    if month == 2 {
+        if is_leap(year) {
+            return 29;
+        }
+        return 28;
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 {
+        return 30;
+    }
+    31
+}
+
+/// The days of the months before `month`.
+#[total]
+fn days_before_month(year: u64, month: u64) -> u64
+    requires { (1 ≤ month) × (month ≤ 12) }
+    ensures { result ≡ specs.days_in_months year (month - 1) }
+    ensures bound { result ≤ 341 }
+{
+    let mut days: u64 = 0;
+    let mut done: u64 = 0;
+    while done < month - 1 {
+        done += 1;
+        days += days_in_month(year, done);
+    }
+    days
+}
+
+/// The days of the years before `year`.
+#[total]
+fn days_before_year(year: u64) -> u64
+    requires { year < 10000 }
+    ensures { result ≡ specs.days_in_years year }
+    ensures bound { result < 3652500 }
+{
+    365 * year + (year + 3) / 4 - (year + 99) / 100 + (year + 399) / 400
+}
+
+#[total]
+fn is_moment(year: u64, month: u64, day: u64, hour: u64, minute: u64, second: u64) -> bool
+    ensures { result ≡ specs.is_moment year month day hour minute second }
+{
+    if month < 1 {
+        return false;
+    }
+    if month > 12 {
+        return false;
+    }
+    if day < 1 {
+        return false;
+    }
+    if day > days_in_month(year, month) {
+        return false;
+    }
+    hour < 24 && minute < 60 && second < 60
+}
+
+#[total]
+fn seconds(year: u64, month: u64, day: u64, hour: u64, minute: u64, second: u64) -> u64
+    requires calendar { year < 10000 }
+    requires moment { specs.is_moment year month day hour minute second ≡ true }
+    ensures { result ≡ specs.seconds year month day hour minute second }
+{
+    let days = days_before_year(year) + days_before_month(year, month) + (day - 1);
+    86400 * days + 3600 * hour + 60 * minute + second
+}
+
+/// The number that the two decimal digits at `at` stand for.
+#[total]
+fn two_digits(text: &[u8], at: usize) -> Option<u64>
+    requires { at + 2 ≤ length text.now }
+    ensures {
+        specs.Exactly (λ n. (n < 100) × (take 2 (drop at text.now) ≡ specs.two_digits n)) result
+    }
+{
+    let (high, low) = (text[at], text[at + 1]);
+    if high < 48 {
+        return None;
+    }
+    if high > 57 {
+        return None;
+    }
+    if low < 48 {
+        return None;
+    }
+    if low > 57 {
+        return None;
+    }
+    Some(10 * ((high - 48) as u64) + (low - 48) as u64)
+}
+
+/// The time that `text`, which is MMDDHHMMSSZ, stands for in this year.
+#[total]
+fn clock(year: u64, text: &[u8]) -> Option<u64>
+    requires { year < 10000 }
+    ensures { specs.Exactly (λ time. specs.Clock year text.now time) result }
+{
+    if text.len() != 11 {
+        return None;
+    }
+    if text[10] != 90 {
+        return None;
+    }
+    let Some(month) = two_digits(text, 0) else { return None };
+    let Some(day) = two_digits(text, 2) else { return None };
+    let Some(hour) = two_digits(text, 4) else { return None };
+    let Some(minute) = two_digits(text, 6) else { return None };
+    let Some(second) = two_digits(text, 8) else { return None };
+    if !is_moment(year, month, day, hour, minute, second) {
+        return None;
+    }
+    Some(seconds(year, month, day, hour, minute, second))
+}
+
+#[total]
+fn utc_content(text: &[u8]) -> Option<u64>
+    ensures { specs.Exactly (λ time. specs.UtcTime text.now time) result }
+{
+    if text.len() < 2 {
+        return None;
+    }
+    let Some(short) = two_digits(text, 0) else { return None };
+    let year = if short < 50 { 2000 + short } else { 1900 + short };
+    clock(year, &text[2..])
+}
+
+#[total]
+fn generalized_content(first: u64, text: &[u8]) -> Option<u64>
+    ensures { specs.Exactly (λ time. specs.GeneralizedTime first text.now time) result }
+{
+    if text.len() < 4 {
+        return None;
+    }
+    let Some(century) = two_digits(text, 0) else { return None };
+    let Some(short) = two_digits(text, 2) else { return None };
+    let year = 100 * century + short;
+    if year < first {
+        return None;
+    }
+    clock(year, &text[4..])
+}
+
+/// The next UTCTime, in the form YYMMDDHHMMSSZ, and what follows it. It is in the years 1950 to 2049.
+#[total]
+pub fn utc_time(input: &[u8]) -> Option<(u64, &[u8])>
+    ensures {
+        specs.Exactly
+            (λ it. (text : List ℕ) × specs.Tlv input.now 23 text it.1.now × specs.UtcTime text it.0) result
+    }
+{
+    let Some((text, rest)) = expect(input, 23) else { return None };
+    let Some(time) = utc_content(text) else { return None };
+    Some((time, rest))
+}
+
+/// The next GeneralizedTime, in the form YYYYMMDDHHMMSSZ, and what follows it.
+#[total]
+pub fn generalized_time(input: &[u8]) -> Option<(u64, &[u8])>
+    ensures {
+        specs.Exactly
+            (λ it. (text : List ℕ) × specs.Tlv input.now 24 text it.1.now × specs.GeneralizedTime 0 text it.0)
+            result
+    }
+{
+    let Some((text, rest)) = expect(input, 24) else { return None };
+    let Some(time) = generalized_content(0, text) else { return None };
+    Some((time, rest))
+}
+
+/// The next time of a certificate's validity, and what follows it: a UTCTime up to the year 2049, and a
+/// GeneralizedTime from 2050 on, as RFC 5280 demands. An earlier GeneralizedTime is refused.
+#[total]
+pub fn time(input: &[u8]) -> Option<(u64, &[u8])>
+    ensures {
+        specs.Exactly
+            (λ it.
+                (text : List ℕ)
+                × ((specs.Tlv input.now 23 text it.1.now × specs.UtcTime text it.0)
+                    ⊎ (specs.Tlv input.now 24 text it.1.now × specs.GeneralizedTime 2050 text it.0)))
+            result
+    }
+{
+    let Some((tag, text, rest)) = crate::tlv::read_tlv(input) else { return None };
+    if tag == 23 {
+        let Some(time) = utc_content(text) else { return None };
+        return Some((time, rest));
+    }
+    if tag == 24 {
+        let Some(time) = generalized_content(2050, text) else { return None };
+        return Some((time, rest));
+    }
+    None
+}

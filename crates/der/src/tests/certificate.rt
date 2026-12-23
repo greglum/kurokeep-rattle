@@ -1,0 +1,125 @@
+//! One whole certificate, field by field (RFC 5280, section 4.1): the server's in the trace of RFC 8448, section 6
+//! (`vectors/tls13/rfc8448.json`, case rfc8448-sec6-client-auth, inside `server_certificate`).
+
+use super::*;
+
+const CERTIFICATE: &[u8] = b"3082012e3081d5a003020102020107300a06082a8648ce3d04030230133111300f060355040313086563647361323536301e170d3136303733303031323430305a170d3236303733303031323430305a30133111300f0603550403130865636473613235363059301306072a8648ce3d020106082a8648ce3d0301070342000408d530161575f4cfe7f154ee3448180086001e88431a79ee62ee6e2f83ef38ba61e9fb37f34e007a7df4d2f5b56d1f04ece45d621f468406f5c3a15158948dd0a31a301830090603551d1304023000300b0603551d0f040403020780300a06082a8648ce3d0403020348003045022100df30fd4507f5edd22c1a6ff86db479ca693feeca3b71b3f9ef556b2937c0594d022062e2a47250d320fea83c7e2dcb5b76a50e0200c09adbd13fee946e513e011d11";
+
+/// The contents of 1.2.840.10045.4.3.2, ecdsa-with-SHA256.
+const ECDSA_WITH_SHA256: &[u8] = b"2a8648ce3d040302";
+
+/// Whether this is a Name with one common name (2.5.4.3) that is this PrintableString.
+fn is_common_name(name: &[u8], text: &[u8]) -> bool {
+    let Some((parts, end)) = set_of(name) else { return false };
+    let Some(pair) = read_all(parts, 0x30) else { return false };
+    let Some((kind, after)) = object_identifier(pair) else { return false };
+    let Some((value, rest)) = printable_string(after) else { return false };
+    kind == b"\x55\x04\x03" && value == text && rest.is_empty() && end.is_empty()
+}
+
+/// The identifier of an extension that isn't critical, and its value.
+fn extension(input: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    let Some((inner, rest)) = sequence(input) else { return None };
+    let Some((kind, after)) = object_identifier(inner) else { return None };
+    if is_next(after, 1) {
+        return None;
+    }
+    let Some((value, end)) = octet_string(after) else { return None };
+    if !end.is_empty() {
+        return None;
+    }
+    Some((kind, value, rest))
+}
+
+#[test]
+fn whole_certificate() {
+    let input = bytes(CERTIFICATE);
+    let algorithm = bytes(ECDSA_WITH_SHA256);
+    let Some(certificate) = read_all(&input, 0x30) else { panic!() };
+
+    // What the signature covers is the element with its header.
+    let Some((signed, after)) = read_element(certificate) else { panic!() };
+    assert!(signed.len() == 216);
+    let Some(fields) = read_all(signed, 0x30) else { panic!() };
+
+    // The algorithm, and the signature: r and s, inside a BIT STRING.
+    let Some((outer, after)) = sequence(after) else { panic!() };
+    let Some((outer, end)) = object_identifier(outer) else { panic!() };
+    assert!(outer == &algorithm[..] && end.is_empty());
+    let Some((signature, end)) = octet_aligned(after) else { panic!() };
+    assert!(end.is_empty());
+    assert!(is(
+        two_integers(signature),
+        b"df30fd4507f5edd22c1a6ff86db479ca693feeca3b71b3f9ef556b2937c0594d",
+        b"62e2a47250d320fea83c7e2dcb5b76a50e0200c09adbd13fee946e513e011d11",
+    ));
+
+    // version [0]: v3, which is 2. serialNumber: 7.
+    let Some((version, after)) = explicit(fields, 0) else { panic!() };
+    assert!(is(unsigned(version), b"02", b""));
+    let Some((serial, after)) = unsigned(after) else { panic!() };
+    assert!(serial == b"\x07");
+
+    // signature, and the issuer.
+    let Some((inner, after)) = sequence(after) else { panic!() };
+    let Some((inner, end)) = object_identifier(inner) else { panic!() };
+    assert!(inner == &algorithm[..] && end.is_empty());
+    let Some((issuer, after)) = sequence(after) else { panic!() };
+    assert!(is_common_name(issuer, b"ecdsa256"));
+
+    // validity: 30 July 2016 to 30 July 2026, 01:24:00.
+    let Some((validity, after)) = sequence(after) else { panic!() };
+    let Some((not_before, more)) = time(validity) else { panic!() };
+    let Some((not_after, end)) = time(more) else { panic!() };
+    assert!(end.is_empty());
+    assert!(not_before == UNIX_EPOCH + 1469841840 && not_after == UNIX_EPOCH + 1785374640);
+
+    // subject, and subjectPublicKeyInfo.
+    let Some((subject, after)) = sequence(after) else { panic!() };
+    assert!(is_common_name(subject, b"ecdsa256"));
+    let Some((key, after)) = read_element(after) else { panic!() };
+    assert!(is_p256_key(key));
+
+    // There is no issuerUniqueID [1] and no subjectUniqueID [2]. The extensions [3] are the last field.
+    assert!(!is_next(after, 0x81) && !is_next(after, 0x82));
+    let Some((extensions, end)) = explicit(after, 3) else { panic!() };
+    assert!(end.is_empty());
+    let Some(extensions) = read_all(extensions, 0x30) else { panic!() };
+
+    // basicConstraints (2.5.29.19): empty, so not an authority.
+    let Some((kind, value, after)) = extension(extensions) else { panic!() };
+    assert!(kind == b"\x55\x1D\x13");
+    let Some(constraints) = read_all(value, 0x30) else { panic!() };
+    assert!(constraints.is_empty());
+
+    // keyUsage (2.5.29.15): digitalSignature.
+    let Some((kind, value, end)) = extension(after) else { panic!() };
+    assert!(kind == b"\x55\x1D\x0F" && end.is_empty());
+    assert!(is_with(named_bits(value), 7, b"80", b""));
+}
+
+/// Whether a SubjectPublicKeyInfo is for P-256, with a point of 65 bytes that starts with 4.
+fn is_p256_key(input: &[u8]) -> bool {
+    let Some(fields) = read_all(input, 0x30) else { return false };
+    let Some((algorithm, after)) = sequence(fields) else { return false };
+    let Some((kind, parameters)) = object_identifier(algorithm) else { return false };
+    let Some((curve, end)) = object_identifier(parameters) else { return false };
+    let Some((point, last)) = octet_aligned(after) else { return false };
+    kind == &bytes(b"2a8648ce3d0201")[..]
+        && curve == &bytes(b"2a8648ce3d030107")[..]
+        && end.is_empty()
+        && last.is_empty()
+        && point.len() == 65
+        && is_next(point, 4)
+}
+
+// The certificate with a byte after it, and without its last byte (it has 306).
+#[test]
+fn changed_certificates() {
+    let input = bytes(CERTIFICATE);
+    let mut longer = bytes(CERTIFICATE);
+    longer.push(0);
+    assert!(read_all(&longer, 0x30).is_none());
+    let Some((shorter, _)) = input.split_at_checked(305) else { panic!() };
+    assert!(read_all(shorter, 0x30).is_none());
+}

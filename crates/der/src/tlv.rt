@@ -1,0 +1,162 @@
+//! One element: its tag, its length and its value (X.690, section 8.1).
+
+/// Whether a universal type is written with other elements inside.
+#[total]
+fn is_constructed_type(number: u8) -> bool
+    ensures { result ≡ specs.is_constructed_type number }
+{
+    number == 8 || number == 11 || number == 16 || number == 17 || number == 29
+}
+
+/// Whether a byte is a tag that DER may write, and that fits in one byte.
+#[total]
+fn is_tag(tag: u8) -> bool
+    ensures { result ≡ specs.is_tag tag }
+{
+    let number = tag % 32;
+    if number == 31 {
+        return false;
+    }
+    if tag >= 64 {
+        return true;
+    }
+    if number == 0 {
+        return false;
+    }
+    if number == 15 {
+        return false;
+    }
+    if tag >= 32 {
+        return is_constructed_type(number);
+    }
+    !is_constructed_type(number)
+}
+
+/// The length at the front of `input`, and how many bytes it is written in. A longer form than needed is
+/// refused, and so are the indefinite form (0x80) and a length of 2^24 or more.
+#[total]
+fn read_length(input: &[u8]) -> Option<(usize, usize)>
+    ensures valid {
+        (n size : ℕ) → result ≡ Some (n, size) →
+            (n < 16777216)
+            × (size ≤ length input.now)
+            × (take size input.now ≡ specs.encode_length n)
+    }
+    ensures invalid {
+        result ≡ None → (n : ℕ) → n < 16777216 →
+            take (length (specs.encode_length n)) input.now ≢ specs.encode_length n
+    }
+{
+    let len = input.len();
+    if len < 1 {
+        return None;
+    }
+    let first = input[0];
+    if first < 0x80 {
+        return Some((first as usize, 1));
+    }
+    if first == 0x81 {
+        if len < 2 {
+            return None;
+        }
+        let n = input[1] as usize;
+        if n < 0x80 {
+            return None;
+        }
+        return Some((n, 2));
+    }
+    if first == 0x82 {
+        if len < 3 {
+            return None;
+        }
+        let n = 256 * (input[1] as usize) + input[2] as usize;
+        if n < 0x100 {
+            return None;
+        }
+        return Some((n, 3));
+    }
+    if first == 0x83 {
+        if len < 4 {
+            return None;
+        }
+        let n = 65536 * (input[1] as usize) + 256 * (input[2] as usize) + input[3] as usize;
+        if n < 0x10000 {
+            return None;
+        }
+        return Some((n, 4));
+    }
+    None
+}
+
+/// The next element: its tag, its value and what follows it.
+///
+/// This checks the tag and the length, and not that the value fits the type of the tag. A tag of several
+/// bytes, the reserved universal tags 0 and 15, and a universal tag with the wrong bit for "constructed" are
+/// refused.
+#[total]
+pub fn read_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])>
+    ensures { specs.Exactly (λ it. specs.Tlv input.now it.0 it.1.now it.2.now) result }
+{
+    if input.len() == 0 {
+        return None;
+    }
+    let tag = input[0];
+    if !is_tag(tag) {
+        return None;
+    }
+    let after = &input[1..];
+    let Some((n, size)) = read_length(after) else { return None };
+    let body = &after[size..];
+    if body.len() < n {
+        return None;
+    }
+    Some((tag, &body[..n], &body[n..]))
+}
+
+/// The value of the next element, if its tag is `tag`, and what follows it.
+#[total]
+pub fn expect(input: &[u8], tag: u8) -> Option<(&[u8], &[u8])>
+    ensures { specs.Exactly (λ it. specs.Tlv input.now tag it.0.now it.1.now) result }
+{
+    let Some((found, value, rest)) = read_tlv(input) else { return None };
+    if found != tag {
+        return None;
+    }
+    Some((value, rest))
+}
+
+/// The value of the one element with the tag `tag` that all of `input` has to be.
+#[total]
+pub fn read_all(input: &[u8], tag: u8) -> Option<&[u8]>
+    ensures { specs.Exactly (λ it. specs.Tlv input.now tag it.now []) result }
+{
+    let Some((value, rest)) = expect(input, tag) else { return None };
+    if rest.len() != 0 {
+        return None;
+    }
+    Some(value)
+}
+
+/// The next element with its tag and its length, and what follows it. A signature over a part of a
+/// certificate covers these bytes.
+#[total]
+pub fn read_element(input: &[u8]) -> Option<(&[u8], &[u8])>
+    ensures {
+        specs.Exactly (λ it. specs.Element it.0.now × (input.now ≡ it.0.now ++ it.1.now)) result
+    }
+{
+    let Some((_, _, rest)) = read_tlv(input) else { return None };
+    let size = input.len() - rest.len();
+    Some((&input[..size], rest))
+}
+
+/// Whether the next byte is `tag`. This is how a caller tells if an optional element is there.
+#[total]
+pub fn is_next(input: &[u8], tag: u8) -> bool
+    ensures { result ≡ specs.starts_with input.now tag }
+{
+    if input.len() == 0 {
+        return false;
+    }
+    input[0] == tag
+}

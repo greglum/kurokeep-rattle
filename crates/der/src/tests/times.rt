@@ -1,0 +1,148 @@
+//! Times, by hand from RFC 5280, section 4.1.2.5, and X.690, sections 11.7 and 11.8. The expected counts were
+//! computed with another program, and are written from 1970.
+
+use super::*;
+
+fn utc(text: &[u8]) -> Option<u64> {
+    let mut input = vec![23, (text.len() % 128) as u8];
+    input.extend_from_slice(text);
+    match utc_time(&input) {
+        Some((time, rest)) => if rest.is_empty() { Some(time) } else { None },
+        None => None,
+    }
+}
+
+fn general(text: &[u8]) -> Option<u64> {
+    let mut input = vec![24, (text.len() % 128) as u8];
+    input.extend_from_slice(text);
+    match generalized_time(&input) {
+        Some((time, rest)) => if rest.is_empty() { Some(time) } else { None },
+        None => None,
+    }
+}
+
+fn validity(tag: u8, text: &[u8]) -> Option<u64> {
+    let mut input = vec![tag, (text.len() % 128) as u8];
+    input.extend_from_slice(text);
+    match time(&input) {
+        Some((time, _)) => Some(time),
+        None => None,
+    }
+}
+
+/// Whether this is the time so many seconds after the start of 1970.
+fn is_unix(time: Option<u64>, seconds: u64) -> bool {
+    match time {
+        Some(time) => time >= UNIX_EPOCH && time - UNIX_EPOCH == seconds,
+        None => false,
+    }
+}
+
+// `160730012359Z` is in the certificate of vectors/tls13/rfc8448.json, case rfc8448-sec3-simple-1rtt, and
+// `99991231235959Z` stands for no expiry in RFC 5280, section 4.1.2.5.
+#[test]
+fn counts_of_seconds() {
+    assert!(is_unix(utc(b"700101000000Z"), 0));
+    assert!(is_unix(utc(b"160730012359Z"), 1469841839));
+    assert!(is_unix(utc(b"000229120000Z"), 951825600));
+    assert!(is_unix(utc(b"491231235959Z"), 2524607999));
+    assert!(is_unix(general(b"20500101000000Z"), 2524608000));
+    assert!(is_unix(general(b"21000301000000Z"), 4107542400));
+    assert!(is_unix(general(b"99991231235959Z"), 253402300799));
+}
+
+// Before 1970 a count is below `UNIX_EPOCH`. The year 0 starts at 0, and 1950 is the first year of UTCTime.
+#[test]
+fn before_1970() {
+    assert!(general(b"00000101000000Z") == Some(0));
+    assert!(utc(b"500101000000Z") == Some(UNIX_EPOCH - 631152000));
+}
+
+// RFC 5280, section 4.1.2.5.1: without seconds, with an offset, with a fraction, and without the Z.
+#[test]
+fn other_forms_of_utc_time() {
+    assert!(utc(b"1607300123Z").is_none());
+    assert!(utc(b"160730012359+0100").is_none());
+    assert!(utc(b"160730012359.5Z").is_none());
+    assert!(utc(b"160730012359").is_none());
+    assert!(utc(b"160730012359z").is_none());
+    assert!(utc(b"160730 12359Z").is_none());
+    assert!(utc(b"16073001235:Z").is_none());
+    assert!(utc(b"").is_none());
+    assert!(utc(b"1607300123590").is_none());
+}
+
+// RFC 5280, section 4.1.2.5.2, and X.690, section 11.7.
+#[test]
+fn other_forms_of_generalized_time() {
+    assert!(general(b"205007300123Z").is_none());
+    assert!(general(b"20500730012359-0800").is_none());
+    assert!(general(b"20500730012359.5Z").is_none());
+    assert!(general(b"20500730012359").is_none());
+    assert!(general(b"500730012359Z").is_none());
+    assert!(general(b"").is_none());
+}
+
+// RFC 5280, section 4.1.2.5: each field just out of its range, and days that a month lacks.
+#[test]
+fn fields_out_of_range() {
+    assert!(utc(b"161330012359Z").is_none());
+    assert!(utc(b"160030012359Z").is_none());
+    assert!(utc(b"160230012359Z").is_none());
+    assert!(utc(b"160700012359Z").is_none());
+    assert!(utc(b"160732012359Z").is_none());
+    assert!(utc(b"160431012359Z").is_none());
+    assert!(utc(b"160730242359Z").is_none());
+    assert!(utc(b"160730016059Z").is_none());
+    assert!(utc(b"160730012360Z").is_none());
+}
+
+// 29 February is only in leap years, and of the years that end a century only in every fourth.
+#[test]
+fn leap_days() {
+    assert!(utc(b"160229000000Z").is_some());
+    assert!(utc(b"150229000000Z").is_none());
+    assert!(general(b"20000229000000Z").is_some());
+    assert!(general(b"21000229000000Z").is_none());
+    assert!(general(b"24000229000000Z").is_some());
+}
+
+// RFC 5280, section 4.1.2.5: UTCTime up to 2049, GeneralizedTime from 2050 on.
+#[test]
+fn one_form_for_each_year() {
+    assert!(validity(23, b"491231235959Z").is_some());
+    assert!(validity(24, b"20500101000000Z").is_some());
+    assert!(validity(24, b"20491231235959Z").is_none());
+    assert!(validity(24, b"20160730012359Z").is_none());
+    assert!(validity(22, b"160730012359Z").is_none());
+    assert!(general(b"20491231235959Z").is_some());
+}
+
+// X.680, section 8.6, table 1: 23 is UTCTime and 24 is GeneralizedTime. Here the two are swapped.
+#[test]
+fn tags_of_times() {
+    assert!(utc_time(b"\x18\x0D160730012359Z").is_none());
+    assert!(generalized_time(b"\x17\x0F20500730012359Z").is_none());
+}
+
+// X.690, section 11.8.4 and 11.8.5: the valid and the invalid examples of a UTCTime.
+#[test]
+fn utc_times_of_the_standard() {
+    assert!(is_unix(utc(b"920521000000Z"), 706406400));
+    assert!(is_unix(utc(b"920622123421Z"), 709216461));
+    assert!(is_unix(utc(b"920722132100Z"), 711811260));
+    assert!(utc(b"920520240000Z").is_none());
+    assert!(utc(b"9207221321Z").is_none());
+}
+
+// X.690, section 11.7.5: the examples of a GeneralizedTime. The third is valid DER, but RFC 5280 allows no
+// fraction, so it is refused here as well.
+#[test]
+fn generalized_times_of_the_standard() {
+    assert!(is_unix(general(b"19920521000000Z"), 706406400));
+    assert!(is_unix(general(b"19920622123421Z"), 709216461));
+    assert!(general(b"19920722132100.3Z").is_none());
+    assert!(general(b"19920520240000Z").is_none());
+    assert!(general(b"19920622123421.0Z").is_none());
+    assert!(general(b"19920722132100.30Z").is_none());
+}

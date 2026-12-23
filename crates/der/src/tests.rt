@@ -1,0 +1,223 @@
+//! Elements by hand from X.690, and readers on real encodings. Each test names its source. Text is hexadecimal.
+
+mod certificate;
+mod contents;
+mod public_keys;
+mod sets;
+mod times;
+mod wycheproof;
+
+use super::*;
+
+fn bytes(text: &[u8]) -> Vec<u8> {
+    hex::decode(text).unwrap()
+}
+
+/// Whether a reader found this value and left this rest.
+fn is(found: Option<(&[u8], &[u8])>, value: &[u8], rest: &[u8]) -> bool {
+    let (value, rest) = (bytes(value), bytes(rest));
+    match found {
+        Some((a, b)) => a == &value[..] && b == &rest[..],
+        None => false,
+    }
+}
+
+/// The same for a reader that also gives a number, such as a tag or a count of unused bits.
+fn is_with(found: Option<(u8, &[u8], &[u8])>, number: u8, value: &[u8], rest: &[u8]) -> bool {
+    match found {
+        Some((a, b, c)) => a == number && is(Some((b, c)), value, rest),
+        None => false,
+    }
+}
+
+fn reads(input: &[u8], tag: u8, value: &[u8], rest: &[u8]) -> bool {
+    is_with(read_tlv(&bytes(input)), tag, value, rest)
+}
+
+fn refused(input: &[u8]) -> bool {
+    read_tlv(&bytes(input)).is_none()
+}
+
+/// An OCTET STRING of `count` zero bytes after this header, and whether it reads with that value and no rest.
+fn reads_zeros(header: &[u8], count: usize) -> bool {
+    let mut input = bytes(header);
+    let zeros = vec![0u8; count];
+    input.extend_from_slice(&zeros);
+    match octet_string(&input) {
+        Some((value, rest)) => value == &zeros[..] && rest.is_empty(),
+        None => false,
+    }
+}
+
+// X.690 section 8.9, the example of a SEQUENCE: {name "Smith", ok TRUE}, as an IA5String and a BOOLEAN.
+#[test]
+fn sequence_of_the_standard() {
+    let input = bytes(b"300a1605536d6974680101ff");
+    let Some((inner, rest)) = sequence(&input) else { panic!() };
+    assert!(rest.is_empty());
+    let Some((name, after)) = ia5_string(inner) else { panic!() };
+    assert!(name == b"Smith");
+    let Some((ok, end)) = boolean(after) else { panic!() };
+    assert!(ok && end.is_empty());
+}
+
+// X.690 section 8.8, the example of a NULL.
+#[test]
+fn null_of_the_standard() {
+    assert!(null(&bytes(b"0500")).is_some());
+    assert!(null(&bytes(b"050100")).is_none());
+    assert!(null(&bytes(b"058100")).is_none());
+    assert!(null(&bytes(b"0400")).is_none());
+}
+
+// By hand from X.690 section 8.1.1: an OCTET STRING, an empty one and a SEQUENCE, each with what follows.
+#[test]
+fn value_and_rest() {
+    assert!(reads(b"0402aabbcc", 4, b"aabb", b"cc"));
+    assert!(reads(b"0400", 4, b"", b""));
+    assert!(reads(b"30030201050500", 0x30, b"020105", b"0500"));
+}
+
+// Not from a file: X.690 section 8.1.3.3 to 8.1.3.5 and 10.1, at each end of each form.
+#[test]
+fn shortest_lengths() {
+    assert!(reads_zeros(b"047f", 0x7F));
+    assert!(reads_zeros(b"048180", 0x80));
+    assert!(reads_zeros(b"0481ff", 0xFF));
+    assert!(reads_zeros(b"04820100", 0x100));
+    assert!(reads_zeros(b"0482ffff", 0xFFFF));
+    assert!(reads_zeros(b"0483010000", 0x10000));
+}
+
+// The same bytes as above, each with a longer length than it needs.
+#[test]
+fn longer_lengths_than_needed() {
+    assert!(!reads_zeros(b"04817f", 0x7F));
+    assert!(!reads_zeros(b"048100", 0));
+    assert!(!reads_zeros(b"04820080", 0x80));
+    assert!(!reads_zeros(b"048200ff", 0xFF));
+    assert!(!reads_zeros(b"0483000100", 0x100));
+    assert!(!reads_zeros(b"048300ffff", 0xFFFF));
+    assert!(!reads_zeros(b"048400010000", 0x10000));
+}
+
+// This crate's limit: a length of four bytes is refused, also when it is the shortest form.
+#[test]
+fn length_of_two_to_the_24() {
+    assert!(!reads_zeros(b"048401000000", 0x1000000));
+}
+
+// X.690 section 8.1.3.6: the indefinite form, with its end-of-contents mark. DER forbids it (10.1).
+#[test]
+fn indefinite_length() {
+    assert!(refused(b"30800201050000"));
+    assert!(refused(b"0480"));
+}
+
+// X.690 section 8.1.3.5 c: the first length byte 0xFF is reserved.
+#[test]
+fn reserved_length_byte() {
+    assert!(refused(b"04ff00"));
+}
+
+// By hand from X.690 section 8.1: inputs that end inside the tag, the length or the value.
+#[test]
+fn cut_short() {
+    assert!(refused(b""));
+    assert!(refused(b"04"));
+    assert!(refused(b"0402aa"));
+    assert!(refused(b"0481"));
+    assert!(refused(b"048201"));
+    assert!(refused(b"04830100"));
+    assert!(refused(b"0483010000"));
+}
+
+// X.690 section 8.1.2.4: tags of several bytes, universal and context-specific, also a long form of 2.
+#[test]
+fn tags_of_several_bytes() {
+    assert!(refused(b"1f0200"));
+    assert!(refused(b"1f1f00"));
+    assert!(refused(b"3f1000"));
+    assert!(refused(b"9f1f00"));
+    assert!(refused(b"bf1f00"));
+}
+
+// X.690 sections 8.1.5 and 10.2, X.680 section 8.6 (table 1): tags that DER never writes.
+#[test]
+fn tags_that_are_not_der() {
+    assert!(refused(b"0000"));
+    assert!(refused(b"2000"));
+    assert!(refused(b"0f00"));
+    assert!(refused(b"1000"));
+    assert!(refused(b"1100"));
+    assert!(refused(b"2400"));
+    assert!(refused(b"2c00"));
+    assert!(refused(b"2200"));
+}
+
+// X.690 section 8.1.2.2, table 1: the classes application, context-specific and private.
+#[test]
+fn other_classes_have_any_number() {
+    assert!(reads(b"4000", 0x40, b"", b""));
+    assert!(reads(b"8000", 0x80, b"", b""));
+    assert!(reads(b"a000", 0xA0, b"", b""));
+    assert!(reads(b"de00", 0xDE, b"", b""));
+}
+
+// By hand from X.690 section 8.1: an INTEGER before a NULL.
+#[test]
+fn expected_tags() {
+    let input = bytes(b"0201050500");
+    assert!(is(expect(&input, 2), b"05", b"0500"));
+    assert!(expect(&input, 5).is_none());
+    assert!(is_next(&input, 2));
+    assert!(!is_next(&input, 5));
+    assert!(!is_next(b"", 0));
+}
+
+// The same, with and without bytes after the element.
+#[test]
+fn nothing_after_the_last_element() {
+    assert!(read_all(&bytes(b"020105"), 2).is_some());
+    assert!(read_all(&bytes(b"02010500"), 2).is_none());
+    assert!(read_all(&bytes(b"020105"), 5).is_none());
+}
+
+// The same, for the bytes of the element itself.
+#[test]
+fn element_with_its_header() {
+    assert!(is(read_element(&bytes(b"30030201050500")), b"3003020105", b"0500"));
+    assert!(read_element(&bytes(b"300402010505")).is_some());
+    assert!(read_element(&bytes(b"300702010505")).is_none());
+}
+
+// X.690 section 8.14.3, the examples of tagged types: Type2 ::= [APPLICATION 3] IMPLICIT Type1 and
+// Type3 ::= [2] Type2, both of the VisibleString "Jones".
+#[test]
+fn tagged_types_of_the_standard() {
+    let type_3 = bytes(b"a20743054a6f6e6573");
+    assert!(is(explicit(&type_3, 2), b"43054a6f6e6573", b""));
+    assert!(is(context(&bytes(b"82054a6f6e6573"), 2, false), b"4a6f6e6573", b""));
+}
+
+// By hand from X.690 sections 8.1.2.2 and 8.14, up to the largest number in one byte.
+#[test]
+fn context_tags() {
+    assert!(is(context(&bytes(b"800155"), 0, false), b"55", b""));
+    assert!(is(context(&bytes(b"a303020102ff"), 3, true), b"020102", b"ff"));
+    assert!(context(&bytes(b"810155"), 0, false).is_none());
+    assert!(context(&bytes(b"a00155"), 0, false).is_none());
+    assert!(is(context(&bytes(b"9e0155"), 30, false), b"55", b""));
+    assert!(context(&bytes(b"9f0155"), 31, false).is_none());
+    assert!(context(&bytes(b"a00155"), 32, false).is_none());
+}
+
+// An explicit tag is around one element, so none, two and a broken one are refused.
+#[test]
+fn explicit_tags() {
+    assert!(is(explicit(&bytes(b"a0030201020500"), 0), b"020102", b"0500"));
+    assert!(explicit(&bytes(b"a000"), 0).is_none());
+    assert!(explicit(&bytes(b"a0050201020500"), 0).is_none());
+    assert!(explicit(&bytes(b"a0020201"), 0).is_none());
+    assert!(explicit(&bytes(b"a103020102"), 0).is_none());
+}
